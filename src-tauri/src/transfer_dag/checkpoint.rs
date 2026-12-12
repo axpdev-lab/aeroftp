@@ -124,6 +124,13 @@ pub struct MultipartCheckpoint {
     pub attempts: u32,
     pub status: CheckpointStatus,
     pub updated_unix_secs: u64,
+    /// Set before finish is sent and left set when the answer is unknown.
+    /// A later open must not restore this session: the finish may already
+    /// have stored the file, so sending it again or cancelling it can both
+    /// be wrong. Records written before this field existed omit it and stay
+    /// resumable.
+    #[serde(default)]
+    pub finish_started: bool,
 }
 
 impl MultipartCheckpoint {
@@ -144,6 +151,7 @@ impl MultipartCheckpoint {
             attempts: 0,
             status: CheckpointStatus::Prepared,
             updated_unix_secs: now_secs(),
+            finish_started: false,
         }
     }
 
@@ -342,7 +350,10 @@ impl TransferCheckpointStore {
                 resumed: false,
             });
         };
-        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() {
+        // A finish that was already sent is not a resumable session. The old
+        // record is replaced and its provider session is left alone: aborting
+        // it could remove a file the finish already stored.
+        if !same_identity(&loaded, &fresh) || loaded.status.is_terminal() || loaded.finish_started {
             self.enforce_cap(&fresh.transfer_key)?;
             self.persist(&fresh)?;
             return Ok(CheckpointOpen {
@@ -406,6 +417,26 @@ impl TransferCheckpointStore {
 
     pub fn mark_failed(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
         checkpoint.transition(CheckpointStatus::Failed)?;
+        self.persist(checkpoint)
+    }
+
+    /// Remember that finish has been sent, before the request is awaited.
+    /// A crash or a Stop during the wait leaves the flag set, so the next
+    /// open starts a new session instead of sending finish again.
+    pub fn mark_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        checkpoint.finish_started = true;
+        checkpoint.updated_unix_secs = now_secs();
+        self.persist(checkpoint)
+    }
+
+    /// Finish answered with a definite refusal, so the session was not stored
+    /// and a later open may resume it. A failed clear leaves the flag set.
+    pub fn clear_finish_started(&self, checkpoint: &mut MultipartCheckpoint) -> Result<(), String> {
+        if !checkpoint.finish_started {
+            return Ok(());
+        }
+        checkpoint.finish_started = false;
+        checkpoint.updated_unix_secs = now_secs();
         self.persist(checkpoint)
     }
 
@@ -473,7 +504,10 @@ impl TransferCheckpointStore {
             // is all this function is asked about.
             match self.load_path(&entry.path()) {
                 Ok(Some(record)) => {
+                    // A finish already sent must not be aborted by the
+                    // scavenger: the session may have stored the file.
                     if !record.status.is_terminal()
+                        && !record.finish_started
                         && now.saturating_sub(record.updated_unix_secs) >= self.ttl.as_secs()
                     {
                         stale.push(record);
@@ -1212,6 +1246,42 @@ mod tests {
         assert_eq!(store.stale_nonterminal().unwrap().len(), 1);
         store.remove(&record.transfer_key).unwrap();
         assert!(store.stale_nonterminal().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finish_that_was_started_is_not_resumed_and_a_failed_delete_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let store = TransferCheckpointStore::with_ttl(temp.path(), Duration::from_secs(1)).unwrap();
+        let mut record = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap()
+            .checkpoint;
+        store.begin(&mut record, "session-1".into()).unwrap();
+        store.mark_finish_started(&mut record).unwrap();
+        assert!(record.finish_started);
+        record.updated_unix_secs = now_secs().saturating_sub(5);
+        store.persist(&record).unwrap();
+        assert!(
+            store.stale_nonterminal().unwrap().is_empty(),
+            "a finish already sent must not be aborted as stale"
+        );
+        let mut perms = fs::metadata(temp.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        fs::set_permissions(temp.path(), perms).unwrap();
+        let removed = store.remove(&record.transfer_key);
+        assert!(
+            removed.is_err(),
+            "a read-only journal must report the delete: {removed:?}"
+        );
+        let mut perms = fs::metadata(temp.path()).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(temp.path(), perms).unwrap();
+        let reopened = store
+            .open_or_create(source(), destination(), layout())
+            .unwrap();
+        assert!(!reopened.resumed, "the old session must not be restored");
+        assert!(reopened.checkpoint.upload_id.is_none());
     }
 
     fn present_keys(dir: &Path) -> std::collections::HashSet<String> {

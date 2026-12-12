@@ -145,21 +145,17 @@ pub fn transfer_error_from_failure(failure: &TransferFailure) -> TransferError {
 
 /// Central adapter: typed DAG error → domain failure with redacted message.
 pub fn transfer_failure_from_transfer_error(error: &TransferError) -> TransferFailure {
-    // SessionUnconfirmed becomes TransferErrorKind::Unknown on the way into
-    // the DAG, and the reverse map cannot see the original kind. The sentence
-    // is the remaining signal: rebuilding "Transfer failed" would hide that
-    // the file may already be stored.
-    let unconfirmed =
-        user_facing_transfer_failure_message(&TransferFailureKind::SessionUnconfirmed);
-    if error.message == unconfirmed {
-        return TransferFailure::new(
-            TransferFailureKind::SessionUnconfirmed,
-            unconfirmed.to_string(),
-            false,
-        );
+    // The kind travels with the error. The provider prefix is only a second
+    // signal for a string that was classified before the kind existed, so a
+    // different sentence cannot turn this into "Transfer failed".
+    let mut kind = transfer_failure_kind_from_error_kind(error.kind);
+    if error
+        .message
+        .contains(crate::providers::APPLIED_UNCONFIRMED)
+    {
+        kind = TransferFailureKind::SessionUnconfirmed;
     }
-    let kind = transfer_failure_kind_from_error_kind(error.kind);
-    let retryable = !matches!(error.retry, RetryDirective::Never)
+    let mut retryable = !matches!(error.retry, RetryDirective::Never)
         && !matches!(
             error.kind,
             TransferErrorKind::Cancelled
@@ -169,7 +165,11 @@ pub fn transfer_failure_from_transfer_error(error: &TransferError) -> TransferFa
                 | TransferErrorKind::PermissionDenied
                 | TransferErrorKind::QuotaExceeded
                 | TransferErrorKind::FileTooLarge
+                | TransferErrorKind::SessionUnconfirmed
         );
+    if kind == TransferFailureKind::SessionUnconfirmed {
+        retryable = false;
+    }
     let mut failure =
         TransferFailure::new(kind, user_facing_transfer_failure_message(&kind), retryable);
     if let Some(d) = error.retry_after {
@@ -201,7 +201,7 @@ fn transfer_error_kind_from_failure_kind(kind: TransferFailureKind) -> TransferE
         TransferFailureKind::TargetChanged => TransferErrorKind::TargetChanged,
         TransferFailureKind::QuotaExceeded => TransferErrorKind::QuotaExceeded,
         TransferFailureKind::FileTooLarge => TransferErrorKind::FileTooLarge,
-        TransferFailureKind::SessionUnconfirmed => TransferErrorKind::Unknown,
+        TransferFailureKind::SessionUnconfirmed => TransferErrorKind::SessionUnconfirmed,
         TransferFailureKind::Unknown => TransferErrorKind::Unknown,
     }
 }
@@ -226,6 +226,7 @@ fn transfer_failure_kind_from_error_kind(kind: TransferErrorKind) -> TransferFai
         TransferErrorKind::NotConnected => TransferFailureKind::ConnectionLost,
         TransferErrorKind::ResourceAcquire => TransferFailureKind::Unknown,
         TransferErrorKind::Unknown => TransferFailureKind::Unknown,
+        TransferErrorKind::SessionUnconfirmed => TransferFailureKind::SessionUnconfirmed,
     }
 }
 
@@ -427,7 +428,7 @@ pub fn user_facing_transfer_failure_message(kind: &TransferFailureKind) -> &'sta
         TransferFailureKind::QuotaExceeded => "Storage quota exceeded during transfer",
         TransferFailureKind::FileTooLarge => "File is larger than the destination accepts",
         TransferFailureKind::SessionUnconfirmed => {
-            "The upload may already be stored: list its versions again before trying again"
+            "The upload may already be stored: refresh the destination and check whether the file exists before trying again"
         }
         TransferFailureKind::Unknown => "Transfer failed",
     }
@@ -464,6 +465,54 @@ mod tests {
             false,
         );
         let restored = super::transfer_error_from_failure(&failure);
+        let back = super::transfer_failure_from_transfer_error(&restored);
+        assert_eq!(back.kind, super::TransferFailureKind::SessionUnconfirmed);
+        assert_eq!(back.message, sentence);
+        assert!(!back.retryable);
+    }
+
+    #[test]
+    fn an_applied_unconfirmed_provider_error_keeps_its_kind() {
+        let provider = crate::providers::applied_unconfirmed(
+            "finish was answered 500, which does not say whether it was applied: list the folder again before trying again"
+                .into(),
+        );
+        let typed = crate::transfer_dag::TransferError::from_provider(&provider);
+        assert_eq!(
+            typed.kind,
+            crate::transfer_dag::TransferErrorKind::SessionUnconfirmed
+        );
+        assert_eq!(typed.retry, crate::transfer_dag::RetryDirective::Never);
+        let from_text = crate::transfer_dag::TransferError::from_message(format!(
+            "Transfer failed: {} list the folder again",
+            crate::providers::APPLIED_UNCONFIRMED
+        ));
+        let lifted = super::transfer_failure_from_transfer_error(&from_text);
+        assert_eq!(
+            lifted.kind,
+            super::TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(!lifted.retryable);
+        let failure = crate::transfer_multipart::transfer_failure_from_provider(&provider, None);
+        assert_eq!(failure.kind, super::TransferFailureKind::SessionUnconfirmed);
+        assert!(!failure.retryable);
+        let sentence = super::user_facing_transfer_failure_message(
+            &super::TransferFailureKind::SessionUnconfirmed,
+        );
+        assert_eq!(failure.message, sentence);
+        assert!(!failure.message.contains("Applied, not confirmed"));
+
+        let weird = super::TransferFailure::new(
+            super::TransferFailureKind::SessionUnconfirmed,
+            "list the folder again before trying again".to_string(),
+            true,
+        );
+        let restored = super::transfer_error_from_failure(&weird);
+        assert_eq!(
+            restored.kind,
+            crate::transfer_dag::TransferErrorKind::SessionUnconfirmed
+        );
+        assert_eq!(restored.retry, crate::transfer_dag::RetryDirective::Never);
         let back = super::transfer_failure_from_transfer_error(&restored);
         assert_eq!(back.kind, super::TransferFailureKind::SessionUnconfirmed);
         assert_eq!(back.message, sentence);
