@@ -2401,6 +2401,16 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
 static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
     std::sync::LazyLock::new(Default::default);
 
+/// The syncs, by the local folder as the call wrote it ([`preview_request_key`])
+/// rather than as it resolves, whose last preview was not applicable because
+/// that folder moved during its scan. The caller reads the next apply of the
+/// same arguments as the apply of that plan, wherever the path resolves by
+/// then, so it is refused until a preview of those arguments completes
+/// (review on #1712).
+static STALE_PREVIEW_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Test barrier of the sync handler: run once right after its final
 /// notification and before the preview record is published (review on
 /// #1712, I4363), where a local link can be retargeted.
@@ -2446,6 +2456,7 @@ type SyncPreviewStarts = std::collections::HashMap<(String, String, String), Syn
 struct SyncPreviewWhere {
     start_folder: String,
     endpoint: Option<String>,
+    login: crate::mcp::pool::VaultLogin,
     anonymous: bool,
     applicable: bool,
 }
@@ -2494,6 +2505,20 @@ fn sync_runs_where_previewed(
             opened.start_folder
         ));
     }
+    let request = (
+        opened.profile_id.clone(),
+        preview_request_key(local_dir),
+        preview_remote_key(remote_dir),
+    );
+    let stale_request = STALE_PREVIEW_REQUESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&request);
+    if stale_request {
+        return Err(format!(
+            "No completed preview of this sync is on record: the last preview of '{local_dir}' ran while its local folder moved, so the plan it returned matches no folder. Nothing was synced: preview again (dry_run=true), then apply."
+        ));
+    }
     match previews.get(&key) {
         None => Ok(()),
         Some(previewed) if !previewed.applicable => Err(format!(
@@ -2504,15 +2529,30 @@ fn sync_runs_where_previewed(
             previewed.start_folder, opened.start_folder
         )),
         Some(previewed)
-            if previewed.endpoint != opened.endpoint || previewed.anonymous != opened.anonymous =>
+            if previewed.endpoint != opened.endpoint
+                || previewed.login != opened.login
+                || previewed.anonymous != opened.anonymous =>
         {
+            // Only what changed is named, never the URL or the user: an
+            // endpoint can carry a user name or a token in its query, and
+            // this text reaches the MCP client (review on #1712).
             let mode = |anonymous: bool| if anonymous { "anonymous" } else { "authenticated" };
+            let mut changed = Vec::new();
+            if previewed.endpoint != opened.endpoint {
+                changed.push("another endpoint".to_string());
+            }
+            if previewed.anonymous != opened.anonymous {
+                changed.push(format!(
+                    "{} instead of {}",
+                    mode(opened.anonymous),
+                    mode(previewed.anonymous)
+                ));
+            } else if previewed.login != opened.login {
+                changed.push("another login".to_string());
+            }
             Err(format!(
-                "The preview of this sync ran against '{}' as {}, this connection opens '{}' as {}, so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply.",
-                previewed.endpoint.as_deref().unwrap_or("(unknown endpoint)"),
-                mode(previewed.anonymous),
-                opened.endpoint.as_deref().unwrap_or("(unknown endpoint)"),
-                mode(opened.anonymous),
+                "The preview of this sync ran on another remote than this connection opens ({}), so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply.",
+                changed.join(", ")
             ))
         }
         Some(_) => Ok(()),
@@ -2543,6 +2583,14 @@ fn record_sync_preview(
             "The local folder '{local_dir}' moved during the scan, so this preview is not applicable to it and no preview was recorded for an apply: preview again (dry_run=true) on the folder as it resolves now."
         );
         tracing::info!("sync preview not recorded: its local folder moved during the scan");
+        STALE_PREVIEW_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert((
+                opened.profile_id.clone(),
+                preview_request_key(local_dir),
+                preview_remote_key(remote_dir),
+            ));
         let mut previews = SYNC_PREVIEW_STARTS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2555,12 +2603,22 @@ fn record_sync_preview(
             SyncPreviewWhere {
                 start_folder: opened.start_folder.clone(),
                 endpoint: opened.endpoint.clone(),
+                login: opened.login.clone(),
                 anonymous: opened.anonymous,
                 applicable: false,
             },
         );
         return Err(notice);
     }
+    // A completed preview of these arguments replaces a stale one.
+    STALE_PREVIEW_REQUESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&(
+            opened.profile_id.clone(),
+            preview_request_key(local_dir),
+            preview_remote_key(remote_dir),
+        ));
     let key = (
         opened.profile_id.clone(),
         scanned.to_string(),
@@ -2574,6 +2632,7 @@ fn record_sync_preview(
             SyncPreviewWhere {
                 start_folder: opened.start_folder.clone(),
                 endpoint: opened.endpoint.clone(),
+                login: opened.login.clone(),
                 anonymous: opened.anonymous,
                 applicable: true,
             },
@@ -2587,6 +2646,21 @@ fn preview_local_key(local_dir: &str) -> String {
     std::fs::canonicalize(local_dir)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| local_dir.to_string())
+}
+
+/// The local folder of a sync as the call wrote it, made absolute without
+/// following any link and without its trailing separators: the arguments a
+/// caller repeats, whatever they resolve to at the time.
+fn preview_request_key(local_dir: &str) -> String {
+    let absolute = std::path::absolute(local_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| local_dir.to_string());
+    let trimmed = absolute.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        absolute
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// The remote folder of a sync without empty or `.` segments: `/docs/`,
@@ -2640,6 +2714,7 @@ mod tests {
             start_folder: folder.to_string(),
             moved_by_this_connect: moved,
             endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
         };
         let check = |dry_run, opened: &OpenedAt| {
@@ -2668,14 +2743,20 @@ mod tests {
         use crate::mcp::pool::OpenedAt;
         let local = tempfile::tempdir().unwrap();
         let local_dir = local.path().to_string_lossy().into_owned();
-        let at = |folder: &str, endpoint: Option<&str>, anonymous: bool| OpenedAt {
+        let at_as = |folder: &str, endpoint: Option<&str>, login: &str, anonymous: bool| OpenedAt {
             profile_id: "srv_identity".to_string(),
             start_folder: folder.to_string(),
             moved_by_this_connect: false,
             endpoint: endpoint.map(str::to_string),
+            login: crate::mcp::pool::VaultLogin(Some(login.to_string())),
             anonymous,
         };
-        let endpoint = "https://dav.example.test/dav";
+        let at = |folder: &str, endpoint: Option<&str>, anonymous: bool| {
+            at_as(folder, endpoint, "alice-sentinel-login", anonymous)
+        };
+        // Both endpoints carry a token in their query: no refusal may spell
+        // either, nor a login (review on #1712).
+        let endpoint = "https://dav.example.test/dav?token=old-sentinel-value";
         super::record_sync_preview(
             &super::preview_local_key(&local_dir),
             &local_dir,
@@ -2694,18 +2775,38 @@ mod tests {
             Ok(()),
             "the unchanged identity still applies"
         );
-        for opened in [
-            at("/", Some(endpoint), true),
-            at("/", Some("https://other.example.test/dav"), false),
-            at("/", None, false),
+        for (opened, named) in [
+            (
+                at("/", Some(endpoint), true),
+                "anonymous instead of authenticated",
+            ),
+            (
+                at(
+                    "/",
+                    Some("https://other.example.test/dav?token=new-sentinel-value"),
+                    false,
+                ),
+                "another endpoint",
+            ),
+            (at("/", None, false), "another endpoint"),
+            // Another account on the same endpoint at the same folder.
+            (
+                at_as("/", Some(endpoint), "bob-sentinel-login", false),
+                "another login",
+            ),
         ] {
             let refused =
                 super::sync_runs_where_previewed("srv_identity", &local_dir, "/", false, &opened)
                     .unwrap_err();
             assert!(
-                refused.contains("another tree") && refused.contains("preview again"),
+                refused.contains("another tree")
+                    && refused.contains("preview again")
+                    && refused.contains(named),
                 "{refused}"
             );
+            for secret in ["sentinel-value", "sentinel-login", "dav.example.test"] {
+                assert!(!refused.contains(secret), "{secret} in {refused}");
+            }
         }
     }
 
@@ -2732,6 +2833,7 @@ mod tests {
             start_folder: folder.to_string(),
             moved_by_this_connect: false,
             endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
         };
         super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"))
@@ -2771,11 +2873,44 @@ mod tests {
                 "/".to_string()
             ))
             .is_none());
-        // Control: a link left alone publishes under the folder it scanned.
+        // The same arguments keep the refusal wherever the path resolves
+        // next: L back to A, or on to C, neither previewed before. The
+        // caller would read that apply as the apply of the plan it got.
+        std::fs::create_dir_all(root.path().join("C/child")).unwrap();
+        for target in ["A", "C"] {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+            let refused = super::sync_runs_where_previewed(
+                "srv_link",
+                &through_link,
+                "/",
+                false,
+                &at("/dav/"),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("No completed preview") && refused.contains("preview again"),
+                "L -> {target}: {refused}"
+            );
+        }
+        // An independent sync is untouched: A/child by its own path was
+        // never previewed and applies as before.
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &a_child, "/", false, &at("/dav/")),
+            Ok(())
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
+        // Control: a link left alone publishes under the folder it scanned,
+        // and that completed preview lifts the refusal of its arguments.
         let scanned = super::preview_local_key(&through_link);
         super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap();
         assert_eq!(
             super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/")),
+            Ok(())
+        );
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &through_link, "/", false, &at("/dav/")),
             Ok(())
         );
     }
@@ -2796,6 +2931,7 @@ mod tests {
             start_folder: folder.to_string(),
             moved_by_this_connect: false,
             endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
         };
         assert_eq!(

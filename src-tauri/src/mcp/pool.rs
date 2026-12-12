@@ -49,7 +49,25 @@ struct PooledConnection {
     /// The endpoint this connection opens (`jianguoyun_dav_folder::endpoint_of`
     /// of the profile it was built from), with its authentication mode.
     endpoint: Option<String>,
+    login: VaultLogin,
     anonymous: bool,
+}
+
+/// The login a vault connection authenticated with: the user name the saved
+/// credential resolved to, which can differ from the profile's own field
+/// (a credential that carries its user). Never printed: its `Debug` hides
+/// the name, and no refusal spells it (review on #1712).
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct VaultLogin(pub Option<String>);
+
+impl std::fmt::Debug for VaultLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "VaultLogin(<set>)"
+        } else {
+            "VaultLogin(None)"
+        })
+    }
 }
 
 /// Where a provider handed out by [`ConnectionPool::get_provider_opened`]
@@ -69,6 +87,9 @@ pub struct OpenedAt {
     /// [`crate::jianguoyun_dav_folder::endpoint_of`] spells it: the same
     /// start folder on another endpoint is another tree.
     pub endpoint: Option<String>,
+    /// The login the connection authenticated with ([`VaultLogin`]): two
+    /// accounts on one endpoint at one folder are two trees.
+    pub login: VaultLogin,
     /// Whether the connection skips authentication
     /// ([`crate::jianguoyun_dav_folder::anonymous`]): an anonymous session
     /// can see another tree than the account's at the same folder.
@@ -168,6 +189,7 @@ impl ConnectionPool {
                             start_folder: entry.start_folder.clone(),
                             moved_by_this_connect: false,
                             endpoint: entry.endpoint.clone(),
+                            login: entry.login.clone(),
                             anonymous: entry.anonymous,
                         },
                     ));
@@ -184,7 +206,7 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled) =
+        let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, login) =
             create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
         // What this connection opens: the profile as the probe settled it.
         let identity = profile_identity(&saved_profile);
@@ -196,6 +218,7 @@ impl ConnectionPool {
             moved_by_this_connect: start_folder != saved_start,
             start_folder: start_folder.clone(),
             endpoint: endpoint.clone(),
+            login: login.clone(),
             anonymous,
         };
         let mut connected = provider;
@@ -262,6 +285,7 @@ impl ConnectionPool {
             crypt_notice,
             start_folder,
             endpoint,
+            login,
             anonymous,
         };
 
@@ -338,6 +362,7 @@ impl ConnectionPool {
             crypt_notice: None,
             start_folder: "/".to_string(),
             endpoint: None,
+            login: VaultLogin::default(),
             anonymous: false,
         };
         self.connections
@@ -803,6 +828,7 @@ pub(crate) async fn create_provider_from_vault(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
+        VaultLogin,
     ),
     String,
 > {
@@ -835,6 +861,7 @@ pub(crate) async fn create_provider_from_vault_for_account(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
+        VaultLogin,
     ),
     String,
 > {
@@ -888,6 +915,7 @@ async fn create_provider_from_vault_with_reader(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
+        VaultLogin,
     ),
     String,
 > {
@@ -990,6 +1018,7 @@ async fn create_provider_from_vault_with_reader(
             matched.clone(),
             user_id,
             None,
+            VaultLogin((!username.is_empty()).then(|| username.to_string())),
         ));
     }
 
@@ -1180,6 +1209,8 @@ async fn create_provider_from_vault_with_reader(
         } else {
             settled.answer
         },
+        // The user the credential resolved to, as the provider logs in.
+        VaultLogin((!username.is_empty()).then(|| username.to_string())),
     ))
 }
 
@@ -1917,7 +1948,7 @@ mod tests {
     ) {
         let (result, stored_field, dir) =
             connect_jgyun_dav_profile_approved(stored, script, false).await;
-        let (provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+        let (provider, _name, _proto, _deadline, settled_profile, _user, settled, _login) =
             result.expect("the pool connect must build");
         (provider, settled_profile, settled, stored_field, dir)
     }
@@ -1940,6 +1971,7 @@ mod tests {
                 serde_json::Value,
                 Option<i64>,
                 Option<bool>,
+                VaultLogin,
             ),
             String,
         >,
@@ -1998,6 +2030,7 @@ mod tests {
                 serde_json::Value,
                 Option<i64>,
                 Option<bool>,
+                VaultLogin,
             ),
             String,
         >,
@@ -3112,7 +3145,44 @@ mod tests {
             DAV_SERVED.lock().unwrap()
         );
 
-        // Control: the profile switched back, the unchanged identity applies.
+        // Another login on the same endpoint at the same folder: the profile
+        // is back as it was, but the stored credential now logs in as another
+        // user. The provider authenticates as that user, so the preview's
+        // tree is not this one: refused, nothing written, and the refusal
+        // names neither user (review on #1712, 4899232727).
+        edit(original.clone());
+        let store_credential = |secret: &str| {
+            crate::user_partitions::store_credential_for_user(
+                &store,
+                user,
+                "server_srv_dav",
+                "server",
+                secret,
+            )
+            .unwrap();
+        };
+        store_credential(
+            &serde_json::json!({ "username": "bob-sentinel-login", "password": "fixture-secret" })
+                .to_string(),
+        );
+        let before = dav_writes();
+        let (apply, apply_error) = run_sync_preview_case(&case, false).await;
+        assert!(apply_error, "{apply}");
+        assert!(
+            apply.to_string().contains("another login"),
+            "the refusal names the login change: {apply}"
+        );
+        assert!(!apply.to_string().contains("sentinel-login"), "{apply}");
+        assert_eq!(
+            dav_writes(),
+            before,
+            "nothing was synced as the other login: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
+        store_credential("fixture-secret");
+
+        // Control: the profile and its login back, the unchanged identity
+        // applies.
         edit(original);
         let before = dav_writes();
         let (applied, _) = run_sync_preview_case(&case, false).await;
@@ -3276,7 +3346,7 @@ mod tests {
         // An approval of the profile as saved names the moved folder.
         let approved_saved = profile_identity(&saved()).unwrap();
         assert_ne!(approved_saved, approved_now);
-        let (mut provider, _name, _proto, _deadline, _profile, _user, settled) =
+        let (mut provider, _name, _proto, _deadline, _profile, _user, settled, _login) =
             create_provider_from_vault(
                 "srv_dav",
                 Some(approved_saved.as_str()),
@@ -3406,7 +3476,7 @@ mod tests {
         }
         let (result, stored_field, _dir) =
             connect_jgyun_dav_profile_approved(jgyun_dav_profile(None), absent, true).await;
-        let (_provider, _name, _proto, _deadline, _profile, _user, settled) =
+        let (_provider, _name, _proto, _deadline, _profile, _user, settled, _login) =
             result.expect("an answer that keeps the approved folder builds");
         assert_eq!(settled, Some(false));
         assert_eq!(stored_field.as_deref(), Some("absent"));
@@ -3640,7 +3710,7 @@ mod tests {
         )
         .await;
         assert_eq!(stored, None, "an uncertain probe records nothing");
-        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled, _login) =
             result.expect("the root approval builds when no newer answer exists");
         assert_eq!(settled, None);
         assert_eq!(profile_initial_path(&settled_profile), "/");
@@ -3714,7 +3784,7 @@ mod tests {
         let (result, stored, _dir) =
             connect_jgyun_dav_profile_approved(jgyun_dav_profile(Some("present")), script, true)
                 .await;
-        let (mut provider, _name, _proto, _deadline, _profile, _user, settled) =
+        let (mut provider, _name, _proto, _deadline, _profile, _user, settled, _login) =
             result.expect("an approval of the saved answer builds");
         assert_eq!(settled, Some(true));
         assert_eq!(stored.as_deref(), Some("present"));
@@ -3830,7 +3900,7 @@ mod tests {
         assert!(crate::jianguoyun_dav_folder::needs_probe(&gate));
         // The switch lands between the gate and the factory.
         crate::user_partitions::cli_set_active_user(&store, second).unwrap();
-        let (_provider, _name, _proto, _deadline, settled_profile, user, settled) =
+        let (_provider, _name, _proto, _deadline, settled_profile, user, settled, _login) =
             create_provider_from_vault("srv_dav", None, None)
                 .await
                 .unwrap();
@@ -3945,7 +4015,7 @@ mod tests {
         };
         store_credential(r#"{"username":"other@b.c","password":"pw"}"#);
 
-        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled, _login) =
             create_provider_from_vault("srv_dav", None, None)
                 .await
                 .unwrap();
@@ -3991,7 +4061,7 @@ mod tests {
         assert_eq!(field(), Some(serde_json::json!("present")));
         // A later login as B must also ignore A's already saved answer.
         store_credential(r#"{"username":"other@b.c","password":"pw"}"#);
-        let (_, _, _, _, other, _, _) = create_provider_from_vault("srv_dav", None, None)
+        let (_, _, _, _, other, _, _, _login) = create_provider_from_vault("srv_dav", None, None)
             .await
             .unwrap();
         assert_eq!(profile_initial_path(&other), "/");
@@ -4599,7 +4669,7 @@ mod tests {
         )
         .await;
         assert_eq!(stored.as_deref(), Some("absent"), "this call's own record");
-        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled) =
+        let (_provider, _name, _proto, _deadline, settled_profile, _user, settled, _login) =
             result.expect("the reconciled folder builds");
         assert_eq!(profile_initial_path(&settled_profile), "/dav/");
         assert_eq!(settled, Some(true));
