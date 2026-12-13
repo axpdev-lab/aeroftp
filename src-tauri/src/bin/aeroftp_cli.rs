@@ -14520,8 +14520,11 @@ fn unpin_profile_account() {
 /// Like [`load_active_user_profiles`] but also returns the account the list
 /// was read under, so callers can bind later reads (exports) to it. `Some(id)`
 /// means the list came from that account's partition; `None` means the legacy
-/// `config_server_profiles` blob fallback served it and its owning account is
-/// unknown, so a credential-bearing export must not claim that account.
+/// `config_server_profiles` blob fallback served it after that partition
+/// could not be read. [`profile_target`] always resolves an account first, so
+/// `None` never means "no account": the blob's owner cannot be verified, and
+/// no credential-bearing step (export, connect, overlay unlock, secret
+/// update) may use the list's secrets ([`ProfileSecrets::Unverified`]).
 fn load_active_user_profiles_with_account(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
@@ -14543,14 +14546,18 @@ fn load_profiles_of(
 
 /// [`load_profiles_of`] also reporting the account the list came from:
 /// `Some(id)` for that account's partition, `None` when the legacy blob
-/// fallback served it (its owning account is unknown).
+/// fallback served it after a partition error (its owner is unverifiable,
+/// although `target` is an account context).
 fn load_profiles_of_with_account(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     target: &ftp_client_gui_lib::user_partitions::UserMetadata,
 ) -> Result<(Vec<serde_json::Value>, Option<i64>), String> {
     use ftp_client_gui_lib::user_partitions;
-    match user_partitions::cli_list_server_profiles_for_user(store, target.id) {
+    let listed = user_partitions::cli_list_server_profiles_for_user(store, target.id);
+    #[cfg(test)]
+    let listed = tests::inject_profile_list_failure(listed);
+    match listed {
         Ok(mut profiles) => {
             // rclone-crypt secrets that `import rclone --apply` used to leave in
             // a profile's options move to the vault and a binding, once; the list
@@ -14595,8 +14602,10 @@ fn load_profiles_of_with_account(
             // legacy blob so the user is not locked out of their CLI history.
             // Note: legacy blob is single-user, so `--user` cannot be honoured
             // on this path - log a clear stderr hint and serve the blob. The
-            // returned account is `None`: the blob's owning account is unknown,
-            // so credential reads must not be bound to an account on this path.
+            // returned account is `None`: the blob's owner cannot be verified
+            // (it mirrors whichever account was active when it was written),
+            // so its profiles are for listing only and every step that reads
+            // or writes their secrets refuses them (review on #1712).
             if cli.user.is_some() && cli.verbose > 0 {
                 eprintln!(
                     "Warning: user partition unavailable, --user override ignored (falling back to legacy blob)."
@@ -32528,25 +32537,41 @@ fn profile_value_to_provider_config(
         }
     };
 
-    // Load credentials from the partition of the account whose list the
-    // profile came from (`secrets`), falling back to the legacy vault
-    // (MUV-3); never from an account another process made active since that
-    // list was read (review on #1712). Password is stored as a raw string
-    // (not JSON) in server_{id}.
-    let (mut cred_user, mut cred_pass) = if !id.is_empty() {
-        match read_server_cred(
-            store,
-            secrets.read_uid(cli, store),
-            &format!("server_{}", id),
-        ) {
-            Some(password_str) => ftp_client_gui_lib::profile_loader::parse_server_credential(
-                &password_str,
-                &username,
-            ),
-            None => (username.clone(), String::new()),
+    // The identity every secret of this profile is read under, resolved
+    // once: the account whose list the profile came from (`secrets`), with
+    // the checked legacy vault fallback (MUV-3), never an account another
+    // process made active since that list was read; a list the legacy blob
+    // fallback served is refused here, before any secret read or request
+    // (review on #1712).
+    let identity = match secrets.identity(cli, store) {
+        Ok(identity) => identity,
+        Err(e) => {
+            print_error(format, &e, 5);
+            return Err(5);
         }
+    };
+    // Password is stored as a raw string (not JSON) in server_{id}. A read
+    // that fails is reported, never taken for "no password".
+    let stored_password = if id.is_empty() {
+        None
     } else {
-        (username.clone(), String::new())
+        match identity.read(store, &format!("server_{}", id)) {
+            Ok(stored) => stored,
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!("Failed to read the profile's saved credential: {e}"),
+                    5,
+                );
+                return Err(5);
+            }
+        }
+    };
+    let (mut cred_user, mut cred_pass) = match stored_password {
+        Some(password_str) => {
+            ftp_client_gui_lib::profile_loader::parse_server_credential(&password_str, &username)
+        }
+        None => (username.clone(), String::new()),
     };
 
     // Filen Desktop local bridges default to admin/admin unless the user changed
@@ -32646,7 +32671,11 @@ fn profile_value_to_provider_config(
             }
         }
         let profile_id = profile.get("id").and_then(|v| v.as_str());
-        let scoped_uid = scoped_credential_user_id(cli, store);
+        // The session token follows the identity the password was read
+        // under: the captured account's partition, or the checked legacy-only
+        // read for a genuine no-account context. An explicit token (the
+        // profile's inline `sessionToken`) keeps precedence.
+        let sts_account = identity.account();
         let requires_stored_session_token = profile
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -32657,8 +32686,10 @@ fn profile_value_to_provider_config(
             requires_stored_session_token,
             &mut extra,
             |key| {
-                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_owner_aware(
-                    store, scoped_uid, key,
+                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_captured(
+                    store,
+                    sts_account,
+                    key,
                 )
             },
         ) {
@@ -32828,44 +32859,131 @@ mod undecrypted_note_tests {
 }
 
 /// The saved profile a connection opened, with the account its list was
-/// read under (`None`: the legacy list), as captured before the connect.
+/// read under (`None`: the legacy blob fallback, owner unverifiable), as
+/// captured before the connect.
 type OpenedProfile<'a> = (&'a serde_json::Value, Option<i64>);
+
+/// Refusal of a credential-bearing step on a profile the legacy blob fallback
+/// served: neutral, it names no profile, account or secret.
+const PROFILE_SOURCE_UNVERIFIED: &str = "profile list provenance is unknown (legacy blob fallback after an account read error); refusing to use its saved credentials. Retry the command";
 
 /// Whose copies a saved profile's secrets are read from, and where the public
 /// overlay config an unlock caches goes, fixed once for a connection (review
-/// on #1712): the transport credential, the overlay secrets and the overlay
-/// cache follow the list the profile came from, never an account another
-/// process makes active while the connect runs.
+/// on #1712): the transport credential, the S3 session token, the OAuth token,
+/// the overlay secrets and the overlay cache follow the list the profile came
+/// from, never an account another process makes active while the connect
+/// runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProfileSecrets {
     /// The account whose list the profile was read from.
     Captured(i64),
-    /// The legacy blob served the list: its owning account is unknown, so
-    /// the secrets are the vault's copies and the overlay cache is the
-    /// legacy store's.
-    Legacy,
+    /// The legacy blob served the list after the account's partition could
+    /// not be read. An account context existed ([`profile_target`]), so the
+    /// blob's owner cannot be verified: its shared vault copies may be the
+    /// last mirror of another account, and that account's session token may
+    /// be readable. No secret is read and no cache is written for it.
+    Unverified,
     /// No list was captured (a synthesized profile): `--user`, else the
-    /// active account, resolved when the secret is read.
+    /// command's account, else the active one, resolved once.
     Resolve,
+}
+
+/// The identity a connection's secrets are read under, resolved once per
+/// opened profile ([`ProfileSecrets::identity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialIdentity {
+    /// An account: its partition, with the checked vault fallback.
+    Account(i64),
+    /// A genuine no-account context: the verified legacy-only reads, refused
+    /// once an account has become active. [`profile_target`] never yields it
+    /// (no active account is `NO_ACTIVE_USER`); only a synthesized profile
+    /// resolved while no account exists can.
+    NoAccount,
 }
 
 impl ProfileSecrets {
     /// The secrets of a profile read from a list under `account` (`None`:
-    /// the legacy blob).
+    /// the legacy blob fallback).
     fn of_list(account: Option<i64>) -> Self {
-        account.map_or(Self::Legacy, Self::Captured)
+        account.map_or(Self::Unverified, Self::Captured)
     }
 
-    /// The account `read_server_cred` reads under: `None` reads the vault.
-    fn read_uid(
+    /// The identity this profile's secrets are read under. A list the
+    /// fallback served is refused here, before any secret read, network
+    /// request, OAuth refresh, overlay unlock or cache write.
+    fn identity(
         self,
         cli: &Cli,
         store: &ftp_client_gui_lib::credential_store::CredentialStore,
-    ) -> Option<i64> {
+    ) -> Result<CredentialIdentity, String> {
         match self {
-            Self::Captured(account) => Some(account),
-            Self::Legacy => None,
-            Self::Resolve => scoped_credential_user_id(cli, store),
+            Self::Captured(account) => Ok(CredentialIdentity::Account(account)),
+            Self::Unverified => Err(PROFILE_SOURCE_UNVERIFIED.to_string()),
+            Self::Resolve => scoped_credential_identity(cli, store),
+        }
+    }
+}
+
+/// [`scoped_credential_user_id`] with its errors kept and its "no account"
+/// told apart from a failed lookup: `--user` (an unknown name is an error),
+/// else the account this command thread resolved, else the active account,
+/// else [`CredentialIdentity::NoAccount`].
+fn scoped_credential_identity(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+) -> Result<CredentialIdentity, String> {
+    use ftp_client_gui_lib::user_partitions;
+    if let Some(ref name) = cli.user {
+        return user_partitions::cli_find_user_by_name(store, name)
+            .map(|user| CredentialIdentity::Account(user.id));
+    }
+    if let Some(pinned) = PROFILE_ACCOUNT.with(|slot| slot.borrow().as_ref().map(|u| u.id)) {
+        return Ok(CredentialIdentity::Account(pinned));
+    }
+    Ok(match user_partitions::cli_get_active_user(store)? {
+        Some(user) => CredentialIdentity::Account(user.id),
+        None => CredentialIdentity::NoAccount,
+    })
+}
+
+impl CredentialIdentity {
+    /// The account the overlay unlock caches under and the S3 session token
+    /// is read for (`None`: the legacy-only scope).
+    fn account(self) -> Option<i64> {
+        match self {
+            Self::Account(account) => Some(account),
+            Self::NoAccount => None,
+        }
+    }
+
+    /// Read `key` under this identity. `Ok(None)` is an absent secret; any
+    /// other failure is an error the caller reports, never read as absent.
+    fn read(
+        self,
+        store: &ftp_client_gui_lib::credential_store::CredentialStore,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        use ftp_client_gui_lib::user_partitions;
+        let value = match self {
+            Self::Account(account) => {
+                user_partitions::cli_read_credential_with_fallback(store, account, key)?
+            }
+            Self::NoAccount => user_partitions::resolve_legacy_only_credential_checked(store, key)?,
+        };
+        Ok(value.map(|secret| secret.to_string()))
+    }
+
+    /// The OAuth scope: the account's, or the legacy-only capture's.
+    fn auth_scope<'a>(
+        self,
+        store: &'a ftp_client_gui_lib::credential_store::CredentialStore,
+    ) -> ftp_client_gui_lib::profile_auth::AuthScope<'a> {
+        ftp_client_gui_lib::profile_auth::AuthScope {
+            store,
+            user_id: Some(
+                self.account()
+                    .unwrap_or(ftp_client_gui_lib::user_partitions::LEGACY_ONLY_ACCOUNT),
+            ),
         }
     }
 }
@@ -32959,26 +33077,36 @@ async fn cli_apply_crypt_overlay(
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
     // Scope the overlay-secret read to the SAME user the profile was loaded for
-    // (honor --user), matching cli_unlock_crypt_compare_keys. A legacy list
-    // reads the vault copies (`None`).
-    let uid = secrets.read_uid(cli, &store);
+    // (honor --user), matching cli_unlock_crypt_compare_keys. A list the legacy
+    // fallback served is refused here, before any secret read or unlock.
+    let identity = match secrets.identity(cli, &store) {
+        Ok(identity) => identity,
+        Err(e) => {
+            print_error(format, &e, 5);
+            return Err(5);
+        }
+    };
+    // A secret that cannot be read is an error, not an absent secret that
+    // the environment would then stand in for.
+    let read = |key: String| {
+        identity.read(&store, &key).map_err(|e| {
+            print_error(format, &format!("Crypt overlay unlock failed: {e}"), 6);
+            6
+        })
+    };
     // Tier 1 keyfile second factor: the profile-bound keyfile path (same
     // per-profile vault key the GUI stores, honoring --user scoping like the
     // pw/salt reads) resolved fail-closed to its digest, BEFORE the password
     // guard: a keyfile-only AeroCrypt vault legally has an empty password. A
     // stored-but-unreadable keyfile refuses the connection; a keyfile vault
     // never unlocks password-only.
-    let keyfile_path = read_server_cred(
-        &store,
-        uid,
-        &format!("aerocrypt_overlay_keyfile_path_{}", id),
-    )
-    .filter(|s| !s.is_empty())
-    .or_else(|| {
-        std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let keyfile_path = read(format!("aerocrypt_overlay_keyfile_path_{}", id))?
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     let keyfile_digest = match keyfile_path {
         None => None,
         Some(p) => match ftp_client_gui_lib::crypt_overlay_provider::keyfile_digest_from_path(&p) {
@@ -32989,7 +33117,7 @@ async fn cli_apply_crypt_overlay(
             }
         },
     };
-    let stored_password = read_server_cred(&store, uid, &format!("aerocrypt_overlay_pw_{}", id));
+    let stored_password = read(format!("aerocrypt_overlay_pw_{}", id))?;
     // A secret from the environment carries no recorded form.
     let password_from_env = stored_password.is_none();
     let password = stored_password
@@ -33004,14 +33132,13 @@ async fn cli_apply_crypt_overlay(
         );
         return Err(5);
     }
-    let stored_salt = read_server_cred(&store, uid, &format!("aerocrypt_overlay_salt_{}", id));
+    let stored_salt = read(format!("aerocrypt_overlay_salt_{}", id))?;
     let salt_from_env = stored_salt.is_none();
     let salt = stored_salt
         .or_else(|| std::env::var("AEROFTP_CRYPT_OVERLAY_SALT").ok())
         .unwrap_or_default();
     let local_config_json =
-        read_server_cred(&store, uid, &format!("aerocrypt_overlay_config_{}", id))
-            .filter(|s| !s.is_empty());
+        read(format!("aerocrypt_overlay_config_{}", id))?.filter(|s| !s.is_empty());
 
     let params = ftp_client_gui_lib::crypt_compare::OverlayUnlockParams {
         profile_id: Some(id.to_string()),
@@ -33034,16 +33161,16 @@ async fn cli_apply_crypt_overlay(
         ..binding
     };
     // The unlock reads the overlay metadata and caches the public config and
-    // salt under the account the secrets above were read from (`uid`; `None`,
-    // a legacy list, is the legacy store), never under the account active
-    // when it runs (review on #1712).
+    // salt under the identity the secrets above were read under (`None`, a
+    // genuine no-account context, is the legacy store), never under the
+    // account active when it runs (review on #1712).
     match ftp_client_gui_lib::crypt_overlay_provider::wrap_provider_with_overlay_for_account(
         provider,
         Some(&params),
         &password,
         &salt,
         keyfile_digest.as_ref(),
-        uid,
+        identity.account(),
     )
     .await
     {
@@ -33340,16 +33467,21 @@ async fn connect_with_base_path(
                         // singleton key by passing an empty string.
                         // The token is read and refreshed under the account
                         // whose list the profile came from, as its overlay
-                        // and its credential are (review on #1712).
+                        // and its credential are (review on #1712). A list
+                        // the legacy blob fallback served is refused here,
+                        // before the token is read or refreshed.
                         let secrets = if synth_profile.is_some() {
                             ProfileSecrets::Resolve
                         } else {
                             ProfileSecrets::of_list(account)
                         };
-                        let scope = ftp_client_gui_lib::profile_auth::AuthScope {
-                            store: &store,
-                            user_id: secrets.read_uid(cli, &store),
-                        };
+                        let identity = secrets.identity(cli, &store).map_err(|error| {
+                            print_error(format, &error, 5);
+                            5
+                        })?;
+                        #[cfg(test)]
+                        tests::record_oauth_scope(identity);
+                        let scope = identity.auth_scope(&store);
                         let authenticated = ftp_client_gui_lib::profile_auth::provider_for_profile(
                             &scope, &profile,
                         )
@@ -33492,9 +33624,11 @@ async fn connect_with_base_path(
     // to this in-memory copy. The provider is then built on the settled
     // start folder, so its `server_root` opens where the files are; a `cd`
     // after connect could never move that root.
-    // A list the legacy blob served (its account unknown, `None`) is not
-    // probed: its answer would have no list of its own to go to. Its saved
-    // answer is still checked against this connection (`cli_settle`).
+    // A profile with no account to record into (`None`: a vault that cannot
+    // be opened; a list the legacy blob fallback served never gets here, its
+    // credential read refuses it) is not probed: its answer would have no
+    // list of its own to go to. Its saved answer is still checked against
+    // this connection (`cli_settle`).
     if let Some(profile) = saved_profile_for_settle.as_mut() {
         {
             let store = settle_account.and_then(|_| open_vault(cli).ok());
@@ -54150,7 +54284,7 @@ async fn cmd_benchmark_compare(
             return 5;
         }
     };
-    let profiles = match load_active_user_profiles(cli, &store) {
+    let (profiles, list_account) = match load_active_user_profiles_with_account(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("cannot load profiles: {}", e), 5);
@@ -54159,6 +54293,14 @@ async fn cmd_benchmark_compare(
     };
     if profiles.is_empty() {
         print_error(format, "no saved profiles to benchmark", 5);
+        return 5;
+    }
+    // `--all-protocols` builds each mode's profile in memory from this list
+    // and connects it without looking it up again, its secrets read under
+    // this command's account: a list the legacy blob fallback served has no
+    // verifiable owner, so no mode is built from it (review on #1712).
+    if all_protocols && list_account.is_none() {
+        print_error(format, PROFILE_SOURCE_UNVERIFIED, 5);
         return 5;
     }
 
@@ -54319,7 +54461,9 @@ async fn cmd_benchmark_compare(
 
     // Resolve each mode once, before numbering the runs. Unsupported modes
     // remain in the skip report but cannot inflate either progress counter.
-    let scoped_user = scoped_credential_user_id(cli, &store);
+    // The modes' own credentials belong to the account the list was read
+    // under, as the profiles they are built from do.
+    let scoped_user = list_account;
     let resolved: Vec<_> = plan
         .iter()
         .map(|entry| {
@@ -85926,6 +86070,39 @@ mod tests {
     pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// One-shot failure of an account's profile-list read: how many reads
+    /// pass before the next one fails (`-1`: none fails).
+    static PROFILE_LIST_FAILURE: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(-1);
+
+    /// Make the profile-list read after the next `pass` ones fail once, as a
+    /// partition that cannot be read does (the legacy blob fallback).
+    pub(super) fn arm_profile_list_failure(pass: usize) {
+        PROFILE_LIST_FAILURE.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed failure in place of the partition's answer, once.
+    pub(super) fn inject_profile_list_failure<T>(listed: Result<T, String>) -> Result<T, String> {
+        let fires = PROFILE_LIST_FAILURE.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| (left >= 0).then_some(left - 1),
+        ) == Ok(0);
+        if fires {
+            Err("injected partition read failure".to_string())
+        } else {
+            listed
+        }
+    }
+
+    /// The identity of every OAuth scope a profile connect built.
+    pub(super) static OAUTH_SCOPES: std::sync::Mutex<Vec<super::CredentialIdentity>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record_oauth_scope(identity: super::CredentialIdentity) {
+        OAUTH_SCOPES.lock().unwrap().push(identity);
+    }
+
     #[test]
     fn update_notice_points_store_builds_at_the_store() {
         assert_eq!(
@@ -90564,9 +90741,9 @@ mod tests {
     /// resolves Alice, then another process makes Bob active. The connect
     /// logs in with Alice's password only, and the unlock caches the vault's
     /// public config and salt in Alice's partition, never in Bob's. A list
-    /// the legacy blob served (no account) caches into the legacy store, and
-    /// an overlay step that captured no profile reads the account of the list
-    /// it looks the profile up in.
+    /// the legacy blob fallback served (no account captured) is refused and
+    /// caches nothing, and an overlay step that captured no profile reads the
+    /// account of the list it looks the profile up in.
     #[test]
     fn a_cli_overlay_unlock_caches_under_the_account_it_was_read_from() {
         const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_CACHE_ACCOUNT_CHILD";
@@ -90729,10 +90906,11 @@ mod tests {
                         .0
                     };
 
-                    // A list the legacy blob served: the vault's secrets and
-                    // the legacy store's cache.
+                    // A list the legacy blob fallback served (no account
+                    // captured): its owner is unverifiable, so the overlay
+                    // step refuses before reading a secret or caching.
                     let legacy = profile("enc_l");
-                    cli_apply_crypt_overlay(
+                    let refused = cli_apply_crypt_overlay(
                         raw().await,
                         &cli,
                         Some("enc_l"),
@@ -90740,9 +90918,12 @@ mod tests {
                         OutputFormat::Text,
                     )
                     .await
-                    .unwrap_or_else(|code| panic!("the legacy overlay failed: {code}"));
+                    .err();
+                    assert_eq!(refused, Some(5), "the fallback list's overlay is refused");
                     for key in ["config", "salt"] {
-                        assert!(in_vault("enc_l", key), "the legacy store caches the {key}");
+                        assert!(!in_vault("enc_l", key), "the legacy store's {key} cache");
+                        assert_eq!(cached(alice, "enc_l", key), None, "Alice's {key} cache");
+                        assert_eq!(cached(bob, "enc_l", key), None, "Bob's {key} cache");
                     }
 
                     // No capture: the profile is looked up in the command's
@@ -90773,6 +90954,591 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_cli_overlay_unlock_caches_under_the_account_it_was_read_from",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Every request the server receives, answered 401: a refused connect
+    /// must send none.
+    async fn serve_counting_every_request(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::UNAUTHORIZED
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// A profile list the legacy blob fallback served after the account's
+    /// partition read failed (one injected failure on the list read only)
+    /// has no verifiable owner (review on #1712). Alice and Bob hold profiles
+    /// with the same ids and distinct sentinel secrets; the shared vault
+    /// copies are Bob's last mirror; the legacy blob holds the same ids. With
+    /// the account pinned by an earlier read and Bob made active, and again
+    /// with `--user` Alice, every credential-bearing step on the fallback
+    /// list is refused with exit 5 before any request, OAuth read, overlay
+    /// unlock or cache write: the WebDAV connect with its header overlay, the
+    /// S3 connect with a stored session token, the GitHub OAuth connect, the
+    /// direct profile config, the overlay step and the `--all-protocols`
+    /// fan-out. The list itself still reads.
+    #[test]
+    fn a_fallback_profile_list_never_lends_its_profiles_a_credential() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_FALLBACK_LIST_REFUSED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice_meta = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account");
+                let alice = alice_meta.id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr = serve_counting_every_request(hits.clone()).await;
+                    let list = |tag: &str| {
+                        vec![
+                            serde_json::json!({
+                                "id": "dav_x", "name": "dav_x", "protocol": "webdav",
+                                "host": format!("http://{addr}/{tag}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "aerocrypt",
+                                    "remoteScope": "/Vault", "withHeader": true
+                                },
+                            }),
+                            serde_json::json!({
+                                "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": format!("AKID{tag}"), "hasStoredSessionToken": true,
+                                "options": {"bucket": "b", "region": "us-east-1"},
+                            }),
+                            serde_json::json!({
+                                "id": "gh_x", "name": "gh_x", "protocol": "github",
+                                "host": "octo/repo", "username": "",
+                                "options": {"githubAuthMode": "authorize"},
+                            }),
+                        ]
+                    };
+                    up::cli_replace_server_profiles_for_user(&store, alice, &list("alice"))
+                        .unwrap();
+                    up::cli_replace_server_profiles_for_user(&store, bob, &list("bob")).unwrap();
+                    let legacy_list = list("legacy");
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&legacy_list).unwrap(),
+                        )
+                        .unwrap();
+                    let secrets = [
+                        ("server_dav_x", "server"),
+                        ("aerocrypt_overlay_pw_dav_x", "crypt"),
+                        ("server_s3_x", "server"),
+                        ("aws_session_token_s3_x", "aws_session_token"),
+                        ("github_oauth_gh_x", "oauth"),
+                    ];
+                    for (key, kind) in secrets {
+                        up::store_credential_for_user(&store, alice, key, kind, "alice-secret")
+                            .unwrap();
+                        up::store_credential_for_user(&store, bob, key, kind, "bob-secret")
+                            .unwrap();
+                    }
+                    // The shared copies are Bob's last mirror (the GitHub
+                    // token stays in the rows, so no step can reach GitHub).
+                    for (key, _) in &secrets[..4] {
+                        store.store(key, "bob-secret").unwrap();
+                    }
+                    let watched = [
+                        "server_dav_x",
+                        "aerocrypt_overlay_pw_dav_x",
+                        "aerocrypt_overlay_config_dav_x",
+                        "aerocrypt_overlay_salt_dav_x",
+                        "server_s3_x",
+                        "aws_session_token_s3_x",
+                        "github_oauth_gh_x",
+                        "profile_auth_deadline_gh_x",
+                        "config_server_profiles",
+                    ];
+                    let snapshot = || {
+                        let mut seen = Vec::new();
+                        for key in watched {
+                            seen.push(store.get(key).ok());
+                            for account in [alice, bob] {
+                                seen.push(
+                                    up::cli_read_credential_with_fallback(&store, account, key)
+                                        .unwrap()
+                                        .map(|value| value.to_string()),
+                                );
+                            }
+                        }
+                        for account in [alice, bob] {
+                            seen.push(Some(
+                                serde_json::to_string(
+                                    &up::cli_list_server_profiles_for_user(&store, account)
+                                        .unwrap(),
+                                )
+                                .unwrap(),
+                            ));
+                        }
+                        seen
+                    };
+                    let before = snapshot();
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+
+                    // The fallback list still reads, without an account.
+                    tests::arm_profile_list_failure(0);
+                    let (shown, account) =
+                        load_active_user_profiles_with_account(&cli, &store).unwrap();
+                    assert_eq!(account, None);
+                    assert_eq!(shown, legacy_list, "the legacy blob is listed");
+
+                    // The account pinned by an earlier read (Alice), then Bob
+                    // made active by another process; then `--user` Alice.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    for by_name in [false, true] {
+                        if by_name {
+                            unpin_profile_account();
+                            cli.user = Some(alice_meta.name.clone());
+                        }
+                        for name in ["dav_x", "s3_x", "gh_x"] {
+                            tests::arm_profile_list_failure(0);
+                            let refused = connect_with_base_path(
+                                "",
+                                &cli,
+                                Some(name),
+                                OutputFormat::Text,
+                                true,
+                                None,
+                            )
+                            .await
+                            .err();
+                            assert_eq!(refused, Some(5), "{name} (--user: {by_name})");
+                            tests::arm_profile_list_failure(0);
+                            assert_eq!(
+                                profile_to_provider_config(name, &cli, OutputFormat::Text).err(),
+                                Some(5),
+                                "{name} config (--user: {by_name})"
+                            );
+                        }
+                    }
+                    cli.user = None;
+
+                    // The overlay step on a profile the fallback served.
+                    let raw = ProviderFactory::create(&ProviderConfig {
+                        name: "raw".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: format!("http://{addr}/legacy"),
+                        port: Some(addr.port()),
+                        username: Some("u".into()),
+                        password: Some(String::new()),
+                        initial_path: None,
+                        extra: Default::default(),
+                    })
+                    .unwrap();
+                    let refused = cli_apply_crypt_overlay(
+                        raw,
+                        &cli,
+                        Some("dav_x"),
+                        Some((&legacy_list[0], None)),
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .err();
+                    assert_eq!(refused, Some(5), "the overlay step is refused");
+
+                    // The `--all-protocols` fan-out builds no mode from it.
+                    tests::arm_profile_list_failure(0);
+                    let code = cmd_benchmark_compare(
+                        Some("dav_x"),
+                        None,
+                        false,
+                        true,
+                        false,
+                        false,
+                        BenchmarkLevel::Quick,
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        None,
+                        Some(5),
+                        None,
+                        false,
+                        None,
+                        "1K",
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        &cli,
+                        OutputFormat::Text,
+                    )
+                    .await;
+                    assert_eq!(code, 5, "the fan-out is refused");
+
+                    assert_eq!(hits.load(SeqCst), 0, "no request left the process");
+                    assert!(
+                        tests::OAUTH_SCOPES.lock().unwrap().is_empty(),
+                        "no OAuth token was read"
+                    );
+                    assert!(before == snapshot(), "no secret, cache or list changed");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_fallback_profile_list_never_lends_its_profiles_a_credential",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The positive side of the fallback refusal (review on #1712): a profile
+    /// read from Alice's partition keeps every secret on Alice while Bob is
+    /// made active. The WebDAV connect logs in with Alice's password only and
+    /// its header overlay caches config and salt in Alice's partition; the
+    /// GitHub OAuth read is scoped to Alice; and after this process's own
+    /// switch to Bob (the pin forgotten), the S3 config built from Alice's
+    /// captured list carries Alice's secret key and session token, while an
+    /// explicit inline session token keeps precedence over the stored one.
+    #[test]
+    fn a_captured_profile_reads_every_secret_under_its_account() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CAPTURED_PROFILE_SECRETS_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let salt = [7u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[9u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let list = vec![
+                        serde_json::json!({
+                            "id": "enc_x", "name": "enc_x", "protocol": "webdav",
+                            "host": format!("http://{addr}/dav"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                            "aeroCryptOverlay": {
+                                "enabled": true, "kind": "aerocrypt",
+                                "remoteScope": "/Vault", "withHeader": true
+                            },
+                        }),
+                        serde_json::json!({
+                            "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                            "host": "http://127.0.0.1:9", "port": 9, "username": "AKIDX",
+                            "hasStoredSessionToken": true,
+                            "options": {"bucket": "b", "region": "us-east-1"},
+                        }),
+                        serde_json::json!({
+                            "id": "s3_e", "name": "s3_e", "protocol": "s3",
+                            "host": "http://127.0.0.1:9", "port": 9, "username": "AKIDE",
+                            "hasStoredSessionToken": true,
+                            "options": {"bucket": "b", "region": "us-east-1",
+                                        "sessionToken": "sts-explicit"},
+                        }),
+                        serde_json::json!({
+                            "id": "gh_x", "name": "gh_x", "protocol": "github",
+                            "host": "octo/repo", "username": "",
+                            "options": {"githubAuthMode": "authorize"},
+                        }),
+                    ];
+                    for (account, tag) in [(alice, "alice"), (bob, "bob")] {
+                        up::cli_replace_server_profiles_for_user(&store, account, &list).unwrap();
+                        for (key, kind, value) in [
+                            ("server_enc_x", "server", format!("pw-{tag}")),
+                            (
+                                "aerocrypt_overlay_pw_enc_x",
+                                "crypt",
+                                format!("overlay-{tag}"),
+                            ),
+                            ("server_s3_x", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_x",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                            ("server_s3_e", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_e",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                        ] {
+                            up::store_credential_for_user(&store, account, key, kind, &value)
+                                .unwrap();
+                        }
+                    }
+                    // Bob's last mirror in the shared copies.
+                    store.store("server_enc_x", "pw-bob").unwrap();
+                    store
+                        .store("aerocrypt_overlay_pw_enc_x", "overlay-bob")
+                        .unwrap();
+                    let cached = |account: i64, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_enc_x"),
+                        )
+                        .unwrap()
+                        .is_some()
+                    };
+
+                    // This command resolves Alice, then Bob is made active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+                    let (wrapped, _, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("enc_x"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the connect failed with exit code {code}"));
+                    let mut wrapped = wrapped;
+                    assert!(
+                        ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            wrapped.as_mut()
+                        ),
+                        "the overlay is on"
+                    );
+                    assert_eq!(foreign.load(SeqCst), 0, "no request carried Bob's password");
+                    for key in ["config", "salt"] {
+                        // Alice's row, not the vault fallback: the vault
+                        // copies are asserted empty.
+                        assert!(cached(alice, key), "Alice's partition caches the {key}");
+                        assert!(
+                            store
+                                .get(&format!("aerocrypt_overlay_{key}_enc_x"))
+                                .is_err(),
+                            "the shared {key} cache"
+                        );
+                        assert!(!cached(bob, key), "Bob's {key} cache");
+                    }
+
+                    // The OAuth read of a GitHub profile: Alice's scope.
+                    let oauth = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("gh_x"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .err();
+                    assert_eq!(oauth, Some(6), "Alice holds no GitHub token");
+                    assert_eq!(
+                        tests::OAUTH_SCOPES.lock().unwrap().as_slice(),
+                        &[
+                            CredentialIdentity::Account(alice),
+                            CredentialIdentity::Account(alice)
+                        ],
+                        "both connects read their OAuth scope under Alice"
+                    );
+
+                    // A list captured under Alice, then this process's own
+                    // switch to Bob: the captured account keeps the secrets.
+                    let (profiles, account) =
+                        load_active_user_profiles_with_account(&cli, &store).unwrap();
+                    assert_eq!(account, Some(alice));
+                    unpin_profile_account();
+                    assert_eq!(
+                        up::cli_get_active_user(&store).unwrap().map(|u| u.id),
+                        Some(bob)
+                    );
+                    let build = |id: &str| {
+                        let profile = profiles.iter().find(|p| p["id"] == id).unwrap();
+                        profile_value_to_provider_config(
+                            profile,
+                            ProfileSecrets::of_list(account),
+                            &store,
+                            &cli,
+                            OutputFormat::Text,
+                        )
+                        .unwrap_or_else(|code| panic!("{id} failed with exit code {code}"))
+                        .0
+                    };
+                    let s3 = build("s3_x");
+                    assert_eq!(s3.password.as_deref(), Some("sk-alice"));
+                    assert_eq!(
+                        s3.extra.get("session_token").map(String::as_str),
+                        Some("sts-alice"),
+                        "the stored session token is the captured account's"
+                    );
+                    let explicit = build("s3_e");
+                    assert_eq!(explicit.password.as_deref(), Some("sk-alice"));
+                    assert_eq!(
+                        explicit.extra.get("session_token").map(String::as_str),
+                        Some("sts-explicit"),
+                        "an explicit session token wins"
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_captured_profile_reads_every_secret_under_its_account",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A genuine no-account context (review on #1712). `profile_target`
+    /// never yields one, so only a synthesized profile resolved while no
+    /// account is active reaches it: its secrets come from the verified
+    /// legacy-only read, the legacy owner's own row, never a shared vault
+    /// copy that another account's row says is that account's. An unknown
+    /// `--user` is an error, not a fall back to the vault.
+    #[test]
+    fn a_no_account_profile_reads_only_the_verified_legacy_copies() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_NO_ACCOUNT_VERIFIED_LEGACY_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let owner = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::store_credential_for_user(&store, owner, "server_own", "server", "pw-owner")
+                    .unwrap();
+                up::store_credential_for_user(
+                    &store,
+                    owner,
+                    "aws_session_token_own_s3",
+                    "aws_session_token",
+                    "sts-owner",
+                )
+                .unwrap();
+                // A private token reaches the vault from the legacy owner
+                // alone: the vault key is the owner's own copy.
+                store
+                    .store("aws_session_token_own_s3", "sts-owner")
+                    .unwrap();
+                // Bob's secret, with the shared copy his last mirror.
+                up::store_credential_for_user(&store, bob, "server_bobs", "server", "pw-bob")
+                    .unwrap();
+                store.store("server_bobs", "pw-bob").unwrap();
+                // No account active, and none resolved by this thread.
+                up::open_or_init_cli()
+                    .unwrap()
+                    .execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
+                    .unwrap();
+                unpin_profile_account();
+                assert!(up::cli_get_active_user(&store).unwrap().is_none());
+                assert_eq!(
+                    ProfileSecrets::Resolve.identity(&cli, &store),
+                    Ok(CredentialIdentity::NoAccount)
+                );
+                let synth = |id: &str, protocol: &str| {
+                    serde_json::json!({
+                        "id": id, "name": id, "protocol": protocol,
+                        "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                        "hasStoredSessionToken": protocol == "s3",
+                        "options": {"bucket": "b", "region": "us-east-1"},
+                    })
+                };
+                let build = |cli: &Cli, profile: &serde_json::Value| {
+                    profile_value_to_provider_config(
+                        profile,
+                        ProfileSecrets::Resolve,
+                        &store,
+                        cli,
+                        OutputFormat::Text,
+                    )
+                    .map(|(config, _)| config)
+                };
+                let own = build(&cli, &synth("own", "webdav")).unwrap();
+                assert_eq!(own.password.as_deref(), Some("pw-owner"));
+                let bobs = build(&cli, &synth("bobs", "webdav")).unwrap();
+                assert_eq!(
+                    bobs.password.as_deref(),
+                    Some(""),
+                    "Bob's shared copy is not the legacy owner's"
+                );
+                let s3 = build(&cli, &synth("own_s3", "s3")).unwrap();
+                assert_eq!(
+                    s3.extra.get("session_token").map(String::as_str),
+                    Some("sts-owner")
+                );
+                cli.user = Some("Nobody".to_string());
+                assert_eq!(build(&cli, &synth("own", "webdav")).err(), Some(5));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_no_account_profile_reads_only_the_verified_legacy_copies",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
