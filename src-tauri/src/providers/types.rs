@@ -382,31 +382,69 @@ pub fn non_secret_destination_options(
 impl ProviderConfig {
     /// Where a connection built from this configuration lands, as the parts
     /// of a [`destination_digest`]: the provider, the login, the endpoint and
-    /// the non-secret options (bucket, container, region, preset, ...). For
-    /// WebDAV the endpoint is the URL the provider really opens
-    /// ([`WebDavConfig::opened_url`], the function the provider is built
-    /// with: the preset's port, the scheme it resolves, a `base_path` spliced
-    /// only when the host has no path of its own), its trailing slashes
-    /// trimmed as every request trims them; for every other provider it is the
-    /// host and the effective port. The start folder is not part of it: the
-    /// caller adds the base it settled on. `None` when a WebDAV URL cannot be
-    /// built: such a configuration opens nothing, and two of them are never
-    /// the same destination.
-    pub fn destination_parts(&self) -> Option<serde_json::Value> {
+    /// the non-secret options (preset, container, ...). The endpoint is what
+    /// the provider really opens, with the scheme and the DNS name folded to
+    /// lower case and the path, query and fragment of a gateway or a
+    /// collection kept letter for letter ([`fold_endpoint_case`]):
+    /// - WebDAV: the URL the provider opens ([`WebDavConfig::opened_url`], the
+    ///   function the provider is built with: the preset's port, the scheme it
+    ///   resolves, a `base_path` spliced only when the host has no path of its
+    ///   own) and what it serves. `serves_single_file` is the connect's
+    ///   answer (`StorageProvider::serves_single_file`): `Some(false)` is a
+    ///   folder, whose trailing slashes are trimmed as every request trims
+    ///   them; `Some(true)` is a single file, whose URL is kept as written,
+    ///   because `/item` serving a file and `/item/` serving a folder are two
+    ///   resources (the MCP binds an apply the same way); `None` is a
+    ///   connection not made yet, whose URL is kept as written and which
+    ///   equals neither known mode.
+    /// - S3: the endpoint, path style, bucket and region the provider really
+    ///   uses ([`S3Config::from_provider_config`], read as the MCP's
+    ///   `connection_target_destination` reads it), so a gateway path or a
+    ///   bucket is part of it and a spelling the provider ignores is not.
+    /// - Every other provider: the host and the effective port.
+    ///
+    /// The start folder is not part of it: the caller adds the base it
+    /// settled on. `None` when the configuration opens nothing (a WebDAV URL
+    /// that cannot be built, an S3 configuration the provider refuses): two
+    /// of them are never the same destination.
+    pub fn destination_parts(&self, serves_single_file: Option<bool>) -> Option<serde_json::Value> {
         let mut options = non_secret_destination_options(&self.extra);
-        let endpoint = if self.provider_type == ProviderType::WebDav {
-            options.remove("base_path");
-            options.remove("basePath");
-            let url = WebDavConfig::opened_url(self).ok()?;
-            let cut = url.find(['?', '#']).unwrap_or(url.len());
-            let (path, tail) = url.split_at(cut);
-            format!("{}{}", path.trim_end_matches('/'), tail)
-        } else {
-            format!(
+        let endpoint = match self.provider_type {
+            ProviderType::WebDav => {
+                options.remove("base_path");
+                options.remove("basePath");
+                let url = fold_endpoint_case(&WebDavConfig::opened_url(self).ok()?);
+                let cut = url.find(['?', '#']).unwrap_or(url.len());
+                let (path, tail) = url.split_at(cut);
+                let (path, serves) = match serves_single_file {
+                    Some(false) => (path.trim_end_matches('/'), "directory"),
+                    Some(true) => (path, "file"),
+                    None => (path, "unproven"),
+                };
+                serde_json::json!({"url": format!("{path}{tail}"), "serves": serves})
+            }
+            ProviderType::S3 => {
+                let s3 = S3Config::from_provider_config(self).ok()?;
+                // Read through the provider's own resolution above: the raw
+                // spellings of the same four values stay out of the options.
+                for key in ["endpoint", "bucket", "region", "path_style"] {
+                    options.remove(key);
+                }
+                serde_json::json!({
+                    "endpoint": s3
+                        .endpoint
+                        .as_deref()
+                        .map(|endpoint| fold_endpoint_case(endpoint).trim_end_matches('/').to_string()),
+                    "pathStyle": s3.path_style,
+                    "bucket": s3.bucket,
+                    "region": s3.region,
+                })
+            }
+            _ => serde_json::json!(format!(
                 "{}:{}",
-                self.host.trim().trim_end_matches('/').to_ascii_lowercase(),
+                fold_endpoint_case(self.host.trim()).trim_end_matches('/'),
                 self.effective_port()
-            )
+            )),
         };
         Some(serde_json::json!([
             "conn",
@@ -416,6 +454,32 @@ impl ProviderConfig {
             options,
         ]))
     }
+}
+
+/// `raw` read as an endpoint: the scheme and the host name, which URL syntax
+/// and DNS treat as case-insensitive, are lowered; the user information and
+/// everything after the authority (path, query, fragment) are kept letter for
+/// letter, because a gateway or a collection can tell `/Team` from `/team`
+/// (review on #1712, CR13 round 2, #14, #21 and #22). A `://` after a `/`,
+/// `?` or `#` is part of the path or the query, not a scheme.
+fn fold_endpoint_case(raw: &str) -> String {
+    let scheme_end = raw
+        .find("://")
+        .filter(|at| !raw[..*at].contains(['/', '?', '#']));
+    let (scheme, rest) = match scheme_end {
+        Some(at) => (
+            format!("{}://", raw[..at].to_ascii_lowercase()),
+            &raw[at + 3..],
+        ),
+        None => (String::new(), raw),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (userinfo, host) = match authority.rfind('@') {
+        Some(at) => authority.split_at(at + 1),
+        None => ("", authority),
+    };
+    format!("{scheme}{userinfo}{}{tail}", host.to_ascii_lowercase())
 }
 
 impl ProviderConfig {
@@ -4313,7 +4377,10 @@ mod s3_endpoint_port_tests {
 
 #[cfg(test)]
 mod destination_digest_tests {
-    use super::{destination_digest, ProviderConfig, ProviderType, DESTINATION_DIGEST_VERSION};
+    use super::{
+        destination_digest, fold_endpoint_case, ProviderConfig, ProviderType,
+        DESTINATION_DIGEST_VERSION,
+    };
     use std::collections::HashMap;
 
     fn dav(host: &str, port: Option<u16>, extra: &[(&str, &str)]) -> ProviderConfig {
@@ -4333,7 +4400,9 @@ mod destination_digest_tests {
     }
 
     fn digest(config: &ProviderConfig) -> Option<String> {
-        config.destination_parts().map(|p| destination_digest(&p))
+        config
+            .destination_parts(Some(false))
+            .map(|p| destination_digest(&p))
     }
 
     /// Two collections of one host, with the same login, port and start
@@ -4391,7 +4460,9 @@ mod destination_digest_tests {
             assert!(!a.contains(leak), "{leak} shows in {a}");
         }
         // A configuration that opens nothing has no destination.
-        assert!(dav("2001:db8::1", None, &[]).destination_parts().is_none());
+        assert!(dav("2001:db8::1", None, &[])
+            .destination_parts(Some(false))
+            .is_none());
     }
 
     /// CR13 round 2, #14: the preset's port is the effective port of a
@@ -4428,5 +4499,178 @@ mod destination_digest_tests {
         };
         assert_ne!(s3("one"), s3("two"));
         assert_eq!(s3("one"), s3("one"));
+    }
+
+    fn s3_at(host: &str, extra: &[(&str, &str)]) -> ProviderConfig {
+        let mut all = vec![("bucket", "archive")];
+        all.extend_from_slice(extra);
+        let mut config = dav(host, Some(443), &all);
+        config.provider_type = ProviderType::S3;
+        config
+    }
+
+    /// CR13 round 2 (second report), B1: an S3 gateway with a path of its own
+    /// is told apart by the case of that path, which the provider keeps
+    /// (`/Team` and `/team` are two gateways); the case of the DNS name, the
+    /// scheme the port implies, a trailing slash and the host an explicit
+    /// endpoint overrides are not part of it. The class: no provider's server
+    /// field loses the case of its path.
+    #[test]
+    fn an_s3_gateway_path_is_part_of_the_destination_and_the_dns_case_is_not() {
+        let at = |host: &str, extra: &[(&str, &str)]| digest(&s3_at(host, extra));
+        let team = at("https://gateway.example/Team", &[]);
+        assert!(team.is_some());
+        assert_ne!(team, at("https://gateway.example/team", &[]), "path case");
+        assert_ne!(team, at("https://gateway.example/Other", &[]), "path");
+        assert_eq!(team, at("https://GATEWAY.Example/Team", &[]), "DNS case");
+        assert_eq!(team, at("HTTPS://gateway.example/Team", &[]), "scheme case");
+        assert_eq!(
+            team,
+            at("gateway.example/Team", &[]),
+            "scheme the port implies"
+        );
+        assert_eq!(
+            team,
+            at("https://gateway.example/Team/", &[]),
+            "trailing slash"
+        );
+        assert_ne!(team, at("https://gateway.example:8443/Team", &[]), "port");
+
+        // An explicit endpoint is what the provider opens: the host field
+        // beside it is not, its own path case is.
+        let explicit = |host: &str, endpoint: &str| at(host, &[("endpoint", endpoint)]);
+        assert_eq!(
+            explicit("one.example", "https://gw.example/Team"),
+            explicit("two.example/Other", "https://gw.example/Team"),
+            "the host an endpoint overrides"
+        );
+        assert_eq!(
+            explicit("x", "https://GW.example/Team"),
+            explicit("x", "https://gw.example/Team"),
+            "control: the endpoint with the DNS case only changed"
+        );
+        assert_ne!(
+            explicit("x", "https://gw.example/Team"),
+            explicit("x", "https://gw.example/team"),
+            "the endpoint's path case"
+        );
+
+        // The effective bucket, region and path style, as the MCP reads them.
+        assert_eq!(
+            team,
+            at("https://gateway.example/Team", &[("region", "us-east-1")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("region", "eu-west-1")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("path_style", "false")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("bucket", "other")])
+        );
+
+        // A configuration the provider refuses opens nothing.
+        let mut nameless = s3_at("https://gateway.example/Team", &[]);
+        nameless.extra.remove("bucket");
+        assert!(nameless.destination_parts(Some(false)).is_none());
+
+        // The other providers keep the path case of their server field too.
+        let sftp = |host: &str| {
+            let mut config = dav(host, Some(22), &[]);
+            config.provider_type = ProviderType::Sftp;
+            digest(&config)
+        };
+        assert_ne!(sftp("files.example/Team"), sftp("files.example/team"));
+        assert_eq!(sftp("Files.EXAMPLE/Team"), sftp("files.example/Team"));
+        assert_eq!(sftp("files.example/Team/"), sftp("files.example/Team"));
+
+        assert_eq!(
+            fold_endpoint_case("HTTPS://User:Pw@Host.EXAMPLE:8443/Path/Q?A=B#Frag"),
+            "https://User:Pw@host.example:8443/Path/Q?A=B#Frag"
+        );
+        assert_eq!(fold_endpoint_case("Host/Path"), "host/Path");
+        assert_eq!(fold_endpoint_case("host?u=HTTP://X"), "host?u=HTTP://X");
+    }
+
+    /// CR13 round 2 (second report), B2: a WebDAV address is one destination
+    /// only in the mode its connect found. A file at `/item` and a folder at
+    /// `/item/` are two resources although the folder digest trims the slash;
+    /// the same URL in another mode is another destination; two folders one
+    /// slash apart are one; a connection not made yet equals no known mode.
+    #[test]
+    fn a_webdav_address_is_one_destination_only_in_the_mode_it_serves() {
+        let at = |base: &str, mode: Option<bool>| {
+            dav("http://h.example:8080", None, &[("base_path", base)])
+                .destination_parts(mode)
+                .map(|p| destination_digest(&p))
+        };
+        assert!(at("/item", Some(false)).is_some());
+        assert_eq!(
+            at("/item", Some(false)),
+            at("/item/", Some(false)),
+            "folder, folder"
+        );
+        assert_ne!(at("/item", Some(false)), at("/other", Some(false)));
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item/", Some(false)),
+            "file, then folder"
+        );
+        assert_ne!(
+            at("/item/", Some(true)),
+            at("/item", Some(false)),
+            "file at the slash"
+        );
+        assert_ne!(
+            at("/item", Some(false)),
+            at("/item/", Some(true)),
+            "folder, then file"
+        );
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item", Some(false)),
+            "one URL, two modes"
+        );
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item/", Some(true)),
+            "file, file"
+        );
+        assert_eq!(at("/item", Some(true)), at("/item", Some(true)), "control");
+        assert_ne!(
+            at("/item", None),
+            at("/item/", None),
+            "not made: as written"
+        );
+        assert_eq!(at("/item", None), at("/item", None), "control");
+        assert_ne!(
+            at("/item", None),
+            at("/item", Some(false)),
+            "not made is no mode"
+        );
+        assert_ne!(
+            at("/item", None),
+            at("/item", Some(true)),
+            "not made is no mode"
+        );
+        // A query and a fragment stay as written in every mode.
+        let query = |host: &str, mode: Option<bool>| {
+            dav(host, None, &[])
+                .destination_parts(mode)
+                .map(|p| destination_digest(&p))
+        };
+        assert_ne!(
+            query("http://h.example:8080/dav?view=x/", Some(false)),
+            query("http://h.example:8080/dav?view=x", Some(false))
+        );
+        assert_eq!(
+            query("HTTP://H.example:8080/dav/?view=x", Some(false)),
+            query("http://h.example:8080/dav?view=x", Some(false)),
+            "control: the folder's slash and the DNS case"
+        );
     }
 }

@@ -33270,6 +33270,18 @@ impl CredentialIdentity {
 /// #1712, CR13 round 2, #14): a port 0 on the Filen Desktop preset is 1900,
 /// not 443.
 ///
+/// `dialled` is what the connection's own factory configuration named,
+/// captured when it was built ([`ProviderConfig::destination_parts`]), so the
+/// reading of the opened side is the login and the endpoint it really
+/// dialled. Without it (a connection that has no factory configuration, the
+/// OAuth providers) the login the connection holds cannot be shown, and a
+/// second resolution would read a credential replaced since for both sides,
+/// so the refreshed reading is never adopted and the opened snapshot stays
+/// (review on #1712, CR13 round 2, second report A). The destination is
+/// compared in its written form (a WebDAV address is not yet known to serve a
+/// file or a folder), so a spelling only the connect could settle is not
+/// adopted.
+///
 /// A profile that opens with no configuration (an MTP device, a mounted
 /// vault, a peer drive: [`opens_without_provider_config`]) is compared by
 /// [`same_configless_destination`] instead, both readings or neither: a
@@ -33280,6 +33292,7 @@ impl CredentialIdentity {
 fn same_opened_destination(
     a: &serde_json::Value,
     b: &serde_json::Value,
+    dialled: Option<&serde_json::Value>,
     secrets: ProfileSecrets,
     store: &CredentialStore,
     cli: &Cli,
@@ -33295,7 +33308,7 @@ fn same_opened_destination(
     let resolved = |profile: &serde_json::Value| {
         profile_config_resolution(profile, secrets, store, cli, OutputFormat::Text, false)
             .ok()
-            .and_then(|(config, _)| config.destination_parts())
+            .and_then(|(config, _)| config.destination_parts(None))
     };
     let start = |profile: &serde_json::Value| {
         profile
@@ -33305,9 +33318,12 @@ fn same_opened_destination(
             .trim_end_matches('/')
             .to_string()
     };
-    match (resolved(a), resolved(b)) {
-        (Some(a_parts), Some(b_parts)) => a_parts == b_parts && start(a) == start(b),
-        _ => false,
+    let Some(opened) = dialled else {
+        return false;
+    };
+    match resolved(a) {
+        Some(a_parts) => a_parts == *opened && start(a) == start(b),
+        None => false,
     }
 }
 
@@ -33334,12 +33350,15 @@ fn same_configless_destination(a: &serde_json::Value, b: &serde_json::Value) -> 
 /// that profile re-read by id from the list of the account it came from, so a
 /// binding edited since is current, and never the profile another process
 /// moved into its slot or under its name while the connect waited (the
-/// Jianguoyun probe). A profile gone from that list keeps the snapshot the
-/// connection opened with.
+/// Jianguoyun probe), nor one whose saved credential now names another login
+/// than the one the connection dialled (`dialled`, see
+/// [`same_opened_destination`]). A profile gone from that list keeps the
+/// snapshot the connection opened with.
 fn opened_overlay_profile(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     cli: &Cli,
     (opened, account): OpenedProfile<'_>,
+    dialled: Option<&serde_json::Value>,
 ) -> serde_json::Value {
     let id = opened.get("id").and_then(|v| v.as_str());
     let reread = match (account, id) {
@@ -33357,6 +33376,7 @@ fn opened_overlay_profile(
                             same_opened_destination(
                                 p,
                                 opened,
+                                dialled,
                                 ProfileSecrets::of_list(Some(account)),
                                 store,
                                 cli,
@@ -33380,7 +33400,7 @@ async fn cli_apply_crypt_overlay(
     opened: Option<OpenedProfile<'_>>,
     format: OutputFormat,
 ) -> Result<Box<dyn StorageProvider>, i32> {
-    cli_apply_crypt_overlay_described(provider, cli, profile_query, opened, format)
+    cli_apply_crypt_overlay_described(provider, cli, profile_query, opened, None, format)
         .await
         .map(|(provider, _)| provider)
 }
@@ -33390,6 +33410,7 @@ async fn cli_apply_crypt_overlay_described(
     cli: &Cli,
     profile_query: Option<&str>,
     opened: Option<OpenedProfile<'_>>,
+    dialled: Option<&serde_json::Value>,
     format: OutputFormat,
 ) -> Result<(Box<dyn StorageProvider>, Option<serde_json::Value>), i32> {
     // No profile (raw URL) -> nothing to bind. A vault/profile-load hiccup must
@@ -33408,7 +33429,7 @@ async fn cli_apply_crypt_overlay_described(
     // the overlay cache below follow it, not the account active later.
     let (owned, secrets) = match opened {
         Some(opened) => (
-            opened_overlay_profile(&store, cli, opened),
+            opened_overlay_profile(&store, cli, opened, dialled),
             ProfileSecrets::of_list(opened.1),
         ),
         None => {
@@ -33594,12 +33615,16 @@ async fn cli_apply_crypt_overlay_described(
 /// and collection or bucket ([`ProviderConfig::destination_parts`]), the start
 /// folder it settled on, and the overlay binding, as one versioned digest
 /// with no secret and no URL in the clear (review on #1712, CR13 round 2,
-/// #21 and #22). `None` when the configuration opens nothing.
+/// #21 and #22). `serves_single_file` is the answer of the connected
+/// provider itself (`StorageProvider::serves_single_file`): a WebDAV address
+/// serving a file and the same address serving a folder are two destinations.
+/// `None` when the configuration opens nothing.
 fn opened_destination(
     config: &ProviderConfig,
     overlay: Option<&serde_json::Value>,
+    serves_single_file: bool,
 ) -> Option<String> {
-    let parts = config.destination_parts()?;
+    let parts = config.destination_parts(Some(serves_single_file))?;
     let base = config
         .initial_path
         .as_deref()
@@ -34051,6 +34076,7 @@ async fn connect_with_base_path_from(
                                     cli,
                                     profile_override,
                                     synth_profile.is_none().then_some((&profile, account)),
+                                    None,
                                     format,
                                 )
                                 .await?
@@ -34134,6 +34160,7 @@ async fn connect_with_base_path_from(
                                     cli,
                                     profile_override,
                                     synth_profile.is_none().then_some((&profile, account)),
+                                    None,
                                     format,
                                 )
                                 .await?
@@ -34300,6 +34327,14 @@ async fn connect_with_base_path_from(
         print_error(format, &connect_failure_message(&e), code);
         return Err(code);
     }
+    // What the address this connection opened serves (a WebDAV URL answers as
+    // a file or as a folder, and only the connect's discovery says which),
+    // read from the provider itself: the overlay below wraps it in a
+    // decorator that does not carry the answer. It is part of the destination
+    // digest, since `/item` serving a file and `/item/` serving a folder are
+    // two resources one slash apart (review on #1712, CR13 round 2, second
+    // report B2).
+    let serves_single_file = provider.serves_single_file();
 
     // A server with no SFTP went on over SCP: said once per server, on
     // stderr, where it mixes with no listing and no JSON.
@@ -34413,6 +34448,11 @@ async fn connect_with_base_path_from(
     // callers fall back to whole-file paths. Fail-closed on a bound profile.
     // Skipped (raw provider) for the standalone `crypt` commands, which are the
     // crypt layer themselves and would otherwise double-encrypt (F4).
+    // The destination this connection dialled, as the configuration the
+    // factory built it from names it: the identity a binding re-read of the
+    // saved profile is compared with, not a second resolution of the profile
+    // that would read the credential again (CR13 round 2, second report A).
+    let dialled = config.destination_parts(None);
     let (mut provider, overlay) = if apply_overlay {
         cli_apply_crypt_overlay_described(
             provider,
@@ -34421,6 +34461,7 @@ async fn connect_with_base_path_from(
             saved_profile_for_settle
                 .as_ref()
                 .map(|profile| (profile, settle_account)),
+            dialled.as_ref(),
             format,
         )
         .await?
@@ -34431,7 +34472,8 @@ async fn connect_with_base_path_from(
     // (settled start folder included) and the overlay applied to it: carried
     // by the base, so the shared connection and every worker are compared to
     // the scan by it before they are used.
-    let Some(destination) = opened_destination(&config, overlay.as_ref()) else {
+    let Some(destination) = opened_destination(&config, overlay.as_ref(), serves_single_file)
+    else {
         print_error(
             format,
             "Cannot tell which destination this connection opened",
@@ -96778,9 +96820,32 @@ mod tests {
                         "username": "admin", "initialPath": "/",
                     })
                 };
+                // The opened side is what the connection dialled: the
+                // configuration `b` resolves to, as the connect captures it.
                 let same = |a: &serde_json::Value, b: &serde_json::Value| {
-                    same_opened_destination(a, b, secrets, &store, &cli)
+                    let dialled = profile_config_resolution(
+                        b,
+                        secrets,
+                        &store,
+                        &cli,
+                        OutputFormat::Text,
+                        false,
+                    )
+                    .ok()
+                    .and_then(|(config, _)| config.destination_parts(None));
+                    same_opened_destination(a, b, dialled.as_ref(), secrets, &store, &cli)
                 };
+                // With no dialled identity (an OAuth connection) the login it
+                // holds cannot be shown: a refreshed reading is never adopted,
+                // even an identical one.
+                assert!(!same_opened_destination(
+                    &filen(443),
+                    &filen(443),
+                    None,
+                    secrets,
+                    &store,
+                    &cli
+                ));
                 assert!(!same(&filen(0), &filen(443)), "0 is 1900 here, not 443");
                 assert!(!same(&filen(443), &filen(0)), "and the other way round");
                 assert!(
@@ -96860,6 +96925,568 @@ mod tests {
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
             ],
+        );
+    }
+
+    /// A WebDAV host with no path of its own that serves a file at `/item`, a
+    /// folder at `/item/` (the slash decides, as on a bridge of one file) and
+    /// two folders `/dir` and `/dir/`: the probe of the URL as written finds
+    /// the file at `/item`, the folder form answers at both depths.
+    async fn serve_dav_file_and_folder() -> std::net::SocketAddr {
+        let collection = |folder: &str, child: bool| {
+            let mut doc = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{folder}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+            );
+            if child {
+                doc.push_str(&format!(
+                    r#"<d:response><d:href>{folder}child.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                ));
+            }
+            doc.push_str("</d:multistatus>");
+            doc
+        };
+        let file = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/item</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength><d:getlastmodified>Mon, 27 May 2026 08:50:22 GMT</d:getlastmodified><d:getcontenttype>text/plain</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_string();
+        let mut script = std::collections::HashMap::new();
+        for depth in ["0", "1"] {
+            script.insert(("/item".to_string(), depth.to_string()), file.clone());
+        }
+        for key in ["/item/", "/dir", "/dir/"] {
+            let folder = format!("{}/", key.trim_end_matches('/'));
+            script.insert(
+                (key.to_string(), "0".to_string()),
+                collection(&folder, false),
+            );
+            script.insert(
+                (key.to_string(), "1".to_string()),
+                collection(&folder, true),
+            );
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// Review on #1712 (CR13 round 2, second report A): a refreshed overlay
+    /// binding is read only when the saved profile still names the login the
+    /// connection dialled, as its factory configuration held it. While the
+    /// Jianguoyun probe is pending, another process re-saves the profile (same
+    /// id, host and start folder) with a binding and replaces its structured
+    /// credential. Another login keeps the opened profile (no overlay, the
+    /// opened folder lists); the same login written as a structured record, or
+    /// the binding alone, is read (the connect is refused with exit code 5 for
+    /// want of the overlay password). Resolving the opened profile again read
+    /// the new credential for both sides and adopted the other login's binding.
+    #[test]
+    fn a_refreshed_overlay_binding_follows_the_login_the_connection_dialled() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_LOGIN_SWAPPED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let profile = |addr: std::net::SocketAddr, bound: bool| {
+                        let mut p = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        if bound {
+                            p["aeroCryptOverlay"] = serde_json::json!({
+                                "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                            });
+                        }
+                        p
+                    };
+                    for (saved_meanwhile, other_login, case) in [
+                        (
+                            r#"{"username":"bob@b.c","password":"pw"}"#,
+                            true,
+                            "another login",
+                        ),
+                        (
+                            r#"{"username":"a@b.c","password":"pw"}"#,
+                            false,
+                            "the same login, as a structured record",
+                        ),
+                        ("pw", false, "binding only"),
+                    ] {
+                        let edit_store = open_vault(&cli).expect("open CLI test vault");
+                        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+                        let while_probed: WhileProbed = Box::new(move || {
+                            let addr = addr_rx.recv().unwrap();
+                            up::cli_replace_server_profiles_for_user(
+                                &edit_store,
+                                alice,
+                                &[profile(addr, true)],
+                            )
+                            .unwrap();
+                            up::store_credential_for_user(
+                                &edit_store,
+                                alice,
+                                "server_srv_dav",
+                                "server",
+                                saved_meanwhile,
+                            )
+                            .unwrap();
+                        });
+                        let addr = serve_dav_with_a_dav_folder_holding_the_probe(
+                            "/dav",
+                            Some(while_probed),
+                        )
+                        .await;
+                        addr_tx.send(addr).unwrap();
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            alice,
+                            &[profile(addr, false)],
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            alice,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let connected = connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("1"),
+                            OutputFormat::Text,
+                            true,
+                            None,
+                        )
+                        .await;
+                        if other_login {
+                            let (mut provider, _, _, _) = connected.unwrap_or_else(|code| {
+                                panic!("{case}: the opened profile failed with exit code {code}")
+                            });
+                            assert!(
+                                !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                    provider.as_mut()
+                                ),
+                                "{case}: the other login's binding is not applied"
+                            );
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(names, ["dav-folder.txt"], "{case}: the opened folder");
+                        } else {
+                            assert!(
+                                matches!(connected, Err(5)),
+                                "{case}: the refreshed binding of the same login is read"
+                            );
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_refreshed_overlay_binding_follows_the_login_the_connection_dialled",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The comparison under that test, without a connection: the opened side
+    /// is the identity the connection dialled (`dialled`), never a second
+    /// resolution of the profile. With the saved credential replaced after the
+    /// connection, the profile as saved names Bob while the connection dialled
+    /// Alice: not the same destination (negative); it is, against what Bob's
+    /// connection dialled, and against Alice's after the credential is
+    /// restored (controls); another host is not, whoever dialled it.
+    #[test]
+    fn a_reread_is_compared_with_the_login_the_connection_dialled() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_REREAD_DIALLED_LOGIN_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let secrets = ProfileSecrets::Captured(user);
+                let filen = serde_json::json!({
+                    "id": "srv_f", "name": "Filen", "protocol": "webdav",
+                    "providerId": "filen-desktop-webdav",
+                    "host": "local.webdav.filen.io", "port": 0,
+                    "username": "admin", "initialPath": "/",
+                });
+                let save = |credential: &str| {
+                    up::store_credential_for_user(
+                        &store,
+                        user,
+                        "server_srv_f",
+                        "server",
+                        credential,
+                    )
+                    .unwrap();
+                };
+                let dial = |profile: &serde_json::Value| {
+                    profile_config_resolution(
+                        profile,
+                        secrets,
+                        &store,
+                        &cli,
+                        OutputFormat::Text,
+                        false,
+                    )
+                    .expect("the profile resolves")
+                    .0
+                    .destination_parts(None)
+                    .expect("it opens something")
+                };
+                let alice_credential = r#"{"username":"alice","password":"pw"}"#;
+                save(alice_credential);
+                let alice = dial(&filen);
+                // Another process replaces the credential while the connect runs.
+                save(r#"{"username":"bob","password":"pw"}"#);
+                let bob = dial(&filen);
+                assert_ne!(alice, bob, "the credential names the login");
+                let mut bound = filen.clone();
+                bound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                let same = |dialled: &serde_json::Value, saved: &serde_json::Value| {
+                    same_opened_destination(saved, &filen, Some(dialled), secrets, &store, &cli)
+                };
+                assert!(
+                    !same(&alice, &bound),
+                    "Alice dialled, the profile names Bob"
+                );
+                assert!(same(&bob, &bound), "control: Bob dialled");
+                save(alice_credential);
+                assert!(same(&alice, &bound), "control: the login restored");
+                let mut moved = bound.clone();
+                moved["host"] = serde_json::json!("other.webdav.filen.io");
+                assert!(!same(&alice, &moved), "another host");
+                let mut other_start = bound.clone();
+                other_start["initialPath"] = serde_json::json!("/sub");
+                assert!(!same(&alice, &other_start), "another start folder");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_reread_is_compared_with_the_login_the_connection_dialled",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B1): two S3 gateways one
+    /// path case apart (`/Team`, `/team`; same bucket, login, port and base)
+    /// open two destinations, by the real opened digest. A worker on the other
+    /// gateway is refused (`CliBase` differs), a bisync history of one is not
+    /// read for the other: no deletion is inferred and the file removed
+    /// locally is recovered. The same gateway spelled with another DNS case is
+    /// the same destination, and propagates the deletion (control).
+    #[test]
+    fn two_s3_gateways_one_path_case_apart_are_two_destinations_for_workers_and_history() {
+        let gateway = |host: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::S3,
+            host: host.to_string(),
+            port: Some(443),
+            username: Some("key".to_string()),
+            password: Some("secret".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: HashMap::from([("bucket".to_string(), "archive".to_string())]),
+        };
+        let opened =
+            |host: &str| opened_destination(&gateway(host), None, false).expect("a digest");
+        let team = opened("https://gateway.example/Team");
+        let lower = opened("https://gateway.example/team");
+        let same_gateway = opened("https://GATEWAY.example/Team");
+        assert_ne!(team, lower, "the path case");
+        assert_eq!(team, same_gateway, "the DNS case");
+        let base = |digest: &str| {
+            CliBase::with_start_folder("/", None).with_destination(Some(digest.to_string()))
+        };
+        assert_ne!(base(&team), base(&lower), "a worker on the other gateway");
+        assert_eq!(base(&team), base(&same_gateway), "control");
+        assert_ne!(
+            bisync_destination(&base(&team), "/root/one"),
+            bisync_destination(&base(&lower), "/root/one")
+        );
+
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        let leak =
+            |digest: &str| -> &'static str { Box::leak(digest.to_string().into_boxed_str()) };
+        for (case, second, deletes) in [
+            ("the same gateway", same_gateway.clone(), true),
+            ("another path case", lower.clone(), false),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            let first = bisync_at(tree(), &local, "/root/one", leak(&team), false, &cli);
+            assert_eq!(first.exit_code, 0, "{case}: the first run");
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let run = bisync_at(tree(), &local, "/root/one", leak(&second), true, &cli);
+            assert_eq!(run.exit_code, 0, "{case}: the second run");
+            let expected = if deletes { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (run.deleted, run.downloaded),
+                expected,
+                "{case}: (deleted, downloaded)"
+            );
+        }
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B2), the digest: a WebDAV
+    /// address serving a file and the address serving a folder are two opened
+    /// destinations, the same URL in another mode too; two folders one slash
+    /// apart are one. The mode is the connected provider's own answer.
+    #[test]
+    fn a_webdav_file_and_a_folder_are_two_opened_destinations() {
+        let config = |base: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: "http://127.0.0.1".to_string(),
+            port: Some(8080),
+            username: Some("alice".to_string()),
+            password: Some("pw".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: HashMap::from([("base_path".to_string(), base.to_string())]),
+        };
+        let opened = |base: &str, file: bool| opened_destination(&config(base), None, file);
+        assert!(opened("/item", false).is_some());
+        assert_eq!(
+            opened("/item", false),
+            opened("/item/", false),
+            "folder, folder"
+        );
+        assert_ne!(
+            opened("/item", true),
+            opened("/item/", false),
+            "file, then folder"
+        );
+        assert_ne!(
+            opened("/item/", false),
+            opened("/item", true),
+            "folder, then file"
+        );
+        assert_ne!(
+            opened("/item", true),
+            opened("/item", false),
+            "one URL, two modes"
+        );
+        assert_ne!(opened("/item", true), opened("/item/", true), "file, file");
+        assert_eq!(opened("/item", true), opened("/item", true), "control");
+        let base =
+            |digest: Option<String>| CliBase::with_start_folder("/", None).with_destination(digest);
+        assert_ne!(base(opened("/item", true)), base(opened("/item/", false)));
+        assert_eq!(base(opened("/dir", false)), base(opened("/dir/", false)));
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B2), through the real
+    /// connect: the server serves a file at `/item` and a folder at `/item/`.
+    /// A scan that opened one and a connection that opens the other, with the
+    /// same start and remote, are two bases in both directions: the shared
+    /// connection's base differs and a transfer worker refuses it. Two folders
+    /// one slash apart (control) and two connections to the file are one base.
+    #[test]
+    fn a_worker_refuses_a_webdav_address_that_serves_another_kind_of_resource() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_FILE_VS_FOLDER_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("item".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_file_and_folder().await;
+                    up::store_credential_for_user(&store, user, "server_srv_item", "server", "pw")
+                        .unwrap();
+                    let save = |address: &str| {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            &[serde_json::json!({
+                                "id": "srv_item", "name": "item", "protocol": "webdav",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "options": {"base_path": address},
+                            })],
+                        )
+                        .unwrap();
+                    };
+                    let open = |label: &'static str| {
+                        let cli = &cli;
+                        async move {
+                            let (mut provider, base) =
+                                create_and_connect("", cli, OutputFormat::Text)
+                                    .await
+                                    .unwrap_or_else(|code| {
+                                        panic!("{label}: the connect failed: {code}")
+                                    });
+                            let served_file = provider.serves_single_file();
+                            let _ = provider.disconnect().await;
+                            (base, served_file)
+                        }
+                    };
+
+                    // The scan opened the folder `/item/`, the profile now
+                    // spells `/item`, which serves a file.
+                    save("/item/");
+                    let (folder, served_file) = open("folder").await;
+                    assert!(!served_file, "/item/ is a folder");
+                    save("/item");
+                    let (file, served_file) = open("file").await;
+                    assert!(served_file, "/item is a file");
+                    assert_ne!(file, folder, "the shared connection's base");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &folder)
+                            .await;
+                    let message = refused
+                        .err()
+                        .expect("a worker on a file, planned on a folder");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // The other direction.
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &file).await;
+                    assert!(refused.is_ok(), "control: the file as the scan read it");
+                    drop(refused);
+                    save("/item/");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &file).await;
+                    let message = refused
+                        .err()
+                        .expect("a worker on a folder, planned on a file");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: two folders one slash apart are one base.
+                    save("/dir/");
+                    let (planned, _) = open("dir").await;
+                    save("/dir");
+                    let (again, _) = open("dir without the slash").await;
+                    assert_eq!(again, planned, "folder, folder");
+                    connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                        .await
+                        .unwrap_or_else(|e| panic!("the same folder is accepted: {e}"));
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_worker_refuses_a_webdav_address_that_serves_another_kind_of_resource",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The connect reads the mode from the provider it dialled, before the
+    /// overlay wraps it in a decorator that does not carry the answer, and the
+    /// digest takes it; the re-read of a binding is given the configuration's
+    /// own destination. Source guard of the order.
+    #[test]
+    fn the_single_file_mode_is_read_before_the_overlay_wraps_the_provider() {
+        let source = include_str!("aeroftp_cli.rs");
+        let read = [
+            "let serves_single_file = ",
+            "provider.serves_single_file();",
+        ]
+        .concat();
+        let wrap = ["let (mut provider, overlay) = ", "if apply_overlay {"].concat();
+        let digest = [
+            "opened_destination(&config, overlay.as_ref(), ",
+            "serves_single_file)",
+        ]
+        .concat();
+        let dialled = ["let dialled = ", "config.destination_parts(None);"].concat();
+        let once = |needle: &str| {
+            let at: Vec<usize> = source.match_indices(needle).map(|(at, _)| at).collect();
+            assert_eq!(at.len(), 1, "{needle}");
+            at[0]
+        };
+        assert!(
+            once(&read) < once(&wrap),
+            "the mode is read from the bare provider"
+        );
+        assert!(
+            once(&dialled) < once(&wrap),
+            "the dialled identity is taken before the wrap"
+        );
+        assert!(
+            once(&wrap) < once(&digest),
+            "the digest takes the mode read before the wrap"
         );
     }
 
@@ -96998,7 +97625,7 @@ mod tests {
                         std::slice::from_ref(&saved),
                     )
                     .unwrap();
-                    opened_overlay_profile(&store, &cli, (opened, Some(user)))
+                    opened_overlay_profile(&store, &cli, (opened, Some(user)), None)
                 };
                 let scope = |p: &serde_json::Value| {
                     p.pointer("/aeroCryptOverlay/remoteScope")
@@ -117118,7 +117745,8 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             extra: HashMap::from([("base_path".to_string(), collection.to_string())]),
         };
         let overlay = |scope: &str| serde_json::json!({"kind": "rclone-crypt", "scope": scope});
-        let of = |c: &ProviderConfig, o: Option<&serde_json::Value>| opened_destination(c, o);
+        let of =
+            |c: &ProviderConfig, o: Option<&serde_json::Value>| opened_destination(c, o, false);
         let first = of(&config("/A", "/"), None).expect("a digest");
         assert_ne!(
             Some(first.clone()),
