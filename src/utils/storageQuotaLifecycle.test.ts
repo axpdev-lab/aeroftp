@@ -115,7 +115,6 @@ function fixture(mode: Mode, options: {
     : vi.fn().mockResolvedValue([profile]);
   const version = { current: 0 };
   const connection = { current: 0 };
-  const scanRoots = new Map<string, { endpoint: ReturnType<typeof connectEndpoint>; root: string }>();
   const activityLog = { log: vi.fn(() => 'log'), updateEntry: vi.fn() };
   const notify = { info: vi.fn(), success: vi.fn(), error: vi.fn() };
   // The active tab: the scan reads the capture its own connect made.
@@ -134,7 +133,7 @@ function fixture(mode: Mode, options: {
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
     liveProfileScanRoot, sameEndpoint, connectEndpoint,
     quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount,
-    liveScanRootsRef: { current: scanRoots }, setUsedScanStatus: vi.fn(),
+    setUsedScanStatus: vi.fn(),
     notify, activityLog,
     t: (key: string) => key, formatBytes: String, shouldPersistUsedScan, usedScanRoot,
     usedScanBoundKey: () => null, listen: vi.fn(options.listen ?? (async () => vi.fn())),
@@ -151,7 +150,7 @@ function fixture(mode: Mode, options: {
     scan: () => Promise<void>;
     afterTransfer: (info: { direction: string; bytes: number }) => void;
   };
-  return { runtime, invoke, commands, scanArgs, params, scanRoots, session, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
+  return { runtime, invoke, commands, scanArgs, params, session, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
     activityLog, notify,
     release: () => release([profile]),
     // A switch or a disconnect changes the connection; both also invalidate
@@ -266,10 +265,9 @@ describe('App used-storage scan lifecycle', () => {
       // Tab 1 connects profile A at /reports and keeps its capture; tab 2,
       // a Quick Connect of the same profile, opens /other afterwards. The
       // scan reads the capture of the tab the render shows, never another
-      // tab's (the live map a later connect overwrote).
+      // tab's.
       const tab1 = { endpoint, root: '/reports' };
       const tab2 = { endpoint, root: '/other' };
-      f.scanRoots.set('A', tab1);
       f.session.scanCapture = tab2;
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
@@ -278,7 +276,6 @@ describe('App used-storage scan lifecycle', () => {
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
       // Back on tab 1: its own folder, whatever the saved answer says now.
       f.session.scanCapture = tab1;
-      f.scanRoots.set('A', tab2);
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/reports' });
       f.session.scanCapture = tab2;

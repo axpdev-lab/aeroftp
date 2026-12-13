@@ -488,20 +488,6 @@ export interface ScanCapture {
 }
 
 /**
- * Activating a tab puts its own capture back as the live one for its profile
- * (none when it kept none): two tabs of one profile can open different
- * folders, and the used-storage scan must read the active tab's.
- */
-export const restoreTabScanCapture = (
-    live: Map<string, ScanCapture>,
-    tab: { savedServerId?: string | null; scanCapture?: ScanCapture | null },
-): void => {
-    if (!tab.savedServerId) return;
-    if (tab.scanCapture) live.set(tab.savedServerId, tab.scanCapture);
-    else live.delete(tab.savedServerId);
-};
-
-/**
  * Whether the provider a connect opens roots its namespace at the initial
  * path it is given, so a path outside it is resolved under it: the WebDAV
  * provider (its `server_root` in Rust) does; SFTP, FTP and the rest treat
@@ -526,17 +512,4 @@ export const scanCaptureAfterReconnect = (
 ): ScanCapture | null => {
     if (reusedLiveSlot || !openedRoot || !tab.scanCapture) return tab.scanCapture ?? null;
     return { ...tab.scanCapture, root: openedRoot };
-};
-
-/**
- * A closing tab takes its capture with it only when it is still the live one
- * for its profile: another tab of the same profile that connected since owns
- * the entry, and keeps it (review on #1712, M12).
- */
-export const releaseTabScanCapture = (
-    live: Map<string, ScanCapture>,
-    tab: { savedServerId?: string | null; scanCapture?: ScanCapture | null },
-): void => {
-    if (!tab.savedServerId) return;
-    if (live.get(tab.savedServerId) === tab.scanCapture) live.delete(tab.savedServerId);
 };

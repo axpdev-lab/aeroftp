@@ -5,7 +5,7 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
-import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, restoreTabScanCapture, sameEndpoint, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
 import { connectTlsMode, loadedCertificateCheck, loadedOptionOn, webdavConnectBasePath } from '../utils/profileSecurity';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from '../utils/filenDesktopBridge';
 import { resolveLiveConnectionParams } from '../utils/liveConnection';
@@ -1553,7 +1553,7 @@ describe('One sign-in swap at a time', () => {
 describe('A connect whose backend another invoke replaced meanwhile', () => {
     /** App's createSession, run on stubs; `replaceDuringRead` ends another
      *  replacement while it reads the saved profiles. */
-    async function createSessionRun(replaceDuringRead: boolean, confirmDuringRead = false, capture: { own: ScanCapture; meanwhile?: ScanCapture } | null = null) {
+    async function createSessionRun(replaceDuringRead: boolean, confirmDuringRead = false, capture: { own: ScanCapture } | null = null) {
         const start = APP.indexOf('  const createSession = async (');
         const end = APP.indexOf('\n  };\n', start);
         expect(start, 'createSession in App.tsx').toBeGreaterThan(-1);
@@ -1564,9 +1564,6 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             backendReplacementSeqRef: seq,
             backendConfirmationsRef: confirmations,
             loadSavedServerProfiles: async () => {
-                // A concurrent connect of the same profile writes the live
-                // capture while this one reads the profiles (M12).
-                if (capture?.meanwhile) (ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.set('P', capture.meanwhile);
                 if (replaceDuringRead) seq.current += 1;
                 // Another connect finished meanwhile and confirmed its tab.
                 if (confirmDuringRead) confirmations.current += 1;
@@ -1577,10 +1574,6 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
             t: (key: string) => key,
             remoteFiles: [],
             localFiles: [],
-            // The tab's scan capture (review on #1712, M12): the real helper
-            // on an empty capture map.
-            liveScanRootsRef: { current: new Map() },
-            restoreTabScanCapture,
         };
         for (const setter of new Set(code.match(/\bset[A-Z]\w+/g))) ctx[setter] = vi.fn();
         const createSession = new Function(...Object.keys(ctx), `${code}; return createSession;`)(...Object.values(ctx));
@@ -1590,41 +1583,37 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
         return { ctx, added, outcome };
     }
 
-    it('keeps the folder its own connect opened when a concurrent connect of the profile wrote another meanwhile (review on #1712, M12)', async () => {
+    it('keeps on the tab the folder its own connect opened, whether the tab ends live or cached (review on #1712, M12)', async () => {
         const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
         const own = { endpoint, root: '/reports' };
-        const meanwhile = { endpoint, root: '/other' };
-        // A ends as a cached tab: it keeps /reports, the live entry stays B's.
-        const stale = await createSessionRun(true, false, { own, meanwhile });
+        // A ends as a cached tab: it keeps /reports for when it is activated.
+        const stale = await createSessionRun(true, false, { own });
         expect(stale.outcome).toBe('stale');
         expect(stale.added[0].scanCapture).toBe(own);
-        expect((stale.ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.get('P')).toBe(meanwhile);
-        // A ends live: its own capture is the live one again.
-        const live = await createSessionRun(false, false, { own, meanwhile });
+        // A ends live: the scan reads the same capture off the tab.
+        const live = await createSessionRun(false, false, { own });
         expect(live.outcome).toBe('live');
         expect(live.added[0].scanCapture).toBe(own);
-        expect((live.ctx.liveScanRootsRef as { current: Map<string, ScanCapture> }).current.get('P')).toBe(own);
     });
 
     it('recaptures the scan root after a real reconnect below the original root, so the scan uses the opened folder', () => {
         const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
         const tab = { savedServerId: 'P', scanCapture: { endpoint, root: '/photos' } };
         // The tab stood in /photos/2026 and the provider reconnect opens it
-        // as its root: the capture (and with it the live entry and the scan
-        // request) names /photos/2026, never /photos under the new root.
+        // as its root: the capture (and with it the scan request) names
+        // /photos/2026, never /photos under the new root.
         const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
         expect(recaptured?.root).toBe('/photos/2026');
-        const live = new Map<string, ScanCapture>();
-        restoreTabScanCapture(live, { ...tab, scanCapture: recaptured });
-        expect(live.get('P')?.root).toBe('/photos/2026');
         // Control: a live slot reuse keeps the folder the first connect opened.
         expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)?.root).toBe('/photos');
-        // switchSession stores the recapture on the tab before restoring it.
+        // switchSession stores the recapture on the tab and hands that tab to
+        // the quota read.
         const sw = APP.slice(APP.indexOf('  const switchSession = async'), APP.indexOf('  const closeSession = useLatestCallback'));
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
         expect(sw).toContain("? targetSession.remotePath || '/'");
         expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
-        expect(sw).toContain('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
+        expect(sw).toContain('remotePath: response.current_path, scanCapture, }');
+        expect(sw).toContain('tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) });');
     });
 
     it('keeps the tab cached and confirms nothing when a replacement ended during the profile read', async () => {
@@ -2004,12 +1993,6 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
                     remoteFiles: [], localFiles: [], connectionParams: { ...davParams }, scanCapture: null }
                 : { id: 'ftp-tab', serverName: 'ftp.example.test', status: 'connected', remotePath: '/pub', localPath: '/home/me',
                     remoteFiles: [], localFiles: [], connectionParams: { protocol: 'ftp', server: 'ftp.example.test', username: 'f', password: '' } };
-        // The tab's own connect left its capture as the live one for P.
-        const liveScanRoots = new Map<string, ScanCapture>();
-        if (firstCapture) liveScanRoots.set('P', firstCapture);
-        // Another tab of P captured /photos meanwhile.
-        if (!saved && profileListed) liveScanRoots.set('P', { endpoint: connectEndpoint(tabParams), root: '/photos' });
-        if (outgoing === 'Q') liveScanRoots.set('Q', qCapture);
         const rig = quotaRig([...(profileListed ? [savedProfile] : []), qProfile]);
         const scanArgs: unknown[] = [];
         const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
@@ -2046,8 +2029,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
             isFilenDesktopBridge, withFilenBridgeCredentialDefaults, scpFallbackConnectParam,
             connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
-            providerRootsAtInitialPath, scanCaptureAfterReconnect, restoreTabScanCapture,
-            liveScanRootsRef: { current: liveScanRoots },
+            providerRootsAtInitialPath, scanCaptureAfterReconnect,
             isMegaCmdQuotaProfile: () => false,
             connectionSupportsStorageQuota: () => quota !== 'none',
         };
@@ -2073,7 +2055,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         }
         const tab = state.sessions.find(s => s.id === 'dav-tab')!;
         const providerConnects = runConnect.mock.calls.filter(([command]) => command === 'provider_connect');
-        return { switched, logger, notify, scanArgs, tab, providerConnects, liveScanRoots, persistedOn: rig.scanWrites(),
+        return { switched, logger, notify, scanArgs, tab, providerConnects, persistedOn: rig.scanWrites(),
             apiWrites: rig.apiWrites(), store: rig.store, shown: rig.display.current };
     }
 
@@ -2111,15 +2093,14 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(quick.switched).toBe(true);
         expect(quick.providerConnects.map(([, params]) => params.initial_path)).toEqual(['/photos/2026']);
         expect(quick.tab.scanCapture).toBeNull();
-        expect(quick.liveScanRoots.size).toBe(0);
         expect(quick.scanArgs).toEqual([{ path: '/photos/2026' }]);
         expect(quick.notify.error).not.toHaveBeenCalled();
     });
     it('scans the folder a Quick Connect tab stands in when it only matches a saved profile by host and user', async () => {
         // The tab carries no profile id: the saved profile P matches its
-        // endpoint and user, and another tab of P captured /photos. The tab
-        // was opened at /photos/2026 and scans that folder, never P's start
-        // folder or the other tab's capture (review on #1712).
+        // endpoint and user, whose start folder is /photos. The tab was
+        // opened at /photos/2026 and scans that folder, never P's start
+        // folder (review on #1712).
         const quick = await switchThenScan({ liveSlot: false, saved: false, profileListed: true });
         expect(quick.switched).toBe(true);
         expect(quick.providerConnects.map(([, params]) => params.initial_path)).toEqual(['/photos/2026']);

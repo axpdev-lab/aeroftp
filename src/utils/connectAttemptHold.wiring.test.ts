@@ -63,6 +63,8 @@ interface Script {
     loadProfiles: () => Promise<unknown[]>;
     /** The preparation (`buildProviderParams`), with the held token it got. */
     prepare: (heldToken: string | null) => Promise<void>;
+    /** The start folder capture the connect made for its tab. */
+    captured?: (capture: { root: string } | null) => void;
 }
 
 const invoke = vi.fn();
@@ -91,6 +93,8 @@ const flowSource = (block: string) => `async (connectPhase, s) => {
     {
       const invoke = invokeForFlow;
 ${block}
+      // Each path names its tab's capture differently.
+      s.captured?.(typeof providerScanCapture !== 'undefined' ? providerScanCapture : savedScanCapture);
     }
     return 'connected';
   } catch (error) {
@@ -107,10 +111,9 @@ type Flow = (connectPhase: number, script: Script) => Promise<unknown>;
 async function build() {
     const body = `${MACHINERY}
 const flows = [${PATHS.map((p) => flowSource(p.block)).join(',\n')}];
-return { flows, liveScanRootsRef, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, remoteConnectPhaseVersionRef };`;
+return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, remoteConnectPhaseVersionRef };`;
     const { code } = await transformWithOxc(body, 'connect-attempt-hold.ts');
     let n = 0;
-    const liveScanRootsRef = { current: new Map<string, { root: string }>() };
     const context: Record<string, unknown> = {
         useCallback: <F,>(f: F) => f,
         useRef: <V,>(current: V) => ({ current }),
@@ -139,7 +142,7 @@ return { flows, liveScanRootsRef, cancellableConnect, cancelActiveConnect, activ
         // `accountAtStart`), here 0, as the real module starts.
         accountAtStart: 0,
         accountChangeGeneration: () => accountGeneration,
-        startAndScope, liveScanRootsRef,
+        startAndScope,
         qcTemplateResolved: '/dav/',
         templateResolved: '/dav/',
         // The saved connect's own argument: the profile's start folder as
@@ -153,7 +156,6 @@ return { flows, liveScanRootsRef, cancellableConnect, cancelActiveConnect, activ
     };
     return new Function(...Object.keys(context), code)(...Object.values(context)) as {
         flows: Flow[];
-        liveScanRootsRef: typeof liveScanRootsRef;
         cancellableConnect: <T>(run: (token: string) => Promise<T>, receipt?: unknown, held?: { token: string; keep?: boolean }) => Promise<T>;
         cancelActiveConnect: () => Promise<void>;
         activeConnectTokenRef: { current: string | null };
@@ -194,15 +196,17 @@ beforeEach(() => {
 
 describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellation lifetime from the dav probe to the connect', ({ index }) => {
     it('waits for settlement before reading profiles and captures the folder on every connect', async () => {
-        const { flows, liveScanRootsRef } = await build();
+        const { flows } = await build();
         const gate = deferred<boolean | null>();
         const loadProfiles = vi.fn(async () => [{ ...PROFILES[0], username: 'a@b.c', jianguoyunDavFolder: 'present' }]);
-        const pending = flows[index](1, { settle: () => gate.promise, loadProfiles, prepare: async () => {} });
+        const captures: ({ root: string } | null)[] = [];
+        const captured = (capture: { root: string } | null) => { captures.push(capture); };
+        const pending = flows[index](1, { settle: () => gate.promise, loadProfiles, prepare: async () => {}, captured });
         await tick();
         expect(sent('settle_saved_jianguoyun_dav_folder')).toHaveLength(1);
         expect(loadProfiles).not.toHaveBeenCalled();
         expect(sent('provider_connect')).toHaveLength(0);
-        expect(liveScanRootsRef.current.size).toBe(0);
+        expect(captures).toEqual([]);
         gate.resolve(true);
         expect(await pending).toBe('connected');
         expect(loadProfiles).toHaveBeenCalledTimes(1);
@@ -210,9 +214,9 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: one cancellati
             params: expect.objectContaining({ initial_path: '/dav/', connectToken: sent('settle_saved_jianguoyun_dav_folder')[0].token }),
         }));
         expect(savedAccountStamp('srv_dav')).toBe('login-' + sent('provider_connect')[0].token);
-        expect(liveScanRootsRef.current.get('srv_dav')?.root).toBe('/dav/');
-        expect(await flows[index](1, { settle: async () => false, loadProfiles, prepare: async () => {} })).toBe('connected');
-        expect(liveScanRootsRef.current.get('srv_dav')?.root).toBe('/');
+        expect(captures.map(c => c?.root)).toEqual(['/dav/']);
+        expect(await flows[index](1, { settle: async () => false, loadProfiles, prepare: async () => {}, captured })).toBe('connected');
+        expect(captures.map(c => c?.root)).toEqual(['/dav/', '/']);
     });
 
     it('Escape while the probe is still running stops the connect', async () => {

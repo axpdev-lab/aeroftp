@@ -5,7 +5,7 @@ import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, releaseTabScanCapture, restoreTabScanCapture, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -575,32 +575,10 @@ describe('the GUI connects', () => {
 
 describe('tab scan capture (review on #1712, M12)', () => {
     const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-    it('puts the active tab back as the live one and releases only its own capture', () => {
-        const first = { endpoint, root: '/reports' };
-        const second = { endpoint, root: '/other' };
-        const live = new Map([['P', second]]);
-        restoreTabScanCapture(live, { savedServerId: 'P', scanCapture: first });
-        expect(live.get('P')).toBe(first);
-        // Closing a tab whose capture is no longer the live one (another tab
-        // of the profile connected since) leaves that tab's entry alone.
-        live.set('P', second);
-        releaseTabScanCapture(live, { savedServerId: 'P', scanCapture: first });
-        expect(live.get('P')).toBe(second);
-        releaseTabScanCapture(live, { savedServerId: 'P', scanCapture: second });
-        expect(live.has('P')).toBe(false);
-        restoreTabScanCapture(live, { savedServerId: 'P', scanCapture: null });
-        expect(live.has('P')).toBe(false);
-        // A tab of no saved profile touches no capture.
-        live.set('P', second);
-        restoreTabScanCapture(live, { savedServerId: undefined, scanCapture: null });
-        releaseTabScanCapture(live, { savedServerId: undefined, scanCapture: null });
-        expect(live.get('P')).toBe(second);
-    });
-
-    it('travels from each connect into its own tab and is restored before the reconnected tab refreshes its quota', () => {
+    it('travels from each connect into its own tab and is stored on the reconnected tab before it refreshes its quota', () => {
         const create = appSource.slice(appSource.indexOf('  const createSession = async'), appSource.indexOf('  // Favicon detection'));
         expect(create).toContain('scanCapture: ScanCapture | null = null');
-        expect(create).not.toContain('liveScanRootsRef.current.get(');
+        expect(create).toContain('scanCapture,');
         // Both provider connects hand their own capture to createSession,
         // with the login folder they landed in when given no folder.
         expect(appSource).toMatch(/providerReplacedAt,\n\s*tabScanCapture,\n/);
@@ -609,12 +587,10 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? { endpoint: connectEndpoint(effectiveParams), root: \'/\' }), start: response.current_path }\n          : providerScanCapture;');
         expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
-        const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
+        const store = sw.indexOf('remotePath: response.current_path, scanCapture, }');
         const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })');
-        expect(restore).toBeGreaterThan(0);
-        expect(restore).toBeLessThan(quota);
-        const close = appSource.slice(appSource.indexOf('  const closeSession = useLatestCallback'));
-        expect(close).toContain('if (!switched) releaseTabScanCapture(liveScanRootsRef.current, session);');
+        expect(store).toBeGreaterThan(0);
+        expect(store).toBeLessThan(quota);
     });
 
     it('recaptures the scan root for the folder a real reconnect opened, and keeps the old capture on a live slot reuse', () => {
@@ -644,14 +620,13 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
         expect(sw).toContain("? targetSession.remotePath || '/'");
         // The recapture (kept only on a live slot reuse) is stored on the tab
-        // and restored as the live capture before the quota scan runs.
+        // and handed with that tab to the quota read the switch starts.
         const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
-        const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
-        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })', restore);
+        const store = sw.indexOf('remotePath: response.current_path, scanCapture, }', recapture);
+        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })', store);
         expect(recapture).toBeGreaterThan(0);
-        expect(restore).toBeGreaterThan(recapture);
-        expect(quota).toBeGreaterThan(restore);
-        expect(sw).toContain('scanCapture,');
+        expect(store).toBeGreaterThan(recapture);
+        expect(quota).toBeGreaterThan(store);
     });
 });
 
