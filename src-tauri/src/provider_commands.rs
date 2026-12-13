@@ -4703,9 +4703,33 @@ fn slot_matches_identity(
             _ => false,
         }
     };
+    // S3: the host side is the endpoint each host and port field reach, by
+    // the rule the endpoint check above uses ([`s3_effective_endpoint`]):
+    // the tab's host is taken as its connect took it ([`connect_host`] cuts
+    // a written port, the slot's host is already cut), so a tab of
+    // `gateway:9000` is the slot its own connect built, and another port or
+    // scheme is still another endpoint (round 12 on #1712, B2).
+    let s3_host_endpoint = |host: String, port: Option<u16>| {
+        s3_effective_endpoint(&ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host,
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        })
+    };
     let endpoint_matches = |host: &str, actual: &str| {
         if is_webdav {
             return webdav_matches(Some(host), Some(actual));
+        }
+        if is_s3 {
+            return s3_host_endpoint(
+                connect_host(ProviderType::S3, host.to_string()),
+                expected.port,
+            ) == s3_host_endpoint(actual.to_string(), config.port);
         }
         same_endpoint_with_path(
             host,
@@ -25383,6 +25407,77 @@ mod tests {
                     Some(reached),
                     "{server} on {port:?}: {reader}"
                 );
+            }
+        }
+    }
+
+    // Round 12 (B2) on #1712: an S3 tab whose server field carries the
+    // gateway port (`gateway.example.test:9000`) is the slot its own connect
+    // built. The connect takes the port off the host (`connect_host`) and
+    // reaches the endpoint the GUI sends; the host side compared the tab's
+    // server field as written against the slot's cut host, so the port it
+    // carried had to equal the port field and the live session was never
+    // reused for that saved form. Both sides now compare the endpoint their
+    // host and port field reach, so another port or scheme is still another
+    // slot.
+    #[test]
+    fn an_s3_tab_with_its_port_in_the_server_field_is_the_slot_its_connect_built() {
+        let slot = |server: &str, port: Option<u16>| {
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |server: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: Some(server),
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(server),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        for profile in [None, Some("srv_s3")] {
+            for port in [None, Some(9000), Some(443)] {
+                for server in [
+                    "gateway.example.test:9000",
+                    "GATEWAY.example.test:9000",
+                    "[::1]:9000",
+                    "https://gateway.example.test:9000",
+                    // Positive control: the port in the field only.
+                    "gateway.example.test",
+                ] {
+                    assert!(
+                        slot_matches_identity(&slot(server, port), profile, &tab(server, port, profile)),
+                        "{server} on {port:?}, profile {profile:?}: its own slot refused"
+                    );
+                }
+                for (slot_server, tab_server) in [
+                    ("gateway.example.test:9001", "gateway.example.test:9000"),
+                    ("gateway.example.test:9000", "gateway.example.test:9001"),
+                    ("https://gateway.example.test:9000", "gateway.example.test:9000"),
+                    ("gateway.example.test:9000", "https://gateway.example.test:9000"),
+                    ("other.example.test:9000", "gateway.example.test:9000"),
+                ] {
+                    assert!(
+                        !slot_matches_identity(
+                            &slot(slot_server, port),
+                            profile,
+                            &tab(tab_server, port, profile)
+                        ),
+                        "tab {tab_server}, slot {slot_server} on {port:?}, profile {profile:?}"
+                    );
+                }
             }
         }
     }
