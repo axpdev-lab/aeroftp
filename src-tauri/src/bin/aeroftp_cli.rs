@@ -32438,6 +32438,24 @@ fn profile_to_provider_config(
     cli: &Cli,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
+    let (store, profile, account) = match_saved_profile_for_connect(profile_name, cli, format)?;
+    profile_value_to_provider_config(
+        &profile,
+        ProfileSecrets::of_list(account),
+        &store,
+        cli,
+        format,
+    )
+}
+
+/// The saved profile `profile_name` names in the active list, with the vault
+/// and the account that list was read under (`None`: the legacy blob served
+/// it, and its secrets are refused).
+fn match_saved_profile_for_connect(
+    profile_name: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<(CredentialStore, serde_json::Value, Option<i64>), i32> {
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -32489,14 +32507,8 @@ fn profile_to_provider_config(
             return Err(5);
         }
     };
-
-    profile_value_to_provider_config(
-        profile,
-        ProfileSecrets::of_list(account),
-        &store,
-        cli,
-        format,
-    )
+    let profile = profile.clone();
+    Ok((store, profile, account))
 }
 
 /// A profile's `{username}` template filled for the CLI: the server URL
@@ -33412,6 +33424,44 @@ async fn create_and_connect_raw_verified(
     }
     #[cfg(test)]
     tests::reach_step("crypt-raw-connect");
+    connect_verified_profile(url, cli, format, false, profile, account).await
+}
+
+/// [`create_and_connect`] to a saved profile its caller matched once
+/// (`profile`, from the list read under `account`), with the profile's crypt
+/// overlay applied as `create_and_connect` applies it: a command that also
+/// reads the profile itself (the sync doctor's S3 checks) describes the
+/// profile it connected to, never a second match of `--profile` (review on
+/// #1712, R9 finding 3).
+async fn create_and_connect_verified(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    #[cfg(test)]
+    if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base));
+    }
+    #[cfg(test)]
+    if let Some(make) = TEST_PROVIDER_FACTORY.with(|slot| slot.borrow().clone()) {
+        let mut provider = make();
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base));
+    }
+    connect_verified_profile(url, cli, format, true, profile, account).await
+}
+
+async fn connect_verified_profile(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    apply_overlay: bool,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
     let label = cli
         .profile
         .as_deref()
@@ -33422,7 +33472,7 @@ async fn create_and_connect_raw_verified(
         cli,
         Some(label),
         format,
-        false,
+        apply_overlay,
         None,
         Some((profile, account)),
     )
@@ -72370,19 +72420,44 @@ async fn sync_doctor_report(
         }
     };
 
-    let doctor_cfg = if let Some(profile_name) = cli.profile.as_deref() {
-        match profile_to_provider_config(profile_name, cli, format) {
-            Ok((cfg, _)) => Some(cfg),
-            Err(code) => return Err(code),
+    // The saved profile the report describes and the connect opens, matched
+    // once: its S3 checks and the remote it lists are one profile's, whatever
+    // another process does to the list meanwhile (review on #1712, R9
+    // finding 3). A list the legacy blob served is refused here, as its
+    // credential read refuses it, before any request.
+    let doctor_profile = match cli.profile.as_deref() {
+        Some(profile_name) => {
+            let (store, profile, account) =
+                match_saved_profile_for_connect(profile_name, cli, format)?;
+            let (cfg, _) = profile_value_to_provider_config(
+                &profile,
+                ProfileSecrets::of_list(account),
+                &store,
+                cli,
+                format,
+            )?;
+            let account = verified_list_account(account).map_err(|e| {
+                print_error(format, &e, 5);
+                5
+            })?;
+            Some((profile, account, cfg))
         }
-    } else {
-        None
+        None => None,
     };
 
-    let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
+    #[cfg(test)]
+    tests::reach_step("doctor-connect");
+    let connected = match &doctor_profile {
+        Some((profile, account, _)) => {
+            create_and_connect_verified(url, cli, format, profile, *account).await
+        }
+        None => create_and_connect(url, cli, format).await,
+    };
+    let (mut provider, initial_path) = match connected {
         Ok(v) => v,
         Err(code) => return Err(code),
     };
+    let doctor_cfg = doctor_profile.map(|(_, _, cfg)| cfg);
     let remote = resolve_cli_remote_path(&initial_path, remote);
 
     let local_dir = Path::new(local);
@@ -93388,6 +93463,193 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::the_crypt_commands_connect_to_the_profile_they_matched",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A fake S3 endpoint whose bucket holds `key` (`size` bytes): every
+    /// listing returns it, every other request is answered 200. Records the
+    /// method and target of every request.
+    async fn serve_s3_bucket_holding(
+        key: &'static str,
+        size: u64,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let requests = requests.clone();
+                async move {
+                    requests.lock().unwrap().push(format!("{method} {uri}"));
+                    let query = uri.query().unwrap_or("");
+                    let listing = method == axum::http::Method::GET
+                        && ["list-type", "delimiter", "prefix"]
+                            .iter()
+                            .any(|k| query.contains(k));
+                    if listing {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                            format!(
+                                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                                 <Contents><Key>{key}</Key><Size>{size}</Size>\
+                                 <LastModified>2020-01-01T00:00:00.000Z</LastModified>\
+                                 </Contents></ListBucketResult>"
+                            ),
+                        )
+                            .into_response()
+                    } else {
+                        axum::http::StatusCode::OK.into_response()
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// `sync-doctor --profile` checks and lists one profile (review on
+    /// #1712, R9 finding 3). A and B are S3 profiles with distinct endpoints
+    /// and regions, each a bucket holding one file of its own; `--profile 1`
+    /// selects A, and another process puts B first in the list just before
+    /// the connect. The report's S3 resolution check names A's endpoint and
+    /// region, the remote it counted is A's file, and B receives no request.
+    /// The same run without the reorder is the positive control.
+    #[test]
+    fn the_sync_doctor_checks_and_lists_one_profile() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_SYNC_DOCTOR_ONE_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2] =
+                    Default::default();
+                let held = [("a-only.txt", 3u64), ("b-only.txt", 7u64)];
+                let addrs = [0, 1].map(|i| {
+                    rt.block_on(serve_s3_bucket_holding(
+                        held[i].0,
+                        held[i].1,
+                        requests[i].clone(),
+                    ))
+                });
+                let ids = ["doctor_a", "doctor_b"];
+                let regions = ["eu-a-1", "eu-b-1"];
+                let profiles = [0, 1].map(|i| {
+                    serde_json::json!({
+                        "id": ids[i], "name": ids[i], "protocol": "s3",
+                        "host": format!("http://{}", addrs[i]), "port": addrs[i].port(),
+                        "username": "AKIDDOCTOR",
+                        "options": {"bucket": "b", "region": regions[i], "pathStyle": true},
+                    })
+                });
+                for id in ids {
+                    up::store_credential_for_user(
+                        &store,
+                        alice,
+                        &format!("server_{id}"),
+                        "server",
+                        "doctor-secret",
+                    )
+                    .unwrap();
+                }
+                let local = tempfile::tempdir().unwrap();
+                let mut cli = test_cli();
+                cli.profile = Some("1".to_string());
+                cli.quiet = true;
+                for reorder in [true, false] {
+                    let case = if reorder {
+                        "B put first before the connect"
+                    } else {
+                        "no reorder"
+                    };
+                    up::cli_replace_server_profiles_for_user(&store, alice, &profiles).unwrap();
+                    for log in &requests {
+                        log.lock().unwrap().clear();
+                    }
+                    if reorder {
+                        let reordered = vec![profiles[1].clone(), profiles[0].clone()];
+                        tests::on_step(move |step| {
+                            if step == "doctor-connect" {
+                                let store = open_vault(&test_cli()).unwrap();
+                                up::cli_replace_server_profiles_for_user(&store, alice, &reordered)
+                                    .unwrap();
+                            }
+                        });
+                    }
+                    let report = rt.block_on(sync_doctor_report(
+                        "",
+                        local.path().to_str().unwrap(),
+                        "/",
+                        "both",
+                        false,
+                        &[],
+                        None,
+                        0,
+                        false,
+                        "newer",
+                        false,
+                        false,
+                        &cli,
+                        OutputFormat::Json,
+                    ));
+                    tests::clear_step_hook();
+                    let report =
+                        report.unwrap_or_else(|code| panic!("sync-doctor ({case}): exit {code}"));
+                    let s3 = report
+                        .checks
+                        .iter()
+                        .find(|check| check["name"] == "remote_s3_resolution")
+                        .unwrap_or_else(|| panic!("an S3 resolution check ({case})"));
+                    assert_eq!(s3["region"], regions[0], "A's region ({case})");
+                    assert!(
+                        s3["endpoint"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains(&addrs[0].to_string()),
+                        "A's endpoint ({case}): {}",
+                        s3["endpoint"]
+                    );
+                    assert_eq!(
+                        report.summary["remote_files"], 1,
+                        "one remote file ({case})"
+                    );
+                    assert_eq!(
+                        report.summary["remote_bytes"], held[0].1,
+                        "the remote counted is A's file ({case})"
+                    );
+                    assert_eq!(
+                        requests[1].lock().unwrap().clone(),
+                        Vec::<String>::new(),
+                        "requests on B ({case})"
+                    );
+                    assert!(
+                        !requests[0].lock().unwrap().is_empty(),
+                        "the doctor talked to A ({case})"
+                    );
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_sync_doctor_checks_and_lists_one_profile",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
