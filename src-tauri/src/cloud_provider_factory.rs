@@ -1411,10 +1411,18 @@ fn direct_provider_config(
     );
 
     // Port priority: connection_params > embedded in server field > provider default
-    let port = extra
-        .get("port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .or(embedded_port);
+    let job_port = extra.get("port").and_then(|p| p.parse::<u16>().ok());
+    let port = job_port.or(embedded_port);
+    // The WebDAV builder reads a port the host still writes before the
+    // config's: a job port replaces it there too, or `h.test:80/dav:123`
+    // (kept whole by the split) would open port 80 whatever the job says
+    // (round 12 on #1712, R12-1).
+    let host = match (provider_type, job_port) {
+        (ProviderType::WebDav, Some(job_port)) => {
+            crate::util::endpoint::with_authority_port(&host, job_port)
+        }
+        _ => host,
+    };
 
     let mut provider_config = ProviderConfig {
         name: config.cloud_name.clone(),
@@ -2032,6 +2040,107 @@ mod tests {
             assert!(
                 crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config),
                 "AeroCloud config identity {scheme:?}"
+            );
+        }
+        CredentialStore::clear_cache();
+    }
+
+    /// Round 12 on #1712 (R12-1): an AeroCloud job's explicit `port` param
+    /// is the port it opens, also when the saved WebDAV server field writes a
+    /// port in its authority and its collection name ends in `:digits`
+    /// (`h.test:80/dav:123`, kept whole by the split so the builder does not
+    /// read `/dav:123` as port 123). The job's port replaces the authority's,
+    /// the path stays as written, and the stored `dav` answer, which names
+    /// the profile's own endpoint, is not used for the job's other one.
+    #[test]
+    fn an_aerocloud_job_port_replaces_the_port_its_webdav_server_field_writes() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::an_aerocloud_job_port_replaces_the_port_its_webdav_server_field_writes",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-job-port-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-job-port-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_job", "server", "pw")
+            .expect("store the password");
+
+        for (host, job_port, url, answers) in [
+            ("h.test:80/dav:123", None, "http://h.test/dav:123", true),
+            (
+                "h.test:80/dav:123",
+                Some(443),
+                "https://h.test/dav:123",
+                false,
+            ),
+            (
+                "h.test:80/dav:123",
+                Some(8443),
+                "https://h.test:8443/dav:123",
+                false,
+            ),
+            ("[::1]:80/dav:123", None, "http://[::1]/dav:123", true),
+            (
+                "[::1]:80/dav:123",
+                Some(443),
+                "https://[::1]/dav:123",
+                false,
+            ),
+            // Controls: the CloudPanel form without a job port, and a job
+            // port beside a field whose authority names none.
+            ("h.test/dav:123", None, "https://h.test:123/dav", true),
+            ("h.test/dav", Some(8443), "https://h.test:8443/dav", false),
+            // A full URL keeps its own authority, as before.
+            (
+                "http://h.test:80/dav:123",
+                Some(443),
+                "http://h.test:80/dav:123",
+                true,
+            ),
+        ] {
+            let profile = serde_json::json!({
+                "id": "srv_job", "name": "Job", "protocol": "webdav",
+                "host": host, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Job".into(),
+                server_profile_id: Some("srv_job".into()),
+                connection_params: match job_port {
+                    Some(port) => serde_json::json!({ "port": port }),
+                    None => serde_json::Value::Null,
+                },
+                ..CloudConfig::default()
+            };
+            let (cloud_profile, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("the AeroCloud producer builds");
+            let cloud_profile = cloud_profile.expect("the saved profile");
+            let opened = crate::providers::types::WebDavConfig::opened_url(&provider_config)
+                .expect("the URL the WebDAV provider opens");
+            assert_eq!(opened, url, "{host} job port {job_port:?}");
+            assert_eq!(
+                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config),
+                answers,
+                "{host} job port {job_port:?} identity"
             );
         }
         CredentialStore::clear_cache();
