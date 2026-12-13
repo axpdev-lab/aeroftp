@@ -2468,6 +2468,22 @@ describe('Where a used-storage figure is saved', () => {
             ['the numeric port', { protocol: 'sftp', host: 'box.example.test', port: 22, username: 'u' }, {}, { port: 2222 }],
             ['the S3 bucket', { protocol: 's3', host: 'https://s3.example.test', port: 443, username: 'AKIAFIXTURE' },
                 { bucket: 'bucket-a' }, { options: { bucket: 'bucket-b' } }],
+            // R9 review: the user name goes into the URL as the backend fills
+            // it, one encoded segment: `/dav/{username}` for `x?y` requests
+            // /dav/x%3Fy/, a written `/dav/x?y` requests /dav/x/?y.
+            ['the WebDAV base a user name with ? fills', { protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'x?y' },
+                { basePath: '/dav/{username}' }, { options: { basePath: '/dav/x?y' } }],
+            ['the WebDAV base a user name with # fills', { protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'x#y' },
+                { basePath: '/dav/{username}' }, { options: { basePath: '/dav/x#y' } }],
+            // The endpoint's path prefix keeps its case on the wire
+            // (providers/s3.rs endpoint()): /Team/b/ and /team/b/ are two trees.
+            ['the S3 endpoint path case', { protocol: 's3', host: 'https://gateway.example.test/Team', port: 443, username: 'AKIAFIXTURE' },
+                { bucket: 'b', pathStyle: true, endpoint: 'https://gateway.example.test/Team' },
+                { options: { bucket: 'b', pathStyle: true, endpoint: 'https://gateway.example.test/team' } }],
+            // The signing region as written: SigV4's scope is case-sensitive.
+            ['the S3 signing region case', { protocol: 's3', host: 'https://gateway.example.test', port: 443, username: 'AKIAFIXTURE' },
+                { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'Lab-1' },
+                { options: { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'lab-1' } }],
         ];
         const profileOf = ([, server, dest]: Case, extra: Record<string, unknown> = { lastQuota: baseline }) => ({
             id: 'P', name: 'Profile', ...server, initialPath: '/photos',
@@ -2596,6 +2612,29 @@ describe('Where a used-storage figure is saved', () => {
             const davSaved = await measure([dav], connectedTab({ ...other, savedServerId: 'P' }, '/photos'), { manual: true });
             expect(davSaved.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
             expect(reusesOpenTab({ ...other, options: { basePath: '/team-a' }, savedServerId: 'P' }, { ...other, savedServerId: 'P' }, 'webdav')).toBe(true);
+            // A user name the URL encodes, written in the base the way the
+            // backend fills it, is the same request (/dav/x%3Fy/).
+            const encoded: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: 'x?y', password: '', options: { basePath: '/dav/x%3Fy' } };
+            const template = { ...encoded, options: { basePath: '/dav/{username}' } };
+            expect(reusesOpenTab({ ...template, savedServerId: 'P' }, { ...encoded, savedServerId: 'P' }, 'webdav')).toBe(true);
+            expect(captureIsOf(scanCaptureOf(template, '/photos'), encoded)).toBe(true);
+            // An S3 endpoint whose scheme and host name alone differ in case,
+            // or by a trailing slash, is one endpoint.
+            const s3 = { id: 'S', name: 'S3', protocol: 's3', host: 'https://gateway.example.test/Team', port: 443, username: 'AKIAFIXTURE', initialPath: '/',
+                options: { bucket: 'b', pathStyle: true, endpoint: 'https://gateway.example.test/Team', region: 'Lab-1' } };
+            const s3Live: ConnectionParams = { protocol: 's3', server: 'https://gateway.example.test/Team', port: 443, username: 'AKIAFIXTURE', password: '',
+                options: { bucket: 'b', pathStyle: true, endpoint: 'HTTPS://Gateway.Example.Test/Team/', region: 'Lab-1' } };
+            expect((await adopt([s3], s3Live)).savedServerId).toBe('S');
+            expect(reusesOpenTab({ ...s3Live, savedServerId: 'S' }, { ...s3Live, options: { ...s3.options }, savedServerId: 'S' }, 's3')).toBe(true);
+        });
+
+        it('refuses a WebDAV destination whose URL the user name cannot fill', () => {
+            // The backend refuses `..` in a URL: such a connect opens nothing,
+            // so it matches no tab, capture or profile, not even its twin.
+            const dotted: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: '..', password: '', options: { basePath: '/dav/{username}' } };
+            expect(reusesOpenTab({ ...dotted, savedServerId: 'P' }, { ...dotted, savedServerId: 'P' }, 'webdav')).toBe(false);
+            expect(captureIsOf(scanCaptureOf(dotted, '/photos'), dotted)).toBe(false);
+            expect(profileOwnsConnection({ id: 'P', name: 'Dav', protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: '..', initialPath: '/photos', options: { basePath: '/dav/{username}' } } as ServerProfile, dotted)).toBe(false);
         });
 
         it("saves a bucket's encryption only on a profile that still names that bucket", async () => {

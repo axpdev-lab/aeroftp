@@ -651,6 +651,22 @@ mod tests {
             expand_username_in_url("https://dav.example.test/x#f?{username}", "a&b").unwrap(),
             "https://dav.example.test/x#f?a&b"
         );
+        // The shared table's query cases, which the frontend runs too.
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../src/shared/username-template-cases.json"
+        ))
+        .unwrap();
+        let query_t = table["queryTemplate"].as_str().unwrap();
+        let cases = table["queryCases"].as_array().unwrap();
+        assert!(cases.len() >= 10);
+        for case in cases {
+            let user = case["user"].as_str().unwrap();
+            assert_eq!(
+                expand_username_in_url(query_t, user).ok(),
+                case["url"].as_str().map(str::to_string),
+                "{user:?}"
+            );
+        }
     }
 
     /// The shared case table the frontend runs too: the user name goes in as

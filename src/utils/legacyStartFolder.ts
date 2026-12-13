@@ -4,7 +4,7 @@ import { isFourSharedProvider, isOAuthProvider, type ProviderType, type ServerPr
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { loadedOptionOn, loadedWebdavScheme, webdavConnectBasePath } from './profileSecurity';
 import { serverHost } from './serverHost';
-import { expandUsernameInPath } from './usernameTemplate';
+import { expandUsernameInPath, expandUsernameInUrl } from './usernameTemplate';
 
 /** The value without its trailing slashes, by a backward scan (a regex anchored at the end rescans a long slash run from each start position on some engines). */
 const trimTrailingSlashes = (value: string): string => {
@@ -400,8 +400,12 @@ const urlHasOwnPath = (url: string): boolean => {
  * (`WebDavConfig::from_provider_config` in providers/types.rs): the server
  * URL ([`endpointUrl`]), with the `basePath` option spliced in only when that
  * URL names no path of its own (a host with its own path ignores it), then
- * `{username}` filled with the user name. Two connects that differ only in a
- * base the builder applies open two collections (review on #1712).
+ * `{username}` filled with the user name as the backend fills a URL
+ * ([`expandUsernameInUrl`]: encoded in a path segment or a query value, so
+ * `x?y` stays one segment). Two connects that differ only in a base the
+ * builder applies open two collections (review on #1712). Null when the URL
+ * cannot be built (no server, or a user name the backend refuses): such a
+ * connect opens nothing, so it lands nowhere another connection does.
  */
 export const webdavConnectUrl = (source: DestinationSource): string | null => {
     const url = endpointUrl(connectEndpoint(source));
@@ -414,7 +418,7 @@ export const webdavConnectUrl = (source: DestinationSource): string | null => {
         const at = cut < 0 ? url.length : cut;
         opened = trimTrailingSlashes(url.slice(0, at)) + suffix + url.slice(at);
     }
-    return expandUsernameInPath(opened, source.username);
+    return expandUsernameInUrl(opened, source.username);
 };
 
 /** The host name a server field names, in lower case, and the port written
@@ -434,6 +438,24 @@ const HOST_AND_PORT_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'sf
 const bucketOf = (source: DestinationSource): string => {
     const bucket = (source.options as Record<string, unknown> | null | undefined)?.bucket;
     return typeof bucket === 'string' ? bucket : '';
+};
+
+/**
+ * An S3 endpoint as the requests reach it: the scheme and the host name are
+ * case-insensitive (the URL parser lowercases them), the path prefix is not
+ * (`providers/s3.rs` `endpoint()` keeps it, and a gateway may serve `/Team`
+ * and `/team` as two trees), and the trailing slashes are dropped as the
+ * provider drops them. A text that is no `scheme://authority` URL is
+ * compared as written, without its edge spaces.
+ */
+const s3EndpointKey = (endpoint: string): string => {
+    const text = endpoint.trim();
+    const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/is.exec(text);
+    if (!parts) return text;
+    const [, scheme, authority, rest] = parts;
+    const at = authority.lastIndexOf('@');
+    const host = authority.slice(0, at + 1) + authority.slice(at + 1).toLowerCase();
+    return trimTrailingSlashes(`${scheme.toLowerCase()}://${host}${rest}`);
 };
 
 /**
@@ -465,8 +487,10 @@ export const destinationKey = (source: DestinationSource): string => {
     }
     if (protocol === 's3') {
         const location = resolveProfileS3Location(source.providerId ?? undefined, source.options as Parameters<typeof resolveProfileS3Location>[1], source.server ?? source.host);
-        const endpoint = location.endpoint === null ? null : trimTrailingSlashes(location.endpoint.trim().toLowerCase());
-        return JSON.stringify([protocol, bucketOf(source), endpoint, location.signingRegion.trim().toLowerCase()]);
+        const endpoint = location.endpoint === null ? null : s3EndpointKey(location.endpoint);
+        // The signing region as the resolver gives it: the provider signs
+        // with it as written.
+        return JSON.stringify([protocol, bucketOf(source), endpoint, location.signingRegion.trim()]);
     }
     return JSON.stringify([protocol, serverHostAndPort(source)[0], bucketOf(source)]);
 };
@@ -502,7 +526,11 @@ const sameServerHost = (profile: DestinationSource, live: DestinationSource): bo
 export const sameDestination = (profile: DestinationSource, live: DestinationSource): boolean => {
     const protocol = protocolOf(profile);
     if (protocol !== protocolOf(live)) return false;
-    if (protocol === 'webdav') return (profile.username ?? null) === (live.username ?? null) && destinationKey(profile) === destinationKey(live);
+    if (protocol === 'webdav') {
+        return (profile.username ?? null) === (live.username ?? null)
+            && webdavConnectUrl(profile) !== null
+            && destinationKey(profile) === destinationKey(live);
+    }
     if (HOST_AND_PORT_PROTOCOLS.has(protocol) || protocol === 's3') return destinationKey(profile) === destinationKey(live);
     return sameServerHost(profile, live) && bucketOf(profile) === bucketOf(live);
 };
@@ -641,7 +669,9 @@ export const scanCaptureOf = (params: DestinationSource, root: string, start?: s
 /** Whether `capture` was made by a connection to where `params` lands, as
  *  the same user in the same authentication mode. */
 export const captureIsOf = (capture: ScanCapture, params: DestinationSource): boolean =>
-    sameEndpoint(capture.endpoint, connectEndpoint(params)) && capture.target === destinationKey(params);
+    sameEndpoint(capture.endpoint, connectEndpoint(params))
+    && !(protocolOf(params) === 'webdav' && webdavConnectUrl(params) === null)
+    && capture.target === destinationKey(params);
 
 /**
  * Whether the provider a connect opens roots its namespace at the initial

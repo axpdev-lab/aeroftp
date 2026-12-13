@@ -2,13 +2,13 @@
   "_doc": [
     "One case table for filling the {username} placeholder, run by the Rust tests (src-tauri/src/connection_manifest.rs) and the TS tests (src/utils/usernameTemplate.test.ts), so the two sides cannot drift.",
     "The user name goes in exactly as stored, never trimmed: the WebDAV connect sends the stored user name untrimmed in its login and URL. Blankness is decided on the trimmed value. The placeholder is filled in one literal pass (no pattern syntax: `$&` and `$1` stay as written).",
-    "path: the folder template filled as written (null = refused, and the TS helper keeps the template). url: the server URL template filled as one percent-encoded path segment (Rust only; null = refused).",
+    "path: the folder template filled as written (null = refused, and the TS helper keeps the template). url: the server URL template filled as one percent-encoded path segment (Rust expand_username_in_url, TS expandUsernameInUrl; null = refused).",
     "A user name of '.' or '..' is refused in both forms: in a URL the parser would resolve it and climb out of the user's folder.",
     "unresolvedMessage: what every user of a derived location (the crypt overlay unlock, the AeroCloud root, the window) shows instead of acting on a location still holding the placeholder; the Rust constant USERNAME_TEMPLATE_UNRESOLVED must equal it.",
     "A user name that contains {username} itself is refused by both helpers with unresolvedMessage: filled, it would leave the placeholder in place.",
     "compositions: one profile per case, read by every pair of twin readers of a derived location: the AeroCloud root (Rust profile_root, TS profileRoot), the crypt overlay anchor (Rust profile_overlay_scope, TS profileOverlayScope) and the AeroCloud base (TS aeroCloudBase); overlayInputs are what the form's Overlays Path may hold, and each must save as remoteScope (TS resolveOverlayScope). root and scope are compared without a trailing slash; null means refused (the root) or still holding the placeholder (the scope). Nothing is trimmed, before or after the fill: a folder's edge spaces are part of its name (#1449), as are the user name's; the edge space cases fail if the helper or a reader trims.",
     "The rows ' alice ', 'al ice' and \"$$x$'\" come from #1568's table, merged into this one: both tables were read by the same twins.",
-    "A '\\\\' or a control character is refused in both forms, as '/' is in a path; in a URL a '/' is encoded and stays inside its segment (a%2Fb). hostTemplate and hostCases: the user name placed in the server's host name, filled as written and only as a valid host label (letters, digits, '-' and '.', no leading or trailing '.', no '..'); null = refused (Rust only: the TS side fills no URL)."
+    "A '\\\\' or a control character is refused in both forms, as '/' is in a path; in a URL a '/' is encoded and stays inside its segment (a%2Fb). hostTemplate and hostCases: the user name placed in the server's host name, filled as written and only as a valid host label (letters, digits, '-' and '.', no leading or trailing '.', no '..'); null = refused. queryTemplate and queryCases: the user name in a path segment, a query value and the fragment of one address; in the query it is one value, also encoded for '&', '+', ';' and '='. The TS side runs url, hostCases and queryCases with expandUsernameInUrl, which the GUI's destination comparison uses to name the URL a WebDAV connect opens."
   ],
   "pathTemplate": "/remote.php/dav/files/{username}/",
   "urlTemplate": "https://dav.example.test/dav/{username}/",
@@ -85,6 +85,31 @@
       "url": "https://dav.example.test/dav/a%2Fb/"
     },
     {
+      "user": "x?y",
+      "path": "/remote.php/dav/files/x?y/",
+      "url": "https://dav.example.test/dav/x%3Fy/"
+    },
+    {
+      "user": "x#y",
+      "path": "/remote.php/dav/files/x#y/",
+      "url": "https://dav.example.test/dav/x%23y/"
+    },
+    {
+      "user": "x%3Fy",
+      "path": "/remote.php/dav/files/x%3Fy/",
+      "url": "https://dav.example.test/dav/x%253Fy/"
+    },
+    {
+      "user": "a&b=c",
+      "path": "/remote.php/dav/files/a&b=c/",
+      "url": "https://dav.example.test/dav/a&b=c/"
+    },
+    {
+      "user": "café",
+      "path": "/remote.php/dav/files/café/",
+      "url": "https://dav.example.test/dav/caf%C3%A9/"
+    },
+    {
       "user": "a\\b",
       "path": null,
       "url": null
@@ -141,6 +166,53 @@
     {
       "user": "a..b",
       "url": null
+    },
+    {
+      "user": "..",
+      "url": null
+    },
+    {
+      "user": "",
+      "url": null
+    }
+  ],
+  "queryTemplate": "https://dav.example.test/u/{username}?account={username}&x=1#{username}",
+  "queryCases": [
+    {
+      "user": "alice&mode=other",
+      "url": "https://dav.example.test/u/alice&mode=other?account=alice%26mode%3Dother&x=1#alice&mode=other"
+    },
+    {
+      "user": "a+b",
+      "url": "https://dav.example.test/u/a+b?account=a%2Bb&x=1#a+b"
+    },
+    {
+      "user": "k;v",
+      "url": "https://dav.example.test/u/k;v?account=k%3Bv&x=1#k;v"
+    },
+    {
+      "user": "a=b",
+      "url": "https://dav.example.test/u/a=b?account=a%3Db&x=1#a=b"
+    },
+    {
+      "user": "a/b",
+      "url": "https://dav.example.test/u/a%2Fb?account=a%2Fb&x=1#a%2Fb"
+    },
+    {
+      "user": "a b",
+      "url": "https://dav.example.test/u/a%20b?account=a%20b&x=1#a%20b"
+    },
+    {
+      "user": "a#b?c",
+      "url": "https://dav.example.test/u/a%23b%3Fc?account=a%23b%3Fc&x=1#a%23b%3Fc"
+    },
+    {
+      "user": "alice@example.com",
+      "url": "https://dav.example.test/u/alice@example.com?account=alice@example.com&x=1#alice@example.com"
+    },
+    {
+      "user": "x?y",
+      "url": "https://dav.example.test/u/x%3Fy?account=x%3Fy&x=1#x%3Fy"
     },
     {
       "user": "..",

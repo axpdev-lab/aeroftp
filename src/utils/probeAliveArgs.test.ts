@@ -101,6 +101,18 @@ describe('reusesOpenTab', () => {
         expect(reusesOpenTab(open, team('/team-a', 'srv_dav'), 'webdav')).toBe(true);
     });
 
+    it('fills the user name into the URL as the backend does before comparing two collections', () => {
+        // `/dav/{username}` for `x?y` opens /dav/x%3Fy/; a written `/dav/x?y`
+        // opens the path /dav/x with the query y (review R9 on #1712).
+        for (const username of ['x?y', 'x#y']) {
+            const open = { ...team('/dav/{username}', 'srv_dav'), username };
+            expect(reusesOpenTab(open, { ...open, options: { basePath: `/dav/${username}` } }, 'webdav')).toBe(false);
+            expect(reusesOpenTab({ ...open, savedServerId: undefined }, { ...open, savedServerId: undefined, options: { basePath: `/dav/${username}` } }, 'webdav')).toBe(false);
+            expect(reusesOpenTab(open, { ...open }, 'webdav')).toBe(true);
+            expect(reusesOpenTab(open, { ...open, options: { basePath: `/dav/${encodeURIComponent(username)}` } }, 'webdav')).toBe(true);
+        }
+    });
+
     it('keeps the earlier rules for saved profiles and Quick Connect tabs', () => {
         const ftp: ConnectionParams = { server: 'ftp.example.test', username: 'u', password: '', protocol: 'ftp', savedServerId: 'srv_1' };
         // One profile edited to another server since its tab opened: the

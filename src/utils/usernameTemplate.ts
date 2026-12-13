@@ -5,8 +5,9 @@
  * The `{username}` placeholder some WebDAV presets keep in their starting
  * folder (Nextcloud and its hosted relatives). This is the only place the
  * frontend fills it in, mirroring the backend's
- * `connection_manifest::expand_username_in_path`; a source guard test fails
- * if another file does it.
+ * `connection_manifest::expand_username_in_path` for a folder and
+ * `expand_username_in_url` for a server URL; a source guard test fails if
+ * another file does it.
  */
 import cases from '../shared/username-template-cases.json';
 
@@ -43,6 +44,66 @@ export function expandUsernameInPath(template: string, username: string | null |
     if (!t || /[/\\\p{Cc}]/u.test(u) || t === '.' || t === '..' || u.includes(USERNAME_TEMPLATE)) return template;
     // split/join, never String.replace: a `$&` in a user name is no pattern.
     return template.split(USERNAME_TEMPLATE).join(u);
+}
+
+/** The characters the backend's `USERNAME_SEGMENT` encodes (besides the
+ *  controls and every non-ASCII byte): those that would end a path segment,
+ *  start a query or a fragment, or start an encoding of their own. */
+const URL_SEGMENT_ENCODED = new Set(' "#%/<>?[\\]^`{|}');
+/** `USERNAME_QUERY_VALUE`: a query value also encodes what would end it. */
+const URL_QUERY_VALUE_ENCODED = new Set([...URL_SEGMENT_ENCODED, '&', '+', ';', '=']);
+
+/** `percent_encoding::utf8_percent_encode` with one of the sets above: every
+ *  UTF-8 byte that is a control, non-ASCII or in the set becomes `%XX`. */
+const percentEncode = (value: string, set: ReadonlySet<string>): string => {
+    let out = '';
+    for (const byte of new TextEncoder().encode(value)) {
+        const ch = String.fromCharCode(byte);
+        out += byte < 0x20 || byte >= 0x7f || set.has(ch)
+            ? `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+            : ch;
+    }
+    return out;
+};
+
+/**
+ * The server URL with `{username}` filled, as the backend's
+ * `connection_manifest::expand_username_in_url` fills it for the URL a WebDAV
+ * connect opens, or null where the backend refuses. In a path, the userinfo
+ * or the fragment the user name goes in as one percent-encoded segment, in
+ * the query as one value, in the host name as written and only as a valid
+ * host label. Two user names the path helper would write alike (`x?y` filled
+ * into a URL is a path `/x` and a query `y` written literally) stay two URLs
+ * here, as they are two requests on the wire (review on #1712). The shared
+ * table's url, host and query cases pin it to the backend.
+ */
+export function expandUsernameInUrl(template: string, username: string | null | undefined): string | null {
+    if (!template.includes(USERNAME_TEMPLATE)) return template;
+    const u = username ?? '';
+    if (!u.trim() || u.includes(USERNAME_TEMPLATE)) return null;
+    if (u.trim() === '.' || u.trim() === '..' || u.includes('\\') || /\p{Cc}/u.test(u)) return null;
+    const segment = percentEncode(u, URL_SEGMENT_ENCODED);
+    const value = percentEncode(u, URL_QUERY_VALUE_ENCODED);
+    const fill = (text: string, by: string) => text.split(USERNAME_TEMPLATE).join(by);
+    const schemeEnd = template.indexOf('://');
+    const restAt = schemeEnd < 0 ? 0 : schemeEnd + 3;
+    const cut = template.slice(restAt).search(/[/?#]/);
+    const authorityEnd = cut < 0 ? template.length : restAt + cut;
+    const at = template.slice(restAt, authorityEnd).lastIndexOf('@');
+    const hostAt = at < 0 ? restAt : restAt + at + 1;
+    const host = template.slice(hostAt, authorityEnd);
+    const rest = template.slice(authorityEnd);
+    const hash = rest.indexOf('#');
+    const fragmentAt = hash < 0 ? rest.length : hash;
+    const question = rest.slice(0, fragmentAt).indexOf('?');
+    const queryAt = question < 0 ? fragmentAt : question;
+    const tail = fill(rest.slice(0, queryAt), segment)
+        + fill(rest.slice(queryAt, fragmentAt), value)
+        + fill(rest.slice(fragmentAt), segment);
+    if (!host.includes(USERNAME_TEMPLATE)) return fill(template.slice(0, authorityEnd), segment) + tail;
+    const isLabel = !u.startsWith('.') && !u.endsWith('.') && !u.includes('..') && /^[A-Za-z0-9.-]+$/.test(u);
+    if (!isLabel) return null;
+    return fill(template.slice(0, hostAt), segment) + fill(host, u) + tail;
 }
 
 /**
