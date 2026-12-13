@@ -5,7 +5,7 @@ import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -587,29 +587,29 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, \'/\')), start: response.current_path }\n          : providerScanCapture;');
         expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
-        const store = sw.indexOf('remotePath: response.current_path, scanCapture, }');
-        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })');
+        const store = sw.indexOf('remotePath: response.current_path, scanCapture, connectionParams: tabParams }');
+        const quota = sw.indexOf('fetchStorageQuota(protocol, tabParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) })');
         expect(store).toBeGreaterThan(0);
         expect(store).toBeLessThan(quota);
     });
 
     it('recaptures the scan root for the folder a real reconnect opened, and keeps the old capture on a live slot reuse', () => {
-        const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-        const tab = { savedServerId: 'P', scanCapture: { endpoint, target: 'dav-target', root: '/photos' } };
+        const params = { protocol: 'webdav', server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
+        const tab = { savedServerId: 'P', scanCapture: scanCaptureOf(params, '/photos') };
         // A tab that navigated to /photos/2026 and really reconnects: the
         // provider opens /photos/2026 as its root, so the capture names it
         // and the scan request uses the opened folder, not /photos resolved
         // under the new root.
-        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
-        expect(recaptured).toEqual({ endpoint, target: 'dav-target', root: '/photos/2026' });
+        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false, params);
+        expect(recaptured).toEqual(scanCaptureOf(params, '/photos/2026'));
         expect(tab.scanCapture.root).toBe('/photos');
         expect(usedScanRoot({ currentRemotePath: '/photos/2026', automatic: false, protocol: 'webdav', profileRoot: recaptured?.root }))
             .toBe('/photos/2026');
         // A live slot reuse opened nothing new: the original capture stands.
-        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)).toBe(tab.scanCapture);
+        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true, params)).toBe(tab.scanCapture);
         // A reconnect that opened no provider-api folder keeps the capture too.
-        expect(scanCaptureAfterReconnect(tab, null, false)).toBe(tab.scanCapture);
-        expect(scanCaptureAfterReconnect({ scanCapture: null }, '/photos/2026', false)).toBeNull();
+        expect(scanCaptureAfterReconnect(tab, null, false, params)).toBe(tab.scanCapture);
+        expect(scanCaptureAfterReconnect({ scanCapture: null }, '/photos/2026', false, params)).toBeNull();
     });
 
     it('recaptures in switchSession for the folder its provider reconnect opened, before the quota scan', () => {
@@ -621,9 +621,9 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(sw).toContain("? targetSession.remotePath || '/'");
         // The recapture (kept only on a live slot reuse) is stored on the tab
         // and handed with that tab to the quota read the switch starts.
-        const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
-        const store = sw.indexOf('remotePath: response.current_path, scanCapture, }', recapture);
-        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })', store);
+        const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams)');
+        const store = sw.indexOf('remotePath: response.current_path, scanCapture, connectionParams: tabParams }', recapture);
+        const quota = sw.indexOf('fetchStorageQuota(protocol, tabParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) })', store);
         expect(recapture).toBeGreaterThan(0);
         expect(store).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(store);
@@ -671,9 +671,9 @@ describe('scan capture after an SFTP reconnect', () => {
     // /photos/2026; a WebDAV reconnect roots the namespace at /photos/2026
     // and the capture follows it (review on #1712).
     it('moves the capture only for a provider rooted at its initial path', () => {
-        const tab = { scanCapture: { root: '/photos', endpoint: connectEndpoint({ server: 'h', port: 22 }), target: 'sftp-target' } };
+        const tab = { scanCapture: scanCaptureOf({ protocol: 'sftp', server: 'h', port: 22 }, '/photos') };
         const opened = (protocol: string) =>
-            scanCaptureAfterReconnect(tab, providerRootsAtInitialPath(protocol) ? '/photos/2026' : null, false);
+            scanCaptureAfterReconnect(tab, providerRootsAtInitialPath(protocol) ? '/photos/2026' : null, false, { protocol, server: 'h', port: 22 });
         expect(opened('sftp')?.root).toBe('/photos');
         expect(opened('ftp')?.root).toBe('/photos');
         expect(opened('webdav')?.root).toBe('/photos/2026');

@@ -649,16 +649,21 @@ export const providerRootsAtInitialPath = (protocol: string | null | undefined):
 /**
  * The scan capture of a tab a switch reconnected: on a real provider-api
  * reconnect the provider opened at `openedRoot` (the folder the tab stood
- * in, passed as its initial path), so the capture names that folder and the
- * scan request uses it instead of resolving the old root under the new one.
- * A live slot reuse opened nothing new, and a reconnect branch that opened
- * no provider root passes `null`: both keep the tab's own capture.
+ * in, passed as its initial path) over `params`, the connection as the
+ * reconnect rebuilt it, so the capture names that folder on that endpoint
+ * and the scan request uses it instead of resolving the old root under the
+ * new one. The login folder the first connect landed in stays only while
+ * the destination is the one it was recorded on. A live slot reuse opened
+ * nothing new, and a reconnect branch that opened no provider root passes
+ * `null`: both keep the tab's own capture.
  */
 export const scanCaptureAfterReconnect = (
     tab: { scanCapture?: ScanCapture | null },
     openedRoot: string | null | undefined,
     reusedLiveSlot: boolean,
+    params: DestinationSource,
 ): ScanCapture | null => {
     if (reusedLiveSlot || !openedRoot || !tab.scanCapture) return tab.scanCapture ?? null;
-    return { ...tab.scanCapture, root: openedRoot };
+    const start = captureIsOf(tab.scanCapture, params) ? tab.scanCapture.start : undefined;
+    return scanCaptureOf(params, openedRoot, start);
 };

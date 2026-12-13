@@ -1597,23 +1597,23 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
     });
 
     it('recaptures the scan root after a real reconnect below the original root, so the scan uses the opened folder', () => {
-        const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-        const tab = { savedServerId: 'P', scanCapture: { endpoint, target: 'dav-target', root: '/photos' } };
+        const params = { protocol: 'webdav', server: 'https://dav.jianguoyun.com/dav', username: 'a@b.c' };
+        const tab = { savedServerId: 'P', scanCapture: scanCaptureOf(params, '/photos') };
         // The tab stood in /photos/2026 and the provider reconnect opens it
         // as its root: the capture (and with it the scan request) names
         // /photos/2026, never /photos under the new root.
-        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
+        const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false, params);
         expect(recaptured?.root).toBe('/photos/2026');
         // Control: a live slot reuse keeps the folder the first connect opened.
-        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true)?.root).toBe('/photos');
+        expect(scanCaptureAfterReconnect(tab, '/photos/2026', true, params)?.root).toBe('/photos');
         // switchSession stores the recapture on the tab and hands that tab to
         // the quota read.
         const sw = APP.slice(APP.indexOf('  const switchSession = async'), APP.indexOf('  const closeSession = useLatestCallback'));
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
         expect(sw).toContain("? targetSession.remotePath || '/'");
-        expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
-        expect(sw).toContain('remotePath: response.current_path, scanCapture, }');
-        expect(sw).toContain('tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) });');
+        expect(sw).toContain('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams)');
+        expect(sw).toContain('remotePath: response.current_path, scanCapture, connectionParams: tabParams }');
+        expect(sw).toContain('tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) });');
     });
 
     it('keeps the tab cached and confirms nothing when a replacement ended during the profile read', async () => {
@@ -1972,13 +1972,23 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
      *  render that follows the switch; with it, the switch's own quota read
      *  runs for real in the switch's render (provider_storage_info answering
      *  0/0, a quota, or no usage API at all) and starts the opted-in scan. */
-    async function switchThenScan({ liveSlot, saved, profileListed = saved, at = '/photos/2026', outgoing = 'ftp', quota }: {
+    async function switchThenScan({ liveSlot, saved, profileListed = saved, at = '/photos/2026', outgoing = 'ftp', quota, tab: ownTab, listed, answer, settled }: {
         liveSlot: boolean; saved: boolean; profileListed?: boolean; at?: string; outgoing?: Outgoing; quota?: QuotaMode;
+        /** Another tab to switch to: its connection, and the folder its connect opened. */
+        tab?: { params: ConnectionParams; opened: string | null };
+        /** The saved profiles, instead of P and Q. */
+        listed?: Array<Record<string, unknown>>;
+        /** An answer for a command the rig does not answer itself. */
+        answer?: (command: string, args?: Record<string, unknown>) => unknown;
+        /** Waits until the switch's own quota read is over (default: its scan). */
+        settled?: (invoke: ReturnType<typeof vi.fn>) => Promise<void>;
     }) {
-        const tabParams = saved ? { ...davParams, savedServerId: 'P' } : { ...davParams };
-        const firstCapture: ScanCapture | null = saved ? scanCaptureOf(tabParams, '/photos') : null;
+        const tabParams = ownTab?.params ?? (saved ? { ...davParams, savedServerId: 'P' } : { ...davParams });
+        const firstCapture: ScanCapture | null = ownTab
+            ? (ownTab.opened === null ? null : scanCaptureOf(ownTab.params, ownTab.opened))
+            : saved ? scanCaptureOf(tabParams, '/photos') : null;
         const target = {
-            id: 'dav-tab', serverName: 'Photos', savedServerId: saved ? 'P' : undefined, status: 'cached',
+            id: 'dav-tab', serverName: 'Photos', savedServerId: ownTab ? ownTab.params.savedServerId : saved ? 'P' : undefined, status: 'cached',
             remotePath: at, localPath: '/home/me', remoteFiles: [], localFiles: [],
             connectionParams: tabParams, scanCapture: firstCapture,
         };
@@ -1993,9 +2003,11 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
                     remoteFiles: [], localFiles: [], connectionParams: { ...davParams }, scanCapture: null }
                 : { id: 'ftp-tab', serverName: 'ftp.example.test', status: 'connected', remotePath: '/pub', localPath: '/home/me',
                     remoteFiles: [], localFiles: [], connectionParams: { protocol: 'ftp', server: 'ftp.example.test', username: 'f', password: '' } };
-        const rig = quotaRig([...(profileListed ? [savedProfile] : []), qProfile]);
+        const rig = quotaRig(listed ?? [...(profileListed ? [savedProfile] : []), qProfile]);
         const scanArgs: unknown[] = [];
         const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
+            const answered = answer?.(command, args);
+            if (answered !== undefined) return answered;
             if (command === 'provider_probe_alive') return liveSlot;
             if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: at };
             if (command === 'get_local_files') return [];
@@ -2032,6 +2044,8 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             providerRootsAtInitialPath, scanCaptureAfterReconnect,
             isMegaCmdQuotaProfile: () => false,
             connectionSupportsStorageQuota: () => quota !== 'none',
+            // The MEGAcmd bridge preflight runs its command under a token.
+            cancellableConnect: (run: (token: string) => unknown) => run('bridge-token'),
         };
         const render = () => ({
             ...shared, sessions: state.sessions, activeSessionId: state.active, currentRemotePath: state.path, connectionParams: state.params,
@@ -2045,7 +2059,9 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         // The render that runs the switch: it shows the outgoing tab.
         const before = await runAppSlice(source, render(), '{ switchSession, scanUsedStorage }') as Slice;
         const switched = await before.switchSession('dav-tab', connectScope());
-        if (quota) {
+        if (settled) {
+            await settled(invoke);
+        } else if (quota) {
             await scanDone(rig, invoke);
         } else {
             // The next render: the switch's own state, the live params
@@ -2055,8 +2071,12 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         }
         const tab = state.sessions.find(s => s.id === 'dav-tab')!;
         const providerConnects = runConnect.mock.calls.filter(([command]) => command === 'provider_connect');
+        /** The render after the switch, as App makes it from the switch's state. */
+        const next = async () => await runAppSlice(source, render(), '{ fetchStorageQuota, scanUsedStorage }') as {
+            fetchStorageQuota: (protocol?: string, params?: ConnectionParams) => Promise<void>; scanUsedStorage: () => Promise<void>;
+        };
         return { switched, logger, notify, scanArgs, tab, providerConnects, persistedOn: rig.scanWrites(),
-            apiWrites: rig.apiWrites(), store: rig.store, shown: rig.display.current };
+            apiWrites: rig.apiWrites(), store: rig.store, shown: rig.display.current, invoke, next };
     }
 
     it('names the reopened folder after a real reconnect and the first folder on a live slot reuse', async () => {
@@ -2164,6 +2184,77 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(reuse.scanArgs).toEqual([{ path: '/photos' }]);
         expect(reuse.persistedOn).toEqual(['P']);
         expect(reuse.store.get('Q')).toEqual(qProfile);
+    });
+
+    // Review on #1712 (R8 item 6): a real reconnect rebuilds the connection
+    // (an InfiniCloud node discovered again, the URL the MEGAcmd bridge
+    // serves now). The tab, its capture, the switch's own quota read and the
+    // next read all use the rebuilt connection, never the one from before.
+    describe('after a reconnect that rebuilt the connection', () => {
+        const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+        const called = (command: string) => async (invoke: ReturnType<typeof vi.fn>) => {
+            await vi.waitFor(() => expect(invoke.mock.calls.map(([name]) => name)).toContain(command));
+            for (let i = 0; i < 5; i++) await flush();
+        };
+
+        it("reads the quota of the node the discovery found, keeps it on the tab and saves it on the tab's own card only", async () => {
+            const host = 'https://ogi.teracloud.jp/dav';
+            const infini = { id: 'I', name: 'InfiniCloud', protocol: 'webdav', providerId: 'infinicloud', host, port: 443, username: 'u', initialPath: '/', options: { apiKey: 'fixture-key' } };
+            const params: ConnectionParams = { protocol: 'webdav', providerId: 'infinicloud', server: host, port: 443, username: 'u', password: 'tab-secret',
+                options: { apiKey: 'fixture-key', infinicloudNode: 'n1' }, savedServerId: 'I' };
+            const nodes: unknown[] = [];
+            const run = await switchThenScan({
+                liveSlot: false, saved: false, outgoing: 'Q', quota: 'usable', listed: [infini, qProfile], tab: { params, opened: '/' },
+                answer: (command, args) => {
+                    if (command === 'infinicloud_discover') return { node: 'n2', webdav_url: host, capacity: 20, user: 'u', introduce_code: 'code' };
+                    if (command === 'infinicloud_quota') { nodes.push(args!.node); return { total: 100, used: 7, available: 93 }; }
+                    return undefined;
+                },
+                settled: called('infinicloud_quota'),
+            });
+            expect(run.switched).toBe(true);
+            // The quota read the switch started asked the new node.
+            expect(nodes).toEqual(['n2']);
+            // The tab keeps the rebuilt connection with its own password, and
+            // a capture made on it at the folder the reconnect opened.
+            const live = run.tab.connectionParams as ConnectionParams;
+            expect(live.options?.infinicloudNode).toBe('n2');
+            expect(live.password).toBe('tab-secret');
+            expect(captureIsOf(run.tab.scanCapture as ScanCapture, live)).toBe(true);
+            expect((run.tab.scanCapture as ScanCapture).root).toBe('/photos/2026');
+            // The next read, from the render that shows the tab, asks n2 too.
+            await (await run.next()).fetchStorageQuota('webdav');
+            await flush();
+            expect(nodes).toEqual(['n2', 'n2']);
+            expect(run.store.get('I')!.lastQuota).toMatchObject({ used: 7, total: 100, usedSource: 'api' });
+            expect(run.store.get('Q')).toEqual(qProfile);
+        });
+
+        it.each([
+            ['a tab of the bridge profile', 'M'],
+            ['a Quick Connect tab', undefined],
+        ] as const)('binds %s to the URL the MEGAcmd bridge serves now, and saves its quota on that profile only', async (_label, savedServerId) => {
+            // M names the bridge as it serves now; Old names the address it had.
+            const bridge = (id: string, name: string, port: number) => ({ id, name, protocol: 'webdav', providerId: 'megacmd-webdav',
+                host: `http://127.0.0.1:${port}`, port, username: '', initialPath: '/', options: { anonymous: true } });
+            const current = bridge('M', 'MEGAcmd', 4444);
+            const old = bridge('Old', 'MEGAcmd before', 4443);
+            const params: ConnectionParams = { protocol: 'webdav', providerId: 'megacmd-webdav', server: 'http://127.0.0.1:4443', port: 4443, username: '',
+                password: '', options: { anonymous: true }, ...(savedServerId && { savedServerId }) };
+            const run = await switchThenScan({
+                liveSlot: false, saved: false, outgoing: 'Q', quota: 'usable', listed: [current, old, qProfile], tab: { params, opened: '/' },
+                answer: command => (command === 'mega_webdav_url' ? 'http://127.0.0.1:4444/' : undefined),
+                settled: called('provider_storage_info'),
+            });
+            expect(run.switched).toBe(true);
+            expect(run.providerConnects.map(([, sent]) => sent.server)).toEqual(['http://127.0.0.1:4444/']);
+            const live = run.tab.connectionParams as ConnectionParams;
+            expect([live.server, live.port]).toEqual(['http://127.0.0.1:4444/', 4444]);
+            expect(captureIsOf(run.tab.scanCapture as ScanCapture, live)).toBe(true);
+            expect(run.store.get('M')!.lastQuota).toMatchObject({ used: 5, total: 100, usedSource: 'api' });
+            expect(run.store.get('Old')).toEqual(old);
+            expect(run.store.get('Q')).toEqual(qProfile);
+        });
     });
 });
 

@@ -10249,6 +10249,12 @@ const App: React.FC = () => {
       // (the tab folder, passed as initial_path): the scan capture is
       // recaptured for it further down. A live slot reuse opens nothing.
       let providerReconnectRoot: string | null = null;
+      // The tab's connection as a real provider-api reconnect rebuilt it
+      // (a discovered InfiniCloud node, the URL, port and anonymity the
+      // MEGAcmd bridge serves now): the tab, its capture and its quota read
+      // use it from here on (review on #1712). A live slot reuse and the
+      // other branches rebuild nothing and keep the tab's own.
+      let reconnectedParams: ConnectionParams | null = null;
       if (!targetSession.cryptOverlay) {
         try {
           stillAlive = await connectScope.step(() => invoke<boolean>('provider_probe_alive', probeAliveArgs(targetSession.connectionParams, protocol)));
@@ -10407,6 +10413,16 @@ const App: React.FC = () => {
         const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath || null, connectScope));
         connectParams = providerPayload.effectiveParams;
         const providerParams = providerPayload.providerParams;
+        // Where the rebuilt connection lands, with the tab's own secret: a
+        // value the rebuild only put in for this connect is not kept.
+        reconnectedParams = {
+          ...targetSession.connectionParams,
+          server: connectParams.server,
+          port: connectParams.port,
+          username: connectParams.username,
+          providerId: connectParams.providerId,
+          options: connectParams.options,
+        };
         // Only a provider that roots its namespace at the folder it opens
         // (WebDAV) needs the capture moved there; an SFTP initial path is a
         // working directory, so the original capture still names the folder
@@ -10574,12 +10590,15 @@ const App: React.FC = () => {
       // A real reconnect opened its provider at the folder this tab stood
       // in, so the capture names that folder from now on (stored on the tab
       // with the refresh below); a live slot reuse kept the original one.
-      const scanCapture = scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive);
+      // The connection the tab now stands on: the rebuilt one after a real
+      // reconnect, the tab's own on a live slot reuse.
+      const tabParams = reconnectedParams ?? targetSession.connectionParams;
+      const scanCapture = scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams);
 
       // Update session cache with fresh data
       setSessions(prev => prev.map(s =>
         s.id === sessionId
-          ? { ...s, remoteFiles: response.files, remotePath: response.current_path, scanCapture, }
+          ? { ...s, remoteFiles: response.files, remotePath: response.current_path, scanCapture, connectionParams: tabParams }
           : s
       ));
 
@@ -10587,7 +10606,7 @@ const App: React.FC = () => {
       // to, standing where this switch listed it, with its own capture: the
       // render running here still shows the outgoing tab, and another tab of
       // the same profile may have opened another folder (review on #1712, M12).
-      fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) });
+      fetchStorageQuota(protocol, tabParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) });
       // Refresh provider capabilities for the newly active session (e.g. switching between AWS S3 and Fastly S3 where isConnected and protocol stay unchanged)
       void refreshProviderCaps(protocol);
       setLockedFiles(new Map());
