@@ -123,6 +123,66 @@ enum GuiOwnerSource {
     LegacyFtp,
 }
 
+/// Test-only rendezvous inside an install's saved-folder read (CR13 #7): the
+/// install marks it reached and blocks until the test releases it, so a test
+/// can cancel the connect while it is inside the read. Absent from release.
+#[cfg(test)]
+pub(crate) struct DavReadBarrier {
+    /// (reached, released)
+    gate: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DavReadBarrier {
+    fn new() -> Self {
+        Self {
+            gate: std::sync::Mutex::new((false, false)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Called inside the read: marks it reached, then blocks until released.
+    /// Bounded, so a broken test cannot hang the suite.
+    fn pass(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.0 = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !gate.1 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            gate = self
+                .changed
+                .wait_timeout(gate, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn has_reached(&self) -> bool {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Wait (async, bounded) until an install is inside the read.
+    async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.has_reached() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the install never reached the saved-folder read");
+    }
+
+    fn release(&self) {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.changed.notify_all();
+    }
+}
+
 pub struct ProviderState {
     /// Currently active provider (if connected)
     pub provider: Arc<Mutex<Option<Box<dyn StorageProvider>>>>,
@@ -215,6 +275,10 @@ pub struct ProviderState {
     /// connection is exposed (plaintext outside the scope, ciphertext while
     /// locked).
     pub overlay_wrapped: Arc<AtomicBool>,
+    /// Test-only barrier the next install's saved-folder read stops at (taken
+    /// by that install, so it is per install).
+    #[cfg(test)]
+    dav_read_barrier: std::sync::Mutex<Option<Arc<DavReadBarrier>>>,
 }
 
 impl ProviderState {
@@ -249,6 +313,8 @@ impl ProviderState {
             in_flight_notify: Arc::new(Notify::new()),
             active_crypt_overlay: Arc::new(AtomicBool::new(false)),
             overlay_wrapped: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            dav_read_barrier: std::sync::Mutex::new(None),
         }
     }
 
@@ -289,6 +355,31 @@ impl ProviderState {
         match expected_gui_target {
             Some(_) => self.gui_dav_folder(is_provider),
             None => crate::cloud_provider_factory::GuiDavFolder::Unbound,
+        }
+    }
+
+    /// Arm the barrier the next install's saved-folder read stops at.
+    #[cfg(test)]
+    fn arm_dav_read_barrier(&self) -> Arc<DavReadBarrier> {
+        let barrier = Arc::new(DavReadBarrier::new());
+        *self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(barrier.clone());
+        barrier
+    }
+
+    /// Called inside the install's saved-folder read: stops at the armed
+    /// barrier, which this install takes (an unarmed state passes at once).
+    #[cfg(test)]
+    fn pass_dav_read_barrier(&self) {
+        let barrier = self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.pass();
         }
     }
 
@@ -3317,6 +3408,8 @@ async fn install_connected_provider_with_owner(
     // The folder this connection opened, read before any lock is taken and
     // published with it below (review on #1712).
     let dav_folder = crate::credential_store::off_async_worker(|| {
+        #[cfg(test)]
+        state.pass_dav_read_barrier();
         crate::cloud_provider_factory::gui_dav_folder_at_connect(
             config.as_ref(),
             profile_id.as_deref(),
@@ -32539,6 +32632,116 @@ mod connect_install_cancel_tests {
             a_gone.load(Ordering::SeqCst),
             "the refused provider is disconnected"
         );
+    }
+
+    /// CR13 #7, behavioral. Connect A is cancelled while it is INSIDE the
+    /// saved-folder read (the barrier holds it there, after its first check).
+    /// Released, it must be refused by the second check, before it cancels
+    /// B's storage reads: B keeps the slot, its tokens are whole, A is
+    /// disconnected. Removing only that second check fails the token
+    /// assertions (the later checks still refuse A, so the slot alone would
+    /// not show it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connect_cancelled_inside_the_binding_read_leaves_the_live_connection_whole() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(!installing.is_finished(), "A is inside the read");
+        token.cancel();
+        barrier.release();
+        let refused = tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the cancelled install returned")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused, CONNECT_CANCELLED);
+        assert!(!quota_read.is_cancelled(), "B's quota read was cancelled");
+        assert!(
+            !used_scan.is_cancelled(),
+            "B's used-space scan was cancelled"
+        );
+        assert!(!folder_size.is_cancelled(), "B's folder size was cancelled");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        assert_eq!(
+            state.connected_profile_id.lock().unwrap().as_deref(),
+            Some("B")
+        );
+        assert!(!b_gone.load(Ordering::SeqCst), "B is not disconnected");
+        assert!(
+            a_gone.load(Ordering::SeqCst),
+            "the refused provider is disconnected"
+        );
+    }
+
+    /// Control for the test above: the same install, not cancelled, cancels
+    /// B's storage reads right after the read and before it waits for the
+    /// slot (a transfer holds the gate), so the assertions above can fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_active_connect_cancels_the_live_reads_after_the_binding_read_and_before_the_slot() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let transfer = state.transfer_owner_gate.read().await;
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(
+            !quota_read.is_cancelled(),
+            "nothing cancelled while A reads"
+        );
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(quota_read.is_cancelled()
+                && used_scan.is_cancelled()
+                && folder_size.is_cancelled())
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("an active connect cancels the live reads after its read");
+        assert!(!installing.is_finished(), "A still waits for the slot");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        drop(transfer);
+        tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the install finished once the gate was free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(in_slot(&state).await.as_deref(), Some("A"));
+        assert!(b_gone.load(Ordering::SeqCst), "B was retired");
+        assert!(!a_gone.load(Ordering::SeqCst));
     }
 
     /// The early cancels are bounded: the oldest is dropped first.

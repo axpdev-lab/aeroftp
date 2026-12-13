@@ -6,8 +6,12 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { connectEndpoint, liveProfileScanRoot, sameEndpoint, scanCaptureOf, type ScanCapture } from './legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, scanCaptureOf, type ScanCapture } from './legacyStartFolder';
 import { profileHoldsAccount, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from './quotaOwner';
+import { ConnectScope } from '../gui/connectScope';
+import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi } from '../types';
+import { isConnectCancelledError } from './connectCancel';
+import { probeAliveArgs } from './probeAliveArgs';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -24,6 +28,12 @@ const { code: executable } = await transformWithOxc(
   + closure('scanUsedStorage', 'cancelUsedStorageScan')
   + closure('handleQuotaAfterTransfer', 'keepAliveTick'),
   'quota-lifecycle.ts',
+);
+// The real tab switch: the slice runs from `switchSession` to the next const, so
+// nothing of its body is copied into this test.
+const { code: switchExecutable } = await transformWithOxc(
+  closure('switchSession', 'activateSavedSession'),
+  'switch-session.ts',
 );
 
 function deferred<T>() {
@@ -66,6 +76,8 @@ function fixture(mode: Mode, options: {
   livePort?: number;
   /** The tab the render shows: the fixture's own, or the second one. */
   activeId?: 'session-A' | 'session-B';
+  /** The tab list a render holds, when a test moves tabs through a real switch. */
+  sessions?: Array<{ id: string; remotePath: string; connectionParams: unknown; scanCapture: ScanCapture | null }>;
 } = {}) {
   const holdFirstProfileRead = options.holdFirstProfileRead ?? true;
   let profilesRequested!: () => void;
@@ -126,7 +138,7 @@ function fixture(mode: Mode, options: {
   const other = { id: 'session-B', remotePath: '/B', connectionParams: params, scanCapture: null as ScanCapture | null };
   const context = {
     fetchBucketEncryption: vi.fn(), quotaVersionRef: version, quotaConnectionRef: connection,
-    sessions: [other, session], activeSessionId: options.activeId ?? 'session-A',
+    sessions: options.sessions ?? [other, session], activeSessionId: options.activeId ?? 'session-A',
     connectionParams: params, liveConnectionParams: params, invoke, loadSavedServerProfiles: profiles,
     resolveLiveProfile: () => profile, persistQuotaToProfile: persist,
     connectionSupportsStorageQuota: () => mode !== 'no quota API',
@@ -174,6 +186,89 @@ const scanWrites = (persist: { mock: { calls: unknown[][] } }) =>
     .map(([id, write]) => [id, write]);
 const cancelledLabel = (log: { updateEntry: { mock: { calls: unknown[][] } } }) =>
   log.updateEntry.mock.calls.filter(([, update]) => (update as { message?: string }).message === 'transfer.cancelled');
+
+type SwitchTab = {
+  id: string; serverName: string; status: string; remotePath: string; localPath: string;
+  remoteFiles: unknown[]; localFiles: unknown[]; connectionParams: unknown; scanCapture: ScanCapture | null;
+};
+
+/**
+ * The real `switchSession` of App over a real, updatable tab list. Every free
+ * name it reads resolves through `scope`: the pure helpers are the real ones,
+ * the backend and the React setters are recording fakes. A name not listed in
+ * `explicit` is a no-op spy (a setter, a ref, a log call); if a run throws a
+ * TypeError naming one, add it to `explicit` with the value the closure needs.
+ */
+function switchHarness(tabs: SwitchTab[], activeId: string | null, options: {
+  hostKeyAccepted?: boolean; connectError?: Error; listedPath?: string;
+} = {}) {
+  const state = { sessions: tabs, activeSessionId: activeId };
+  const invoked: string[] = [];
+  const connects: string[] = [];
+  const activeWrites: Array<string | null> = [];
+  const quotaReads: Array<{ protocol?: string; lifecycle?: { tab?: { capture: ScanCapture | null; currentPath: string | null } } }> = [];
+  const replaced = { current: 0 };
+  const phase = { current: 0 };
+  const hostKey = vi.fn(async (..._args: unknown[]) => options.hostKeyAccepted ?? true);
+  const spies = new Map<string, unknown>();
+  const run = new Function('scope', `with (scope) {\n${switchExecutable}\nreturn switchSession;\n}`) as
+    (scope: object) => (id: string) => Promise<boolean>;
+  const switchTo = (id: string) => {
+    const explicit: Record<string, unknown> = {
+      sessions: state.sessions, activeSessionId: state.activeSessionId, showRemotePanel: true,
+      remoteFiles: [], localFiles: [], currentRemotePath: '/A', currentLocalPath: '/local',
+      isSyncNavigation: false, syncBasePaths: null, aeroVaultOverlaySession: null, showHiddenFiles: false,
+      ConnectScope, isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
+      providerRootsAtInitialPath, scanCaptureAfterReconnect, quotaTabOf, isConnectCancelledError,
+      isListingCancelled: (error: unknown) => String(error).includes('LISTING_CANCELLED'),
+      normalizeProviderConnectionParams: (params: unknown) => params,
+      checkSftpHostKey: hostKey,
+      backendTeardownsRef: { current: 0 }, backendReplacementSeqRef: replaced,
+      remoteConnectPhaseVersionRef: phase, remoteConnectPhaseRef: { current: false },
+      supersedeOlderConnects: async () => {},
+      withRemoteListSpinner: (fn: () => Promise<unknown>) => fn(),
+      listingReason: () => undefined,
+      humanLog: { logRaw: () => 'log', updateEntry: () => {} },
+      activityLog: { log: () => 'log', updateEntry: () => {} },
+      t: (key: string) => key,
+      logger: { debug: () => {}, warn: () => {}, error: () => {} },
+      setSessions: (update: SwitchTab[] | ((prev: SwitchTab[]) => SwitchTab[])) => {
+        state.sessions = typeof update === 'function' ? update(state.sessions) : update;
+      },
+      setActiveSessionId: (next: string | null) => { activeWrites.push(next); state.activeSessionId = next; },
+      invoke: async (command: string) => {
+        invoked.push(command);
+        if (command === 'provider_probe_alive') return false;
+        if (command === 'provider_list_files' || command === 'provider_change_dir') {
+          return { files: [], current_path: options.listedPath ?? '/other' };
+        }
+        if (command === 'get_local_files') return [];
+        return undefined;
+      },
+      runConnect: async (command: string, _params: unknown, _scope: unknown, receipt: { mark?: { replacements: number } }) => {
+        connects.push(command);
+        if (options.connectError) throw options.connectError;
+        replaced.current++;
+        receipt.mark = { replacements: replaced.current };
+      },
+      buildProviderParams: async (params: unknown) => ({ effectiveParams: params, providerParams: { protocol: 'sftp' } }),
+      fetchStorageQuota: (protocol?: string, _params?: unknown, lifecycle?: { tab?: { capture: ScanCapture | null; currentPath: string | null } }) => {
+        quotaReads.push({ protocol, lifecycle });
+      },
+    };
+    const scope = new Proxy({}, {
+      has: (_target, key) => typeof key === 'string' && (key in explicit || !(key in globalThis)),
+      get: (_target, key) => {
+        if (typeof key !== 'string') return undefined; // Symbol.unscopables
+        if (key in explicit) return explicit[key];
+        if (!spies.has(key)) spies.set(key, vi.fn());
+        return spies.get(key);
+      },
+    });
+    return run(scope)(id);
+  };
+  return { state, switchTo, hostKey, invoked, connects, activeWrites, quotaReads };
+}
 
 const modes: Mode[] = ['empty quota', 'usable quota', 'no quota API', 'InfiniCloud'];
 describe.each(modes)('App quota lifecycle: %s', mode => {
@@ -288,12 +383,12 @@ describe('App used-storage scan lifecycle', () => {
     }
   });
 
-  // #1712 review: a switch the backend refused (busy) leaves the render on the
-  // tab it showed. switchSession is outside the executed slice, so the pinned
-  // property is what the refusal leaves: two tabs of one profile hold
-  // different captures, and the scan reads the one of the tab shown, twice,
-  // while a switch that went through shows the other.
-  it('keeps scanning the tab the render shows when the switch to another tab of the profile is refused', async () => {
+  // #1712 review: state-only control. Two tabs of one profile hold different
+  // captures and the scan reads the one of the tab the render shows, twice,
+  // while a render that shows the other tab reads the other. It runs no switch
+  // and pins no refusal: the refusal before the backend is replaced, and the
+  // failure after it, run through the real switchSession in the describe below.
+  it('scans the capture of the tab the render shows when two tabs of one profile hold different captures', async () => {
     const options = {
       holdFirstProfileRead: false, protocol: 'webdav', providerId: 'jianguoyun', username: 'u',
       host: 'https://dav.jianguoyun.com', livePort: 443, initialPath: '/dav/', davFolder: 'present',
@@ -315,6 +410,82 @@ describe('App used-storage scan lifecycle', () => {
     switched.session.scanCapture = scanCaptureOf(switched.params, '/other');
     await switched.runtime.scan();
     expect(switched.scanArgs).toEqual([{ path: '/reports' }]);
+  });
+
+  // CR13 #6. switchSession has no "busy" refusal before the backend is
+  // replaced. The real refusal before it is the SSH host key one (nothing of
+  // the current tab changes); after the target is activated a failure leaves
+  // nothing active (leaveNothingActive), never the old tab. Both run through
+  // the real closure over a real tab list; the scan is the real scan closure
+  // of the render that follows.
+  describe('through the real switchSession (two tabs of one SFTP profile)', () => {
+    const profile = {
+      holdFirstProfileRead: false, protocol: 'sftp', username: 'u', host: 'sftp.example.test',
+      livePort: 22, initialPath: '/A',
+    } as const;
+    const twoTabs = () => {
+      const base = fixture('usable quota', profile);
+      const tab = (id: string, remotePath: string): SwitchTab => ({
+        id, serverName: id, status: 'connected', remotePath, localPath: `/local/${id}`,
+        remoteFiles: [], localFiles: [], connectionParams: base.params,
+        scanCapture: scanCaptureOf(base.params, remotePath),
+      });
+      const tabA = tab('session-A', '/reports');
+      const tabB = tab('session-B', '/other');
+      return { tabA, tabB, captureA: tabA.scanCapture, captureB: tabB.scanCapture, tabs: [tabA, tabB] };
+    };
+    // The scan the render showing `state` runs, as the StatusBar action does.
+    const scanOf = async (state: { sessions: SwitchTab[]; activeSessionId: string | null }) => {
+      const f = fixture('usable quota', { ...profile, sessions: state.sessions, activeId: state.activeSessionId as 'session-A' | 'session-B' });
+      await f.runtime.scan();
+      return f.scanArgs;
+    };
+
+    it('keeps tab A, both captures and the scan of A when the switch is refused before the backend is touched, then scans B after a switch that goes through', async () => {
+      const { tabA, tabB, captureA, captureB, tabs } = twoTabs();
+      const refused = switchHarness(tabs, 'session-A', { hostKeyAccepted: false });
+      expect(await refused.switchTo('session-B')).toBe(false);
+      expect(refused.hostKey).toHaveBeenCalledTimes(1);
+      expect(refused.state.activeSessionId).toBe('session-A');
+      expect(refused.activeWrites).toEqual([]);
+      expect(refused.invoked).toEqual([]);
+      expect(refused.connects).toEqual([]);
+      expect(refused.quotaReads).toEqual([]);
+      // Nothing was written to any tab: the very same array and objects.
+      expect(refused.state.sessions).toBe(tabs);
+      expect(refused.state.sessions[0]).toBe(tabA);
+      expect(refused.state.sessions[1]).toBe(tabB);
+      expect(tabA.scanCapture).toBe(captureA);
+      expect(tabB.scanCapture).toBe(captureB);
+      expect(await scanOf(refused.state)).toEqual([{ path: '/reports' }]);
+
+      // The same switch with the key accepted goes through to B.
+      const switched = switchHarness(refused.state.sessions, refused.state.activeSessionId, { hostKeyAccepted: true, listedPath: '/other' });
+      expect(await switched.switchTo('session-B')).toBe(true);
+      expect(switched.state.activeSessionId).toBe('session-B');
+      expect(switched.activeWrites).toEqual(['session-B']);
+      expect(switched.connects).toEqual(['provider_connect']);
+      const after = (id: string) => switched.state.sessions.find(s => s.id === id)!;
+      expect(after('session-A').scanCapture).toBe(captureA);
+      expect(after('session-B').scanCapture).toBe(captureB);
+      expect(switched.quotaReads).toHaveLength(1);
+      expect(switched.quotaReads[0].lifecycle?.tab?.capture).toBe(captureB);
+      expect(await scanOf(switched.state)).toEqual([{ path: '/other' }]);
+    });
+
+    it('leaves nothing active and both captures untouched when the reconnect fails after the target was activated', async () => {
+      const { tabA, tabB, captureA, captureB, tabs } = twoTabs();
+      const failing = switchHarness(tabs, 'session-A', { connectError: new Error('connect refused') });
+      expect(await failing.switchTo('session-B')).toBe(false);
+      expect(failing.connects).toEqual(['provider_connect']);
+      expect(failing.activeWrites).toEqual(['session-B', null]);
+      expect(failing.state.activeSessionId).toBeNull();
+      expect(failing.state.sessions.map(s => s.status)).toEqual(['cached', 'cached']);
+      expect(failing.state.sessions.find(s => s.id === 'session-A')!.scanCapture).toBe(captureA);
+      expect(failing.state.sessions.find(s => s.id === 'session-B')!.scanCapture).toBe(captureB);
+      expect(failing.quotaReads).toEqual([]);
+      expect([tabA.scanCapture, tabB.scanCapture]).toEqual([captureA, captureB]);
+    });
   });
 
   it.each(['switch', 'disconnect'] as const)('discards a scan that finishes after a %s', async kind => {
