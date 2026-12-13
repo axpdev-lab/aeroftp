@@ -2885,7 +2885,9 @@ mod tests {
     /// the GUI connect, which keeps the field whole for them, reaches 8443.
     /// Neither reader dispatches them, so every surface opens the endpoint
     /// the GUI opens; a protocol added to either reader must first keep its
-    /// port where its provider reads it.
+    /// port where its provider reads it. The AI worker
+    /// (`worker_credentials::snapshot_from_record`) splits the field too, for
+    /// S3 profiles only.
     #[test]
     fn no_reader_that_splits_the_server_field_opens_a_host_only_provider() {
         use crate::provider_commands::host_carries_port;

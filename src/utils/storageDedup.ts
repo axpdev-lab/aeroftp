@@ -343,18 +343,22 @@ export const hostedNextcloudPresetForHost = (host: string | undefined): string |
  * (`h.test/dav:123`, the form CloudPanel saves, which AeroCloud connects to
  * through `cloud_provider_factory::parse_server_field`): the digits after the
  * last `:` of a path that carries no query or fragment, when they are a valid
- * port. A `:digits` inside a query or a fragment is part of it. Mirrors the
- * Rust `webdav_path_port`.
+ * port. A `:digits` inside a query or a fragment is part of it, and a host
+ * with a scheme has no such port: its `//` is not a path. A written `:0` is
+ * the default port, as `ProviderConfig::effective_port` reads it, never the
+ * port field. Mirrors the Rust `webdav_path_port`.
  */
 const webDavPathPort = (rawHost: string | undefined): number | undefined => {
     const raw = (rawHost ?? '').trim();
+    if (raw.includes('://')) return undefined;
     const start = raw.search(/[/?#]/);
     if (start === -1) return undefined;
     const path = raw.slice(start);
     if (/[?#]/.test(path)) return undefined;
     const written = /:(\d+)$/.exec(path);
     const port = written ? Number(written[1]) : undefined;
-    return port !== undefined && port <= 65535 ? port : undefined;
+    if (port === undefined || port > 65535) return undefined;
+    return port === 0 ? defaultWebDavPort(raw) : port;
 };
 
 /**
@@ -368,10 +372,14 @@ const webDavPathPort = (rawHost: string | undefined): number | undefined => {
  */
 const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: number } => {
     const normalized = normalizeHost(server.host);
-    const embedded = /:(\d+)$/.exec(normalized);
-    const host = embedded ? normalized.slice(0, embedded.index) : normalized;
-    const port = embedded
-        ? Number(embedded[1])
+    // The last `:` splits off the port when what follows is digits only
+    // (none: `foo:` is `foo` with no port) and a host stands before it, as
+    // the Rust `rsplit_once(':')` does.
+    const embedded = /^(.+):(\d*)$/.exec(normalized);
+    const host = embedded ? embedded[1] : normalized;
+    const written = embedded && embedded[2] !== '' ? Number(embedded[2]) : undefined;
+    const port = written !== undefined
+        ? written
         : webDavSchemePort(server.host)
             ?? webDavPathPort(server.host)
             ?? (server.port || defaultWebDavPort(server.host));

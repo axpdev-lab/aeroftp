@@ -392,10 +392,15 @@ const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
 /// (`h.test/dav:123`, the form CloudPanel saves, which AeroCloud connects to
 /// through `cloud_provider_factory::parse_server_field`): the digits after
 /// the last `:` of a path that carries no query or fragment, when they are a
-/// valid port. A `:digits` inside a query or a fragment is part of it.
-/// Mirrors the TS `webDavPathPort`.
+/// valid port. A `:digits` inside a query or a fragment is part of it, and
+/// a host with a scheme has no such port: its `//` is not a path. A written
+/// `:0` is the default port, as `ProviderConfig::effective_port` reads it,
+/// never the port field. Mirrors the TS `webDavPathPort`.
 fn webdav_path_port(raw_host: &str) -> Option<u64> {
     let raw = raw_host.trim();
+    if raw.contains("://") {
+        return None;
+    }
     let path = &raw[raw.find(['/', '?', '#'])?..];
     if path.contains(['?', '#']) {
         return None;
@@ -404,7 +409,10 @@ fn webdav_path_port(raw_host: &str) -> Option<u64> {
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse::<u16>().ok().map(u64::from)
+    match digits.parse::<u16>().ok()? {
+        0 => Some(default_webdav_port(raw)),
+        port => Some(u64::from(port)),
+    }
 }
 
 /// The host (without its port) and the port a WebDAV profile connects to,
@@ -1973,6 +1981,9 @@ mod tests {
                 continue;
             }
             let (_, split) = crate::cloud_provider_factory::parse_server_field(host);
+            // A split `0` is no port: the connect takes the default
+            // (`ProviderConfig::effective_port`), 443 for a host with no scheme.
+            let split = split.map(|port| if port == 0 { 443 } else { port });
             let field = case["port"].as_u64().unwrap();
             let view = p(
                 "n",

@@ -377,7 +377,9 @@ describe('storageDedup', () => {
         { "host": "h.test/dav#a:123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
         { "host": "h.test/dav:+123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
         { "host": "h.test/dav:99999", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
-        { "host": "h.test/dav:443", "port": 8443, "key": "webdav:nextcloud:h.test:alice" }
+        { "host": "h.test/dav:443", "port": 8443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "h.test/dav:0", "port": 8443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "foo://h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:foo:8443:alice" }
     ];
     /* dedup-path-port-cases:end */
 
