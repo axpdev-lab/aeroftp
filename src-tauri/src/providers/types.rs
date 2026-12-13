@@ -4501,6 +4501,29 @@ mod destination_digest_tests {
         assert_eq!(s3("one"), s3("one"));
     }
 
+    /// The non-secret options name where a provider lands beyond its host: an
+    /// Azure container is part of the destination, while a secret option is
+    /// read by nobody and changes nothing (the S3 bucket is pinned through the
+    /// S3 endpoint above, so this pins the options of every other provider).
+    #[test]
+    fn a_container_option_is_part_of_the_destination_and_a_secret_is_not() {
+        let azure = |extra: &[(&str, &str)]| {
+            let mut config = dav("account.blob.example.test", Some(443), extra);
+            config.provider_type = ProviderType::Azure;
+            digest(&config)
+        };
+        let one = azure(&[("container", "one")]);
+        assert!(one.is_some());
+        assert_ne!(one, azure(&[("container", "two")]), "another container");
+        assert_ne!(one, azure(&[]), "no container");
+        assert_eq!(one, azure(&[("container", "one")]), "control");
+        assert_eq!(
+            one,
+            azure(&[("container", "one"), ("access_key_secret", "s1")]),
+            "a secret option is not part of it"
+        );
+    }
+
     fn s3_at(host: &str, extra: &[(&str, &str)]) -> ProviderConfig {
         let mut all = vec![("bucket", "archive")];
         all.extend_from_slice(extra);
