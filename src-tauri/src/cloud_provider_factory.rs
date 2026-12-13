@@ -46,7 +46,10 @@ use tracing::info;
 /// socket connect takes (A3-07).
 pub(crate) fn parse_server_field(server: &str) -> (String, Option<u16>) {
     let (host, port) = crate::util::endpoint::split_server_field(server);
-    match host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+    match host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
         Some(literal) if !literal.contains(['[', ']']) => (literal.to_string(), port),
         _ => (host, port),
     }

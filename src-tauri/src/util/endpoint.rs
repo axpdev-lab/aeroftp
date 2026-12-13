@@ -202,7 +202,11 @@ mod tests {
             ("h.test", Some(8443), "h.test:8443"),
             ("h.test/dav", Some(8443), "h.test:8443/dav"),
             ("h.test/a:b", Some(8443), "h.test:8443/a:b"),
-            ("h.test/dav?view=x:1", Some(8443), "h.test:8443/dav?view=x:1"),
+            (
+                "h.test/dav?view=x:1",
+                Some(8443),
+                "h.test:8443/dav?view=x:1",
+            ),
             ("u@h.test/dav", Some(8443), "u@h.test:8443/dav"),
             ("[::1]", Some(22), "[::1]:22"),
             ("[::1]/dav", Some(8443), "[::1]:8443/dav"),

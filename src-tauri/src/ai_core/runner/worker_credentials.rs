@@ -205,8 +205,11 @@ fn snapshot_from_record(
         .and_then(Value::as_u64)
         .filter(|value| (1..=u16::MAX as u64).contains(value))
         .map(|value| value as u16);
-    let (host, port) =
-        crate::cloud_provider_factory::server_address(crate::providers::ProviderType::S3, host, port);
+    let (host, port) = crate::cloud_provider_factory::server_address(
+        crate::providers::ProviderType::S3,
+        host,
+        port,
+    );
     let config = crate::providers::ProviderConfig {
         name: profile
             .get("name")

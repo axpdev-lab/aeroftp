@@ -25364,11 +25364,23 @@ mod tests {
             ("[::1]:9000", Some(9000), "http://[::1]:9000"),
             ("[::1]:9000", None, "http://[::1]:9000"),
             ("[::1]", Some(9000), "http://[::1]:9000"),
-            ("[2001:db8::1]:9000", Some(9000), "http://[2001:db8::1]:9000"),
+            (
+                "[2001:db8::1]:9000",
+                Some(9000),
+                "http://[2001:db8::1]:9000",
+            ),
             ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
             // Positive controls: a DNS name, with its port written or apart.
-            ("gateway.example.test:9000", None, "http://gateway.example.test:9000"),
-            ("gateway.example.test", Some(9000), "http://gateway.example.test:9000"),
+            (
+                "gateway.example.test:9000",
+                None,
+                "http://gateway.example.test:9000",
+            ),
+            (
+                "gateway.example.test",
+                Some(9000),
+                "http://gateway.example.test:9000",
+            ),
         ] {
             let config = |host: String, port: Option<u16>| {
                 let mut config = probe_config("", 0, "AKIAFIXTURE");
@@ -25400,7 +25412,10 @@ mod tests {
             for (reader, config) in [
                 ("gui", gui),
                 ("aerocloud", config(cloud_host, cloud_port)),
-                ("aeroagent and the AI worker", config(split_host, split_port)),
+                (
+                    "aeroagent and the AI worker",
+                    config(split_host, split_port),
+                ),
             ] {
                 assert_eq!(
                     s3_effective_endpoint(&config).as_deref(),
@@ -25458,15 +25473,25 @@ mod tests {
                     "gateway.example.test",
                 ] {
                     assert!(
-                        slot_matches_identity(&slot(server, port), profile, &tab(server, port, profile)),
+                        slot_matches_identity(
+                            &slot(server, port),
+                            profile,
+                            &tab(server, port, profile)
+                        ),
                         "{server} on {port:?}, profile {profile:?}: its own slot refused"
                     );
                 }
                 for (slot_server, tab_server) in [
                     ("gateway.example.test:9001", "gateway.example.test:9000"),
                     ("gateway.example.test:9000", "gateway.example.test:9001"),
-                    ("https://gateway.example.test:9000", "gateway.example.test:9000"),
-                    ("gateway.example.test:9000", "https://gateway.example.test:9000"),
+                    (
+                        "https://gateway.example.test:9000",
+                        "gateway.example.test:9000",
+                    ),
+                    (
+                        "gateway.example.test:9000",
+                        "https://gateway.example.test:9000",
+                    ),
                     ("other.example.test:9000", "gateway.example.test:9000"),
                 ] {
                     assert!(
@@ -30927,7 +30952,10 @@ mod restored_transfer_owner_tests {
         for (server, opened) in [
             ("h.test/dav:123", "https://h.test:123/dav"),
             ("h.test:123/dav", "https://h.test:123/dav"),
-            ("h.test/dav?view=x:123", "https://h.test:8443/dav?view=x:123"),
+            (
+                "h.test/dav?view=x:123",
+                "https://h.test:8443/dav?view=x:123",
+            ),
             ("h.test/a:b", "https://h.test:8443/a:b"),
             ("h.test:80/dav:123", "http://h.test/dav:123"),
             ("h.test/x:80/dav:123", "https://h.test:123/x:80/dav"),
