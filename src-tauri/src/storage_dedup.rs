@@ -559,8 +559,16 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
             let pid = profile.provider_id.unwrap_or(proto);
             return format!("webdav:{}:{}", pid, user_or_id());
         }
-        let host = normalize_host(profile.host);
-        return format!("webdav-host:{}:{}", host, user_or_id());
+        // A server of no preset is its host and the port the connection
+        // opens, 443 left out as for the user-hosted presets: the same host on
+        // another port is another server and another quota.
+        let (host, port) = effective_webdav_endpoint(profile);
+        let port_part = if port == 443 {
+            String::new()
+        } else {
+            format!(":{port}")
+        };
+        return format!("webdav-host:{}{}:{}", host, port_part, user_or_id());
     }
 
     if proto == "s3" {
@@ -1915,6 +1923,37 @@ mod tests {
             let key_host = key_host.split(':').next().unwrap();
             assert_eq!(key_host, expected.trim_start_matches("www."), "{raw}");
         }
+    }
+
+    /// A WebDAV profile with no preset keys with the host and the port the
+    /// connection opens (`effective_webdav_endpoint`), 443 left out as for
+    /// the user-hosted presets: the key held the host alone, so `nas.home` on
+    /// 5006 and on 443, two servers, were one drive. The rows are the shared
+    /// table both twins read (`dedup-generic-webdav-cases` in
+    /// `storageDedup.test.ts`).
+    #[test]
+    fn a_generic_webdav_key_carries_the_port_the_connection_opens() {
+        let ts = include_str!("../../src/utils/storageDedup.test.ts");
+        let block = &ts[ts.find("/* dedup-generic-webdav-cases:begin */").unwrap()
+            ..ts.find("/* dedup-generic-webdav-cases:end */").unwrap()];
+        let cases: Vec<serde_json::Value> = serde_json::from_str(
+            &block[block.find("= [").unwrap() + 2..=block.rfind(']').unwrap()],
+        )
+        .unwrap();
+        assert!(cases.len() >= 8, "{}", cases.len());
+        for case in &cases {
+            let host = case["host"].as_str().unwrap();
+            let port = case["port"].as_u64().unwrap();
+            let view = p("g", "webdav", None, host, port, "alice", None, None);
+            assert_eq!(
+                dedup_key(&view),
+                case["key"].as_str().unwrap(),
+                "{host} port {port}"
+            );
+        }
+        let other = p("a", "webdav", None, "nas.home", 5006, "alice", None, None);
+        let standard = p("b", "webdav", None, "nas.home", 443, "alice", None, None);
+        assert_ne!(dedup_key(&other), dedup_key(&standard));
     }
 
     /// A WebDAV host without a scheme that writes its port at the end of its

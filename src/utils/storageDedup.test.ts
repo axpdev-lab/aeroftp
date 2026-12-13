@@ -398,6 +398,35 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(pathPort)).not.toBe(getStorageDedupKey(defaultPort));
     });
 
+    // One table for both twins: the Rust test reads the JSON between the
+    // markers (`a_generic_webdav_key_carries_the_port_the_connection_opens`).
+    /* dedup-generic-webdav-cases:begin */
+    const DEDUP_GENERIC_WEBDAV_CASES: Array<{ host: string; port: number; key: string }> = [
+        { "host": "nas.home", "port": 5006, "key": "webdav-host:nas.home:5006:alice" },
+        { "host": "nas.home", "port": 443, "key": "webdav-host:nas.home:alice" },
+        { "host": "nas.home", "port": 0, "key": "webdav-host:nas.home:alice" },
+        { "host": "nas.home:443", "port": 443, "key": "webdav-host:nas.home:alice" },
+        { "host": "nas.home:8443", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
+        { "host": "http://nas.home", "port": 0, "key": "webdav-host:nas.home:80:alice" },
+        { "host": "https://nas.home", "port": 8443, "key": "webdav-host:nas.home:alice" },
+        { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:5006:alice" }
+    ];
+    /* dedup-generic-webdav-cases:end */
+
+    it('a generic WebDAV key carries the port the connection opens', () => {
+        // The key held the host alone, so `nas.home` on 5006 and on 443, two
+        // servers, were one drive and one quota went missing from the total.
+        for (const c of DEDUP_GENERIC_WEBDAV_CASES) {
+            const key = getStorageDedupKey(make({
+                id: 'g', protocol: 'webdav', host: c.host, port: c.port, username: 'alice',
+            }));
+            expect(key, `${c.host} port ${c.port}`).toBe(c.key);
+        }
+        const other = make({ id: 'a', protocol: 'webdav', host: 'nas.home', port: 5006, username: 'alice' });
+        const standard = make({ id: 'b', protocol: 'webdav', host: 'nas.home', port: 443, username: 'alice' });
+        expect(getStorageDedupKey(other)).not.toBe(getStorageDedupKey(standard));
+    });
+
     it('a user-hosted WebDAV host with no port keys with the port its scheme connects to', () => {
         // `http://nas.example` connects to port 80: keyed with 443 it was two
         // drives beside `http://nas.example:80`, and the quota counted twice.

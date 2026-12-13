@@ -455,7 +455,12 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         if (isWebDavPreset(providerId)) {
             return `webdav:${providerId}:${userOrId}`;
         }
-        return `webdav-host:${normalizeHost(server.host)}:${userOrId}`;
+        // A server of no preset is its host and the port the connection
+        // opens, 443 left out as for the user-hosted presets: the same host on
+        // another port is another server and another quota.
+        const { host, port } = effectiveWebDavEndpoint(server);
+        const portPart = port === 443 ? '' : `:${port}`;
+        return `webdav-host:${host}${portPart}:${userOrId}`;
     }
 
     if (proto === 's3') {
