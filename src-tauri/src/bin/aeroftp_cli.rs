@@ -7723,6 +7723,8 @@ fn prepare_cli_args(args: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 fn print_json<T: Serialize>(value: &T) {
+    #[cfg(test)]
+    tests::record_printed_json(value);
     match serde_json::to_string_pretty(value) {
         Ok(json) => println!("{}", json),
         Err(e) => eprintln!("Error: failed to serialize JSON: {}", e),
@@ -68386,7 +68388,10 @@ fn bind_crypt_overlay_to_profile(
 
 /// Best-effort bind after a successful `crypt init --profile` (non-fatal: the
 /// overlay was already created, so a binding hiccup must not fail the whole
-/// init). Prints a one-line confirmation on success, a warning on failure.
+/// init). Prints a one-line confirmation on success, a warning on failure,
+/// and returns what happened, which the init reports as `bound` (review on
+/// #1712, R10 finding 4): an init whose binding failed never says the profile
+/// is bound.
 #[allow(clippy::too_many_arguments)]
 fn bind_after_init(
     cli: &Cli,
@@ -68399,8 +68404,8 @@ fn bind_after_init(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
-) {
-    match bind_crypt_overlay_to_profile(
+) -> Result<(), String> {
+    let bound = bind_crypt_overlay_to_profile(
         store,
         uid,
         profile_id,
@@ -68410,7 +68415,8 @@ fn bind_after_init(
         with_header,
         use_default_salt,
         None,
-    ) {
+    );
+    match &bound {
         Ok(()) => {
             if !cli.quiet && !matches!(format, OutputFormat::Json) {
                 println!(
@@ -68422,6 +68428,21 @@ fn bind_after_init(
             eprintln!("Warning: overlay created but profile binding failed: {e}");
         }
     }
+    bound
+}
+
+/// The JSON answer of a `crypt init`: `bound` is true only when the binding
+/// was written (`bind` is `None` when the init binds nothing: `--no-bind`,
+/// or URL mode), and a failed binding is named in `bind_error`.
+fn crypt_init_json(
+    mut answer: serde_json::Value,
+    bind: Option<&Result<(), String>>,
+) -> serde_json::Value {
+    answer["bound"] = serde_json::json!(matches!(bind, Some(Ok(()))));
+    if let Some(Err(e)) = bind {
+        answer["bind_error"] = serde_json::json!(e);
+    }
+    answer
 }
 
 /// What `crypt set-form` writes: `overlay` with the given forms recorded and
@@ -69197,7 +69218,7 @@ async fn cmd_crypt_init(
 
                 // Bind the profile by default so the whole app decrypts it
                 // transparently on connect (--no-bind opts out). Non-fatal.
-                if !no_bind {
+                let bind = (!no_bind).then(|| {
                     bind_after_init(
                         cli,
                         format,
@@ -69209,17 +69230,19 @@ async fn cmd_crypt_init(
                         keyfile_path,
                         false, // headerless init
                         use_default_salt,
-                    );
-                }
+                    )
+                });
 
                 if matches!(format, OutputFormat::Json) {
-                    print_json(&serde_json::json!({
-                        "status": "ok",
-                        "path": base_path,
-                        "headerless": true,
-                        "config_key": config_key,
-                        "bound": !no_bind,
-                    }));
+                    print_json(&crypt_init_json(
+                        serde_json::json!({
+                            "status": "ok",
+                            "path": base_path,
+                            "headerless": true,
+                            "config_key": config_key,
+                        }),
+                        bind.as_ref(),
+                    ));
                 } else if !cli.quiet {
                     println!("Crypt overlay initialized at {}", base_path);
                     println!("Config: local keystore {}", config_key);
@@ -69368,8 +69391,7 @@ async fn cmd_crypt_init(
             // Bind the profile by default so the whole app decrypts it
             // transparently on connect (--no-bind opts out; URL mode has no
             // profile to bind). Non-fatal: the headed marker already exists.
-            let mut bound = false;
-            if let Some(target) = init_target.as_ref() {
+            let bind = init_target.as_ref().map(|target| {
                 bind_after_init(
                     cli,
                     format,
@@ -69381,14 +69403,14 @@ async fn cmd_crypt_init(
                     keyfile_path,
                     true, // headed init (--with-header)
                     use_default_salt,
-                );
-                bound = true;
-            }
+                )
+            });
 
             if matches!(format, OutputFormat::Json) {
-                print_json(
-                    &serde_json::json!({"status": "ok", "path": config_path, "bound": bound}),
-                );
+                print_json(&crypt_init_json(
+                    serde_json::json!({"status": "ok", "path": config_path}),
+                    bind.as_ref(),
+                ));
             } else if !cli.quiet {
                 println!("Crypt overlay initialized at {}", base_path);
                 println!("Config: {}", config_path);
@@ -86718,6 +86740,25 @@ mod tests {
         }
     }
 
+    /// Every JSON answer `print_json` printed while a test collects them
+    /// ([`collect_printed_json`]); `None` when no test does.
+    static PRINTED_JSON: std::sync::Mutex<Option<Vec<serde_json::Value>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn record_printed_json<T: serde::Serialize>(value: &T) {
+        if let Some(printed) = PRINTED_JSON.lock().unwrap().as_mut() {
+            printed.push(serde_json::to_value(value).expect("a printed answer is JSON"));
+        }
+    }
+
+    /// The JSON answers printed while `run` runs, with its result.
+    pub(super) fn collect_printed_json<R>(run: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>) {
+        *PRINTED_JSON.lock().unwrap() = Some(Vec::new());
+        let result = run();
+        let printed = PRINTED_JSON.lock().unwrap().take().unwrap_or_default();
+        (result, printed)
+    }
+
     /// The identity of every OAuth scope a profile connect built.
     pub(super) static OAUTH_SCOPES: std::sync::Mutex<Vec<super::CredentialIdentity>> =
         std::sync::Mutex::new(Vec::new());
@@ -93116,7 +93157,7 @@ mod tests {
             )
             .unwrap();
             for id in Self::IDS {
-                for key in ["config", "salt"] {
+                for key in ["config", "salt", "pw", "keyfile_path"] {
                     let key = format!("aerocrypt_overlay_{key}_{id}");
                     if read_server_cred(&self.store, Some(self.alice), &key).is_some() {
                         dual_delete_server_cred(&self.store, Some(self.alice), &key).unwrap();
@@ -93173,6 +93214,54 @@ mod tests {
             .into_iter()
             .find(|p| p["id"] == Self::IDS[index])
             .expect("the profile is in the list")
+        }
+
+        /// The overlay password a binding of profile `index` stored.
+        fn binding_secret(&self, index: usize) -> Option<String> {
+            read_server_cred(
+                &self.store,
+                Some(self.alice),
+                &format!("aerocrypt_overlay_pw_{}", Self::IDS[index]),
+            )
+            .map(|secret| secret.to_string())
+        }
+
+        /// A `crypt init` of `path` on the selected profile, or on `url`,
+        /// with `--json`, its kit written to `kit`: the exit code and the
+        /// JSON answers it printed.
+        fn init_json(
+            &self,
+            cli: &Cli,
+            url: &str,
+            path: &str,
+            with_header: bool,
+            no_bind: bool,
+            kit: &std::path::Path,
+        ) -> (i32, Vec<serde_json::Value>) {
+            let destination =
+                emergency_kit_destination(Some(kit.to_str().unwrap()), None, OutputFormat::Json)
+                    .unwrap();
+            let run = tests::collect_printed_json(|| {
+                self.rt.block_on(cmd_crypt_init(
+                    url,
+                    path,
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    None,
+                    with_header,
+                    false,
+                    destination,
+                    no_bind,
+                    None,
+                    false,
+                    "128",
+                    false,
+                    cli,
+                    OutputFormat::Json,
+                ))
+            });
+            tests::clear_step_hook();
+            run
         }
 
         fn local_config(&self, index: usize) -> Option<String> {
@@ -93463,6 +93552,107 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::the_crypt_commands_connect_to_the_profile_they_matched",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt init --json` reports `bound` as it happened, in both forms
+    /// (review on #1712, R10 finding 4). With the profile write failing (the
+    /// partition cannot be opened) the init still succeeds, its config or
+    /// marker and its kit are kept, A's profile and its binding secrets stay
+    /// as they were, and the answer says `bound: false` with the reason. A
+    /// binding that is written says `bound: true`; `--no-bind`, and a headed
+    /// init of a URL, which has no profile, say `bound: false` and bind
+    /// nothing.
+    #[test]
+    fn a_crypt_init_reports_a_failed_binding_as_unbound() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BOUND_AS_HAPPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let local = tempfile::tempdir().unwrap();
+                let url = world.profiles[0]["host"].as_str().unwrap().to_string();
+                for with_header in [false, true] {
+                    let form = if with_header { "headed" } else { "headerless" };
+                    // (case, write fails, --no-bind, URL mode)
+                    let mut cases = vec![
+                        ("binding write fails", true, false, false),
+                        ("bound", false, false, false),
+                        ("--no-bind", false, true, false),
+                    ];
+                    if with_header {
+                        cases.push(("URL mode", false, false, true));
+                    }
+                    for (case, fail, no_bind, url_mode) in cases {
+                        let what = format!("{form} init, {case}");
+                        world.reset([&[], &[]]);
+                        let kit = local.path().join(format!("{form}-{case}.txt"));
+                        let mut cli = world.cli();
+                        if url_mode {
+                            cli.profile = None;
+                        }
+                        if fail {
+                            tests::arm_profile_write_failure();
+                        }
+                        let (code, printed) = world.init_json(
+                            &cli,
+                            if url_mode { &url } else { "" },
+                            "/v",
+                            with_header,
+                            no_bind,
+                            &kit,
+                        );
+                        assert!(!tests::take_profile_write_failure(), "{what}: armed once");
+                        assert_eq!(code, 0, "{what}: the init succeeds");
+                        assert_eq!(printed.len(), 1, "{what}: one answer");
+                        let answer = &printed[0];
+                        assert_eq!(answer["status"], "ok", "{what}");
+                        let bound = !fail && !no_bind && !url_mode;
+                        assert_eq!(answer["bound"], bound, "{what}: bound");
+                        assert_eq!(
+                            answer.get("bind_error").is_some(),
+                            fail,
+                            "{what}: the binding's error"
+                        );
+                        assert!(kit.is_file(), "{what}: the kit is written");
+                        if with_header {
+                            assert!(
+                                world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is on A"
+                            );
+                        } else {
+                            assert!(world.local_config(0).is_some(), "{what}: the config");
+                        }
+                        if bound {
+                            assert_eq!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                                "/v",
+                                "{what}: A is bound"
+                            );
+                            assert_eq!(
+                                world.binding_secret(0).as_deref(),
+                                Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        } else {
+                            assert_eq!(world.stored(0), world.profiles[0], "{what}: A's profile");
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                        }
+                        assert_eq!(world.stored(1), world.profiles[1], "{what}: B's profile");
+                        assert_eq!(world.requests(1), Vec::<String>::new(), "{what}: B");
+                    }
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_reports_a_failed_binding_as_unbound",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
