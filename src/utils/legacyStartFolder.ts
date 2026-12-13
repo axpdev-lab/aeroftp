@@ -1,6 +1,9 @@
-import type { ServerProfile } from '../types';
+import { connectionProfileDefaults } from '../providers/connectionManifest';
+import { resolveProfileS3Location } from '../providers/registry';
+import { isFourSharedProvider, isOAuthProvider, type ProviderType, type ServerProfile } from '../types';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
-import { loadedOptionOn, loadedWebdavScheme } from './profileSecurity';
+import { loadedOptionOn, loadedWebdavScheme, webdavConnectBasePath } from './profileSecurity';
+import { serverHost } from './serverHost';
 import { expandUsernameInPath } from './usernameTemplate';
 
 /** The value without its trailing slashes, by a backward scan (a regex anchored at the end rescans a long slash run from each start position on some engines). */
@@ -367,6 +370,136 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
 export const sameEndpoint = (a: ConnectEndpoint, b: ConnectEndpoint): boolean =>
     endpointUrl(a) === endpointUrl(b) && a.username === b.username && !!a.anonymous === !!b.anonymous;
 
+/** A connect's parameters or a saved profile, as far as they choose where
+ *  the connection lands. */
+export interface DestinationSource {
+    protocol?: string | null;
+    server?: string | null;
+    host?: string | null;
+    port?: number | null;
+    username?: string | null;
+    providerId?: string | null;
+    options?: object | null;
+}
+
+const protocolOf = (source: DestinationSource): string => (source.protocol || 'ftp').trim().toLowerCase();
+
+/** Whether a canonical URL ([`endpointUrl`]) names a path of its own, as
+ *  `webdav_host_has_own_path` reads the URL the WebDAV builder made. */
+const urlHasOwnPath = (url: string): boolean => {
+    const rest = url.slice(url.indexOf('://') + 3);
+    const found = rest.search(/[/?#]/);
+    if (found < 0 || rest[found] !== '/') return false;
+    const path = rest.slice(found);
+    const end = path.search(/[?#]/);
+    return (end < 0 ? path : path.slice(0, end)).trim().replace(/^\/+|\/+$/g, '') !== '';
+};
+
+/**
+ * The URL a WebDAV connect of `source` opens, as the WebDAV builder makes it
+ * (`WebDavConfig::from_provider_config` in providers/types.rs): the server
+ * URL ([`endpointUrl`]), with the `basePath` option spliced in only when that
+ * URL names no path of its own (a host with its own path ignores it), then
+ * `{username}` filled with the user name. Two connects that differ only in a
+ * base the builder applies open two collections (review on #1712).
+ */
+export const webdavConnectUrl = (source: DestinationSource): string | null => {
+    const url = endpointUrl(connectEndpoint(source));
+    if (url === null) return null;
+    const base = webdavConnectBasePath('webdav', source.options);
+    let opened = url;
+    if (base !== null && base.trim().replace(/^\/+|\/+$/g, '') !== '' && !urlHasOwnPath(url)) {
+        const suffix = trimTrailingSlashes(base.startsWith('/') ? base : `/${base}`);
+        const cut = url.search(/[?#]/);
+        const at = cut < 0 ? url.length : cut;
+        opened = trimTrailingSlashes(url.slice(0, at)) + suffix + url.slice(at);
+    }
+    return expandUsernameInPath(opened, source.username);
+};
+
+/** The host name a server field names, in lower case, and the port written
+ *  in it: no scheme, user, path or brackets. */
+const serverHostAndPort = (source: DestinationSource): [string, number | null] => {
+    const raw = (source.server ?? source.host ?? '').trim();
+    const authority = raw.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0];
+    const [bare, written] = splitAuthorityPort(authority.slice(authority.lastIndexOf('@') + 1));
+    const name = bare.startsWith('[') && bare.endsWith(']') ? bare.slice(1, -1) : bare;
+    return [name.toLowerCase(), written];
+};
+
+/** Protocols whose connection is a host and a port (`port` field, else a
+ *  port written in the host, else the protocol's or preset's default). */
+const HOST_AND_PORT_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'sftp', 'scp']);
+
+const bucketOf = (source: DestinationSource): string => {
+    const bucket = (source.options as Record<string, unknown> | null | undefined)?.bucket;
+    return typeof bucket === 'string' ? bucket : '';
+};
+
+/**
+ * Where a connect of `source` lands, as one string, for the protocols whose
+ * destination is fully named by the connection: WebDAV the URL it opens
+ * ([`webdavConnectUrl`]) and its authentication mode; FTP, FTPS, SFTP and SCP
+ * the host and the effective port (the port field, else the port written in
+ * the host, else the default: 22 written or implied is one port, 2222 is
+ * another); S3 the bucket and the endpoint and signing region the connect
+ * uses (`resolveProfileS3Location`); any other provider its host and the
+ * container (`bucket`) it opens. The user is compared by the caller.
+ */
+export const destinationKey = (source: DestinationSource): string => {
+    const protocol = protocolOf(source);
+    if (protocol === 'webdav') {
+        return JSON.stringify([protocol, webdavConnectUrl(source), loadedOptionOn(source.options, 'anonymous')]);
+    }
+    if (HOST_AND_PORT_PROTOCOLS.has(protocol)) {
+        const [host, written] = serverHostAndPort(source);
+        const port = (source.port || null) ?? written ?? connectionProfileDefaults(protocol, source.providerId ?? undefined).port;
+        return JSON.stringify([protocol, host, port]);
+    }
+    if (protocol === 's3') {
+        const location = resolveProfileS3Location(source.providerId ?? undefined, source.options as Parameters<typeof resolveProfileS3Location>[1], source.server ?? source.host);
+        const endpoint = location.endpoint === null ? null : trimTrailingSlashes(location.endpoint.trim().toLowerCase());
+        return JSON.stringify([protocol, bucketOf(source), endpoint, location.signingRegion.trim().toLowerCase()]);
+    }
+    return JSON.stringify([protocol, serverHostAndPort(source)[0], bucketOf(source)]);
+};
+
+/**
+ * Whether a profile's host and a connection's server field name one server
+ * for a provider without a rule of its own in [`destinationKey`]: the same
+ * host, and the same port when both fields carry one. Not compared when
+ * either side names none, or for a profile whose host is a display name (an
+ * OAuth or 4shared profile, saved with no user name).
+ */
+const sameServerHost = (profile: DestinationSource, live: DestinationSource): boolean => {
+    const saved = (profile.server ?? profile.host ?? '').trim();
+    const opened = (live.server ?? live.host ?? '').trim();
+    const protocol = (profile.protocol || 'ftp') as ProviderType;
+    if (!saved || !opened || !profile.username || isOAuthProvider(protocol) || isFourSharedProvider(protocol)) return true;
+    const [a, aPort] = serverHostAndPort(profile);
+    const [b, bPort] = serverHostAndPort(live);
+    return a === b && (aPort === null || bPort === null || aPort === bPort);
+};
+
+/**
+ * Whether `profile` (a saved profile, or the connection of an open tab) and
+ * the connection `live` land on one destination: the same protocol, and
+ * [`destinationKey`] equal (for WebDAV as the same user too). The one
+ * comparison the Quick Connect adoption, the reuse of a live tab, a tab's
+ * scan capture, the quota owner and the save of a figure all use (review on
+ * #1712): a base path, a port or a bucket that only one side names is
+ * another collection, server or bucket. A provider without a rule of its own
+ * compares its host leniently ([`sameServerHost`]: an OAuth profile's host
+ * is a display name) and its container.
+ */
+export const sameDestination = (profile: DestinationSource, live: DestinationSource): boolean => {
+    const protocol = protocolOf(profile);
+    if (protocol !== protocolOf(live)) return false;
+    if (protocol === 'webdav') return (profile.username ?? null) === (live.username ?? null) && destinationKey(profile) === destinationKey(live);
+    if (HOST_AND_PORT_PROTOCOLS.has(protocol) || protocol === 's3') return destinationKey(profile) === destinationKey(live);
+    return sameServerHost(profile, live) && bucketOf(profile) === bucketOf(live);
+};
+
 /**
  * The keep-written answer for a saved-profile connect: the server is asked
  * once first (its certain answer is recorded and also returned, so it is used
@@ -480,12 +613,28 @@ export const liveProfileScanRoot = (
 /** The start folder a saved-profile connection opened and its endpoint. */
 export interface ScanCapture {
     endpoint: ConnectEndpoint;
+    /** [`destinationKey`] of the connection that opened `root`: the
+     *  endpoint alone has no base path, separate port or bucket. */
+    target: string;
     root: string;
     /** The folder the connect landed in when it was given no folder to open
      *  (the login folder the server picks): the start of a profile that names
      *  none. Absent when the connect opened a folder of its own. */
     start?: string | null;
 }
+
+/** The [`ScanCapture`] of a connect of `params` that opened `root`. */
+export const scanCaptureOf = (params: DestinationSource, root: string, start?: string | null): ScanCapture => ({
+    endpoint: connectEndpoint(params),
+    target: destinationKey(params),
+    root,
+    ...(start !== undefined && { start }),
+});
+
+/** Whether `capture` was made by a connection to where `params` lands, as
+ *  the same user in the same authentication mode. */
+export const captureIsOf = (capture: ScanCapture, params: DestinationSource): boolean =>
+    sameEndpoint(capture.endpoint, connectEndpoint(params)) && capture.target === destinationKey(params);
 
 /**
  * Whether the provider a connect opens roots its namespace at the initial

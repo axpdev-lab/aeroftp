@@ -518,7 +518,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
-import { profileHoldsAccount, profileMatchesConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
+import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
 import { translationsInEveryLanguage, useTranslation } from './i18n';
@@ -590,7 +590,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -3914,10 +3914,14 @@ const App: React.FC = () => {
       mode?: string;
       algorithm?: string;
     },
+    /** Whether the answer still describes the profile as stored now: an edit
+     *  of its bucket or endpoint while the read ran leaves it as it was. */
+    stillOwns?: (server: ServerProfile) => boolean,
   ) => {
     if (!profileId) return;
     try {
       await mergeSavedServerProfile(profileId, server => {
+        if (stillOwns && !stillOwns(server)) return server;
         const prev = server.lastBucketEncryption;
         if (read.state === 'unknown' && prev && prev.state !== 'unknown') return server;
         return {
@@ -4107,7 +4111,10 @@ const App: React.FC = () => {
       // Resolved against the tab the quota read is about, as the quota read
       // does it: never the session of the render that started the read.
       const owner = resolveQuotaOwner(all, tab);
-      void persistBucketEncryptionToProfile(owner.owns ? owner.profile?.id : undefined, read);
+      // The setting is the bucket's: saved only on a profile that names this
+      // bucket, checked again on the stored profile (review on #1712).
+      void persistBucketEncryptionToProfile(owner.owns ? owner.profile?.id : undefined, read,
+        server => profileOwnsConnection(server, tab.params));
     } catch (e) {
       console.warn('[BucketEncryption] read failed:', e);
     }
@@ -4191,8 +4198,11 @@ const App: React.FC = () => {
         // that holds this account (its own connection, or another mode of a
         // provider whose modes address one account, #385).
         const owner = resolveQuotaOwner(all, tab);
-        const prof = owner.profile;
-        const profileId = prof && profileHoldsAccount(prof, liveCp) ? prof.id : undefined;
+        const profileId = owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined;
+        // Its cached figure, manual cap and scan opt-in only from a profile
+        // that owns this connection: a match the destination check refused
+        // (another base path, port or bucket) lends none (review on #1712).
+        const prof = owner.owns ? owner.profile : undefined;
         // A user-set manual cap is a TRUE override and wins even over an
         // API total (SFTP statfs = whole server disk, not the user's
         // allotment), so resolve it from the matched profile (source of
@@ -4280,7 +4290,10 @@ const App: React.FC = () => {
       try {
         const all = await loadSavedServerProfiles();
         if (version !== quotaVersionRef.current) return;
-        const prof = resolveQuotaOwner(all, tab).profile;
+        // Only a profile that owns this connection lends its cache, cap and
+        // opt-in (review on #1712).
+        const owner = resolveQuotaOwner(all, tab);
+        const prof = owner.owns ? owner.profile : undefined;
         if (prof) {
           const q = prof.lastQuota;
           // The saved profile is the source of truth for the manual cap
@@ -4393,7 +4406,8 @@ const App: React.FC = () => {
       const all = await loadSavedServerProfiles();
       owner = resolveQuotaOwner(all, tab);
       scanRoot = quotaScanRoot(owner, tab, automatic);
-      const m = owner.profile?.options?.manualTotalBytes;
+      // A manual cap only from a profile that owns this connection.
+      const m = owner.owns ? owner.profile?.options?.manualTotalBytes : undefined;
       if (typeof m === 'number' && m > 0) manualTotal = m;
     } catch { /* fall back to the tab's folder + session opts */ }
     const quotaProfile = owner.profile;
@@ -4687,6 +4701,9 @@ const App: React.FC = () => {
         const target = resolveLiveProfile(all, cp, activeSession);
         if (!target) return;
         await mergeSavedServerProfile(target.id, server => {
+          // Only on a profile this connection lands on, as stored now: an id
+          // carried over another destination is not (review on #1712).
+          if (!profileOwnsConnection(server, cp)) return server;
           const prev = server.lastQuota;
           const hasManual = !!(server.options?.manualTotalBytes && server.options.manualTotalBytes > 0);
           const hasScanBaseline = !!prev && (prev.usedSource === 'scan' || (prev.used ?? 0) > 0);
@@ -9205,9 +9222,14 @@ const App: React.FC = () => {
           const liveGroup = findActiveModeGroup(effectiveParams.providerId, effectiveParams.protocol || protocol);
           const liveUser = effectiveParams.username;
           if (liveGroup?.sharedCredentials && liveUser) {
+            // Another mode only: a profile of the live mode that the exact
+            // match above refused names another destination (a base path, a
+            // port) and is not this connection's (review on #1712).
+            const liveMode = (effectiveParams.protocol || protocol || 'ftp');
             const cryptSiblings = all.filter(s =>
               s.aeroCryptOverlay?.enabled
               && s.username === liveUser
+              && (s.protocol || 'ftp') !== liveMode
               && findActiveModeGroup(s.providerId, s.protocol)?.id === liveGroup.id
             );
             if (cryptSiblings.length === 1) match = cryptSiblings[0];
@@ -9610,7 +9632,7 @@ const App: React.FC = () => {
         // (`createSession`), so two tabs of one profile that opened different
         // folders never lend each other theirs (review on #1712, M12).
         const providerScanCapture: ScanCapture | null = effectiveParams.savedServerId
-          ? { endpoint: connectEndpoint(effectiveParams), root: resolvedRemoteDir || '/' }
+          ? scanCaptureOf(effectiveParams, resolvedRemoteDir || '/')
           : null;
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
@@ -9713,7 +9735,7 @@ const App: React.FC = () => {
         // A tab with no id keeps it too: a profile its connection matches
         // lands there as well.
         const tabScanCapture: ScanCapture | null = !resolvedRemoteDir
-          ? { ...(providerScanCapture ?? { endpoint: connectEndpoint(effectiveParams), root: '/' }), start: response.current_path }
+          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, '/')), start: response.current_path }
           : providerScanCapture;
 
         // Create session with provider options preserved
@@ -22569,7 +22591,7 @@ const App: React.FC = () => {
                       // It travels with this connect into its tab (M12).
                       const savedScanProfileId = connectedParams.savedServerId || normalizedParams.savedServerId;
                       const savedScanCapture: ScanCapture | null = savedScanProfileId
-                        ? { endpoint: connectEndpoint(connectedParams), root: resolvedSavedInitialPath || '/' }
+                        ? scanCaptureOf(connectedParams, resolvedSavedInitialPath || '/')
                         : null;
 
                       const isFilenConnect =

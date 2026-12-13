@@ -2,9 +2,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { findActiveModeGroup } from '../components/providerModeGroups';
-import { isFourSharedProvider, isOAuthProvider, type ConnectionParams, type FtpSession, type ProviderType, type ServerProfile } from '../types';
+import type { ConnectionParams, FtpSession, ServerProfile } from '../types';
 import { resolveUsernameTemplate } from './cryptScope';
-import { connectEndpoint, liveProfileScanRoot, sameEndpoint, type ScanCapture } from './legacyStartFolder';
+import { captureIsOf, liveProfileScanRoot, sameDestination, type ScanCapture } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { serverHost } from './serverHost';
 
@@ -46,62 +46,36 @@ const isWebdav = (protocol: string | null | undefined): boolean =>
 const hostOf = (server: string): string =>
     serverHost(server.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0]);
 
-/** The authority a server field names, in lower case, without scheme or path. */
-const authorityOf = (server: string): string =>
-    server.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].toLowerCase();
-
-/** Whether an authority carries its own port (`host:2222`, `[::1]:2222`). */
-const carriesPort = (authority: string): boolean => /^\[[^\]]+\]:\d+$/.test(authority) || /^[^:]*:\d+$/.test(authority);
-
-/**
- * Whether a profile's host and a connection's server field name one server:
- * the same host, and the same port when both fields carry one. Not compared
- * when either side names none, or for a profile whose host is a display
- * name (an OAuth or 4shared profile, saved with no user name).
- */
-const sameServerHost = (profile: ServerProfile, live: ConnectionParams): boolean => {
-    const saved = (profile.host || '').trim();
-    const opened = (live.server || '').trim();
-    const protocol = (profile.protocol || 'ftp') as ProviderType;
-    if (!saved || !opened || !profile.username || isOAuthProvider(protocol) || isFourSharedProvider(protocol)) return true;
-    const a = authorityOf(saved);
-    const b = authorityOf(opened);
-    if (carriesPort(a) && carriesPort(b)) return a === b;
-    return hostOf(saved).toLowerCase() === hostOf(opened).toLowerCase();
-};
-
-/** Whether a WebDAV profile and a WebDAV connection open one URL (scheme,
- *  host, effective port, base path) as one user in one authentication mode. */
-const sameWebdavEndpoint = (profile: ServerProfile, live: ConnectionParams): boolean =>
-    isWebdav(profile.protocol) && isWebdav(live.protocol)
-    && sameEndpoint(connectEndpoint(profile), connectEndpoint(live));
+/** Protocols whose destination [`destinationKey`] names in full, so a
+ *  candidate found by attributes is compared on it alone. */
+const OWN_DESTINATION = new Set(['webdav', 'ftp', 'ftps', 'sftp', 'scp', 's3']);
 
 /**
  * Whether `profile` is found by the attributes of the connection `live`
- * alone (no id): same protocol and user, and for WebDAV the same endpoint,
- * else the same host. A candidate, not a binding: the tab does not carry
- * the profile's id.
+ * alone (no id): same protocol and user, and the same destination
+ * ([`sameDestination`]: a WebDAV URL with its base path, an FTP or SSH host
+ * with its effective port, an S3 bucket, endpoint and region), else the same
+ * host. A candidate, not a binding: the tab does not carry the profile's id.
  */
 export const profileMatchesConnection = (profile: ServerProfile, live: ConnectionParams): boolean => {
     if ((profile.protocol || 'ftp') !== (live.protocol || 'ftp') || profile.username !== live.username) return false;
-    if (isWebdav(live.protocol)) return sameWebdavEndpoint(profile, live);
+    if (!sameDestination(profile, live)) return false;
+    if (OWN_DESTINATION.has((live.protocol || 'ftp').trim().toLowerCase())) return true;
     const raw = live.server || '';
     return profile.host === raw || hostOf(profile.host || '') === hostOf(raw);
 };
 
 /**
  * Whether a figure read over the connection `live` describes the account of
- * `profile`: a WebDAV one only over the endpoint it names, any other over
- * its own protocol, its own server (see sameServerHost) and, when both name
- * one, its own user. Checked on the profile the tab carries and again on the
+ * `profile`: the same destination ([`sameDestination`]) and, when both name
+ * one, the same user. Checked on the profile the tab carries and again on the
  * stored profile when the figure is saved, which an edit may have moved
  * meanwhile.
  */
 export const profileOwnsConnection = (profile: ServerProfile, live: ConnectionParams): boolean => {
-    if (isWebdav(profile.protocol) || isWebdav(live.protocol)) return sameWebdavEndpoint(profile, live);
-    if ((profile.protocol || 'ftp') !== (live.protocol || 'ftp')) return false;
+    if (isWebdav(profile.protocol) || isWebdav(live.protocol)) return sameDestination(profile, live);
     if (profile.username && live.username && profile.username !== live.username) return false;
-    return sameServerHost(profile, live);
+    return sameDestination(profile, live);
 };
 
 /**
@@ -145,7 +119,7 @@ const profileStartFolder = (profile: ServerProfile, live: ConnectionParams): str
 
 /** The tab's own capture, when it is about this connection's endpoint. */
 const ownCapture = (tab: QuotaTab): ScanCapture | null =>
-    tab.capture && sameEndpoint(tab.capture.endpoint, connectEndpoint(tab.params)) ? tab.capture : null;
+    tab.capture && captureIsOf(tab.capture, tab.params) ? tab.capture : null;
 
 /**
  * The folder a used-storage scan of `tab` reads. A tab bound to a profile

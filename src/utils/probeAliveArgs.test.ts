@@ -103,7 +103,11 @@ describe('reusesOpenTab', () => {
 
     it('keeps the earlier rules for saved profiles and Quick Connect tabs', () => {
         const ftp: ConnectionParams = { server: 'ftp.example.test', username: 'u', password: '', protocol: 'ftp', savedServerId: 'srv_1' };
-        expect(reusesOpenTab(ftp, { ...ftp, server: 'renamed.example.test' }, 'ftp')).toBe(true);
+        // One profile edited to another server since its tab opened: the
+        // request is for the new server, so the old tab is not reused (it
+        // was before review on #1712); the same server spelled another way is.
+        expect(reusesOpenTab(ftp, { ...ftp, server: 'renamed.example.test' }, 'ftp')).toBe(false);
+        expect(reusesOpenTab(ftp, { ...ftp, server: 'FTP.example.test' }, 'ftp')).toBe(true);
         expect(reusesOpenTab(ftp, { ...ftp, savedServerId: 'srv_2' }, 'ftp')).toBe(false);
         expect(reusesOpenTab(ftp, ftp, 'sftp')).toBe(false);
         const quick = { ...ftp, savedServerId: undefined };

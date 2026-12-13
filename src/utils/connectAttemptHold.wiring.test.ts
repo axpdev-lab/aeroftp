@@ -22,7 +22,7 @@ import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
-import { connectEndpoint, resolveSavedKeepWritten, startAndScope } from './legacyStartFolder';
+import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -135,7 +135,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
         isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
         resolveSavedKeepWritten,
-        connectEndpoint,
+        connectEndpoint, scanCaptureOf,
         ConnectScope,
         // The account generation: both paths took it when they began (the
         // saved path's scope at its creation, the Quick Connect path as

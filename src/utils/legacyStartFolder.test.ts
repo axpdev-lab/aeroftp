@@ -584,7 +584,7 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(appSource).toMatch(/providerReplacedAt,\n\s*tabScanCapture,\n/);
         expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedTabScanCapture,\n/);
         // A Quick Connect with no id keeps its login folder too.
-        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? { endpoint: connectEndpoint(effectiveParams), root: \'/\' }), start: response.current_path }\n          : providerScanCapture;');
+        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, \'/\')), start: response.current_path }\n          : providerScanCapture;');
         expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         const store = sw.indexOf('remotePath: response.current_path, scanCapture, }');
@@ -595,13 +595,13 @@ describe('tab scan capture (review on #1712, M12)', () => {
 
     it('recaptures the scan root for the folder a real reconnect opened, and keeps the old capture on a live slot reuse', () => {
         const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-        const tab = { savedServerId: 'P', scanCapture: { endpoint, root: '/photos' } };
+        const tab = { savedServerId: 'P', scanCapture: { endpoint, target: 'dav-target', root: '/photos' } };
         // A tab that navigated to /photos/2026 and really reconnects: the
         // provider opens /photos/2026 as its root, so the capture names it
         // and the scan request uses the opened folder, not /photos resolved
         // under the new root.
         const recaptured = scanCaptureAfterReconnect(tab, '/photos/2026', false);
-        expect(recaptured).toEqual({ endpoint, root: '/photos/2026' });
+        expect(recaptured).toEqual({ endpoint, target: 'dav-target', root: '/photos/2026' });
         expect(tab.scanCapture.root).toBe('/photos');
         expect(usedScanRoot({ currentRemotePath: '/photos/2026', automatic: false, protocol: 'webdav', profileRoot: recaptured?.root }))
             .toBe('/photos/2026');
@@ -671,7 +671,7 @@ describe('scan capture after an SFTP reconnect', () => {
     // /photos/2026; a WebDAV reconnect roots the namespace at /photos/2026
     // and the capture follows it (review on #1712).
     it('moves the capture only for a provider rooted at its initial path', () => {
-        const tab = { scanCapture: { root: '/photos', endpoint: connectEndpoint({ server: 'h', port: 22 }) } };
+        const tab = { scanCapture: { root: '/photos', endpoint: connectEndpoint({ server: 'h', port: 22 }), target: 'sftp-target' } };
         const opened = (protocol: string) =>
             scanCaptureAfterReconnect(tab, providerRootsAtInitialPath(protocol) ? '/photos/2026' : null, false);
         expect(opened('sftp')?.root).toBe('/photos');

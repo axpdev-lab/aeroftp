@@ -5,18 +5,18 @@
 import { USERNAME_TEMPLATE_UNRESOLVED } from '../utils/usernameTemplate';
 import { ConnectEarlierNotStoppedError, isConnectEarlierNotStoppedError } from '../utils/connectCancel';
 import { transformWithOxc } from 'vite';
-import { connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, type ScanCapture } from '../utils/legacyStartFolder';
+import { captureIsOf, connectEndpoint, liveProfileScanRoot, providerRootsAtInitialPath, sameEndpoint, scanCaptureAfterReconnect, scanCaptureOf, type ScanCapture } from '../utils/legacyStartFolder';
 import { connectTlsMode, loadedCertificateCheck, loadedOptionOn, webdavConnectBasePath } from '../utils/profileSecurity';
 import { isFilenDesktopBridge, withFilenBridgeCredentialDefaults } from '../utils/filenDesktopBridge';
 import { resolveLiveConnectionParams } from '../utils/liveConnection';
-import { probeAliveArgs } from '../utils/probeAliveArgs';
+import { probeAliveArgs, reusesOpenTab } from '../utils/probeAliveArgs';
 import { scpFallbackConnectParam } from '../utils/scpFallback';
 import { usedScanRoot } from '../utils/protonPaths';
 import { resolveUsernameTemplate } from '../utils/cryptScope';
 import { serverHost } from '../utils/serverHost';
 import { findActiveModeGroup } from './providerModeGroups';
 import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from '../utils/quotaOwner';
-import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi } from '../types';
+import { effectiveManualCap, isFourSharedProvider, isOAuthProvider, isSshProtocol, resolveEffectiveQuota, usesProviderApi } from '../types';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -1585,7 +1585,7 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
 
     it('keeps on the tab the folder its own connect opened, whether the tab ends live or cached (review on #1712, M12)', async () => {
         const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-        const own = { endpoint, root: '/reports' };
+        const own = { endpoint, target: 'dav-target', root: '/reports' };
         // A ends as a cached tab: it keeps /reports for when it is activated.
         const stale = await createSessionRun(true, false, { own });
         expect(stale.outcome).toBe('stale');
@@ -1598,7 +1598,7 @@ describe('A connect whose backend another invoke replaced meanwhile', () => {
 
     it('recaptures the scan root after a real reconnect below the original root, so the scan uses the opened folder', () => {
         const endpoint = { host: 'https://dav.jianguoyun.com/dav', port: null, scheme: null, username: 'a@b.c' };
-        const tab = { savedServerId: 'P', scanCapture: { endpoint, root: '/photos' } };
+        const tab = { savedServerId: 'P', scanCapture: { endpoint, target: 'dav-target', root: '/photos' } };
         // The tab stood in /photos/2026 and the provider reconnect opens it
         // as its root: the capture (and with it the scan request) names
         // /photos/2026, never /photos under the new root.
@@ -1976,13 +1976,13 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         liveSlot: boolean; saved: boolean; profileListed?: boolean; at?: string; outgoing?: Outgoing; quota?: QuotaMode;
     }) {
         const tabParams = saved ? { ...davParams, savedServerId: 'P' } : { ...davParams };
-        const firstCapture: ScanCapture | null = saved ? { endpoint: connectEndpoint(tabParams), root: '/photos' } : null;
+        const firstCapture: ScanCapture | null = saved ? scanCaptureOf(tabParams, '/photos') : null;
         const target = {
             id: 'dav-tab', serverName: 'Photos', savedServerId: saved ? 'P' : undefined, status: 'cached',
             remotePath: at, localPath: '/home/me', remoteFiles: [], localFiles: [],
             connectionParams: tabParams, scanCapture: firstCapture,
         };
-        const qCapture: ScanCapture = { endpoint: connectEndpoint(qParams), root: '/q' };
+        const qCapture: ScanCapture = scanCaptureOf(qParams, '/q');
         const other = outgoing === 'Q'
             ? { id: 'q-tab', serverName: 'Queue', savedServerId: 'Q', status: 'connected', remotePath: '/q/inbox', localPath: '/home/me',
                 remoteFiles: [], localFiles: [], connectionParams: qParams, scanCapture: qCapture }
@@ -2192,7 +2192,7 @@ describe('Where a used-storage figure is saved', () => {
      *  with an id, it captures the folder it opened on its endpoint. */
     const connectedTab = (params: ConnectionParams, opened: string, current = opened): QuotaTab => ({
         params, savedServerId: params.savedServerId || null, currentPath: current,
-        capture: params.savedServerId ? { endpoint: connectEndpoint(params), root: opened } : null,
+        capture: params.savedServerId ? scanCaptureOf(params, opened) : null,
     });
 
     /** App's real scan (or quota read) of `tab` on an in-memory store. With
@@ -2218,6 +2218,11 @@ describe('Where a used-storage figure is saved', () => {
             return undefined;
         });
         const session = { id: 'tab', savedServerId: tab.savedServerId ?? undefined, remotePath: tab.currentPath, connectionParams: tab.params, scanCapture: tab.capture };
+        // Every figure the status bar showed, functional updates applied.
+        const shown: unknown[] = [];
+        const setStorageQuota = (next: unknown) => {
+            shown.push(typeof next === 'function' ? (next as (prev: unknown) => unknown)(shown[shown.length - 1] ?? null) : next);
+        };
         const slice = await runAppSlice(
             appBetween('const isMegaCmdQuotaProfile = (', '\n};\n')
             + appBetween('  const persistQuotaToProfile = async (', '\n  };\n')
@@ -2232,11 +2237,12 @@ describe('Where a used-storage figure is saved', () => {
                     if (current) store.set(id, await update(current));
                     return [...store.values()];
                 },
-                setServersRefreshKey: vi.fn(), setStorageQuota: vi.fn(), setUsedScanStatus: vi.fn(),
+                setServersRefreshKey: vi.fn(), setStorageQuota, setUsedScanStatus: vi.fn(),
                 quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, usedScanRoot,
-                effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
+                // App's own cap rules, so a manual cap a profile lends shows.
+                effectiveManualCap, s3PresetReportsUsage: () => false,
                 connectionSupportsStorageQuota: () => !!options.usage,
-                resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
+                resolveEffectiveQuota,
                 shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
                 listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
                 activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
@@ -2250,7 +2256,7 @@ describe('Where a used-storage figure is saved', () => {
             await slice.fetchStorageQuota(tab.params.protocol!, tab.params, { newConnection: true, tab });
             await vi.waitFor(() => expect(refs.scanInFlightRef.current).toBe(false));
         }
-        return { store, scanRequests, invoke };
+        return { store, scanRequests, invoke, shown };
     }
 
     it('keeps the baseline of a profile when an adopted Quick Connect or a saved tab measured a folder below its start', async () => {
@@ -2339,11 +2345,13 @@ describe('Where a used-storage figure is saved', () => {
     it.each([
         ['an SFTP profile moved to another host', 'sftp', 'box.example.test', 'u', { host: 'other.example.test' }, false],
         ['an S3 profile moved to another endpoint', 's3', 'https://s3.example.test', 'AKIAFIXTURE', { host: 'https://s3.other.example.test' }, false],
-        ['an FTP profile moved to another port', 'ftp', 'ftp.example.test:2121', 'u', { host: 'ftp.example.test:2122' }, false],
+        // The port field is the port the connect uses (a port written in the
+        // host is not read when the field names one).
+        ['an FTP profile moved to another port', 'ftp', 'ftp.example.test', 'u', { port: 2122 }, false],
         ['an FTP profile whose host only gained its scheme', 'ftp', 'ftp.example.test', 'u', { host: 'ftp://ftp.example.test' }, true],
         ['an OAuth profile renamed', 'googledrive', 'www.googleapis.com', '', { host: 'Renamed Drive' }, true],
     ] as const)('checks the server of %s while the scan ran', async (_label, protocol, server, username, edit, saved) => {
-        const profile = { id: 'S', name: 'Server', protocol, host: protocol === 'googledrive' ? 'My Drive' : server, username, initialPath: '/data', options: {} };
+        const profile = { id: 'S', name: 'Server', protocol, host: protocol === 'googledrive' ? 'My Drive' : server, port: 22, username, initialPath: '/data', options: {} };
         const params: ConnectionParams = { protocol: protocol as ProviderType, server, port: 22, username, password: '', options: {}, savedServerId: 'S' };
         const tab = connectedTab(params, '/data');
         const edited = await measure([profile], tab, { manual: true, whileScanning: store => store.set('S', { ...store.get('S')!, ...edit }) });
@@ -2353,6 +2361,186 @@ describe('Where a used-storage figure is saved', () => {
         // Untouched meanwhile, the same scan is saved.
         const plain = await measure([profile], tab, { manual: true });
         expect(plain.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+    });
+
+    // Review on #1712 (R8 item 5): where a connection lands is the WebDAV URL
+    // with the base path the builder splices in, the effective port, the S3
+    // bucket. A connection that differs from a profile in one of them alone
+    // is not that profile's: no adoption, no reuse of its live tab, no figure
+    // saved on its card, and none of its cache, cap or scan opt-in lent.
+    describe('a connection that differs from a profile only in its base path, port or bucket', () => {
+        type Case = [string, { protocol: string; host: string; port: number; username: string }, Record<string, unknown>,
+            { port?: number; options?: Record<string, unknown> }];
+        const cases: Case[] = [
+            ['the WebDAV base path', { protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'u' },
+                { basePath: '/team-a' }, { options: { basePath: '/team-b' } }],
+            ['the numeric port', { protocol: 'sftp', host: 'box.example.test', port: 22, username: 'u' }, {}, { port: 2222 }],
+            ['the S3 bucket', { protocol: 's3', host: 'https://s3.example.test', port: 443, username: 'AKIAFIXTURE' },
+                { bucket: 'bucket-a' }, { options: { bucket: 'bucket-b' } }],
+        ];
+        const profileOf = ([, server, dest]: Case, extra: Record<string, unknown> = { lastQuota: baseline }) => ({
+            id: 'P', name: 'Profile', ...server, initialPath: '/photos',
+            options: { ...dest, manualTotalBytes: 1000, autoScanUsedOnConnect: true }, ...extra,
+        });
+        const liveOf = ([, server, dest]: Case): ConnectionParams => ({
+            protocol: server.protocol as ProviderType, server: server.host, port: server.port, username: server.username, password: '', options: { ...dest },
+        });
+        const otherOf = (c: Case): ConnectionParams => ({ ...liveOf(c), ...c[3] } as ConnectionParams);
+        /** No figure of the profile on screen: neither its scanned 999 nor its 1000 cap. */
+        const lendsNothing = (shown: unknown[]) => {
+            for (const figure of shown) {
+                expect((figure as { used?: number } | null)?.used).not.toBe(999);
+                expect((figure as { total?: number } | null)?.total).not.toBe(1000);
+            }
+        };
+
+        it.each(cases)('a Quick Connect that differs in %s adopts nothing and feeds nothing', async (...c) => {
+            const profile = profileOf(c);
+            expect((await adopt([profile], otherOf(c))).savedServerId).toBeUndefined();
+            // Positive control: the same destination is adopted.
+            expect((await adopt([profile], liveOf(c))).savedServerId).toBe('P');
+            const quick = await measure([profile], connectedTab(otherOf(c), '/photos'), { manual: true });
+            expect(quick.scanRequests).toHaveLength(1);
+            expect(quick.store.get('P')).toEqual(profile);
+            lendsNothing(quick.shown);
+        });
+
+        it.each(cases)("a tab that carries the profile's id but differs in %s updates no card and reads none of its figures", async (...c) => {
+            const profile = profileOf(c);
+            const tab = connectedTab({ ...otherOf(c), savedServerId: 'P' }, '/photos');
+            // The status bar scan: the profile's cap is not the denominator.
+            const scan = await measure([profile], tab, { manual: true });
+            expect(scan.store.get('P')).toEqual(profile);
+            lendsNothing(scan.shown);
+            // An account quota the server reported is not the profile's.
+            const usage = await measure([profile], tab, { usage: { used: 5, total: 100 } });
+            expect(usage.store.get('P')).toEqual(profile);
+            // A 0/0 answer, and a connection with no usage API at all: no
+            // cached figure or cap of the profile is shown.
+            for (const options of [{ usage: { used: 0, total: 0 } }, {}]) {
+                const read = await measure([profile], tab, options);
+                expect(read.store.get('P')).toEqual(profile);
+                expect(read.scanRequests).toEqual([]);
+                lendsNothing(read.shown);
+            }
+            // Without a baseline, its scan opt-in starts no scan either.
+            const optIn = profileOf(c, {});
+            for (const options of [{ usage: { used: 0, total: 0 } }, {}]) {
+                const read = await measure([optIn], tab, options);
+                expect(read.scanRequests).toEqual([]);
+                expect(read.store.get('P')).toEqual(optIn);
+            }
+            // Positive control: the profile's own destination reads its cache
+            // and its cap, starts the opted-in scan, and saves on its card.
+            const own = connectedTab({ ...liveOf(c), savedServerId: 'P' }, '/photos');
+            const cached = await measure([profile], own, { usage: { used: 0, total: 0 } });
+            expect(cached.shown).toContainEqual(expect.objectContaining({ used: 999, total: 1000 }));
+            const started = await measure([optIn], own, {});
+            expect(started.scanRequests).toHaveLength(1);
+            expect(started.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+        });
+
+        it.each(cases)('an edit of %s alone while the scan ran leaves the profile as it is now', async (...c) => {
+            const profile = profileOf(c);
+            const tab = connectedTab({ ...liveOf(c), savedServerId: 'P' }, '/photos');
+            const moved = { ...profile, ...c[3], options: { ...profile.options, ...c[3].options } };
+            const edited = await measure([profile], tab, { manual: true, whileScanning: store => store.set('P', structuredClone(moved)) });
+            expect(edited.store.get('P')).toEqual(moved);
+            const plain = await measure([profile], tab, { manual: true });
+            expect(plain.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+        });
+
+        it.each(cases)("a connect that differs in %s does not reuse the profile's live tab", (...c) => {
+            const open = { ...liveOf(c), savedServerId: 'P' };
+            expect(reusesOpenTab(open, { ...otherOf(c), savedServerId: 'P' }, c[1].protocol)).toBe(false);
+            expect(reusesOpenTab(open, { ...liveOf(c), savedServerId: 'P' }, c[1].protocol)).toBe(true);
+            // A tab's capture is about the destination it was made on.
+            expect(captureIsOf(scanCaptureOf(open, '/photos'), otherOf(c))).toBe(false);
+            expect(captureIsOf(scanCaptureOf(open, '/photos'), liveOf(c))).toBe(true);
+        });
+
+        it('reads one destination where the spellings differ but the connect lands on one', async () => {
+            // An implicit default port and a written one.
+            const sftp = { id: 'P', name: 'Box', protocol: 'sftp', host: 'box.example.test', username: 'u', initialPath: '/photos', options: {} };
+            const written = { ...sftp, host: 'box.example.test:22' };
+            const at22: ConnectionParams = { protocol: 'sftp', server: 'box.example.test', port: 22, username: 'u', password: '', options: {} };
+            for (const profile of [sftp, written]) {
+                expect((await adopt([profile], at22)).savedServerId).toBe('P');
+                const saved = await measure([profile], connectedTab({ ...at22, savedServerId: 'P' }, '/photos'), { manual: true });
+                expect(saved.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+            }
+            expect((await adopt([sftp], { ...at22, port: 2222 })).savedServerId).toBeUndefined();
+            // A DAV host with a path of its own: the builder ignores the base.
+            const dav = { id: 'P', name: 'Dav', protocol: 'webdav', host: 'https://dav.example.test/dav', port: 443, username: 'u', initialPath: '/photos', options: { basePath: '/team-a' } };
+            const other: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test/dav', port: 443, username: 'u', password: '', options: { basePath: '/team-b' } };
+            expect((await adopt([dav], other)).savedServerId).toBe('P');
+            const davSaved = await measure([dav], connectedTab({ ...other, savedServerId: 'P' }, '/photos'), { manual: true });
+            expect(davSaved.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+            expect(reusesOpenTab({ ...other, options: { basePath: '/team-a' }, savedServerId: 'P' }, { ...other, savedServerId: 'P' }, 'webdav')).toBe(true);
+        });
+
+        it("saves a bucket's encryption only on a profile that still names that bucket", async () => {
+            const b2 = { id: 'B', name: 'B2', protocol: 'backblaze', host: 'api.backblazeb2.com', username: 'key-id', options: { bucket: 'bucket-a' } };
+            const params: ConnectionParams = { protocol: 'backblaze', server: 'api.backblazeb2.com', username: 'key-id', password: '', options: { bucket: 'bucket-a' }, savedServerId: 'B' };
+            /** `afterLookup` edits the store once the profile was looked up,
+             *  before the answer is written. */
+            const read = async (tabParams: ConnectionParams, afterLookup?: (store: Map<string, Record<string, unknown>>) => void) => {
+                const store = new Map<string, Record<string, unknown>>([['B', structuredClone(b2)]]);
+                const slice = await runAppSlice(appBetween('  const persistBucketEncryptionToProfile = async (', '\n  };\n')
+                    + appBetween('  const fetchBucketEncryption = async (', '\n  };\n'), {
+                    invoke: vi.fn(async () => ({ state: 'on', mode: 'SSE-B2', algorithm: 'AES256' })),
+                    loadSavedServerProfiles: async () => {
+                        const listed = [...store.values()].map(p => structuredClone(p));
+                        afterLookup?.(store);
+                        return listed;
+                    },
+                    mergeSavedServerProfile: async (id: string, update: (p: Record<string, unknown>) => Record<string, unknown>) => {
+                        const current = store.get(id);
+                        if (current) store.set(id, update(current));
+                        return [...store.values()];
+                    },
+                    resolveQuotaOwner, profileOwnsConnection,
+                }, 'fetchBucketEncryption') as (protocol: string, tab: QuotaTab) => Promise<void>;
+                await slice('backblaze', connectedTab(tabParams, '/'));
+                await vi.waitFor(() => expect(store.get('B')).toBeDefined());
+                await new Promise(resolve => setTimeout(resolve, 0));
+                return store.get('B');
+            };
+            expect(await read(params)).toMatchObject({ lastBucketEncryption: { state: 'on' } });
+            // Another bucket under B's id.
+            expect(await read({ ...params, options: { bucket: 'bucket-b' } })).toEqual(b2);
+            // B moved to another bucket while the answer was on its way.
+            const moved = { ...b2, options: { bucket: 'bucket-b' } };
+            expect(await read(params, store => store.set('B', structuredClone(moved)))).toEqual(moved);
+        });
+
+        it('bumps the used figure after an upload only on a profile the connection lands on', async () => {
+            const profile = { id: 'P', name: 'Box', protocol: 'sftp', host: 'box.example.test', port: 22, username: 'u', options: {}, lastQuota: baseline };
+            const bump = async (params: ConnectionParams) => {
+                const store = new Map<string, Record<string, unknown>>([['P', structuredClone(profile)]]);
+                const slice = await runAppSlice(appBetween('  const resolveLiveProfile = (', '\n  };\n')
+                    + appBetween('  const handleQuotaAfterTransfer = (', '\n  };\n'), {
+                    sessions: [{ id: 'tab', savedServerId: params.savedServerId, connectionParams: params }], activeSessionId: 'tab',
+                    liveConnectionParams: params, connectionSupportsStorageQuota: () => false, s3PresetReportsUsage: () => false,
+                    setStorageQuota: vi.fn(), setServersRefreshKey: vi.fn(),
+                    loadSavedServerProfiles: async () => [...store.values()].map(p => structuredClone(p)),
+                    mergeSavedServerProfile: async (id: string, update: (p: Record<string, unknown>) => Record<string, unknown>) => {
+                        const current = store.get(id);
+                        if (current) store.set(id, update(current));
+                        return [...store.values()];
+                    },
+                    resolveEffectiveQuota: (used: number, total: number) => ({ used, total, totalSource: 'none' }),
+                    profileMatchesConnection, profileOwnsConnection,
+                }, 'handleQuotaAfterTransfer') as (info: { direction: string; bytes: number }) => void;
+                slice({ direction: 'upload', bytes: 1 });
+                await new Promise(resolve => setTimeout(resolve, 0));
+                await new Promise(resolve => setTimeout(resolve, 0));
+                return store.get('P')!.lastQuota as { used: number };
+            };
+            const live: ConnectionParams = { protocol: 'sftp', server: 'box.example.test', port: 22, username: 'u', password: '', savedServerId: 'P' };
+            expect((await bump(live)).used).toBe(1000);
+            expect((await bump({ ...live, port: 2222 })).used).toBe(999);
+        });
     });
 
     // #385: the modes of a provider whose modes address one account (Koofr:
@@ -2381,6 +2569,17 @@ describe('Where a used-storage figure is saved', () => {
             // Another account of the same provider: not this card's quota.
             const stranger = await measure([webdavCard], connectedTab({ ...overApi, username: 'you@example.test' }, '/photos'), { usage: { used: 5, total: 100 } });
             expect(stranger.store.get('K')).toEqual(webdavCard);
+        });
+
+        it('adopts a crypt card of the other mode only, never one of the same mode the exact match refused', async () => {
+            // The WebDAV card on its own port: a WebDAV connect to another port
+            // of the same host, same user, is another destination, not a
+            // sibling mode (review on #1712).
+            const otherPort: ConnectionParams = { ...davLive, server: 'https://app.koofr.net:8443/dav/Koofr' };
+            expect((await adopt([webdavCard], otherPort)).savedServerId).toBeUndefined();
+            expect((await adopt([webdavCard], davLive)).savedServerId).toBe('K');
+            // Positive control: the API mode adopts the WebDAV card (#385).
+            expect((await adopt([webdavCard], apiParams)).savedServerId).toBe('K');
         });
 
         it("never saves a folder scan read over the API on the WebDAV card, its start folder or not", async () => {
@@ -2415,7 +2614,7 @@ describe('Where a used-storage figure is saved', () => {
         const params: ConnectionParams = { protocol: 'sftp', server: 'box.example.test', port: 22, username: 'u', password: '', savedServerId: 'S' };
         // The connect was given no folder and landed in /home/u.
         const landed = (current: string): QuotaTab => ({ params, savedServerId: 'S', currentPath: current,
-            capture: { endpoint: connectEndpoint(params), root: '/', start: '/home/u' } });
+            capture: scanCaptureOf(params, '/', '/home/u') });
         const home = await measure([sftp], landed('/home/u'), { manual: true });
         expect(home.scanRequests).toEqual([{ path: '/home/u' }]);
         expect(home.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
@@ -2426,18 +2625,18 @@ describe('Where a used-storage figure is saved', () => {
         // landed where a connect of the profile lands: its login folder is
         // the profile's start, and a subfolder is not.
         const { savedServerId: _sid, ...quickParams } = params;
-        const quick = (current: string, endpoint = connectEndpoint(quickParams)): QuotaTab => ({ params: quickParams, savedServerId: null,
-            currentPath: current, capture: { endpoint, root: '/', start: '/home/u' } });
+        const quick = (current: string, openedBy: ConnectionParams = quickParams): QuotaTab => ({ params: quickParams, savedServerId: null,
+            currentPath: current, capture: scanCaptureOf(openedBy, '/', '/home/u') });
         const quickHome = await measure([sftp], quick('/home/u'), { manual: true });
         expect(quickHome.scanRequests).toEqual([{ path: '/home/u' }]);
         expect(quickHome.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
         expect((await measure([sftp], quick('/home/u/src'), { manual: true })).store.get('S')).toEqual(sftp);
         // A capture made on another endpoint is not this connection's.
-        const elsewhere = await measure([sftp], quick('/home/u', connectEndpoint({ ...quickParams, server: 'other.example.test' })), { manual: true });
+        const elsewhere = await measure([sftp], quick('/home/u', { ...quickParams, server: 'other.example.test' }), { manual: true });
         expect(elsewhere.store.get('S')).toEqual(sftp);
         // A connect that opened a folder of its own recorded no login folder.
         const given = await measure([sftp], { params, savedServerId: 'S', currentPath: '/home/u',
-            capture: { endpoint: connectEndpoint(params), root: '/srv' } }, { manual: true });
+            capture: scanCaptureOf(params, '/srv') }, { manual: true });
         expect(given.store.get('S')).toEqual(sftp);
     });
 });

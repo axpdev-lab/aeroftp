@@ -3,6 +3,7 @@
 
 import { connectionProtocol } from '../providers/connectionManifest';
 import type { ConnectionParams } from '../types';
+import { sameDestination } from './legacyStartFolder';
 import { loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
 
 /** The arguments of `provider_probe_alive` for the tab whose connection is
@@ -57,12 +58,14 @@ const sameWebdavCollection = (tab: ConnectionParams, wanted: ConnectionParams, p
 /** Whether a connect for `wanted` may reactivate the open tab whose
  *  connection is `tab` instead of connecting again (#128-C). Two tabs of
  *  one saved profile are the same account, but a request can carry a saved
- *  profile's id for another WebDAV collection (a Quick Connect that the
- *  profile lookup matched on host and user), so the collection is compared
- *  as well; without saved profiles the whole target is. */
+ *  profile's id for another destination (a Quick Connect the profile lookup
+ *  matched, a profile edited since the tab opened: another WebDAV
+ *  collection, port or bucket), so the destination the connect lands on is
+ *  compared as well (`sameDestination`, the rule the profile lookup uses);
+ *  without saved profiles the whole target is. */
 export const reusesOpenTab = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean => {
     if (tab.protocol !== protocol) return false;
     return (tab.savedServerId && wanted.savedServerId)
-        ? tab.savedServerId === wanted.savedServerId && sameWebdavCollection(tab, wanted, protocol)
+        ? tab.savedServerId === wanted.savedServerId && sameDestination(tab, wanted)
         : sameQuickConnectTarget(tab, wanted, protocol);
 };

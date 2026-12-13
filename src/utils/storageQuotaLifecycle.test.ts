@@ -6,7 +6,7 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { connectEndpoint, liveProfileScanRoot, sameEndpoint, type ScanCapture } from './legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, sameEndpoint, scanCaptureOf, type ScanCapture } from './legacyStartFolder';
 import { profileHoldsAccount, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from './quotaOwner';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
@@ -246,11 +246,11 @@ describe('App used-storage scan lifecycle', () => {
     expect(f.scanArgs).toEqual([{ path: '/dav/' }]);
     // The connection opened `/` (the answer was `absent` then): the newer
     // `present` must not move the scan off the folder it opened.
-    f.session.scanCapture = { endpoint: connectEndpoint(f.params), root: '/' };
+    f.session.scanCapture = scanCaptureOf(f.params, '/');
     await f.runtime.scan();
     expect(f.scanArgs[1]).toEqual({ path: '/' });
     // A reconnect recaptures: the tab's capture now names the folder it opened.
-    f.session.scanCapture = { endpoint: connectEndpoint(f.params), root: '/dav/' };
+    f.session.scanCapture = scanCaptureOf(f.params, '/dav/');
     await f.runtime.scan();
     expect(f.scanArgs[2]).toEqual({ path: '/dav/' });
   });
@@ -261,13 +261,12 @@ describe('App used-storage scan lifecycle', () => {
         holdFirstProfileRead: false, protocol: 'webdav', providerId: 'jianguoyun', username: 'u',
         host: 'https://dav.jianguoyun.com', livePort: 443, initialPath: '/dav/', davFolder,
       });
-      const endpoint = connectEndpoint(f.params);
       // Tab 1 connects profile A at /reports and keeps its capture; tab 2,
       // a Quick Connect of the same profile, opens /other afterwards. The
       // scan reads the capture of the tab the render shows, never another
       // tab's.
-      const tab1 = { endpoint, root: '/reports' };
-      const tab2 = { endpoint, root: '/other' };
+      const tab1 = scanCaptureOf(f.params, '/reports');
+      const tab2 = scanCaptureOf(f.params, '/other');
       f.session.scanCapture = tab2;
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
