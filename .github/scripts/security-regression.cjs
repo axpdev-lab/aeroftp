@@ -317,6 +317,7 @@ function checkGitConfigIsolation() {
     'canonicalize_plain',
     'reject_disabled_filters_for_stage',
     'reject_outgoing_lfs_push',
+    '--source=',
     'reject_unsafe_repo_push_config',
   ];
 
@@ -339,6 +340,8 @@ function checkGitConfigIsolation() {
       providerCmds.includes('crate::coding_git::validate_git_context_root(') &&
       providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
       providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push(') &&
+      providerCmds.includes('resolve_github_push_target(') &&
+      providerCmds.includes('&push_refspec') &&
       providerCmds.includes('push_url_matches_github_repo(') &&
       providerCmds.includes('"protocol.allow=never"') &&
       providerCmds.includes('"protocol.ext.allow=never"') &&

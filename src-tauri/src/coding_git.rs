@@ -1483,34 +1483,46 @@ fn reject_disabled_filters_for_stage(
     Ok(())
 }
 
-/// Refuse `github_push_local` when outgoing commits require Git LFS object
-/// upload. Because `github_push_local` intentionally disables git hooks
-/// (`--no-verify` + `core.hooksPath=<NULL_DEVICE>`), `git-lfs pre-push` does
-/// not run and pushing LFS pointer commits would leave missing LFS objects on
-/// the remote.
-pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result<(), String> {
-    let branch_out = run_isolated_git_output(
-        root,
-        &str_git_args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
-    )?;
-    let branch = if branch_out.status.success() {
-        let name = String::from_utf8_lossy(&branch_out.stdout)
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            None
-        } else {
-            Some(name)
+/// Refuse `github_push_local` when outgoing commits on `HEAD` (towards
+/// `push_remote` / optional `remote_branch`) require Git LFS object upload.
+/// Because `github_push_local` intentionally disables git hooks (`--no-verify`
+/// and `core.hooksPath=<NULL_DEVICE>`), `git-lfs pre-push` does not run and
+/// pushing LFS pointer commits would leave missing LFS objects on the remote.
+/// Evaluates `.gitattributes` against each outgoing commit's committed tree
+/// (`git check-attr --source=<commit>`) rather than the working tree so
+/// uncommitted `.gitattributes` edits cannot cause false positives.
+pub(crate) fn reject_outgoing_lfs_push(
+    root: &Path,
+    push_remote: &str,
+    remote_branch: Option<&str>,
+) -> Result<(), String> {
+    let target_branch = match remote_branch {
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ => {
+            let branch_out = run_isolated_git_output(
+                root,
+                &str_git_args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            )?;
+            if branch_out.status.success() {
+                let name = String::from_utf8_lossy(&branch_out.stdout)
+                    .trim()
+                    .to_string();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name)
+                }
+            } else {
+                None
+            }
         }
-    } else {
-        None
     };
 
     let mut range_args: Vec<OsString> = vec![
         "log".into(),
         "--root".into(),
         "-m".into(),
-        "--format=".into(),
+        "--format=%x01%H".into(),
         "--raw".into(),
         "-z".into(),
         "--no-renames".into(),
@@ -1521,7 +1533,7 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
     ];
 
     let mut used_tracking_ref = false;
-    if let Some(ref branch_name) = branch {
+    if let Some(ref branch_name) = target_branch {
         let remote_ref = format!("refs/remotes/{push_remote}/{branch_name}");
         let verify = run_isolated_git_output(
             root,
@@ -1554,21 +1566,29 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
     }
 
     let mut outgoing_oids: BTreeSet<String> = BTreeSet::new();
-    let mut outgoing_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut outgoing_paths_by_commit: BTreeMap<String, BTreeSet<Vec<u8>>> = BTreeMap::new();
+    let mut current_commit: Option<String> = None;
     let mut raw_tokens = log_out.stdout.split(|&b| b == 0);
-    while let Some(raw_meta) = raw_tokens.next() {
-        let trimmed_meta = raw_meta
+    while let Some(raw_token) = raw_tokens.next() {
+        let trimmed = raw_token
             .iter()
             .position(|&b| b != b'\n' && b != b'\r')
-            .map(|idx| &raw_meta[idx..])
+            .map(|idx| &raw_token[idx..])
             .unwrap_or(&[]);
-        if !trimmed_meta.starts_with(b":") {
+        if let Some(commit_bytes) = trimmed.strip_prefix(&[0x01]) {
+            let oid = String::from_utf8_lossy(commit_bytes).trim().to_string();
+            if !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                current_commit = Some(oid);
+            }
+            continue;
+        }
+        if !trimmed.starts_with(b":") {
             continue;
         }
         let Some(path_bytes) = raw_tokens.next() else {
             break;
         };
-        let meta = String::from_utf8_lossy(&trimmed_meta[1..]);
+        let meta = String::from_utf8_lossy(&trimmed[1..]);
         let mut parts = meta.split_whitespace();
         let _old_mode = parts.next();
         let Some(new_mode) = parts.next() else {
@@ -1584,7 +1604,12 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
         {
             outgoing_oids.insert(new_oid.to_string());
             if !path_bytes.is_empty() {
-                outgoing_paths.insert(path_bytes.to_vec());
+                if let Some(ref commit_oid) = current_commit {
+                    outgoing_paths_by_commit
+                        .entry(commit_oid.clone())
+                        .or_default()
+                        .insert(path_bytes.to_vec());
+                }
             }
         }
     }
@@ -1593,18 +1618,41 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
         return Ok(());
     }
 
-    // 1. Check whether any outgoing path is marked `filter=lfs` in `.gitattributes`.
-    if !outgoing_paths.is_empty() {
+    // 1. Check whether any outgoing path is marked `filter=lfs` in the
+    // committed `.gitattributes` tree of the commit that introduced/modified it
+    // (`--source=<commit>` ignores uncommitted working-tree `.gitattributes`).
+    for (commit_oid, paths) in &outgoing_paths_by_commit {
+        if paths.is_empty() {
+            continue;
+        }
         let mut attr_stdin = Vec::new();
-        for path in &outgoing_paths {
+        for path in paths {
             attr_stdin.extend_from_slice(path);
             attr_stdin.push(0);
         }
-        let attr_out = run_isolated_git_output_with_stdin(
+        let source_flag = format!("--source={commit_oid}");
+        let mut attr_out = run_isolated_git_output_with_stdin(
             root,
-            &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
+            &[
+                OsString::from("check-attr"),
+                OsString::from(&source_flag),
+                OsString::from("--stdin"),
+                OsString::from("-z"),
+                OsString::from("filter"),
+            ],
             &attr_stdin,
         )?;
+        if !attr_out.status.success() {
+            let stderr = String::from_utf8_lossy(&attr_out.stderr);
+            if stderr.contains("unknown option") && stderr.contains("source") {
+                // Git < 2.40 fallback when `--source` is unavailable.
+                attr_out = run_isolated_git_output_with_stdin(
+                    root,
+                    &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
+                    &attr_stdin,
+                )?;
+            }
+        }
         if !attr_out.status.success() {
             let stderr = String::from_utf8_lossy(&attr_out.stderr);
             return Err(format!(
@@ -3120,7 +3168,7 @@ UU conflict.txt
         fs::write(repo.path().join("plain.txt"), "hello\n").expect("write plain");
         run(repo.path(), &["add", "plain.txt"]);
         run(repo.path(), &["commit", "-qm", "normal change"]);
-        reject_outgoing_lfs_push(repo.path(), "origin").expect("normal commit must pass");
+        reject_outgoing_lfs_push(repo.path(), "origin", None).expect("normal commit must pass");
 
         // Synthetic Git LFS pointer commit is refused (without network).
         let lfs_pointer = concat!(
@@ -3132,7 +3180,7 @@ UU conflict.txt
         run(repo.path(), &["add", "blob.dat"]);
         run(repo.path(), &["commit", "-qm", "add lfs pointer"]);
 
-        let err = reject_outgoing_lfs_push(repo.path(), "origin")
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect_err("outgoing LFS pointer commit must be refused");
         assert!(err.contains("Git LFS"), "{err}");
 
@@ -3142,7 +3190,7 @@ UU conflict.txt
         fs::write(repo.path().join("after.txt"), "ok\n").expect("write after");
         run(repo.path(), &["add", "after.txt"]);
         run(repo.path(), &["commit", "-qm", "after lfs"]);
-        reject_outgoing_lfs_push(repo.path(), "origin")
+        reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect("plain commit after already-pushed LFS commit must pass");
     }
 
@@ -3304,8 +3352,46 @@ UU conflict.txt
         run(repo.path(), &["add", "caf\u{e9}/model.bin"]);
         run(repo.path(), &["commit", "-qm", "add non-ascii lfs file"]);
 
-        let err = reject_outgoing_lfs_push(repo.path(), "origin")
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect_err("non-ASCII path matching filter=lfs must be refused");
+        assert!(err.contains("Git LFS"), "{err}");
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_ignores_uncommitted_gitattributes_and_checks_committed_trees() {
+        let bare = tempfile::tempdir().expect("bare remote");
+        run(bare.path(), &["init", "--bare", "-q"]);
+
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        // 1. Commit an ordinary binary file with NO committed `.gitattributes`.
+        fs::write(repo.path().join("model.bin"), b"\x00\x01\x02ORDINARY").expect("write bin");
+        run(repo.path(), &["add", "model.bin"]);
+        run(repo.path(), &["commit", "-qm", "ordinary binary"]);
+
+        // An uncommitted `.gitattributes` in the working tree must NOT trigger
+        // a false positive against the already-committed ordinary file.
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("write attrs");
+        reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect("uncommitted .gitattributes must not cause a false positive");
+
+        // 2. If an outgoing commit DID have `.gitattributes` (`*.bin filter=lfs`)
+        // committed alongside a `.bin` file, even removing `.gitattributes` in a
+        // subsequent commit still catches the earlier outgoing commit's tree.
+        fs::write(repo.path().join("tracked.bin"), b"\x04\x05\x06LFS").expect("write tracked");
+        run(repo.path(), &["add", ".gitattributes", "tracked.bin"]);
+        run(repo.path(), &["commit", "-qm", "add lfs attr and file"]);
+        fs::remove_file(repo.path().join(".gitattributes")).expect("rm attrs");
+        run(repo.path(), &["add", "-u", ".gitattributes"]);
+        run(repo.path(), &["commit", "-qm", "remove attrs later"]);
+
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect_err("outgoing commit with committed filter=lfs must still be refused");
         assert!(err.contains("Git LFS"), "{err}");
     }
 }

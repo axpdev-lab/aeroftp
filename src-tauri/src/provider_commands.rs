@@ -16255,6 +16255,75 @@ fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
     normalized == expected_path
 }
 
+struct GitHubPushTarget {
+    remote: String,
+    remote_branch: String,
+    refspec: String,
+}
+
+/// Resolve the exact remote and explicit single-branch refspec
+/// (`refs/heads/<local>:refs/heads/<remote_branch>`) that `github_push_local`
+/// will push. Passing an explicit refspec guarantees `git push` transfers ONLY
+/// the verified `HEAD` branch even if `push.default=matching` or multi-branch
+/// `remote.<name>.push` refspecs are configured.
+async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushTarget, String> {
+    let branch_out =
+        git_command_isolated(&["symbolic-ref", "--quiet", "--short", "HEAD"], dir).await?;
+    if !branch_out.status.success() {
+        return Err("Cannot push from a detached HEAD. Check out a branch first.".to_string());
+    }
+    let local_branch = String::from_utf8_lossy(&branch_out.stdout)
+        .trim()
+        .to_string();
+    if local_branch.is_empty()
+        || local_branch.starts_with('-')
+        || local_branch
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git branch name: '{}'", local_branch));
+    }
+
+    let remote = resolve_github_push_remote(dir).await?;
+
+    // If `branch.<local>.remote` matches the selected push remote and
+    // `branch.<local>.merge` names a branch under `refs/heads/`, push to that
+    // upstream branch; otherwise push to the same branch name on `remote`.
+    let mut remote_branch = local_branch.clone();
+    let tracked_remote_key = format!("branch.{local_branch}.remote");
+    if let Ok(tracked_out) =
+        git_command_isolated(&["config", "--includes", "--get", &tracked_remote_key], dir).await
+    {
+        if tracked_out.status.success()
+            && String::from_utf8_lossy(&tracked_out.stdout).trim() == remote
+        {
+            let merge_key = format!("branch.{local_branch}.merge");
+            if let Ok(merge_out) =
+                git_command_isolated(&["config", "--includes", "--get", &merge_key], dir).await
+            {
+                if merge_out.status.success() {
+                    let merge_ref = String::from_utf8_lossy(&merge_out.stdout);
+                    if let Some(target) = merge_ref.trim().strip_prefix("refs/heads/") {
+                        if !target.is_empty()
+                            && !target.starts_with('-')
+                            && !target.chars().any(|c| c.is_whitespace() || c.is_control())
+                        {
+                            remote_branch = target.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let refspec = format!("refs/heads/{local_branch}:refs/heads/{remote_branch}");
+    Ok(GitHubPushTarget {
+        remote,
+        remote_branch,
+        refspec,
+    })
+}
+
 /// Resolve the remote name that `git push` will target for `dir` using fully
 /// isolated git config queries in Git's documented precedence order:
 /// `branch.<name>.pushRemote` -> `remote.pushDefault` -> `branch.<name>.remote` -> `"origin"`.
@@ -16556,7 +16625,9 @@ pub async fn github_push_local(
     .await
     .map_err(|e| format!("Git config inspection task failed: {}", e))??;
 
-    let push_remote = resolve_github_push_remote(&canonical).await?;
+    let push_target = resolve_github_push_target(&canonical).await?;
+    let push_remote = push_target.remote;
+    let push_refspec = push_target.refspec;
     let push_urls_out = git_command_isolated(
         &["remote", "get-url", "--push", "--all", "--", &push_remote],
         &canonical,
@@ -16587,8 +16658,13 @@ pub async fn github_push_local(
 
     let lfs_check_dir = canonical.clone();
     let lfs_remote = push_remote.clone();
+    let lfs_remote_branch = push_target.remote_branch;
     tokio::task::spawn_blocking(move || {
-        crate::coding_git::reject_outgoing_lfs_push(&lfs_check_dir, &lfs_remote)
+        crate::coding_git::reject_outgoing_lfs_push(
+            &lfs_check_dir,
+            &lfs_remote,
+            Some(&lfs_remote_branch),
+        )
     })
     .await
     .map_err(|e| format!("Git LFS check task failed: {}", e))??;
@@ -16601,6 +16677,7 @@ pub async fn github_push_local(
             "--recurse-submodules=no",
             "--",
             &push_remote,
+            &push_refspec,
         ],
         &canonical,
     )
@@ -20071,10 +20148,10 @@ mod tests {
         normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
         normalize_remote_files_for_compare, oauth_callback_endpoint, push_url_matches_github_repo,
         rclone_decrypted_size, remote_matches_repo, resolve_compare_overlay_keys,
-        resolve_github_push_remote, run_cancellable_connect, run_cancellable_listing,
-        sanitize_remote_filename, verify_path_containment, ConnectTokenGuard,
-        ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams, ProviderState,
-        TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
+        resolve_github_push_remote, resolve_github_push_target, run_cancellable_connect,
+        run_cancellable_listing, sanitize_remote_filename, verify_path_containment,
+        ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams,
+        ProviderState, TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
     };
     use crate::crypt_compare::decrypt_rel_rclone;
     use crate::rclone_crypt::{
@@ -28067,6 +28144,110 @@ mod tests {
         assert_eq!(
             resolve_github_push_remote(dir.path()).await.unwrap(),
             "team/fork"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_target_pins_single_branch_under_matching_push_default() {
+        let bare = tempfile::tempdir().expect("bare remote");
+        let dir = tempfile::tempdir().expect("working repo");
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .env("GIT_CONFIG_GLOBAL", crate::coding_git::NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(bare.path(), &["init", "--bare", "-q"]);
+        run_git(dir.path(), &["init", "-q"]);
+        run_git(dir.path(), &["config", "user.name", "Aero Test"]);
+        run_git(dir.path(), &["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "init\n").expect("write");
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-qm", "init"]);
+        let main_branch = run_git(dir.path(), &["symbolic-ref", "--short", "HEAD"]);
+        run_git(
+            dir.path(),
+            &["remote", "add", "origin", &bare.path().to_string_lossy()],
+        );
+        run_git(dir.path(), &["push", "-q", "-u", "origin", &main_branch]);
+
+        // Create a second branch with an unpushed LFS pointer commit and also
+        // configure `push.default=matching` + wildcard `remote.origin.push`.
+        run_git(dir.path(), &["checkout", "-q", "-b", "lfs-side"]);
+        run_git(dir.path(), &["push", "-q", "-u", "origin", "lfs-side"]);
+        let lfs_before = run_git(bare.path(), &["rev-parse", "refs/heads/lfs-side"]);
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 999\n"
+        );
+        std::fs::write(dir.path().join("big.bin"), lfs_pointer).expect("write lfs");
+        run_git(dir.path(), &["add", "big.bin"]);
+        run_git(dir.path(), &["commit", "-qm", "unpushed lfs pointer"]);
+
+        // Switch back to main branch and make a normal commit.
+        run_git(dir.path(), &["checkout", "-q", &main_branch]);
+        run_git(dir.path(), &["config", "push.default", "matching"]);
+        run_git(
+            dir.path(),
+            &["config", "remote.origin.push", "refs/heads/*:refs/heads/*"],
+        );
+        std::fs::write(dir.path().join("plain.txt"), "ok\n").expect("write plain");
+        run_git(dir.path(), &["add", "plain.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "normal main commit"]);
+
+        let target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(target.remote, "origin");
+        assert_eq!(target.remote_branch, main_branch);
+        assert_eq!(
+            target.refspec,
+            format!("refs/heads/{main_branch}:refs/heads/{main_branch}")
+        );
+
+        // Passing the explicit refspec pushes ONLY `main_branch`, never `lfs-side`.
+        let push_out = std::process::Command::new("git")
+            .args([
+                "push",
+                "--no-verify",
+                "--no-signed",
+                "--recurse-submodules=no",
+                "--",
+                &target.remote,
+                &target.refspec,
+            ])
+            .current_dir(dir.path())
+            .env("GIT_CONFIG_GLOBAL", crate::coding_git::NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("push");
+        assert!(
+            push_out.status.success(),
+            "explicit single-branch push failed: {}",
+            String::from_utf8_lossy(&push_out.stderr)
+        );
+        assert_eq!(
+            run_git(bare.path(), &["rev-parse", "refs/heads/lfs-side"]),
+            lfs_before,
+            "uninspected secondary branch with LFS pointer must NOT be pushed"
+        );
+        assert_eq!(
+            run_git(
+                bare.path(),
+                &["rev-parse", &format!("refs/heads/{main_branch}")]
+            ),
+            run_git(dir.path(), &["rev-parse", "HEAD"]),
+            "inspected HEAD branch must be pushed"
         );
     }
 
