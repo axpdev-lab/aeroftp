@@ -68636,17 +68636,21 @@ async fn cmd_crypt_unbind(cli: &Cli, format: OutputFormat) -> i32 {
             return 5;
         }
     };
-    let profile_id = match resolve_profile_id_for_query(cli, &store, profile_query, format) {
-        Ok((id, _)) => id,
-        Err(code) => return code,
-    };
-    if let Err(e) = update_profile_field_in_vault(
-        cli,
-        &store,
-        &profile_id,
-        "aeroCryptOverlay",
-        serde_json::Value::Null,
-    ) {
+    // The binding is removed in one transaction on the partition of the
+    // account the profile was read under, never in the legacy blob alone: a
+    // blob-only unbind would report success while the partition, which the
+    // next connect reads, keeps the binding (review on #1712).
+    let (profile_id, account) =
+        match resolve_profile_id_for_query(cli, &store, profile_query, format) {
+            Ok(found) => found,
+            Err(code) => return code,
+        };
+    if let Err(e) = change_saved_profile_in_partition(&store, account, &profile_id, |stored| {
+        if let Some(fields) = stored.as_object_mut() {
+            fields.remove("aeroCryptOverlay");
+        }
+        Ok(())
+    }) {
         print_error(format, &format!("Failed to unbind overlay: {}", e), 5);
         return 5;
     }
@@ -92163,6 +92167,109 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_crypt_bind_decides_from_its_one_verified_profile",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt unbind` removes the binding in the partition of the account its
+    /// profile was read under, never in the legacy blob alone (review on
+    /// #1712). With the partition unavailable for the write, and with the
+    /// profile deleted by another process before it, the unbind exits 5 with
+    /// the partition and the blob unchanged. An ordinary unbind removes only
+    /// `aeroCryptOverlay`, keeps every other field, and the blob mirrors the
+    /// partition after it.
+    #[test]
+    fn a_crypt_unbind_clears_the_binding_in_its_partition_only() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_UNBIND_PARTITION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                cli.profile = Some("enc_u".to_string());
+                cli.quiet = true;
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let original = serde_json::json!({
+                    "id": "enc_u", "name": "enc_u", "protocol": "webdav",
+                    "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                    "initialPath": "/vault", "note": "kept",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt", "remoteScope": "/vault",
+                        "withHeader": true
+                    },
+                });
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&original),
+                    )
+                    .unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&[&original]).unwrap(),
+                        )
+                        .unwrap();
+                };
+                let snapshot = || {
+                    let blob: serde_json::Value =
+                        serde_json::from_str(&store.get("config_server_profiles").unwrap())
+                            .unwrap();
+                    (
+                        up::cli_list_server_profiles_for_user(&store, alice).unwrap(),
+                        blob,
+                    )
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let unbind = || rt.block_on(cmd_crypt_unbind(&cli, OutputFormat::Text));
+
+                // The partition cannot take the write: nothing changes.
+                reset();
+                let before = snapshot();
+                tests::arm_profile_write_failure();
+                assert_eq!(unbind(), 5, "unavailable partition");
+                assert!(before == snapshot(), "partition and blob unchanged");
+
+                // The profile deleted by another process before the write.
+                reset();
+                tests::on_step(move |step| {
+                    if step == "profile-transaction" {
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_replace_server_profiles_for_user(&store, alice, &[]).unwrap();
+                    }
+                });
+                assert_eq!(unbind(), 5, "profile gone");
+                tests::clear_step_hook();
+                let (partition, blob) = snapshot();
+                assert!(partition.is_empty(), "the delete stands");
+                assert_eq!(blob, serde_json::json!([original]), "the blob is untouched");
+
+                // Ordinary unbind: only the binding goes.
+                reset();
+                assert_eq!(unbind(), 0, "unbind");
+                let mut expected = original.clone();
+                expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                let (partition, blob) = snapshot();
+                assert_eq!(partition, vec![expected.clone()], "every other field kept");
+                assert_eq!(blob, serde_json::json!([expected]), "the blob mirrors it");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_unbind_clears_the_binding_in_its_partition_only",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
