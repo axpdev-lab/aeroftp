@@ -2271,7 +2271,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         const run = await switchThenScan({ liveSlot: false, saved: false, tab: { params: params as unknown as ConnectionParams, opened: null }, settled: async () => undefined });
         const probe = run.invoke.mock.calls.find(([command]) => command === 'provider_probe_alive')?.[1] as Record<string, unknown>;
         expect(probe).toBeDefined();
-        const [, sent] = run.providerConnects[0] as [string, Record<string, unknown>];
+        const sent = run.providerConnects[0][1] as Record<string, unknown>;
         for (let k = 0; k < keys.length; k += 2) {
             expect(sent[keys[k + 1]], keys[k + 1]).toBeTruthy();
             expect(probe[keys[k]], keys[k]).toBe(sent[keys[k + 1]]);
@@ -2497,6 +2497,10 @@ describe('Where a used-storage figure is saved', () => {
                 { basePath: '/dav/{username}' }, { options: { basePath: '/dav/x?y' } }],
             ['the WebDAV base a user name with # fills', { protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'x#y' },
                 { basePath: '/dav/{username}' }, { options: { basePath: '/dav/x#y' } }],
+            // R10 review: the provider trims the path alone, so a slash that
+            // ends the base's query is part of the request (/dav/?view=x/).
+            ['the slash that ends a WebDAV base query', { protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: 'u' },
+                { basePath: '/dav?view=x/' }, { options: { basePath: '/dav?view=x' } }],
             // The endpoint's path prefix keeps its case on the wire
             // (providers/s3.rs endpoint()): /Team/b/ and /team/b/ are two trees.
             ['the S3 endpoint path case', { protocol: 's3', host: 'https://gateway.example.test/Team', port: 443, username: 'AKIAFIXTURE' },
@@ -2634,6 +2638,13 @@ describe('Where a used-storage figure is saved', () => {
             const davSaved = await measure([dav], connectedTab({ ...other, savedServerId: 'P' }, '/photos'), { manual: true });
             expect(davSaved.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
             expect(reusesOpenTab({ ...other, options: { basePath: '/team-a' }, savedServerId: 'P' }, { ...other, savedServerId: 'P' }, 'webdav')).toBe(true);
+            // A base with or without its trailing slash is one collection.
+            const slashed: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: 'u', password: '', options: { basePath: '/dav/' } };
+            const bare = { ...slashed, options: { basePath: '/dav' } };
+            expect(reusesOpenTab({ ...slashed, savedServerId: 'P' }, { ...bare, savedServerId: 'P' }, 'webdav')).toBe(true);
+            // Without ids the raw base still decides, as before.
+            expect(reusesOpenTab(slashed, bare, 'webdav')).toBe(false);
+            expect((await adopt([{ ...dav, id: 'D', host: 'https://dav.example.test', options: { basePath: '/dav/' } }], bare)).savedServerId).toBe('D');
             // A user name the URL encodes, written in the base the way the
             // backend fills it, is the same request (/dav/x%3Fy/).
             const encoded: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: 'x?y', password: '', options: { basePath: '/dav/x%3Fy' } };
@@ -2655,6 +2666,9 @@ describe('Where a used-storage figure is saved', () => {
             // so it matches no tab, capture or profile, not even its twin.
             const dotted: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: '..', password: '', options: { basePath: '/dav/{username}' } };
             expect(reusesOpenTab({ ...dotted, savedServerId: 'P' }, { ...dotted, savedServerId: 'P' }, 'webdav')).toBe(false);
+            // Two Quick Connect copies, and one with an id (R10 review).
+            expect(reusesOpenTab({ ...dotted }, { ...dotted }, 'webdav')).toBe(false);
+            expect(reusesOpenTab({ ...dotted, savedServerId: 'P' }, { ...dotted }, 'webdav')).toBe(false);
             expect(captureIsOf(scanCaptureOf(dotted, '/photos'), dotted)).toBe(false);
             expect(profileOwnsConnection({ id: 'P', name: 'Dav', protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: '..', initialPath: '/photos', options: { basePath: '/dav/{username}' } } as ServerProfile, dotted)).toBe(false);
         });

@@ -200,7 +200,7 @@ describe('sameQuickConnectTarget', () => {
     // transport. A schemeless host on 8443 is http for one tab and https for
     // the other: the request must not go on over the other's session.
     it.each([undefined, 'srv_dav'])('tells two WebDAV schemes on one host and port apart (one id: %s)', savedServerId => {
-        const dav = (scheme: string | undefined, server = 'dav.example.test', id?: string): ConnectionParams => ({
+        const dav = (scheme: 'auto' | 'http' | 'https' | undefined, server = 'dav.example.test', id?: string): ConnectionParams => ({
             protocol: 'webdav', server, port: 8443, username: 'alice', password: '', savedServerId: id,
             options: { basePath: '/team', ...(scheme && { webdavScheme: scheme }) },
         });
@@ -231,6 +231,28 @@ describe('sameQuickConnectTarget', () => {
         expect([ibm.endpoint, ibm.region]).toEqual(['https://s3.eu-de.cloud-object-storage.appdomain.cloud', 'eu-de']);
         // A generic S3 tab with no region signs with us-east-1, as its connect does.
         expect(probeAliveArgs({ protocol: 's3', server: '', username: 'k', password: '', options: { bucket: 'b' } }, 's3').region).toBe('us-east-1');
+    });
+
+    // Review R10 on #1712 (item 5): a URL whose {username} the backend
+    // refuses opens nothing, so two copies of it are no target, with or
+    // without ids; a connection with no server yet still compares.
+    it('refuses a WebDAV user name the URL cannot take on either side, with and without ids', () => {
+        const dotted: ConnectionParams = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: '..', password: '', options: { basePath: '/dav/{username}' } };
+        const noServer = { ...dotted, server: undefined as unknown as string };
+        expect(sameQuickConnectTarget(dotted, { ...dotted }, 'webdav')).toBe(false);
+        expect(reusesOpenTab(dotted, { ...dotted }, 'webdav')).toBe(false);
+        expect(reusesOpenTab({ ...dotted, savedServerId: 'P' }, { ...dotted }, 'webdav')).toBe(false);
+        expect(reusesOpenTab(dotted, { ...dotted, savedServerId: 'P' }, 'webdav')).toBe(false);
+        expect(reusesOpenTab({ ...dotted, savedServerId: 'P' }, { ...dotted, savedServerId: 'P' }, 'webdav')).toBe(false);
+        for (const [left, right] of [[noServer, dotted], [dotted, noServer]]) {
+            expect(sameQuickConnectTarget(left, right, 'webdav')).toBe(false);
+            expect(reusesOpenTab({ ...left, savedServerId: 'P' }, { ...right, savedServerId: 'P' }, 'webdav')).toBe(false);
+        }
+        // Positive controls: a name the URL takes, and two connections with no server.
+        const named = { ...dotted, username: 'alice' };
+        expect(sameQuickConnectTarget(named, { ...named }, 'webdav')).toBe(true);
+        expect(reusesOpenTab({ ...named, savedServerId: 'P' }, { ...named, savedServerId: 'P' }, 'webdav')).toBe(true);
+        expect(sameQuickConnectTarget(noServer, { ...noServer }, 'webdav')).toBe(true);
     });
 
     it('sends the S3 bucket, endpoint and region to the probe', () => {

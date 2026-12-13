@@ -4,7 +4,7 @@
 import { connectionProtocol } from '../providers/connectionManifest';
 import { resolveProfileS3Location } from '../providers/registry';
 import { isFourSharedProvider, isOAuthProvider, type ConnectionParams, type ProviderType } from '../types';
-import { destinationKey, sameDestination } from './legacyStartFolder';
+import { destinationKey, sameDestination, webdavUserNameRefused } from './legacyStartFolder';
 import { connectTlsMode, loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
 
 /** The arguments of `provider_probe_alive` for the tab whose connection is
@@ -69,11 +69,15 @@ const RESOLVED_TARGET_PROTOCOLS: ReadonlySet<string> = new Set(['webdav', 's3'])
 /** Whether `tab` and `wanted` resolve to one destination under the explicit
  *  `protocol` ([`destinationKey`]: the WebDAV URL with its scheme, the S3
  *  endpoint and signing region): the same host, port and fields over http
- *  and https are two transports (review R10 on #1712). */
+ *  and https are two transports (review R10 on #1712). A WebDAV URL whose
+ *  `{username}` either side's user name cannot fill opens nothing, so it is
+ *  no target, not even its twin's ([`webdavUserNameRefused`]). */
 const sameResolvedTarget = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean => {
     const kind = protocol.trim().toLowerCase();
     if (!RESOLVED_TARGET_PROTOCOLS.has(kind)) return true;
-    return destinationKey({ ...tab, protocol: kind }) === destinationKey({ ...wanted, protocol: kind });
+    const [a, b] = [{ ...tab, protocol: kind }, { ...wanted, protocol: kind }];
+    if (kind === 'webdav' && (webdavUserNameRefused(a) || webdavUserNameRefused(b))) return false;
+    return destinationKey(a) === destinationKey(b);
 };
 
 /** A WebDAV collection can expose different trees to anonymous and signed-in sessions. */

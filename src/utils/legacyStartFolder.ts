@@ -422,17 +422,26 @@ export const webdavUserNameRefused = (source: DestinationSource): boolean => {
     return template !== null && expandUsernameInUrl(template, source.username) === null;
 };
 
-/** [`webdavConnectUrl`] before `{username}` is filled. */
+/** [`webdavConnectUrl`] before `{username}` is filled. The base is spliced
+ *  whole, as the builder splices it (its own `?query` or `#fragment`
+ *  included), then only the path of the composed URL, up to its first `?` or
+ *  `#`, loses its trailing slashes, as the provider trims the path alone: the
+ *  bases `/dav` and `/dav/` open one collection, `/dav?view=x/` and
+ *  `/dav?view=x` request two queries (review R10 on #1712). */
 const webdavUrlTemplate = (source: DestinationSource): string | null => {
     const url = endpointUrl(connectEndpoint(source));
     if (url === null) return null;
     const base = webdavConnectBasePath('webdav', source.options);
     let opened = url;
     if (base !== null && base.trim().replace(/^\/+|\/+$/g, '') !== '' && !urlHasOwnPath(url)) {
-        const suffix = trimTrailingSlashes(base.startsWith('/') ? base : `/${base}`);
+        const suffix = base.startsWith('/') ? base : `/${base}`;
         const cut = url.search(/[?#]/);
         const at = cut < 0 ? url.length : cut;
-        opened = trimTrailingSlashes(url.slice(0, at)) + suffix + url.slice(at);
+        const composed = trimTrailingSlashes(url.slice(0, at)) + suffix + url.slice(at);
+        const authority = composed.indexOf('://') + 3;
+        const tail = composed.slice(authority).search(/[?#]/);
+        const end = tail < 0 ? composed.length : authority + tail;
+        opened = trimTrailingSlashes(composed.slice(0, end)) + composed.slice(end);
     }
     return opened;
 };
@@ -543,8 +552,12 @@ export const sameDestination = (profile: DestinationSource, live: DestinationSou
     const protocol = protocolOf(profile);
     if (protocol !== protocolOf(live)) return false;
     if (protocol === 'webdav') {
+        // A side whose user name the URL cannot take opens nothing, on
+        // either side: its key reads null as a connection with no server
+        // does (review R10 on #1712).
         return (profile.username ?? null) === (live.username ?? null)
             && !webdavUserNameRefused(profile)
+            && !webdavUserNameRefused(live)
             && destinationKey(profile) === destinationKey(live);
     }
     if (HOST_AND_PORT_PROTOCOLS.has(protocol) || protocol === 's3') return destinationKey(profile) === destinationKey(live);

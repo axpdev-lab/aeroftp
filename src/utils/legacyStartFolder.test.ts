@@ -5,7 +5,7 @@ import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, connectEndpoint, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -684,5 +684,53 @@ describe('scan capture after an SFTP reconnect', () => {
     it('wires the protocol check into the switch reconnect', () => {
         const sw = appSource.slice(appSource.indexOf('const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath'));
         expect(sw).toContain('providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)');
+    });
+});
+
+// Review R10 on #1712 (item 5): the WebDAV URL a connect opens, and the
+// refusal of a URL the user name cannot fill, on both sides of a comparison.
+describe('the WebDAV destination of a connect', () => {
+    const dav = (basePath?: string, server = 'https://dav.example.test', username = 'u') => ({
+        protocol: 'webdav', server, port: 443, username, options: basePath === undefined ? {} : { basePath },
+    });
+
+    it('trims the path of the composed URL only, so a query that ends in a slash stays', () => {
+        // The builder splices the base whole; the provider trims only the
+        // path: /dav?view=x/ requests /dav/?view=x/, /dav?view=x requests /dav/?view=x.
+        expect(webdavConnectUrl(dav('/dav?view=x/'))).toBe('https://dav.example.test/dav?view=x/');
+        expect(webdavConnectUrl(dav('/dav?view=x'))).toBe('https://dav.example.test/dav?view=x');
+        expect(destinationKey(dav('/dav?view=x/'))).not.toBe(destinationKey(dav('/dav?view=x')));
+        expect(sameDestination(dav('/dav?view=x/'), dav('/dav?view=x'))).toBe(false);
+        // Positive controls: /dav and /dav/ are one collection, a slash run
+        // before the query is the path's, and a host with its own path
+        // ignores the base.
+        expect(webdavConnectUrl(dav('/dav/'))).toBe('https://dav.example.test/dav');
+        expect(sameDestination(dav('/dav'), dav('/dav/'))).toBe(true);
+        expect(sameDestination(dav('/dav/?view=x'), dav('/dav?view=x'))).toBe(true);
+        expect(sameDestination(dav('dav//'), dav('/dav'))).toBe(true);
+        expect(webdavConnectUrl(dav('/dav?view=x/', 'https://dav.example.test/own/'))).toBe('https://dav.example.test/own');
+        expect(sameDestination(dav('/dav?view=x/', 'https://dav.example.test/own'), dav('/dav?view=x', 'https://dav.example.test/own'))).toBe(true);
+        // A query of the server URL stays after the spliced base.
+        expect(webdavConnectUrl(dav('/dav/', 'https://dav.example.test?a=1/'))).toBe('https://dav.example.test/dav?a=1/');
+    });
+
+    it('refuses a user name the URL cannot take on either side, symmetrically', () => {
+        // No server on one side, a server whose /dav/{username} '..' cannot
+        // fill on the other: both keys read null, but neither opens that.
+        const noServer = { protocol: 'webdav', port: 443, username: '..', options: { basePath: '/dav/{username}' } };
+        const refused = dav('/dav/{username}', 'https://dav.example.test', '..');
+        expect(webdavUserNameRefused(refused)).toBe(true);
+        expect(webdavUserNameRefused(noServer)).toBe(false);
+        expect(sameDestination(noServer, refused)).toBe(false);
+        expect(sameDestination(refused, noServer)).toBe(false);
+        expect(sameDestination(refused, refused)).toBe(false);
+        expect(captureIsOf(scanCaptureOf(noServer, '/'), refused)).toBe(false);
+        expect(captureIsOf(scanCaptureOf(refused, '/'), noServer)).toBe(false);
+        // Positive controls: two connections with no server yet compare as
+        // before, and a name the URL takes is its own destination.
+        expect(sameDestination(noServer, { ...noServer })).toBe(true);
+        const named = dav('/dav/{username}', 'https://dav.example.test', 'alice');
+        expect(sameDestination(named, { ...named })).toBe(true);
+        expect(captureIsOf(scanCaptureOf(named, '/'), named)).toBe(true);
     });
 });
