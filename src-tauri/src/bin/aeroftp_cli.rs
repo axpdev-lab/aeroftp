@@ -68223,6 +68223,100 @@ fn overlay_bind_basis(profile: &serde_json::Value) -> OverlayBindBasis {
     (remote_path, binding)
 }
 
+/// What `crypt init` decided from, read from the profile it matched once
+/// ([`CryptTarget`]): where a connection to the profile lands (protocol,
+/// host, port, provider preset, MTP device, and the digest of its
+/// non-secret options: bucket, region, TLS mode and the like), the login it
+/// opens it with, and its Remote Path and binding ([`overlay_bind_basis`]).
+/// Another process can edit the profile, keeping its id, after the init
+/// matched it: the init stores its headerless config and writes its binding
+/// only while the stored profile still has all of this, or they would name a
+/// vault on a server the profile no longer opens (review on #1712, R10
+/// finding 3). What a connect or the GUI records about the same destination
+/// (a Jianguoyun `dav` answer, the last quota, the last connect time) is not
+/// part of it, so it never voids a valid init.
+#[derive(Debug, Clone, PartialEq)]
+struct CryptInitBasis {
+    destination: serde_json::Value,
+    login: serde_json::Value,
+    bind: OverlayBindBasis,
+}
+
+fn crypt_init_basis(profile: &serde_json::Value) -> CryptInitBasis {
+    let field = |key: &str| profile.get(key).cloned().unwrap_or_default();
+    CryptInitBasis {
+        destination: serde_json::json!([
+            field("protocol"),
+            field("host"),
+            field("port"),
+            field("providerId"),
+            field("deviceFingerprint"),
+            ftp_client_gui_lib::ai_core::credential_provider::profile_destination(profile),
+        ]),
+        login: field("username"),
+        bind: overlay_bind_basis(profile),
+    }
+}
+
+/// The refusal of a `crypt init` whose profile changed after it was matched.
+const CRYPT_INIT_PROFILE_CHANGED: &str =
+    "the profile's destination, login, Remote Path or overlay binding changed after crypt init read it";
+
+/// What a binding write checks the stored profile against, inside its
+/// transaction, before it changes anything.
+enum BindBasis<'a> {
+    /// `crypt bind`: the Remote Path and binding it decided the scope and
+    /// the intents from.
+    Bind(&'a OverlayBindBasis),
+    /// `crypt init`: the destination it initialized, its login, Remote Path
+    /// and binding.
+    Init(&'a CryptInitBasis),
+}
+
+impl BindBasis<'_> {
+    /// Why the write is refused for the profile as `stored` now; `None`
+    /// while it still has the basis.
+    fn refusal(&self, stored: &serde_json::Value) -> Option<String> {
+        match self {
+            Self::Bind(expected) => (overlay_bind_basis(stored) != **expected).then(|| {
+                "The profile's Remote Path or overlay binding changed since it was read; nothing was changed. Run the command again"
+                    .to_string()
+            }),
+            Self::Init(expected) => (crypt_init_basis(stored) != **expected).then(|| {
+                format!(
+                    "{CRYPT_INIT_PROFILE_CHANGED}; the binding was not written. The overlay and its Emergency Kit are kept: check the profile, then run 'crypt bind'"
+                )
+            }),
+        }
+    }
+}
+
+/// Whether the saved profile `profile_id` of `account`, read now from that
+/// account's partition, still has `basis`: checked by a headerless `crypt
+/// init` just before it stores its config under the profile's id, a
+/// keystore write the profile transaction does not cover. A partition that
+/// cannot be read refuses.
+fn crypt_init_profile_unchanged(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    basis: &CryptInitBasis,
+) -> Result<(), String> {
+    let profiles =
+        ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(store, account)
+            .map_err(|_| PROFILE_SOURCE_UNVERIFIED.to_string())?;
+    match profiles
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
+    {
+        Some(stored) if crypt_init_basis(stored) == *basis => Ok(()),
+        Some(_) => Err(CRYPT_INIT_PROFILE_CHANGED.to_string()),
+        None => Err(format!(
+            "profile {profile_id} is no longer saved in this account"
+        )),
+    }
+}
+
 /// Why a change of one saved profile in its account's partition did not
 /// happen ([`change_saved_profile_in_partition`]). Nothing was written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68329,9 +68423,8 @@ fn change_saved_profile_in_partition<R>(
 /// The binding is written in one transaction on the partition of `uid`, the
 /// account the profile was read under, before any secret
 /// ([`change_saved_profile_in_partition`]); never to the legacy blob alone.
-/// `basis` is what the caller decided the scope and intents from: the write is
-/// refused unless the stored profile still has it. `None` (after `crypt
-/// init`) binds whatever the profile holds now.
+/// `basis` is what the caller decided from: the write, and so every secret
+/// that goes with it, is refused unless the stored profile still has it.
 #[allow(clippy::too_many_arguments)]
 fn bind_crypt_overlay_to_profile(
     store: &CredentialStore,
@@ -68342,7 +68435,7 @@ fn bind_crypt_overlay_to_profile(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
-    basis: Option<&OverlayBindBasis>,
+    basis: BindBasis<'_>,
 ) -> Result<(), String> {
     let account = uid.ok_or_else(|| PROFILE_SOURCE_UNVERIFIED.to_string())?;
     let mut binding = serde_json::json!({
@@ -68357,11 +68450,8 @@ fn bind_crypt_overlay_to_profile(
         binding["useDefaultSalt"] = serde_json::json!(true);
     }
     change_saved_profile_in_partition(store, account, profile_id, |profile| {
-        if basis.is_some_and(|expected| overlay_bind_basis(profile) != *expected) {
-            return Err(
-                "The profile's Remote Path or overlay binding changed since it was read; nothing was changed. Run the command again"
-                    .to_string(),
-            );
+        if let Some(why) = basis.refusal(profile) {
+            return Err(why);
         }
         profile["aeroCryptOverlay"] = binding;
         Ok(())
@@ -68391,7 +68481,8 @@ fn bind_crypt_overlay_to_profile(
 /// init). Prints a one-line confirmation on success, a warning on failure,
 /// and returns what happened, which the init reports as `bound` (review on
 /// #1712, R10 finding 4): an init whose binding failed never says the profile
-/// is bound.
+/// is bound. `basis` is the profile the init matched: the binding is written
+/// only while the stored profile still has it ([`CryptInitBasis`]).
 #[allow(clippy::too_many_arguments)]
 fn bind_after_init(
     cli: &Cli,
@@ -68404,6 +68495,7 @@ fn bind_after_init(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
+    basis: &CryptInitBasis,
 ) -> Result<(), String> {
     let bound = bind_crypt_overlay_to_profile(
         store,
@@ -68414,7 +68506,7 @@ fn bind_after_init(
         keyfile_path,
         with_header,
         use_default_salt,
-        None,
+        BindBasis::Init(basis),
     );
     match &bound {
         Ok(()) => {
@@ -68845,7 +68937,7 @@ async fn cmd_crypt_bind(
         keyfile_path,
         with_header,
         use_default_salt,
-        Some(&basis),
+        BindBasis::Bind(&basis),
     ) {
         print_error(format, &format!("Failed to bind overlay: {}", e), 5);
         return 5;
@@ -69126,8 +69218,9 @@ async fn cmd_crypt_init(
             store,
             id: profile_id,
             account,
-            ..
+            profile,
         } = init_target.expect("resolved above");
+        let init_basis = crypt_init_basis(&profile);
         let uid = Some(account);
         let config_key = format!("aerocrypt_overlay_config_{}", profile_id);
         if !force && read_server_cred(&store, uid, &config_key).is_some_and(|s| !s.is_empty()) {
@@ -69151,6 +69244,16 @@ async fn cmd_crypt_init(
             Err(code) => return code,
         };
         ensure_crypt_init_scope(provider.as_mut(), &base_path).await;
+        // The config goes under the profile's id: only while the profile
+        // still names what this init opened (review on #1712, R10 finding 3).
+        if let Err(e) = crypt_init_profile_unchanged(&store, account, &profile_id, &init_basis) {
+            print_error(
+                format,
+                &format!("{e}; nothing was stored. Run the command again"),
+                5,
+            );
+            return 5;
+        }
         let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt);
         match store_headerless_init_config(&store, uid, &profile_id, &config_json, &salt_b64) {
             Ok(()) => {
@@ -69230,6 +69333,7 @@ async fn cmd_crypt_init(
                         keyfile_path,
                         false, // headerless init
                         use_default_salt,
+                        &init_basis,
                     )
                 });
 
@@ -69403,6 +69507,7 @@ async fn cmd_crypt_init(
                     keyfile_path,
                     true, // headed init (--with-header)
                     use_default_salt,
+                    &crypt_init_basis(&target.profile),
                 )
             });
 
@@ -93226,6 +93331,30 @@ mod tests {
             .map(|secret| secret.to_string())
         }
 
+        /// Another process saves A as `edited`, keeping its id, when the
+        /// command reaches `at`.
+        fn save_a_at(&self, at: &'static str, edited: serde_json::Value) {
+            let alice = self.alice;
+            tests::on_step(move |step| {
+                if step == at {
+                    let store = open_vault(&test_cli()).unwrap();
+                    ftp_client_gui_lib::user_partitions::cli_update_server_profiles_for_user(
+                        &store,
+                        alice,
+                        |list| {
+                            for profile in list.iter_mut() {
+                                if profile["id"] == Self::IDS[0] {
+                                    *profile = edited.clone();
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
         /// A `crypt init` of `path` on the selected profile, or on `url`,
         /// with `--json`, its kit written to `kit`: the exit code and the
         /// JSON answers it printed.
@@ -93653,6 +93782,136 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_crypt_init_reports_a_failed_binding_as_unbound",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt init` stores its headerless config and writes its binding
+    /// only for the profile it matched and initialized (review on #1712, R10
+    /// finding 3). Another process edits A, keeping its id, after the init
+    /// matched it: it points A at B's server, or changes A's binding alone.
+    /// The init works on A as it matched it and B receives no request. A
+    /// headed init keeps its marker on A and its kit, writes no binding and
+    /// no binding password, leaves A as the other process saved it, and
+    /// answers `bound: false` with the reason and `crypt bind` as the way
+    /// on. A headerless init refuses (5) before it stores its config under
+    /// A's id, leaving no config and no kit; with the edit landing just
+    /// before the binding, after the config is stored, it keeps the config
+    /// and its kit and binds nothing. An edit of what a connect or the GUI
+    /// records (a `dav` answer, the last quota) is the positive control: the
+    /// init binds A and keeps the edit.
+    #[test]
+    fn a_crypt_init_binds_only_the_profile_it_initialized() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BINDS_WHAT_IT_INITIALIZED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let local = tempfile::tempdir().unwrap();
+                type Edit = fn(&mut serde_json::Value, &serde_json::Value);
+                let edits: [(&str, Edit); 3] = [
+                    ("A points at B's server", |a, b| {
+                        a["host"] = b["host"].clone();
+                        a["port"] = b["port"].clone();
+                    }),
+                    ("A's binding changes", |a, _| {
+                        a["aeroCryptOverlay"]["remoteScope"] = "/other".into();
+                    }),
+                    ("a dav answer and a quota are recorded", |a, _| {
+                        a[ftp_client_gui_lib::jianguoyun_dav_folder::FIELD] = "absent".into();
+                        a["lastQuota"] = serde_json::json!({"used": 1, "total": 2});
+                    }),
+                ];
+                // A's profile as saved, without the generation the partition
+                // bumps when another process moves its endpoint.
+                let saved = |mut profile: serde_json::Value| {
+                    profile
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(ftp_client_gui_lib::jianguoyun_dav_folder::GENERATION);
+                    profile
+                };
+                let forms = [
+                    ("headed", true, "crypt-raw-connect"),
+                    ("headerless", false, "crypt-raw-connect"),
+                    ("headerless", false, "profile-transaction"),
+                ];
+                for (n, (form, with_header, at)) in forms.into_iter().enumerate() {
+                    for (i, (edit_name, edit)) in edits.iter().enumerate() {
+                        let volatile = i == 2;
+                        let what = format!("{form} init, {edit_name} at {at}");
+                        world.reset([&[], &[]]);
+                        let mut edited = world.profiles[0].clone();
+                        edit(&mut edited, &world.profiles[1]);
+                        world.save_a_at(at, edited.clone());
+                        let kit = local.path().join(format!("kit-{n}-{i}.txt"));
+                        let (code, printed) =
+                            world.init_json(&world.cli(), "", "/v", with_header, false, &kit);
+                        assert_eq!(world.requests(1), Vec::<String>::new(), "{what}: B");
+                        assert!(!world.requests(0).is_empty(), "{what}: the init used A");
+                        assert_eq!(world.stored(1), world.profiles[1], "{what}: B's profile");
+                        if !with_header && at == "crypt-raw-connect" && !volatile {
+                            assert_eq!(code, 5, "{what}: refused before the config");
+                            assert!(printed.is_empty(), "{what}: no answer");
+                            assert_eq!(world.local_config(0), None, "{what}: no config");
+                            assert!(!kit.exists(), "{what}: no kit for no config");
+                            assert_eq!(
+                                saved(world.stored(0)),
+                                saved(edited.clone()),
+                                "{what}: A as edited"
+                            );
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                            continue;
+                        }
+                        assert_eq!(code, 0, "{what}: the init succeeds");
+                        assert_eq!(printed.len(), 1, "{what}: one answer");
+                        let answer = &printed[0];
+                        assert!(kit.is_file(), "{what}: the kit is kept");
+                        if with_header {
+                            assert!(
+                                world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is kept on A"
+                            );
+                        } else {
+                            assert!(world.local_config(0).is_some(), "{what}: config kept");
+                        }
+                        if volatile {
+                            assert_eq!(answer["bound"], true, "{what}: bound");
+                            let stored = world.stored(0);
+                            assert_eq!(stored["aeroCryptOverlay"]["remoteScope"], "/v", "{what}");
+                            assert_eq!(stored["lastQuota"], edited["lastQuota"], "{what}");
+                            assert_eq!(
+                                world.binding_secret(0).as_deref(),
+                                Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        } else {
+                            assert_eq!(answer["bound"], false, "{what}: not bound");
+                            let why = answer["bind_error"].as_str().unwrap_or("");
+                            assert!(
+                                why.contains("changed after crypt init read it")
+                                    && why.contains("crypt bind"),
+                                "{what}: the recovery is named: {why}"
+                            );
+                            assert_eq!(
+                                saved(world.stored(0)),
+                                saved(edited.clone()),
+                                "{what}: A as edited"
+                            );
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_binds_only_the_profile_it_initialized",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
