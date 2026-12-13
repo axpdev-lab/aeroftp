@@ -302,12 +302,16 @@ function checkGitConfigIsolation() {
     '("core.fsmonitor", "false")',
     '("core.hooksPath", NULL_DEVICE)',
     '("log.showSignature", "false")',
+    '("protocol.ext.allow", "never")',
     '"--no-textconv"',
     '"--no-ext-diff"',
     '"--no-show-signature"',
     '"--ignore-submodules=dirty"',
     'if !repo_root.starts_with(&workspace_root)',
     'collect_dynamic_config_overrides',
+    'has_intermediate_dotgit',
+    'dotgit_resolves_to',
+    'reject_unsafe_repo_push_config',
   ];
 
   for (const token of requiredCodingGitTokens) {
@@ -326,8 +330,12 @@ function checkGitConfigIsolation() {
 
   assert(
     providerCmds.includes('crate::coding_git::run_isolated_git_output(') &&
-      providerCmds.includes('crate::coding_git::validate_git_context_root('),
-    `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection`
+      providerCmds.includes('crate::coding_git::validate_git_context_root(') &&
+      providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
+      providerCmds.includes('push_url_matches_github_repo(') &&
+      providerCmds.includes('"protocol.ext.allow=never"') &&
+      providerCmds.includes('&["push", "--no-verify", "--", &push_remote]'),
+    `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection and harden github_push_local`
   );
 }
 

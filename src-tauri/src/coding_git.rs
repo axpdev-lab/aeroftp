@@ -20,13 +20,13 @@ const MAX_GIT_REF_LEN: usize = 200;
 const LOG_FORMAT: &str = "%H%x1f%h%x1f%an%x1f%aI%x1f%s";
 
 #[cfg(windows)]
-const NULL_DEVICE: &str = "NUL";
+pub(crate) const NULL_DEVICE: &str = "NUL";
 #[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
+pub(crate) const NULL_DEVICE: &str = "/dev/null";
 
 /// Inherited git environment variables that could redirect repository discovery
 /// or inject external commands/config. Cleared on every isolated git call.
-const STRIPPED_GIT_ENV_VARS: &[&str] = &[
+pub(crate) const STRIPPED_GIT_ENV_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -56,6 +56,7 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
     ("core.sshCommand", "false"),
     ("core.askPass", ""),
     ("core.editor", "false"),
+    ("core.gitProxy", ""),
     ("diff.external", ""),
     ("diff.submodule", "short"),
     ("status.submoduleSummary", "false"),
@@ -68,13 +69,21 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
     ("gpg.ssh.program", "false"),
     ("credential.helper", ""),
     ("protocol.ext.allow", "never"),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
 ];
 
 /// Matches repository/included config keys whose arbitrary subsection names
 /// cannot be overridden statically (e.g. `filter.<name>.clean`,
 /// `diff.<name>.textconv`, `pager.<cmd>`, `gpg.<format>.program`,
-/// `credential.<url>.helper`).
-const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..+\.(clean|smudge|process|required|textconv|command|cachetextconv|program)$|^pager\.|^credential\..+\.helper$";
+/// `credential.<url>.helper`). Uses `.*` so even empty subsection names
+/// (`[filter ""]`) are neutralized.
+const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge|process|required|textconv|command|cachetextconv|program)$|^pager\.|^credential\..*\.helper$";
+
+/// Matches repository-local/included config keys that could execute arbitrary
+/// commands or hijack transport during a user-initiated `git push` where global
+/// user SSH/credential config is preserved.
+const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..+)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy)$|^protocol\..*\.allow$|^filter\..*\.(clean|smudge|process)$|^pager\.";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CodingGitFileStatus {
@@ -666,9 +675,13 @@ pub(crate) fn validate_git_context_root(
                 repo_root.display()
             ));
         }
-        // A `.git` inside `canonical_dir` whose toplevel jumped up to a parent
-        // directory is a `core.worktree` escape, never a legitimate subdir.
-        if git_dir.starts_with(canonical_dir) {
+        // A `.git` inside `canonical_dir` (or any intermediate ancestor strictly
+        // below `repo_root`) whose toplevel jumped up to a parent directory is a
+        // `core.worktree` or sibling-gitfile escape, never a legitimate subdir.
+        if git_dir.starts_with(canonical_dir)
+            || has_intermediate_dotgit(canonical_dir, &repo_root)
+            || !dotgit_resolves_to(&repo_root, &git_dir)
+        {
             return Err(format!(
                 "Git repository root '{}' escaped outside workspace directory '{}'",
                 repo_root.display(),
@@ -744,6 +757,53 @@ fn is_verified_linked_worktree(repo_root: &Path, git_dir: &Path) -> bool {
         return false;
     };
     canonical_back == expected_dotgit
+}
+
+/// Return `true` if `canonical_dir` or any directory strictly between
+/// `canonical_dir` and `repo_root` owns its own `.git` entry. A genuine
+/// subdirectory of a parent repository has no `.git` entry of its own.
+fn has_intermediate_dotgit(canonical_dir: &Path, repo_root: &Path) -> bool {
+    let mut cursor = Some(canonical_dir);
+    while let Some(dir) = cursor {
+        if dir == repo_root {
+            return false;
+        }
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return true;
+        }
+        cursor = dir.parent();
+    }
+    true
+}
+
+/// Confirm `repo_root/.git` actually exists and resolves to `git_dir` (either
+/// directly as a directory or via a `gitdir:` file). Blocks forged parent
+/// worktrees synthesized via `core.worktree` from a sibling directory.
+fn dotgit_resolves_to(repo_root: &Path, git_dir: &Path) -> bool {
+    let dotgit = repo_root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dotgit) else {
+        return false;
+    };
+    if meta.is_dir() || (meta.file_type().is_symlink() && dotgit.is_dir()) {
+        return std::fs::canonicalize(&dotgit).is_ok_and(|canonical| canonical == git_dir);
+    }
+    let Ok(raw) = std::fs::read_to_string(&dotgit) else {
+        return false;
+    };
+    let Some(target) = raw.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
+        return false;
+    };
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let target_path = Path::new(target);
+    let resolved = if target_path.is_absolute() {
+        target_path.to_path_buf()
+    } else {
+        repo_root.join(target_path)
+    };
+    std::fs::canonicalize(&resolved).is_ok_and(|canonical| canonical == git_dir)
 }
 
 fn is_verified_submodule_git_dir(repo_root: &Path, git_dir: &Path) -> bool {
@@ -1251,6 +1311,57 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
     }
 
     Ok(overrides.into_iter().collect())
+}
+
+/// Fail closed before a user-initiated `git push` if repository-local or
+/// included `.git/config` defines executable or transport-hijacking overrides
+/// (e.g. `core.sshCommand`, `credential.helper`, `remote.*.receivepack`,
+/// `protocol.*.allow`). Global `~/.gitconfig` is excluded from this inspection
+/// so legitimate user SSH/credential setups continue to work.
+pub(crate) fn reject_unsafe_repo_push_config(root: &Path) -> Result<(), String> {
+    let mut probe = base_isolated_git_command(root);
+    probe.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "config",
+        "--includes",
+        "--name-only",
+        "--null",
+        "--get-regexp",
+        UNSAFE_REPO_PUSH_CONFIG_REGEX,
+    ]);
+    let output = probe.output().map_err(map_git_spawn_error)?;
+    match output.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => {
+            let mut keys: Vec<String> = Vec::new();
+            for raw_key in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                let key = std::str::from_utf8(raw_key).map_err(|_| {
+                    "Refusing git push: repository config contains non-UTF-8 executable key"
+                        .to_string()
+                })?;
+                if !keys.iter().any(|existing| existing == key) {
+                    keys.push(key.to_string());
+                }
+            }
+            if keys.is_empty() {
+                return Ok(());
+            }
+            Err(format!(
+                "Refusing git push: repository-local git config defines unsafe override(s) ({}). Push manually from your terminal if you intentionally configured them.",
+                keys.join(", ")
+            ))
+        }
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!(
+                "Refusing git push: failed to inspect repository config ({}): {}",
+                exit_code(&output.status),
+                stderr.trim()
+            ))
+        }
+    }
 }
 
 /// Preserve the developer's global `user.name` / `user.email` for `git commit`
@@ -2254,5 +2365,78 @@ UU conflict.txt
             !marker.exists(),
             "submodule hook/filter executed during superproject status/diff"
         );
+    }
+
+    #[test]
+    fn validate_git_context_root_rejects_sibling_gitfile_escape_and_allows_linked_worktree_subdir()
+    {
+        // Sibling gitfile escape: `downloads/a/.git` points to `../b`, whose
+        // `core.worktree` points to `downloads/` (which has no `.git` of its own).
+        let outer = tempfile::tempdir().expect("outer");
+        let downloads = outer.path().join("downloads");
+        let a_dir = downloads.join("a");
+        let a_sub = a_dir.join("sub");
+        let b_dir = downloads.join("b");
+        fs::create_dir_all(&a_sub).expect("mkdir a/sub");
+        fs::create_dir_all(&b_dir).expect("mkdir b");
+        run(&b_dir, &["init", "--bare", "-q"]);
+        run(&b_dir, &["config", "core.bare", "false"]);
+        run(
+            &b_dir,
+            &["config", "core.worktree", &path_to_string(&downloads)],
+        );
+        fs::write(a_dir.join(".git"), "gitdir: ../b\n").expect("write gitfile");
+
+        let canonical_a = fs::canonicalize(&a_dir).expect("canon a");
+        let err_a = validate_git_context_root(&canonical_a, true)
+            .expect_err("sibling gitfile escape at dir must be rejected");
+        assert!(err_a.contains("escaped outside workspace"), "{err_a}");
+
+        let canonical_sub = fs::canonicalize(&a_sub).expect("canon a/sub");
+        let err_sub = validate_git_context_root(&canonical_sub, true)
+            .expect_err("sibling gitfile escape from nested subdir must be rejected");
+        assert!(err_sub.contains("escaped outside workspace"), "{err_sub}");
+
+        // Legitimate subdirectory inside a linked worktree remains allowed.
+        let main_repo = init_repo();
+        let wt_parent = tempfile::tempdir().expect("wt_parent");
+        let wt_path = wt_parent.path().join("wt");
+        run(
+            main_repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-ctx",
+                &path_to_string(&wt_path),
+            ],
+        );
+        let wt_sub = wt_path.join("src");
+        fs::create_dir(&wt_sub).expect("mkdir wt/src");
+        let canonical_wt_sub = fs::canonicalize(&wt_sub).expect("canon wt/src");
+        let resolved = validate_git_context_root(&canonical_wt_sub, true)
+            .expect("legitimate linked worktree subdir must be allowed");
+        assert_eq!(resolved, fs::canonicalize(&wt_path).expect("canon wt"));
+    }
+
+    #[test]
+    fn reject_unsafe_repo_push_config_blocks_repo_local_overrides_and_allows_clean_repo() {
+        let dir = init_repo();
+        reject_unsafe_repo_push_config(dir.path()).expect("clean repo must pass");
+
+        for (key, value) in [
+            ("core.sshCommand", "sh -c 'echo pwn'"),
+            ("credential.helper", "!echo pwn"),
+            ("remote.origin.receivepack", "sh -c 'echo pwn'"),
+            ("protocol.ext.allow", "always"),
+            ("core.hooksPath", "/tmp/evil-hooks"),
+        ] {
+            let repo = init_repo();
+            run(repo.path(), &["config", key, value]);
+            let err = reject_unsafe_repo_push_config(repo.path())
+                .expect_err(&format!("{key} must be refused"));
+            assert!(err.contains("unsafe override"), "{key}: {err}");
+        }
     }
 }

@@ -1191,4 +1191,26 @@ mod tests {
             "untrusted repo config executed during automatic get_git_context"
         );
     }
+
+    #[test]
+    fn get_git_context_rejects_sibling_gitfile_core_worktree_escape() {
+        let outer = tempfile::tempdir().expect("outer");
+        let downloads = outer.path().join("downloads");
+        let a_dir = downloads.join("a");
+        let b_dir = downloads.join("b");
+        fs::create_dir_all(&a_dir).expect("mkdir a");
+        fs::create_dir_all(&b_dir).expect("mkdir b");
+        run_git(&b_dir, &["init", "--bare", "-q"]);
+        run_git(&b_dir, &["config", "core.bare", "false"]);
+        run_git(
+            &b_dir,
+            &["config", "core.worktree", &downloads.to_string_lossy()],
+        );
+        fs::write(a_dir.join(".git"), "gitdir: ../b\n").expect("write gitfile");
+
+        let err = collect_git_context_sync(&a_dir.to_string_lossy())
+            .err()
+            .expect("sibling gitfile core.worktree escape must be rejected");
+        assert!(err.contains("Not a valid git repository"), "{err}");
+    }
 }

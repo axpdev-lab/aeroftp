@@ -16187,6 +16187,157 @@ fn remote_matches_repo(line: &str, owner: &str, repo: &str) -> bool {
     false
 }
 
+/// Strictly validate that a resolved git push URL uses an allowed GitHub
+/// transport (`https://`, `ssh://`, or `git@github.com:`) and points to the
+/// exact `owner/repo` with no arbitrary protocol (`ext::`), alternate host, or
+/// extra path suffix.
+fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let expected_path = format!(
+        "{}/{}",
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    );
+
+    let rest = if let Some(after_scheme) = lower.strip_prefix("https://") {
+        let Some((authority, path)) = after_scheme.split_once('/') else {
+            return false;
+        };
+        let host = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => {
+                if userinfo.is_empty()
+                    || userinfo.contains('/')
+                    || userinfo.contains('?')
+                    || userinfo.contains('#')
+                {
+                    return false;
+                }
+                host
+            }
+            None => authority,
+        };
+        if host != "github.com" {
+            return false;
+        }
+        path
+    } else if let Some(after_scheme) = lower.strip_prefix("ssh://") {
+        let Some((authority, path)) = after_scheme.split_once('/') else {
+            return false;
+        };
+        let host_port = match authority.rsplit_once('@') {
+            Some((userinfo, hp)) => {
+                if userinfo.is_empty()
+                    || userinfo.contains('/')
+                    || userinfo.contains('?')
+                    || userinfo.contains('#')
+                {
+                    return false;
+                }
+                hp
+            }
+            None => authority,
+        };
+        if host_port != "github.com" && host_port != "github.com:22" {
+            return false;
+        }
+        path
+    } else if let Some(path) = lower.strip_prefix("git@github.com:") {
+        path
+    } else {
+        return false;
+    };
+
+    let normalized = rest.strip_suffix(".git").unwrap_or(rest);
+    normalized == expected_path
+}
+
+/// Resolve the remote name that `git push` will target for `dir` using fully
+/// isolated git queries (never trusts an unrelated decoy remote).
+async fn resolve_github_push_remote(dir: &std::path::Path) -> Result<String, String> {
+    let mut candidate: Option<String> = None;
+
+    if let Ok(out) = git_command_isolated(
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{push}",
+        ],
+        dir,
+    )
+    .await
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some((remote, _)) = text.trim().split_once('/') {
+                if !remote.is_empty() {
+                    candidate = Some(remote.to_string());
+                }
+            }
+        }
+    }
+
+    if candidate.is_none() {
+        if let Ok(out) = git_command_isolated(
+            &["config", "--includes", "--get", "remote.pushDefault"],
+            dir,
+        )
+        .await
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !text.is_empty() {
+                    candidate = Some(text);
+                }
+            }
+        }
+    }
+
+    if candidate.is_none() {
+        if let Ok(branch_out) =
+            git_command_isolated(&["rev-parse", "--abbrev-ref", "HEAD"], dir).await
+        {
+            if branch_out.status.success() {
+                let branch = String::from_utf8_lossy(&branch_out.stdout)
+                    .trim()
+                    .to_string();
+                if !branch.is_empty() && branch != "HEAD" {
+                    for key in [
+                        format!("branch.{branch}.pushRemote"),
+                        format!("branch.{branch}.remote"),
+                    ] {
+                        if let Ok(out) =
+                            git_command_isolated(&["config", "--includes", "--get", &key], dir)
+                                .await
+                        {
+                            if out.status.success() {
+                                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                                if !text.is_empty() {
+                                    candidate = Some(text);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let remote = candidate.unwrap_or_else(|| "origin".to_string());
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Invalid git push remote name: '{}'", remote));
+    }
+    Ok(remote)
+}
+
 /// SEC-GH-002/003: Validate and canonicalize a local path for git operations.
 /// Returns the canonical path only if it is a real directory containing a `.git` folder.
 fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, String> {
@@ -16204,18 +16355,38 @@ fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, Strin
 }
 
 /// Helper: run an async git command with non-interactive environment guards.
-/// Used for user-initiated `git push` where global SSH/credential config is required.
+/// Used for user-initiated `git push` where global SSH/credential config is required
+/// while hooks, `ext::` transport, fsmonitor, and inherited redirection vars stay blocked.
 async fn git_command(args: &[&str], dir: &std::path::Path) -> Result<std::process::Output, String> {
-    tokio::process::Command::new("git")
-        .args(["--no-pager", "-c", "core.fsmonitor=false"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ASKPASS", "")
-        .env("GIT_PAGER", "cat")
-        .output()
-        .await
-        .map_err(|e| format!("Failed to run git {}: {}", args.first().unwrap_or(&""), e))
+    let mut cmd = tokio::process::Command::new("git");
+    for var in crate::coding_git::STRIPPED_GIT_ENV_VARS {
+        // Keep user's ambient GIT_SSH / GIT_SSH_COMMAND if explicitly set by their shell,
+        // while clearing repository-redirection and config-injection variables.
+        if *var != "GIT_SSH" && *var != "GIT_SSH_COMMAND" {
+            cmd.env_remove(var);
+        }
+    }
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        &format!("core.hooksPath={}", crate::coding_git::NULL_DEVICE),
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.askPass=",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args)
+    .current_dir(dir)
+    .env("GIT_TERMINAL_PROMPT", "0")
+    .env("GIT_ASKPASS", "")
+    .env("GIT_PAGER", "cat")
+    .output()
+    .await
+    .map_err(|e| format!("Failed to run git {}: {}", args.first().unwrap_or(&""), e))
 }
 
 /// Helper: run a read-only git command with full config/filter/hook isolation.
@@ -16373,35 +16544,61 @@ pub async fn github_push_local(
     .await
     .map_err(|e| format!("Git validation task failed: {}", e))??;
 
-    // Verify the repo remote matches the connected GitHub repo
-    {
+    // Verify the active GitHub provider and that the actual push remote resolves
+    // exclusively to that GitHub repository (rejects decoy remotes, `ext::`, and
+    // extra malicious `pushurl` entries).
+    let (owner, repo) = {
         let mut provider_guard = state.provider.lock().await;
         let provider = provider_guard
             .as_mut()
             .ok_or_else(|| "Not connected to any provider".to_string())?;
-        if is_plain_github_provider(provider.as_mut()) {
-            let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
-                .as_any_mut()
-                .downcast_mut::<crate::providers::github::GitHubProvider>()
-                .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
-            let owner = github.owner().to_string();
-            let repo = github.repo().to_string();
-
-            let remote_out = git_command_isolated(&["remote", "-v"], &canonical).await?;
-            let remote_output = String::from_utf8_lossy(&remote_out.stdout).to_string();
-            let matches = remote_output
-                .lines()
-                .any(|line| remote_matches_repo(line, &owner, &repo));
-            if !matches {
-                return Err(format!(
-                    "Local repo remote does not match connected GitHub repo {}/{}",
-                    owner, repo
-                ));
-            }
+        if !is_plain_github_provider(provider.as_mut()) {
+            return Err("This operation is only available for GitHub".to_string());
         }
+        let github = crate::crypt_overlay_provider::concrete_provider_mut(&mut **provider)
+            .as_any_mut()
+            .downcast_mut::<crate::providers::github::GitHubProvider>()
+            .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
+        (github.owner().to_string(), github.repo().to_string())
+    };
+
+    let push_cfg_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_unsafe_repo_push_config(&push_cfg_dir)
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {}", e))??;
+
+    let push_remote = resolve_github_push_remote(&canonical).await?;
+    let push_urls_out = git_command_isolated(
+        &["remote", "get-url", "--push", "--all", "--", &push_remote],
+        &canonical,
+    )
+    .await?;
+    if !push_urls_out.status.success() {
+        return Err(format!(
+            "Local repo push remote '{}' does not match connected GitHub repo {}/{}",
+            push_remote, owner, repo
+        ));
+    }
+    let push_urls_raw = String::from_utf8_lossy(&push_urls_out.stdout);
+    let push_urls: Vec<&str> = push_urls_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if push_urls.is_empty()
+        || !push_urls
+            .iter()
+            .all(|url| push_url_matches_github_repo(url, &owner, &repo))
+    {
+        return Err(format!(
+            "Local repo push remote '{}' does not match connected GitHub repo {}/{}",
+            push_remote, owner, repo
+        ));
     }
 
-    let output = git_command(&["push"], &canonical).await?;
+    let output = git_command(&["push", "--no-verify", "--", &push_remote], &canonical).await?;
 
     if output.status.success() {
         Ok(serde_json::json!({
@@ -19866,11 +20063,12 @@ mod tests {
     use super::{
         decrypt_rel_aerocrypt, discovery_bucket_placeholder, drain_in_flight_transfers,
         normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
-        normalize_remote_files_for_compare, oauth_callback_endpoint, rclone_decrypted_size,
-        remote_matches_repo, resolve_compare_overlay_keys, run_cancellable_connect,
-        run_cancellable_listing, sanitize_remote_filename, verify_path_containment,
-        ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams,
-        ProviderState, TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
+        normalize_remote_files_for_compare, oauth_callback_endpoint, push_url_matches_github_repo,
+        rclone_decrypted_size, remote_matches_repo, resolve_compare_overlay_keys,
+        run_cancellable_connect, run_cancellable_listing, sanitize_remote_filename,
+        verify_path_containment, ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState,
+        ProviderConnectionParams, ProviderState, TransferOperationGuard, CONNECT_CANCELLED,
+        LISTING_CANCELLED,
     };
     use crate::crypt_compare::decrypt_rel_rclone;
     use crate::rclone_crypt::{
@@ -27748,6 +27946,62 @@ mod tests {
         // URL ends at whitespace (fetch/push marker)
         assert!(remote_matches_repo(
             "origin\thttps://github.com/axpdev-lab/aeroftp (push)",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+    }
+
+    #[test]
+    fn test_push_url_matches_github_repo_strictly() {
+        assert!(push_url_matches_github_repo(
+            "https://github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "https://user@github.com/AxpDev-Lab/AeroFTP",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "git@github.com:axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "ssh://git@github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(push_url_matches_github_repo(
+            "ssh://git@github.com:22/axpdev-lab/aeroftp",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+
+        // Reject spoofed hosts, arbitrary schemes, ext:: transport, and prefix/suffix tricks
+        assert!(!push_url_matches_github_repo(
+            "https://evil.com/github.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "https://github.com@evil.com/axpdev-lab/aeroftp.git",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "https://github.com/axpdev-lab/aeroftp.git.evil.com",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "ext::sh -c 'echo pwn # github.com/axpdev-lab/aeroftp'",
+            "axpdev-lab",
+            "aeroftp"
+        ));
+        assert!(!push_url_matches_github_repo(
+            "file:///tmp/github.com/axpdev-lab/aeroftp",
             "axpdev-lab",
             "aeroftp"
         ));
