@@ -2548,7 +2548,7 @@ fn sync_runs_where_previewed(
 ) -> Result<(), String> {
     // One key per sync, however the call spelled it: the profile the server
     // name resolved to, the local folder as the filesystem resolves it and
-    // the remote folder without empty or `.` segments. A preview by name and
+    // the remote folder without its edge slashes. A preview by name and
     // an apply by id, or `/docs/` and `/docs`, are the same sync.
     let key = (
         opened.profile_id.clone(),
@@ -2750,8 +2750,9 @@ fn record_sync_preview(
 }
 
 /// [`record_sync_preview`] for the pool's handler tests, which publish a
-/// replacement preview while an apply runs through the handler.
-#[cfg(all(test, unix))]
+/// replacement preview while an apply runs through the handler, and for
+/// the preview tests that run on every platform.
+#[cfg(test)]
 pub(crate) fn record_sync_preview_in_test(
     scanned: &str,
     local_dir: &str,
@@ -2805,14 +2806,18 @@ fn preview_request_key(local_dir: &str) -> String {
     }
 }
 
-/// The remote folder of a sync without empty or `.` segments: `/docs/`,
-/// `docs` and `//docs/.` are one folder under the opened start folder.
+/// The remote folder of a sync without its leading and trailing slashes:
+/// `/docs/`, `docs` and `//docs` are one folder under the opened start
+/// folder. Empty and `.` segments inside it are kept: an object store
+/// (S3 `prefix_of`) lists `a//b/` and `a/b/` as two prefixes, so two previews
+/// of them must not share one record (review on #1712, thread 4905323491).
+/// `.` alone is the folder itself.
 fn preview_remote_key(remote_dir: &str) -> String {
-    let segments: Vec<&str> = remote_dir
-        .split('/')
-        .filter(|segment| !segment.is_empty() && *segment != ".")
-        .collect();
-    format!("/{}", segments.join("/"))
+    let trimmed = remote_dir.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return "/".to_string();
+    }
+    format!("/{trimmed}")
 }
 
 /// Shared by check_tree and sync_tree; clients cannot turn off the policy.
@@ -3200,6 +3205,46 @@ mod tests {
         // The replacement of a stale preview publishes atomically, its apply
         // through the handler arriving at the preview map lock meanwhile:
         // `mcp::pool::tests::an_apply_during_a_replacement_publication_waits_for_its_record`.
+    }
+
+    /// Review on #1712 (thread 4905323491): S3 lists `a//b/` and `a/b/` as
+    /// two prefixes, so the preview of one is not the preview of the other.
+    /// The preview of `/a/b` on a changed bucket must not authorize the apply
+    /// of `/a//b`, which its own preview scanned on the old bucket; the
+    /// trailing-slash spelling of each stays its own sync's record.
+    #[test]
+    fn s3_prefixes_that_differ_by_an_empty_segment_have_their_own_preview() {
+        use crate::mcp::pool::OpenedAt;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |destination: &str| OpenedAt {
+            profile_id: "srv_s3_prefix".to_string(),
+            start_folder: "/".to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://s3.example.test".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
+            anonymous: false,
+            destination: destination.to_string(),
+        };
+        let scanned = super::preview_local_key(&local_dir);
+        super::record_sync_preview(&scanned, &local_dir, "/a//b", &at("bucket-a")).unwrap();
+        super::record_sync_preview(&scanned, &local_dir, "/a/b", &at("bucket-b")).unwrap();
+        let apply = |remote_dir: &str, destination: &str| {
+            super::sync_runs_where_previewed(
+                "srv_s3_prefix",
+                &local_dir,
+                remote_dir,
+                false,
+                &at(destination),
+            )
+        };
+        let refused = apply("/a//b", "bucket-b").unwrap_err();
+        assert!(refused.contains("changed since the preview"), "{refused}");
+        // Controls: each prefix applies where its own preview ran, and the
+        // trailing slash is the same folder.
+        assert_eq!(apply("/a//b/", "bucket-a"), Ok(()));
+        assert_eq!(apply("/a/b/", "bucket-b"), Ok(()));
+        assert!(apply("/a/b", "bucket-a").is_err());
     }
 
     /// A preview and an apply of one sync share their record however the

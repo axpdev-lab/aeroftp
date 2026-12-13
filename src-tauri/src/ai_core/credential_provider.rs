@@ -185,10 +185,54 @@ pub fn connection_destination(
     config: &crate::providers::ProviderConfig,
 ) -> String {
     use sha2::{Digest, Sha256};
-    if config.provider_type != crate::providers::ProviderType::WebDav {
-        return profile_destination(profile);
+    let target = connection_target_destination(profile, config);
+    // A crypt overlay maps the same remote folder to other names when its
+    // scope or naming moves, so a preview bound to one mapping must not
+    // admit an apply under another (review on #1712, thread 4905323486).
+    // Read from the profile before any unlock, never a secret.
+    let overlay = overlay_binding(profile);
+    if overlay.is_null() {
+        return target;
     }
-    let url = crate::providers::WebDavConfig::opened_url(config).ok();
+    let canonical = serde_json::json!(["overlay", target, overlay]).to_string();
+    format!("{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+/// The location part of [`connection_destination`]: WebDAV's opened URL, S3's
+/// effective bucket, region and endpoint, the options digest for the rest.
+fn connection_target_destination(
+    profile: &serde_json::Value,
+    config: &crate::providers::ProviderConfig,
+) -> String {
+    use sha2::{Digest, Sha256};
+    match config.provider_type {
+        crate::providers::ProviderType::WebDav => {}
+        crate::providers::ProviderType::S3 => {
+            // The bucket, signing region and endpoint the provider really
+            // uses, as the loader resolved them into `config.extra`: a
+            // profile holding `Bucket` and `bucket` has two spellings of one
+            // option, and only one of them reaches the provider. Secrets are
+            // not read (review on #1712, thread 4905319304).
+            let effective = crate::providers::types::S3Config::from_provider_config(config)
+                .ok()
+                .map(|s3| (s3.bucket, s3.region, s3.endpoint, s3.path_style));
+            let canonical =
+                serde_json::json!(["s3", profile_destination(profile), effective]).to_string();
+            return format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        }
+        _ => return profile_destination(profile),
+    }
+    // The URL the provider opens, with the trailing slashes of its path
+    // trimmed as every directory request trims them
+    // (`WebDavProvider::build_url`): `/team` and `/team/` are one collection.
+    // A query or fragment stays as written.
+    let url = crate::providers::WebDavConfig::opened_url(config)
+        .ok()
+        .map(|url| {
+            let cut = url.find(['?', '#']).unwrap_or(url.len());
+            let (path, tail) = url.split_at(cut);
+            format!("{}{}", path.trim_end_matches('/'), tail)
+        });
     let canonical = serde_json::json!([
         "webdav",
         url,
@@ -196,6 +240,40 @@ pub fn connection_destination(
     ])
     .to_string();
     format!("{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+/// The enabled crypt overlay binding of a saved profile that decides how a
+/// remote path is mapped (kind, anchor folder, name encryption), or null for a
+/// profile with no enabled overlay.
+fn overlay_binding(profile: &serde_json::Value) -> serde_json::Value {
+    let overlay = profile
+        .get("aeroCryptOverlay")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if !overlay
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return serde_json::Value::Null;
+    }
+    serde_json::json!({
+        "kind": crate::crypt_overlay_provider::overlay_kind(&overlay),
+        "scope": crate::crypt_overlay_provider::profile_overlay_scope(profile),
+        "filenames": overlay
+            .get("filenameEncryption")
+            .and_then(|v| v.as_str())
+            .unwrap_or("standard"),
+        "directories": overlay
+            .get("directoryNameEncryption")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        "header": overlay
+            .get("withHeader")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        "defaultSalt": crate::crypt_overlay_provider::overlay_uses_default_salt(&overlay),
+    })
 }
 
 /// Where the saved profile `p` connects as its loader resolves it, as one
@@ -405,5 +483,107 @@ mod tests {
         let mut recased = profile.clone();
         recased["options"] = serde_json::json!({"Bucket": "bucket-a", "region": "eu-west-1"});
         assert_eq!(identity(&recased), approved);
+    }
+
+    fn destination_of(
+        provider_type: crate::providers::ProviderType,
+        host: &str,
+        base_path: Option<&str>,
+        extra_profile: serde_json::Value,
+    ) -> String {
+        let mut profile = serde_json::json!({
+            "protocol": if provider_type == crate::providers::ProviderType::S3 { "s3" } else { "webdav" },
+            "host": host, "username": "key",
+        });
+        for (key, value) in extra_profile.as_object().cloned().unwrap_or_default() {
+            profile[key.as_str()] = value;
+        }
+        let mut extra = std::collections::HashMap::new();
+        crate::profile_loader::apply_profile_options(&mut extra, &profile);
+        if let Some(base) = base_path {
+            extra.insert("base_path".to_string(), base.to_string());
+        }
+        super::connection_destination(
+            &profile,
+            &crate::providers::ProviderConfig {
+                name: "destination".to_string(),
+                provider_type,
+                host: host.to_string(),
+                port: None,
+                username: Some("key".to_string()),
+                password: None,
+                initial_path: Some("/".to_string()),
+                extra,
+            },
+        )
+    }
+
+    /// Review on #1712 (thread 4905319304): a profile holding `Bucket` and
+    /// `bucket` has one effective bucket (the loader keeps one), so swapping
+    /// their values moves the destination although the sorted option pairs
+    /// are the same; the unchanged profile does not move it.
+    #[test]
+    fn an_s3_destination_follows_the_bucket_the_provider_uses() {
+        use crate::providers::ProviderType::S3;
+        let host = "https://s3.example.test";
+        let options = |first: &str, second: &str| serde_json::json!({"options": {"Bucket": first, "bucket": second, "region": "eu-1"}});
+        let before = destination_of(S3, host, None, options("archive", "photos"));
+        let swapped = destination_of(S3, host, None, options("photos", "archive"));
+        assert_ne!(before, swapped);
+        assert_eq!(
+            before,
+            destination_of(S3, host, None, options("archive", "photos"))
+        );
+    }
+
+    /// Review on #1712 (thread 4905319306): `/team` and `/team/` open one
+    /// WebDAV collection (every directory request trims the slash); another
+    /// collection and a query that differs only by a trailing slash do not.
+    #[test]
+    fn a_webdav_destination_ignores_the_trailing_slash_of_a_collection_the_provider_trims() {
+        use crate::providers::ProviderType::WebDav;
+        let host = "https://dav.example.test";
+        let at = |base: &str| destination_of(WebDav, host, Some(base), serde_json::json!({}));
+        assert_eq!(at("/team"), at("/team/"));
+        assert_ne!(at("/team"), at("/other"));
+        let query = |host: &str| destination_of(WebDav, host, None, serde_json::json!({}));
+        assert_ne!(
+            query("https://dav.example.test/dav?view=x/"),
+            query("https://dav.example.test/dav?view=x")
+        );
+    }
+
+    /// Review on #1712 (thread 4905323486): the overlay's anchor folder and
+    /// name encryption decide which remote names a path maps to, so a preview
+    /// bound to one is not an apply under another; an unchanged binding and a
+    /// profile without an enabled overlay keep their own digests.
+    #[test]
+    fn an_overlay_scope_or_naming_change_moves_the_destination() {
+        use crate::providers::ProviderType::WebDav;
+        let host = "https://dav.example.test";
+        let bound = |scope: &str, names: &str| {
+            destination_of(
+                WebDav,
+                host,
+                None,
+                serde_json::json!({"aeroCryptOverlay": {
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": scope,
+                    "filenameEncryption": names, "directoryNameEncryption": true,
+                }}),
+            )
+        };
+        let vault = bound("/vault", "standard");
+        assert_eq!(vault, bound("/vault", "standard"));
+        assert_ne!(vault, bound("/other", "standard"));
+        assert_ne!(vault, bound("/vault", "off"));
+        let plain = destination_of(WebDav, host, None, serde_json::json!({}));
+        let disabled = destination_of(
+            WebDav,
+            host,
+            None,
+            serde_json::json!({"aeroCryptOverlay": {"enabled": false, "remoteScope": "/vault"}}),
+        );
+        assert_ne!(vault, plain);
+        assert_eq!(plain, disabled);
     }
 }
