@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import type { ConnectionParams, FtpSession, ServerProfile } from '../types';
+import { findActiveModeGroup } from '../components/providerModeGroups';
+import { isFourSharedProvider, isOAuthProvider, type ConnectionParams, type FtpSession, type ProviderType, type ServerProfile } from '../types';
 import { resolveUsernameTemplate } from './cryptScope';
 import { connectEndpoint, liveProfileScanRoot, sameEndpoint, type ScanCapture } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
@@ -45,6 +46,30 @@ const isWebdav = (protocol: string | null | undefined): boolean =>
 const hostOf = (server: string): string =>
     serverHost(server.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0]);
 
+/** The authority a server field names, in lower case, without scheme or path. */
+const authorityOf = (server: string): string =>
+    server.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].toLowerCase();
+
+/** Whether an authority carries its own port (`host:2222`, `[::1]:2222`). */
+const carriesPort = (authority: string): boolean => /^\[[^\]]+\]:\d+$/.test(authority) || /^[^:]*:\d+$/.test(authority);
+
+/**
+ * Whether a profile's host and a connection's server field name one server:
+ * the same host, and the same port when both fields carry one. Not compared
+ * when either side names none, or for a profile whose host is a display
+ * name (an OAuth or 4shared profile, saved with no user name).
+ */
+const sameServerHost = (profile: ServerProfile, live: ConnectionParams): boolean => {
+    const saved = (profile.host || '').trim();
+    const opened = (live.server || '').trim();
+    const protocol = (profile.protocol || 'ftp') as ProviderType;
+    if (!saved || !opened || !profile.username || isOAuthProvider(protocol) || isFourSharedProvider(protocol)) return true;
+    const a = authorityOf(saved);
+    const b = authorityOf(opened);
+    if (carriesPort(a) && carriesPort(b)) return a === b;
+    return hostOf(saved).toLowerCase() === hostOf(opened).toLowerCase();
+};
+
 /** Whether a WebDAV profile and a WebDAV connection open one URL (scheme,
  *  host, effective port, base path) as one user in one authentication mode. */
 const sameWebdavEndpoint = (profile: ServerProfile, live: ConnectionParams): boolean =>
@@ -67,14 +92,32 @@ export const profileMatchesConnection = (profile: ServerProfile, live: Connectio
 /**
  * Whether a figure read over the connection `live` describes the account of
  * `profile`: a WebDAV one only over the endpoint it names, any other over
- * its own protocol and, when both name one, its own user. Checked on the
- * profile the tab carries and again on the stored profile when the figure
- * is saved, which an edit may have moved meanwhile.
+ * its own protocol, its own server (see sameServerHost) and, when both name
+ * one, its own user. Checked on the profile the tab carries and again on the
+ * stored profile when the figure is saved, which an edit may have moved
+ * meanwhile.
  */
 export const profileOwnsConnection = (profile: ServerProfile, live: ConnectionParams): boolean => {
     if (isWebdav(profile.protocol) || isWebdav(live.protocol)) return sameWebdavEndpoint(profile, live);
     if ((profile.protocol || 'ftp') !== (live.protocol || 'ftp')) return false;
-    return !profile.username || !live.username || profile.username === live.username;
+    if (profile.username && live.username && profile.username !== live.username) return false;
+    return sameServerHost(profile, live);
+};
+
+/**
+ * Whether an account-wide figure read over `live` (a provider's quota API,
+ * MEGAcmd's df) is the account of `profile`: the profile owns the
+ * connection, or it is another mode of a provider whose modes all address
+ * one account (a `sharedCredentials` mode group: Koofr, OpenDrive) under the
+ * same non-empty user name, the rule a Quick Connect adopts such a sibling by
+ * (#385). Never used for a folder's used: the modes name folders their own way.
+ */
+export const profileHoldsAccount = (profile: ServerProfile, live: ConnectionParams): boolean => {
+    if (profileOwnsConnection(profile, live)) return true;
+    if ((profile.protocol || 'ftp') === (live.protocol || 'ftp')) return false;
+    const group = findActiveModeGroup(live.providerId, live.protocol);
+    return !!group?.sharedCredentials && !!live.username && profile.username === live.username
+        && findActiveModeGroup(profile.providerId, profile.protocol)?.id === group.id;
 };
 
 /** The profile a tab's quota is about: the one whose id the tab carries
@@ -131,7 +174,8 @@ const atSlash = (path: string): string => path.replace(/\/+$/, '') || '/';
  * profile's own start folder, resolved as its connect resolves it (the
  * folder a scan of a fresh connect of it would read). A profile with no
  * start folder starts where its connect lands: the login folder the tab's
- * own connect recorded, else `/` on a provider whose namespace starts there.
+ * own connect recorded (a tab of the profile, or one with no id that
+ * matches it), else `/` on a provider whose namespace starts there.
  * A subfolder's total, or a folder that cannot be shown to be the start, is
  * shown live and never saved as the profile's (review on #1712).
  */
@@ -147,7 +191,11 @@ export const scanMeasuresProfileStart = (
     if (profile.initialPath) {
         start = profileStartFolder(profile, live);
     } else {
-        const landed = tab.savedServerId === profile.id ? ownCapture(tab)?.start : undefined;
+        // The login folder the tab's own connect landed in, on this endpoint
+        // as this user: where a connect of the profile lands too, when the
+        // tab is the profile's or, carrying no id, matches it.
+        const landsLikeProfile = tab.savedServerId ? tab.savedServerId === profile.id : profileMatchesConnection(profile, live);
+        const landed = landsLikeProfile ? ownCapture(tab)?.start : undefined;
         start = landed ?? (LANDS_IN_LOGIN_FOLDER.has((live.protocol || 'ftp').toLowerCase()) ? null : '/');
     }
     if (!start) return false;

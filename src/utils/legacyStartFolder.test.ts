@@ -605,7 +605,8 @@ describe('tab scan capture (review on #1712, M12)', () => {
         // with the login folder they landed in when given no folder.
         expect(appSource).toMatch(/providerReplacedAt,\n\s*tabScanCapture,\n/);
         expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedTabScanCapture,\n/);
-        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = providerScanCapture && !resolvedRemoteDir\n          ? { ...providerScanCapture, start: response.current_path }\n          : providerScanCapture;');
+        // A Quick Connect with no id keeps its login folder too.
+        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? { endpoint: connectEndpoint(effectiveParams), root: \'/\' }), start: response.current_path }\n          : providerScanCapture;');
         expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');

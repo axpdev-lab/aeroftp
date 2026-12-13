@@ -518,7 +518,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
-import { profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
+import { profileHoldsAccount, profileMatchesConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
 import { translationsInEveryLanguage, useTranslation } from './i18n';
@@ -4167,11 +4167,11 @@ const App: React.FC = () => {
         // written onto a different profile's card across open sessions.
         const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
         if (version !== quotaVersionRef.current) return;
-        // An account figure: saved on the profile that owns this connection.
+        // An account figure: saved on the profile that holds this account.
         const owner = resolveQuotaOwner(all, tab);
-        void persistQuotaToProfile(owner.owns ? owner.profile?.id : undefined,
+        void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
           { used: quota.used, total: quota.total, usedSource: 'api' },
-          server => profileOwnsConnection(server, liveCp));
+          server => profileHoldsAccount(server, liveCp));
       } catch (e) {
         console.warn('[StorageQuota] InfiniCloud quota failed:', e);
         if (version === quotaVersionRef.current) setStorageQuota(null);
@@ -4197,10 +4197,11 @@ const App: React.FC = () => {
         if (version !== quotaVersionRef.current) return;
         // The tab's own profile, or the one its connection alone matches.
         // The API figure is the account's: it is saved only on a profile
-        // that owns this connection.
+        // that holds this account (its own connection, or another mode of a
+        // provider whose modes address one account, #385).
         const owner = resolveQuotaOwner(all, tab);
         const prof = owner.profile;
-        const profileId = owner.owns ? prof?.id : undefined;
+        const profileId = prof && profileHoldsAccount(prof, liveCp) ? prof.id : undefined;
         // A user-set manual cap is a TRUE override and wins even over an
         // API total (SFTP statfs = whole server disk, not the user's
         // allotment), so resolve it from the matched profile (source of
@@ -4257,7 +4258,7 @@ const App: React.FC = () => {
         }
         void persistQuotaToProfile(profileId,
           { used: info.used, total: info.total, usedSource: 'api', versioningBytes: info.versioningBytes },
-          server => profileOwnsConnection(server, liveCp));
+          server => profileHoldsAccount(server, liveCp));
         const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
         const hasScanBaseline = !!prof?.lastQuota && (prof.lastQuota.usedSource === 'scan' || prof.lastQuota.used > 0);
         const scanEligibleProtocol =
@@ -4405,7 +4406,9 @@ const App: React.FC = () => {
       if (typeof m === 'number' && m > 0) manualTotal = m;
     } catch { /* fall back to the tab's folder + session opts */ }
     const quotaProfile = owner.profile;
-    const profileId = owner.owns ? quotaProfile?.id : undefined;
+    // The account quota (mega-df) goes to the profile holding the account;
+    // a folder's used only to one that owns the connection (see below).
+    const accountProfileId = quotaProfile && profileHoldsAccount(quotaProfile, cp) ? quotaProfile.id : undefined;
     if (manualTotal === undefined) manualTotal = opts?.manualTotalBytes;
     // Drop a stale manual cap for providers that now serve their own quota
     // (MEGAcmd mega-df, Koofr/OpenDrive WebDAV) so it cannot override the
@@ -4485,12 +4488,12 @@ const App: React.FC = () => {
         }
         // The account's quota, wherever the tab stands: saved on the
         // profile that owns the connection.
-        await persistQuotaToProfile(profileId, {
+        await persistQuotaToProfile(accountProfileId, {
           used,
           total,
           usedSource: 'api',
           used_at: new Date().toISOString(),
-        }, server => profileOwnsConnection(server, cp));
+        }, server => profileHoldsAccount(server, cp));
         const doneDetail = formatBytes(used);
         notify.success(t('statusBar.usedScanDone'), doneDetail);
         activityLog.updateEntry(scanLogId, {
@@ -4596,7 +4599,7 @@ const App: React.FC = () => {
         // subtree. Checked again on the stored profile when it is written.
         if (shouldPersistUsedScan(res)) {
           const measured = (server: ServerProfile) => scanMeasuresProfileStart(server, tab, scanRoot, automatic);
-          await persistQuotaToProfile(quotaProfile && profileId && measured(quotaProfile) ? profileId : undefined, {
+          await persistQuotaToProfile(quotaProfile && measured(quotaProfile) ? quotaProfile.id : undefined, {
             used: res.used,
             total: 0,
             usedSource: 'scan',
@@ -9720,8 +9723,10 @@ const App: React.FC = () => {
 
         // Given no folder, the connect landed in the login folder the server
         // picks: the start of a profile that names none, kept with the tab.
-        const tabScanCapture: ScanCapture | null = providerScanCapture && !resolvedRemoteDir
-          ? { ...providerScanCapture, start: response.current_path }
+        // A tab with no id keeps it too: a profile its connection matches
+        // lands there as well.
+        const tabScanCapture: ScanCapture | null = !resolvedRemoteDir
+          ? { ...(providerScanCapture ?? { endpoint: connectEndpoint(effectiveParams), root: '/' }), start: response.current_path }
           : providerScanCapture;
 
         // Create session with provider options preserved

@@ -14,7 +14,8 @@ import { scpFallbackConnectParam } from '../utils/scpFallback';
 import { usedScanRoot } from '../utils/protonPaths';
 import { resolveUsernameTemplate } from '../utils/cryptScope';
 import { serverHost } from '../utils/serverHost';
-import { profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from '../utils/quotaOwner';
+import { findActiveModeGroup } from './providerModeGroups';
+import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from '../utils/quotaOwner';
 import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi } from '../types';
 import APP from '../App.tsx?raw';
 import React, { act, useState } from 'react';
@@ -1947,7 +1948,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             setStorageQuota: (next: unknown) => { display.current = typeof next === 'function' ? (next as (prev: unknown) => unknown)(display.current) : next; },
             setUsedScanStatus: vi.fn(),
             serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
-            quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileMatchesConnection,
+            quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection,
             effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
             resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
             shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
@@ -2201,7 +2202,7 @@ describe('Where a used-storage figure is saved', () => {
         const run = await runAppSlice(appBetween('  const resolveLiveProfile = (', '\n  };\n')
             + `\nconst adopt = async (effectiveParams) => {\n${block}\n  return effectiveParams;\n};`, {
             loadSavedServerProfiles: async () => profiles.map(p => structuredClone(p)), isOAuth: false, protocol: 'webdav',
-            findActiveModeGroup: () => undefined, profileMatchesConnection,
+            findActiveModeGroup, profileMatchesConnection,
         }, 'adopt') as (params: ConnectionParams) => Promise<ConnectionParams>;
         return run({ ...params });
     }
@@ -2251,7 +2252,7 @@ describe('Where a used-storage figure is saved', () => {
                     return [...store.values()];
                 },
                 setServersRefreshKey: vi.fn(), setStorageQuota: vi.fn(), setUsedScanStatus: vi.fn(),
-                quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, usedScanRoot,
+                quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, usedScanRoot,
                 effectiveManualCap: () => undefined, s3PresetReportsUsage: () => false,
                 connectionSupportsStorageQuota: () => !!options.usage,
                 resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
@@ -2351,6 +2352,66 @@ describe('Where a used-storage figure is saved', () => {
         expect(plain.store.get('P')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
     });
 
+    // An edit of a non-WebDAV profile's server is noticed too: the host, and
+    // the port when both server fields carry one. An OAuth profile's host is
+    // a display name and is not compared.
+    it.each([
+        ['an SFTP profile moved to another host', 'sftp', 'box.example.test', 'u', { host: 'other.example.test' }, false],
+        ['an S3 profile moved to another endpoint', 's3', 'https://s3.example.test', 'AKIAFIXTURE', { host: 'https://s3.other.example.test' }, false],
+        ['an FTP profile moved to another port', 'ftp', 'ftp.example.test:2121', 'u', { host: 'ftp.example.test:2122' }, false],
+        ['an FTP profile whose host only gained its scheme', 'ftp', 'ftp.example.test', 'u', { host: 'ftp://ftp.example.test' }, true],
+        ['an OAuth profile renamed', 'googledrive', 'www.googleapis.com', '', { host: 'Renamed Drive' }, true],
+    ] as const)('checks the server of %s while the scan ran', async (_label, protocol, server, username, edit, saved) => {
+        const profile = { id: 'S', name: 'Server', protocol, host: protocol === 'googledrive' ? 'My Drive' : server, username, initialPath: '/data', options: {} };
+        const params: ConnectionParams = { protocol: protocol as ProviderType, server, port: 22, username, password: '', options: {}, savedServerId: 'S' };
+        const tab = connectedTab(params, '/data');
+        const edited = await measure([profile], tab, { manual: true, whileScanning: store => store.set('S', { ...store.get('S')!, ...edit }) });
+        expect(edited.scanRequests).toEqual([{ path: '/data' }]);
+        if (saved) expect(edited.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+        else expect(edited.store.get('S')).toEqual({ ...profile, ...edit });
+        // Untouched meanwhile, the same scan is saved.
+        const plain = await measure([profile], tab, { manual: true });
+        expect(plain.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+    });
+
+    // #385: the modes of a provider whose modes address one account (Koofr:
+    // native API and WebDAV) share its account quota; a folder's used stays
+    // with the mode that measured it, whose paths the other mode names its
+    // own way.
+    describe('across the modes of one account (#385)', () => {
+        const webdavCard = { id: 'K', name: 'Koofr WebDAV', protocol: 'webdav', providerId: 'koofr', host: 'https://app.koofr.net/dav/Koofr',
+            port: 443, username: 'me@example.test', initialPath: '/', options: {}, aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } };
+        const apiCard = { id: 'A', name: 'Koofr API', protocol: 'koofr', host: 'app.koofr.net', port: 443, username: 'me@example.test',
+            initialPath: '/', options: {}, aeroCryptOverlay: { enabled: true, kind: 'aerocrypt' } };
+        const apiParams: ConnectionParams = { protocol: 'koofr', server: 'app.koofr.net', port: 443, username: 'me@example.test', password: '', options: {} };
+        const davLive: ConnectionParams = { protocol: 'webdav', providerId: 'koofr', server: 'https://app.koofr.net/dav/Koofr', port: 443, username: 'me@example.test', password: '', options: {} };
+
+        it('saves the account quota an API tab read on the WebDAV card it adopted, and the other way round', async () => {
+            const overApi = await adopt([webdavCard], apiParams);
+            expect(overApi.savedServerId).toBe('K');
+            const api = await measure([webdavCard], connectedTab(overApi, '/photos', '/photos'), { usage: { used: 5, total: 100 } });
+            expect(api.store.get('K')!.lastQuota).toMatchObject({ used: 5, total: 100, usedSource: 'api' });
+
+            const overDav = await adopt([apiCard], davLive);
+            expect(overDav.savedServerId).toBe('A');
+            const dav = await measure([apiCard], connectedTab(overDav, '/photos', '/photos'), { usage: { used: 5, total: 100 } });
+            expect(dav.store.get('A')!.lastQuota).toMatchObject({ used: 5, total: 100, usedSource: 'api' });
+
+            // Another account of the same provider: not this card's quota.
+            const stranger = await measure([webdavCard], connectedTab({ ...overApi, username: 'you@example.test' }, '/photos'), { usage: { used: 5, total: 100 } });
+            expect(stranger.store.get('K')).toEqual(webdavCard);
+        });
+
+        it("never saves a folder scan read over the API on the WebDAV card, its start folder or not", async () => {
+            const overApi = await adopt([webdavCard], apiParams);
+            for (const [opened, current] of [['/', '/'], ['/', '/photos'], ['/photos', '/photos']]) {
+                const scan = await measure([webdavCard], connectedTab(overApi, opened, current), { manual: true });
+                expect(scan.scanRequests).toHaveLength(1);
+                expect(scan.store.get('K')).toEqual(webdavCard);
+            }
+        });
+    });
+
     it('saves the MEGAcmd account quota from a tab standing in a subfolder', async () => {
         const mega = { id: 'M', name: 'Mega', protocol: 'mega', host: 'mega.nz', username: 'm@example.test', initialPath: '/', options: { mega_mode: 'megacmd' } };
         const params: ConnectionParams = { protocol: 'mega', server: 'mega.nz', port: 443, username: 'm@example.test', password: '', options: { mega_mode: 'megacmd' }, savedServerId: 'M' };
@@ -2380,6 +2441,19 @@ describe('Where a used-storage figure is saved', () => {
         const deeper = await measure([sftp], landed('/home/u/src'), { manual: true });
         expect(deeper.scanRequests).toEqual([{ path: '/home/u/src' }]);
         expect(deeper.store.get('S')).toEqual(sftp);
+        // A Quick Connect with no id to the same host as the same user
+        // landed where a connect of the profile lands: its login folder is
+        // the profile's start, and a subfolder is not.
+        const { savedServerId: _sid, ...quickParams } = params;
+        const quick = (current: string, endpoint = connectEndpoint(quickParams)): QuotaTab => ({ params: quickParams, savedServerId: null,
+            currentPath: current, capture: { endpoint, root: '/', start: '/home/u' } });
+        const quickHome = await measure([sftp], quick('/home/u'), { manual: true });
+        expect(quickHome.scanRequests).toEqual([{ path: '/home/u' }]);
+        expect(quickHome.store.get('S')!.lastQuota).toMatchObject({ used: 10, usedSource: 'scan' });
+        expect((await measure([sftp], quick('/home/u/src'), { manual: true })).store.get('S')).toEqual(sftp);
+        // A capture made on another endpoint is not this connection's.
+        const elsewhere = await measure([sftp], quick('/home/u', connectEndpoint({ ...quickParams, server: 'other.example.test' })), { manual: true });
+        expect(elsewhere.store.get('S')).toEqual(sftp);
         // A connect that opened a folder of its own recorded no login folder.
         const given = await measure([sftp], { params, savedServerId: 'S', currentPath: '/home/u',
             capture: { endpoint: connectEndpoint(params), root: '/srv' } }, { manual: true });
