@@ -31015,6 +31015,14 @@ fn safe_profile_record(p: &serde_json::Value, auth_state: &str) -> serde_json::V
 
 /// Create a provider connection from a server profile name (for agent tool context).
 /// Uses the cached vault and existing profile resolution.
+///
+/// The agent works on the persistent active account (it takes no `--user`):
+/// that account is captured once, its own partition is read by id, and every
+/// secret of the connection (the password, the S3 session token, the overlay
+/// secrets and the overlay cache) is read under it, whatever another process
+/// makes active while the connect runs. A partition that cannot be read is
+/// refused ([`PROFILE_SOURCE_UNVERIFIED`]) before any dial: the legacy blob
+/// that would stand in for it has no verifiable owner (review on #1712).
 async fn create_and_connect_for_agent(
     server_query: &str,
 ) -> Result<
@@ -31026,20 +31034,23 @@ async fn create_and_connect_for_agent(
 > {
     let store = ftp_client_gui_lib::credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot connect to server.".to_string())?;
-    let profiles =
-        match ftp_client_gui_lib::user_partitions::cli_list_active_server_profiles(&store) {
-            Ok(p) => p,
-            Err(e) if e == "USER_LOCKED" || e == "NO_ACTIVE_USER" => {
-                return Err(format!("Failed to read profiles: {}", e))
-            }
-            Err(_) => {
-                let profiles_json = store
-                    .get("config_server_profiles")
-                    .map_err(|e| format!("Failed to read profiles: {}", e))?;
-                serde_json::from_str(&profiles_json)
-                    .map_err(|e| format!("Failed to parse profiles: {}", e))?
-            }
-        };
+    let account = ftp_client_gui_lib::user_partitions::cli_get_active_user(&store)
+        .map_err(|e| format!("Failed to read profiles: {e}"))?
+        .ok_or_else(|| "Failed to read profiles: NO_ACTIVE_USER".to_string())?
+        .id;
+    let listed =
+        ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(&store, account);
+    #[cfg(test)]
+    let listed = tests::inject_profile_list_failure(listed);
+    let profiles = match listed {
+        Ok(p) => p,
+        Err(e) if e == "USER_LOCKED" || e == "NO_ACTIVE_USER" => {
+            return Err(format!("Failed to read profiles: {}", e))
+        }
+        // The agent never connects from the legacy blob.
+        Err(_) => return Err(PROFILE_SOURCE_UNVERIFIED.to_string()),
+    };
+    let identity = CredentialIdentity::Account(account);
 
     // Find the matching profile: 1-based numeric selector (AGENT-02), then exact
     // id, then exact (case-insensitive) name with duplicate detection (AGENT-01),
@@ -31146,25 +31157,21 @@ async fn create_and_connect_for_agent(
     // anchor is read with; `/` when it names none.
     let initial_path = profile_start_folder(matched);
 
-    // Resolve password from the active user's partition (profiles were listed
-    // for the active user above), falling back to the legacy vault (MUV-3).
-    let password = read_server_cred(
-        &store,
-        active_credential_user_id(&store),
-        &format!("server_{}", profile_id),
-    )
-    .unwrap_or_default();
+    // The password of the account the list was read under (MUV-3), never of
+    // an account made active since; a secret that cannot be read is an
+    // error, not an empty password.
+    #[cfg(test)]
+    tests::reach_step("agent-password");
+    let password = identity
+        .read(&store, &format!("server_{}", profile_id))?
+        .unwrap_or_default();
 
     // APPENDIX-DEVICE-PROFILES Phase 4: MTP device profiles open by fingerprint.
     if protocol.eq_ignore_ascii_case("mtp") {
         let (provider, path) = connect_mtp_device_profile_agent(matched).await?;
         // Crypt-overlay chokepoint (same as factory path below): MTP is not
         // crypt-compatible yet, but wrap is identity when unbound.
-        let provider =
-            ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile(
-                provider, matched, &store,
-            )
-            .await?;
+        let provider = wrap_agent_overlay(provider, matched, &store, account).await?;
         return Ok((provider, path));
     }
 
@@ -31198,7 +31205,6 @@ async fn create_and_connect_for_agent(
                 host = resolved_endpoint;
             }
         }
-        let active_uid = active_credential_user_id(&store);
         let requires_stored_session_token = matched
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -31209,8 +31215,10 @@ async fn create_and_connect_for_agent(
             requires_stored_session_token,
             &mut extra,
             |key| {
-                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_owner_aware(
-                    &store, active_uid, key,
+                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_captured(
+                    &store,
+                    identity.account(),
+                    key,
                 )
             },
         )?;
@@ -31249,12 +31257,31 @@ async fn create_and_connect_for_agent(
     // a crypt-bound profile would read ciphertext and inject plaintext into the
     // encrypted store. A non-crypt profile is returned byte-identical; a
     // bound-but-locked vault refuses rather than running raw.
-    let provider = ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile(
-        provider, matched, &store,
-    )
-    .await?;
+    let provider = wrap_agent_overlay(provider, matched, &store, account).await?;
 
     Ok((provider, initial_path.to_string()))
+}
+
+/// The crypt overlay of a profile the agent connected, its secrets read and
+/// its public config cached under `account`, the account the agent captured
+/// with the profile list (review on #1712).
+async fn wrap_agent_overlay(
+    provider: Box<dyn ftp_client_gui_lib::providers::StorageProvider>,
+    profile: &serde_json::Value,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    account: i64,
+) -> Result<Box<dyn ftp_client_gui_lib::providers::StorageProvider>, String> {
+    #[cfg(test)]
+    tests::reach_step("agent-overlay");
+    ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
+        provider,
+        profile,
+        &ftp_client_gui_lib::profile_auth::AuthScope {
+            store,
+            user_id: Some(account),
+        },
+    )
+    .await
 }
 
 /// `agent-info`: the capabilities JSON an orchestrating agent reads first —
@@ -81440,8 +81467,11 @@ async fn cmd_agent(
                     )
                 }
                 Err(e) => {
-                    print_error(format, &format!("agent pre-connect failed: {}", e), 6);
-                    return 6;
+                    // An unverifiable profile list is the exit code every
+                    // other refusal of it has.
+                    let code = if e == PROFILE_SOURCE_UNVERIFIED { 5 } else { 6 };
+                    print_error(format, &format!("agent pre-connect failed: {}", e), code);
+                    return code;
                 }
             }
         };
@@ -92550,6 +92580,235 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_binding_update_changes_only_its_fields_of_the_partition_binding",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The S3 session token of every request the server receives (empty
+    /// when a request carries none), each answered 200.
+    async fn serve_recording_s3_session_tokens(
+        tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |headers: axum::http::HeaderMap| {
+                let tokens = tokens.clone();
+                async move {
+                    tokens.lock().unwrap().push(
+                        headers
+                            .get("x-amz-security-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    axum::http::StatusCode::OK
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// The agent pre-connect (`agent --connect <saved server>`) captures the
+    /// active account once (review on #1712, R8 finding 3). Alice and Bob
+    /// hold profiles with the same ids on distinct local servers; the legacy
+    /// blob holds Bob's. A failed read of Alice's partition is refused with
+    /// [`PROFILE_SOURCE_UNVERIFIED`] before any request, with no overlay
+    /// cache written. On a valid read, with Bob made active by another
+    /// process just before the password read, or just before the overlay
+    /// wrap: the WebDAV login carries Alice's password only, the overlay
+    /// opens with Alice's secret and caches under Alice, and the S3 connect
+    /// sends Alice's session token only.
+    #[test]
+    fn the_agent_pre_connect_stays_on_the_account_it_captured() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_AGENT_PRE_CONNECT_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let salt = [8u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[3u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let alices_dav =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let alices_s3 = serve_recording_s3_session_tokens(tokens.clone()).await;
+                    let bobs_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let bobs = serve_counting_every_request(bobs_hits.clone()).await;
+                    let list = |dav: std::net::SocketAddr, s3: std::net::SocketAddr| {
+                        vec![
+                            serde_json::json!({
+                                "id": "dav_x", "name": "dav_x", "protocol": "webdav",
+                                "host": format!("http://{dav}/dav"), "port": dav.port(),
+                                "username": "u", "initialPath": "/",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "aerocrypt",
+                                    "remoteScope": "/Vault", "withHeader": true
+                                },
+                            }),
+                            serde_json::json!({
+                                "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                                "host": format!("http://{s3}"), "port": s3.port(),
+                                "username": "AKIDX", "hasStoredSessionToken": true,
+                                "options": {"bucket": "b", "region": "us-east-1"},
+                            }),
+                        ]
+                    };
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        &list(alices_dav, alices_s3),
+                    )
+                    .unwrap();
+                    let bobs_list = list(bobs, bobs);
+                    up::cli_replace_server_profiles_for_user(&store, bob, &bobs_list).unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&bobs_list).unwrap(),
+                        )
+                        .unwrap();
+                    for (account, tag) in [(alice, "alice"), (bob, "bob")] {
+                        for (key, kind, value) in [
+                            ("server_dav_x", "server", format!("pw-{tag}")),
+                            (
+                                "aerocrypt_overlay_pw_dav_x",
+                                "crypt",
+                                format!("overlay-{tag}"),
+                            ),
+                            ("server_s3_x", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_x",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                        ] {
+                            up::store_credential_for_user(&store, account, key, kind, &value)
+                                .unwrap();
+                        }
+                    }
+                    // Bob's last mirror in the shared copies.
+                    store.store("server_dav_x", "pw-bob").unwrap();
+                    store
+                        .store("aerocrypt_overlay_pw_dav_x", "overlay-bob")
+                        .unwrap();
+                    let cached = |account: i64, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_dav_x"),
+                        )
+                        .unwrap()
+                        .is_some()
+                    };
+                    let no_cache = || {
+                        ["config", "salt"].iter().all(|key| {
+                            !cached(alice, key)
+                                && !cached(bob, key)
+                                && store
+                                    .get(&format!("aerocrypt_overlay_{key}_dav_x"))
+                                    .is_err()
+                        })
+                    };
+
+                    // A failed read of Alice's partition: refused, no request.
+                    for server in ["dav_x", "s3_x", "1"] {
+                        tests::arm_profile_list_failure(0);
+                        let refused = create_and_connect_for_agent(server).await.err();
+                        assert_eq!(
+                            refused.as_deref(),
+                            Some(PROFILE_SOURCE_UNVERIFIED),
+                            "{server}"
+                        );
+                    }
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(bobs_hits.load(SeqCst), 0, "no request reached Bob's host");
+                    assert_eq!(foreign.load(SeqCst), 0, "no foreign login");
+                    assert!(tokens.lock().unwrap().is_empty(), "no S3 request");
+                    assert!(no_cache(), "no overlay cache was written");
+
+                    // A valid read, then Bob made active before the password
+                    // read, or before the overlay wrap.
+                    for switch_at in ["agent-password", "agent-overlay"] {
+                        up::cli_set_active_user(&store, alice).unwrap();
+                        let switch = switch_at.to_string();
+                        tests::on_step(move |step| {
+                            if step == switch {
+                                let store = open_vault(&test_cli()).unwrap();
+                                up::cli_set_active_user(&store, bob).unwrap();
+                            }
+                        });
+                        let (mut wrapped, _) = create_and_connect_for_agent("dav_x")
+                            .await
+                            .unwrap_or_else(|e| panic!("dav_x ({switch_at}): {e}"));
+                        assert!(
+                            ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                wrapped.as_mut()
+                            ),
+                            "the overlay is on ({switch_at})"
+                        );
+                        for key in ["config", "salt"] {
+                            assert!(cached(alice, key), "Alice caches the {key} ({switch_at})");
+                            assert!(!cached(bob, key), "Bob's {key} cache ({switch_at})");
+                        }
+                        up::cli_set_active_user(&store, alice).unwrap();
+                        let _ = create_and_connect_for_agent("s3_x").await;
+                        tests::clear_step_hook();
+                    }
+                    assert_eq!(foreign.load(SeqCst), 0, "no login with Bob's password");
+                    assert_eq!(bobs_hits.load(SeqCst), 0, "no request reached Bob's host");
+                    let sent = tokens.lock().unwrap().clone();
+                    assert!(!sent.is_empty(), "the S3 connect sent a request");
+                    assert!(
+                        sent.iter().all(|token| token == "sts-alice"),
+                        "only Alice's session token: {}",
+                        sent.iter().filter(|t| *t != "sts-alice").count()
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_agent_pre_connect_stays_on_the_account_it_captured",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

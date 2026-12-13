@@ -3201,7 +3201,9 @@ pub async fn wrap_connected_provider_for_profile(
 
 /// Keep every overlay secret bound to the account captured before connection.
 /// `None` is an explicit legacy scope, never a request to rediscover the user.
-pub(crate) async fn wrap_connected_provider_for_profile_in_scope(
+/// Public for the CLI agent pre-connect, which captures its account with the
+/// profile list (review on #1712).
+pub async fn wrap_connected_provider_for_profile_in_scope(
     inner: Box<dyn StorageProvider>,
     profile: &serde_json::Value,
     scope: &crate::profile_auth::AuthScope<'_>,
