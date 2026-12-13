@@ -2764,6 +2764,8 @@ impl ProviderConnectionParams {
         // a port written there is the only one they have, so it stays.
         let host = if host_carries_port(provider_type) {
             host
+        } else if provider_type == ProviderType::WebDav {
+            webdav_connect_host(&host).to_string()
         } else {
             without_port_suffix(&host).to_string()
         };
@@ -4370,6 +4372,21 @@ fn host_carries_port(provider_type: ProviderType) -> bool {
     )
 }
 
+/// The host a WebDAV connect builds its URL from, as the server field is
+/// written: a port after a schemeless host is taken off (the port field
+/// carries it), but a server written as a URL (`https://h.test:8443`) keeps
+/// its port, since the WebDAV builder takes such a host as the address and
+/// adds no port to it: stripped, `:8443` would connect to 443 (review on
+/// #1712). The connect and the liveness probe both read the host through
+/// this, so a slot and its tab name one address.
+fn webdav_connect_host(host: &str) -> &str {
+    if host.contains("://") {
+        host
+    } else {
+        without_port_suffix(host)
+    }
+}
+
 fn without_port_suffix(host: &str) -> &str {
     match host.rfind(':') {
         Some(colon_idx) if host[colon_idx + 1..].parse::<u16>().is_ok() => &host[..colon_idx],
@@ -4599,7 +4616,7 @@ fn slot_matches_identity(
         const NO_HOST: &str = "webdav.invalid";
         // The tab carries the server field as written; the slot's host went
         // through the connect's preprocessing, so the tab's does here too.
-        let exp_host = exp_host.map(without_port_suffix);
+        let exp_host = exp_host.map(webdav_connect_host);
         let expected_target = webdav_connect_target(
             exp_host.unwrap_or(NO_HOST),
             expected.port.filter(|port| *port != 0),
@@ -30118,6 +30135,37 @@ mod restored_transfer_owner_tests {
                 .await
                 .is_ok()
         );
+    }
+
+    /// A WebDAV server written as a URL with its port connects to that port:
+    /// the builder takes a URL host as the address and adds no port, so the
+    /// port must stay in it. A schemeless `host:port`, and the URL forms with
+    /// a path, keep connecting where they did.
+    #[test]
+    fn a_webdav_server_url_keeps_its_port() {
+        for (server, port, opened) in [
+            ("https://h.test:8443", 8443, "https://h.test:8443"),
+            ("http://h.test:8080/", 8080, "http://h.test:8080/"),
+            ("https://h.test:8443/dav", 8443, "https://h.test:8443/dav"),
+            ("h.test:8443", 8443, "https://h.test:8443"),
+            ("https://h.test", 443, "https://h.test"),
+        ] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": "webdav", "server": server, "port": port,
+                "username": "alice", "password": "secret",
+            }))
+            .unwrap();
+            let config = params.to_provider_config().unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server}");
+        }
+        // Another provider still has a written port taken off its host.
+        let ftp: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "ftp", "server": "ftp.example.test:2121", "port": 2121,
+            "username": "alice", "password": "secret",
+        }))
+        .unwrap();
+        assert_eq!(ftp.to_provider_config().unwrap().host, "ftp.example.test");
     }
 
     #[test]
