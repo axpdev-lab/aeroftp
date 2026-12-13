@@ -66287,6 +66287,20 @@ fn resolve_profile_id_for_query(
     profile_query: &str,
     format: OutputFormat,
 ) -> Result<(String, i64), i32> {
+    resolve_profile_for_query(cli, store, profile_query, format)
+        .map(|(_, id, account)| (id, account))
+}
+
+/// [`resolve_profile_id_for_query`] with the profile itself, as the verified
+/// list it was matched in holds it: a step that decides from the profile's
+/// fields (start folder, binding) reads them from this one object, never from
+/// another read of the list (review on #1712).
+fn resolve_profile_for_query(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    profile_query: &str,
+    format: OutputFormat,
+) -> Result<(serde_json::Value, String, i64), i32> {
     // The id with the account its list was read under: every crypt step
     // reads and writes the profile's overlay secrets under that account. A
     // list the legacy fallback served is refused (review on #1712).
@@ -66343,7 +66357,7 @@ fn resolve_profile_id_for_query(
         );
         return Err(5);
     }
-    Ok((id.to_string(), list_account))
+    Ok((profile.clone(), id.to_string(), list_account))
 }
 
 fn resolve_headerless_init_target(
@@ -67882,35 +67896,111 @@ fn is_valid_overlay_scope(scope: &str, remote_path: &str) -> bool {
     s == r || s.starts_with(&format!("{}/", r))
 }
 
-/// Read a saved profile's `initialPath` (the GUI's remote landing path), used
-/// as the default overlay scope for `crypt bind` when no path is given.
-/// The saved profile's `aeroCryptOverlay` binding, when it has one. A profile
-/// set that cannot be read is an error, never "no binding": a re-bind that took
-/// it for absent would overwrite the intents the binding records.
-fn profile_overlay_binding(
-    cli: &Cli,
-    store: &CredentialStore,
-    profile_id: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    // The binding decides the intents a re-bind writes with the secrets: it
-    // is read from a verified list only (review on #1712).
-    let (profiles, _) = load_profiles_for_secrets(cli, store)?;
-    Ok(profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .and_then(|p| p.get("aeroCryptOverlay"))
+/// What `crypt bind` decides from, read from one stored profile: its Remote
+/// Path (`initialPath`, the scope a binding must stay inside; `/` when it
+/// names none) and its current `aeroCryptOverlay` binding, whose intents a
+/// re-bind of the same scope keeps. The bind takes both from the profile its
+/// verified list matched, and writes only while the stored profile still has
+/// both (review on #1712).
+type OverlayBindBasis = (String, Option<serde_json::Value>);
+
+fn overlay_bind_basis(profile: &serde_json::Value) -> OverlayBindBasis {
+    let remote_path = profile
+        .get("initialPath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    let binding = profile
+        .get("aeroCryptOverlay")
         .filter(|v| v.is_object())
-        .cloned())
+        .cloned();
+    (remote_path, binding)
 }
 
-fn profile_initial_path(cli: &Cli, store: &CredentialStore, profile_id: &str) -> Option<String> {
-    let (profiles, _) = load_profiles_for_secrets(cli, store).ok()?;
-    profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .and_then(|p| p.get("initialPath").and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+/// Why a change of one saved profile in its account's partition did not
+/// happen ([`change_saved_profile_in_partition`]). Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileChangeError {
+    /// The change refused the profile as it is stored now: gone, another
+    /// overlay kind, changed since the command read it.
+    Refused(String),
+    /// The partition could not be opened: the only list left to change would
+    /// be the legacy blob, whose owner cannot be verified.
+    Unverified,
+    /// The partition write failed.
+    Write(String),
+}
+
+impl std::fmt::Display for ProfileChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::Unverified => f.write_str(PROFILE_SOURCE_UNVERIFIED),
+            Self::Write(e) => write!(f, "Failed to write profiles: {e}"),
+        }
+    }
+}
+
+/// Change the saved profile `profile_id` of `account` inside one transaction
+/// on that account's partition, the account the command's verified list was
+/// read under (review on #1712). `change` sees the profile as stored now and
+/// edits only the fields it is asked to; it refuses (nothing written) when the
+/// stored profile is no longer the one the command decided on. A profile gone
+/// from the partition is refused. There is no legacy blob fallback: with the
+/// partition unavailable the change is refused ([`PROFILE_SOURCE_UNVERIFIED`]),
+/// so a binding is never written where its owner cannot be verified. The
+/// change lands before the caller writes any secret that goes with it.
+fn change_saved_profile_in_partition<R>(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    change: impl FnOnce(&mut serde_json::Value) -> Result<R, String>,
+) -> Result<R, ProfileChangeError> {
+    use ftp_client_gui_lib::user_partitions;
+    #[cfg(test)]
+    tests::reach_step("profile-transaction");
+    let mut outcome = None;
+    let apply = |list: &mut Vec<serde_json::Value>| {
+        let result = match list
+            .iter_mut()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
+            .filter(|p| p.is_object())
+        {
+            Some(profile) => change(profile),
+            None => Err(format!(
+                "Profile {profile_id} is no longer saved in this account; nothing was changed. Run the command again"
+            )),
+        };
+        let write = result.is_ok();
+        outcome = Some(result);
+        write
+    };
+    #[cfg(test)]
+    let written = if tests::take_profile_write_failure() {
+        Err(format!(
+            "{}: injected",
+            user_partitions::PARTITION_UNAVAILABLE
+        ))
+    } else {
+        user_partitions::cli_update_server_profiles_for_user(store, account, apply)
+    };
+    #[cfg(not(test))]
+    let written = user_partitions::cli_update_server_profiles_for_user(store, account, apply);
+    match (written, outcome) {
+        (_, Some(Err(why))) => Err(ProfileChangeError::Refused(why)),
+        (Err(e), _) if e.starts_with(user_partitions::PARTITION_UNAVAILABLE) => {
+            Err(ProfileChangeError::Unverified)
+        }
+        (Err(e), _) => Err(ProfileChangeError::Write(e)),
+        (Ok(_), Some(Ok(result))) => {
+            user_partitions::mirror_latest_profiles_to_legacy_blob(store, account);
+            Ok(result)
+        }
+        (Ok(_), None) => Err(ProfileChangeError::Write(
+            "the list write did not run".to_string(),
+        )),
+    }
 }
 
 /// Bind a native AeroCrypt overlay to a saved profile so the whole app (the CLI
@@ -67921,9 +68011,15 @@ fn profile_initial_path(cli: &Cli, store: &CredentialStore, profile_id: &str) ->
 /// `with_header` is the headed intent; `use_default_salt` is written as
 /// `useDefaultSalt` only when set, so a per-vault binding keeps exactly the JSON
 /// it always had.
+///
+/// The binding is written in one transaction on the partition of `uid`, the
+/// account the profile was read under, before any secret
+/// ([`change_saved_profile_in_partition`]); never to the legacy blob alone.
+/// `basis` is what the caller decided the scope and intents from: the write is
+/// refused unless the stored profile still has it. `None` (after `crypt
+/// init`) binds whatever the profile holds now.
 #[allow(clippy::too_many_arguments)]
 fn bind_crypt_overlay_to_profile(
-    cli: &Cli,
     store: &CredentialStore,
     uid: Option<i64>,
     profile_id: &str,
@@ -67932,7 +68028,9 @@ fn bind_crypt_overlay_to_profile(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
+    basis: Option<&OverlayBindBasis>,
 ) -> Result<(), String> {
+    let account = uid.ok_or_else(|| PROFILE_SOURCE_UNVERIFIED.to_string())?;
     let mut binding = serde_json::json!({
         "enabled": true,
         "kind": "aerocrypt",
@@ -67944,7 +68042,17 @@ fn bind_crypt_overlay_to_profile(
     if use_default_salt {
         binding["useDefaultSalt"] = serde_json::json!(true);
     }
-    update_profile_field_in_vault(cli, store, profile_id, "aeroCryptOverlay", binding)?;
+    change_saved_profile_in_partition(store, account, profile_id, |profile| {
+        if basis.is_some_and(|expected| overlay_bind_basis(profile) != *expected) {
+            return Err(
+                "The profile's Remote Path or overlay binding changed since it was read; nothing was changed. Run the command again"
+                    .to_string(),
+            );
+        }
+        profile["aeroCryptOverlay"] = binding;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
     if !password.is_empty() {
         dual_store_server_cred(
             store,
@@ -67981,7 +68089,6 @@ fn bind_after_init(
     use_default_salt: bool,
 ) {
     match bind_crypt_overlay_to_profile(
-        cli,
         store,
         uid,
         profile_id,
@@ -67990,6 +68097,7 @@ fn bind_after_init(
         keyfile_path,
         with_header,
         use_default_salt,
+        None,
     ) {
         Ok(()) => {
             if !cli.quiet && !matches!(format, OutputFormat::Json) {
@@ -68312,14 +68420,17 @@ async fn cmd_crypt_bind(
             return 5;
         }
     };
-    let (profile_id, account) =
-        match resolve_profile_id_for_query(cli, &store, profile_query, format) {
+    // The profile, its id and its account come from one verified list, and
+    // its Remote Path and binding from that same object: a second read of the
+    // list could be the legacy blob's or another state (review on #1712).
+    let (profile, profile_id, account) =
+        match resolve_profile_for_query(cli, &store, profile_query, format) {
             Ok(found) => found,
             Err(code) => return code,
         };
     let uid = Some(account);
-    let remote_path =
-        profile_initial_path(cli, &store, &profile_id).unwrap_or_else(|| "/".to_string());
+    let basis = overlay_bind_basis(&profile);
+    let remote_path = basis.0.clone();
     // Resolve the scope: an explicit non-root path wins, else the profile's
     // Remote Path, else "/".
     let scope = if path != "/" && !path.is_empty() {
@@ -68348,18 +68459,7 @@ async fn cmd_crypt_bind(
     // scope is another folder: nothing carries over, or a connect could heal
     // the previous vault's marker into it or create a default-salt vault the
     // user never asked for.
-    let existing = match profile_overlay_binding(cli, &store, &profile_id) {
-        Ok(existing) => existing,
-        Err(e) => {
-            print_error(
-                format,
-                &format!("Cannot read the profile's binding: {e}"),
-                5,
-            );
-            return 5;
-        }
-    };
-    let same_scope = existing.filter(|b| {
+    let same_scope = basis.1.clone().filter(|b| {
         b.get("remoteScope")
             .and_then(|v| v.as_str())
             .is_some_and(|prev| prev.trim_end_matches('/') == scope.trim_end_matches('/'))
@@ -68374,7 +68474,6 @@ async fn cmd_crypt_bind(
             .as_ref()
             .is_some_and(ftp_client_gui_lib::crypt_overlay_provider::overlay_uses_default_salt);
     if let Err(e) = bind_crypt_overlay_to_profile(
-        cli,
         &store,
         uid,
         &profile_id,
@@ -68383,6 +68482,7 @@ async fn cmd_crypt_bind(
         keyfile_path,
         with_header,
         use_default_salt,
+        Some(&basis),
     ) {
         print_error(format, &format!("Failed to bind overlay: {}", e), 5);
         return 5;
@@ -86143,23 +86243,84 @@ mod tests {
     static PROFILE_LIST_FAILURE: std::sync::atomic::AtomicIsize =
         std::sync::atomic::AtomicIsize::new(-1);
 
+    /// Whether the armed failure keeps failing every later read too.
+    static PROFILE_LIST_FAILURE_STICKS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     /// Make the profile-list read after the next `pass` ones fail once, as a
     /// partition that cannot be read does (the legacy blob fallback).
     pub(super) fn arm_profile_list_failure(pass: usize) {
+        PROFILE_LIST_FAILURE_STICKS.store(false, std::sync::atomic::Ordering::SeqCst);
         PROFILE_LIST_FAILURE.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The armed failure in place of the partition's answer, once.
+    /// Make every profile-list read after the next `pass` ones fail, until
+    /// [`disarm_profile_list_failure`].
+    pub(super) fn arm_profile_list_failure_from(pass: usize) {
+        PROFILE_LIST_FAILURE_STICKS.store(true, std::sync::atomic::Ordering::SeqCst);
+        PROFILE_LIST_FAILURE.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// No profile-list read fails any more.
+    pub(super) fn disarm_profile_list_failure() {
+        PROFILE_LIST_FAILURE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        PROFILE_LIST_FAILURE_STICKS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed failure in place of the partition's answer: once, or on
+    /// every read from then on when armed with [`arm_profile_list_failure_from`].
     pub(super) fn inject_profile_list_failure<T>(listed: Result<T, String>) -> Result<T, String> {
-        let fires = PROFILE_LIST_FAILURE.fetch_update(
-            std::sync::atomic::Ordering::SeqCst,
-            std::sync::atomic::Ordering::SeqCst,
-            |left| (left >= 0).then_some(left - 1),
-        ) == Ok(0);
+        let sticks = PROFILE_LIST_FAILURE_STICKS.load(std::sync::atomic::Ordering::SeqCst);
+        let fires = matches!(
+            PROFILE_LIST_FAILURE.fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| match left {
+                    0 if sticks => None,
+                    left if left >= 0 => Some(left - 1),
+                    _ => None,
+                },
+            ),
+            Ok(0) | Err(0)
+        );
         if fires {
             Err("injected partition read failure".to_string())
         } else {
             listed
+        }
+    }
+
+    /// One-shot failure of the next profile transaction
+    /// ([`super::change_saved_profile_in_partition`]): the partition cannot be
+    /// opened.
+    static PROFILE_WRITE_FAILURE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn arm_profile_write_failure() {
+        PROFILE_WRITE_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn take_profile_write_failure() -> bool {
+        PROFILE_WRITE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// What a test runs when a command reaches a named step: another process
+    /// editing a profile or switching the active account at that moment.
+    type StepHook = Box<dyn FnMut(&str) + Send>;
+    static STEP_HOOK: std::sync::Mutex<Option<StepHook>> = std::sync::Mutex::new(None);
+
+    pub(super) fn on_step(hook: impl FnMut(&str) + Send + 'static) {
+        *STEP_HOOK.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(super) fn clear_step_hook() {
+        *STEP_HOOK.lock().unwrap() = None;
+    }
+
+    /// Run the step hook, if any, for `step`.
+    pub(super) fn reach_step(step: &str) {
+        if let Some(hook) = STEP_HOOK.lock().unwrap().as_mut() {
+            hook(step);
         }
     }
 
@@ -91667,6 +91828,228 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_captured_profile_reads_every_secret_under_its_account",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt bind` decides from the one profile its verified list matched
+    /// (review on #1712, R8 finding 2). Alice's profile has the Remote Path
+    /// `/vault` and a headed default-salt binding there, and so has the
+    /// legacy blob. With every list read after the first one failing, and
+    /// again with only the second one failing: an explicit sibling scope is
+    /// refused (exit 5) with the profile, the blob, the overlay password and
+    /// the keyfile path unchanged; the default scope binds `/vault`, never the
+    /// root, and keeps the binding's intents. A profile another process edits
+    /// or deletes between the read and the write is refused with nothing
+    /// written, and so is a write whose partition cannot be opened (no legacy
+    /// blob fallback, no secret). Control: `/vault/sub` is bound with every
+    /// other field of the profile unchanged.
+    #[test]
+    fn a_crypt_bind_decides_from_its_one_verified_profile() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_BIND_ONE_READ_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                cli.profile = Some("enc_v".to_string());
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let original = serde_json::json!({
+                    "id": "enc_v", "name": "enc_v", "protocol": "webdav",
+                    "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                    "initialPath": "/vault", "note": "kept",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt", "remoteScope": "/vault",
+                        "filenameEncryption": "standard", "directoryNameEncryption": true,
+                        "withHeader": true, "useDefaultSalt": true
+                    },
+                });
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&original),
+                    )
+                    .unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&[&original]).unwrap(),
+                        )
+                        .unwrap();
+                    for (key, value) in [
+                        ("aerocrypt_overlay_pw_enc_v", "overlay-old"),
+                        ("aerocrypt_overlay_keyfile_path_enc_v", "/old/keyfile"),
+                    ] {
+                        up::store_credential_for_user(&store, alice, key, "crypt", value).unwrap();
+                        store.store(key, value).unwrap();
+                    }
+                };
+                let stored = || {
+                    up::cli_list_server_profiles_for_user(&store, alice)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p["id"] == "enc_v")
+                };
+                let snapshot = || {
+                    let blob: serde_json::Value =
+                        serde_json::from_str(&store.get("config_server_profiles").unwrap())
+                            .unwrap();
+                    let mut secrets = Vec::new();
+                    for key in [
+                        "aerocrypt_overlay_pw_enc_v",
+                        "aerocrypt_overlay_keyfile_path_enc_v",
+                    ] {
+                        secrets.push(
+                            up::cli_read_credential_with_fallback(&store, alice, key)
+                                .unwrap()
+                                .map(|value| value.to_string()),
+                        );
+                        secrets.push(store.get(key).ok());
+                    }
+                    (stored(), blob, secrets)
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bind = |path: &str| {
+                    rt.block_on(cmd_crypt_bind(
+                        path,
+                        "overlay-new",
+                        Some("/new/keyfile"),
+                        false,
+                        &cli,
+                        OutputFormat::Text,
+                    ))
+                };
+                type Arm = fn(usize);
+                let arms: [(&str, Arm); 2] = [
+                    (
+                        "every read after the first",
+                        tests::arm_profile_list_failure_from,
+                    ),
+                    ("the second read only", tests::arm_profile_list_failure),
+                ];
+
+                // An explicit sibling scope: refused, nothing written.
+                for (label, arm) in arms {
+                    reset();
+                    let before = snapshot();
+                    arm(1);
+                    assert_eq!(bind("/sibling"), 5, "/sibling ({label})");
+                    tests::disarm_profile_list_failure();
+                    assert!(before == snapshot(), "nothing changed ({label})");
+                }
+
+                // The default scope: the Remote Path, with its intents.
+                for (label, arm) in arms {
+                    reset();
+                    arm(1);
+                    assert_eq!(bind("/"), 0, "default scope ({label})");
+                    tests::disarm_profile_list_failure();
+                    let bound = stored().unwrap();
+                    let overlay = &bound["aeroCryptOverlay"];
+                    assert_eq!(overlay["remoteScope"], "/vault", "not the root ({label})");
+                    assert_eq!(overlay["withHeader"], true, "headed intent ({label})");
+                    assert_eq!(overlay["useDefaultSalt"], true, "default salt ({label})");
+                    let mut rest = bound.clone();
+                    rest.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                    let mut expected = original.clone();
+                    expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                    assert_eq!(rest, expected, "every other field ({label})");
+                }
+
+                // Another process edits, then deletes, the profile between
+                // the read and the write: refused, nothing written.
+                for edit in ["start folder", "binding", "delete"] {
+                    reset();
+                    let before = snapshot();
+                    let store_path = edit.to_string();
+                    tests::on_step(move |step| {
+                        if step != "profile-transaction" {
+                            return;
+                        }
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_update_server_profiles_for_user(&store, alice, |list| {
+                            match store_path.as_str() {
+                                "start folder" => list[0]["initialPath"] = "/elsewhere".into(),
+                                "binding" => {
+                                    list[0]["aeroCryptOverlay"]["remoteScope"] = "/vault/x".into()
+                                }
+                                _ => list.clear(),
+                            }
+                            true
+                        })
+                        .unwrap();
+                    });
+                    assert_eq!(bind("/vault/sub"), 5, "{edit} changed meanwhile");
+                    tests::clear_step_hook();
+                    let after = snapshot();
+                    assert_eq!(after.2, before.2, "no secret written ({edit})");
+                    match edit {
+                        "delete" => assert_eq!(after.0, None),
+                        _ => {
+                            let kept = after.0.unwrap();
+                            assert_ne!(
+                                kept["aeroCryptOverlay"]["remoteScope"], "/vault/sub",
+                                "{edit}: the bind did not land"
+                            );
+                        }
+                    }
+                }
+
+                // The partition cannot be opened for the write: refused, no
+                // legacy blob write and no secret.
+                reset();
+                let before = snapshot();
+                tests::arm_profile_write_failure();
+                assert_eq!(bind("/vault/sub"), 5, "unavailable partition");
+                assert!(
+                    before == snapshot(),
+                    "nothing changed (unavailable partition)"
+                );
+
+                // Control: a folder inside the Remote Path is bound, the rest
+                // of the profile unchanged.
+                reset();
+                assert_eq!(bind("/vault/sub"), 0, "/vault/sub");
+                let bound = stored().unwrap();
+                assert_eq!(bound["aeroCryptOverlay"]["remoteScope"], "/vault/sub");
+                assert_eq!(
+                    bound["aeroCryptOverlay"]["withHeader"], false,
+                    "a new scope"
+                );
+                let mut rest = bound.clone();
+                rest.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                let mut expected = original.clone();
+                expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                assert_eq!(rest, expected, "every other field");
+                assert_eq!(
+                    up::cli_read_credential_with_fallback(
+                        &store,
+                        alice,
+                        "aerocrypt_overlay_pw_enc_v"
+                    )
+                    .unwrap()
+                    .map(|value| value.to_string())
+                    .as_deref(),
+                    Some("overlay-new")
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_bind_decides_from_its_one_verified_profile",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
