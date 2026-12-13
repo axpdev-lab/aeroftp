@@ -163,6 +163,44 @@ impl ServerProfile {
 /// one (Greptile on #1522). Keys are compared in their canonical form, so a
 /// key written two ways is the same option. Empty for a profile with none.
 pub fn profile_destination(p: &serde_json::Value) -> String {
+    profile_destination_without(p, &[])
+}
+
+/// The WebDAV options [`crate::providers::WebDavConfig::opened_url`] reads
+/// into the URL it opens, in their canonical form.
+const WEBDAV_URL_OPTIONS: &[&str] = &["base_path"];
+
+/// Where a connection built from `config` for the saved `profile` lands, as
+/// one opaque digest, never the values: two collections of one WebDAV host,
+/// or two buckets of one S3 endpoint, are two destinations although their
+/// host, login and start folder are the same (review on #1712, comment
+/// 4883553151). For WebDAV it is the URL the provider really opens
+/// ([`crate::providers::WebDavConfig::opened_url`], the same function the
+/// provider is built with: a `basePath` the builder ignores because the
+/// host carries its own path changes nothing here) with the other options;
+/// for every other provider it is the options digest
+/// ([`profile_destination`]), bucket, region and container included.
+pub fn connection_destination(
+    profile: &serde_json::Value,
+    config: &crate::providers::ProviderConfig,
+) -> String {
+    use sha2::{Digest, Sha256};
+    if config.provider_type != crate::providers::ProviderType::WebDav {
+        return profile_destination(profile);
+    }
+    let url = crate::providers::WebDavConfig::opened_url(config).ok();
+    let canonical = serde_json::json!([
+        "webdav",
+        url,
+        profile_destination_without(profile, WEBDAV_URL_OPTIONS),
+    ])
+    .to_string();
+    format!("{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
+/// [`profile_destination`] without the options whose canonical key is in
+/// `excluded`.
+fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> String {
     use sha2::{Digest, Sha256};
     let mut options: Vec<(String, String)> = p
         .get("options")
@@ -177,7 +215,9 @@ pub fn profile_destination(p: &serde_json::Value) -> String {
                     )
                 })
                 .filter(|(key, _)| {
-                    key != "profile_id" && !crate::ai_tools::is_secret_approval_key(key)
+                    key != "profile_id"
+                        && !crate::ai_tools::is_secret_approval_key(key)
+                        && !excluded.contains(&key.as_str())
                 })
                 .collect()
         })

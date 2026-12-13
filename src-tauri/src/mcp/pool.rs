@@ -51,6 +51,9 @@ struct PooledConnection {
     endpoint: Option<String>,
     login: VaultLogin,
     anonymous: bool,
+    /// Where this connection lands, as its [`OpenedAt::destination`]: a
+    /// reused connection reports the destination it was built for.
+    destination: String,
 }
 
 /// The login a vault connection authenticated with: the user name the saved
@@ -68,6 +71,16 @@ impl std::fmt::Debug for VaultLogin {
             "VaultLogin(None)"
         })
     }
+}
+
+/// What a vault connection was built to open beyond its profile id: the
+/// login it authenticates with ([`VaultLogin`]) and where it lands
+/// ([`crate::ai_core::credential_provider::connection_destination`], an
+/// opaque digest), both read from the config the provider is built with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VaultTarget {
+    pub login: VaultLogin,
+    pub destination: String,
 }
 
 /// Where a provider handed out by [`ConnectionPool::get_provider_opened`]
@@ -94,6 +107,11 @@ pub struct OpenedAt {
     /// ([`crate::jianguoyun_dav_folder::anonymous`]): an anonymous session
     /// can see another tree than the account's at the same folder.
     pub anonymous: bool,
+    /// Where the connection lands
+    /// ([`crate::ai_core::credential_provider::connection_destination`]):
+    /// two WebDAV collections of one host, or two buckets of one endpoint,
+    /// at the same start folder with the same login are two trees.
+    pub destination: String,
 }
 
 /// Process-wide monotonic anchor used to convert `Instant` to a 64-bit
@@ -205,6 +223,7 @@ impl ConnectionPool {
                         endpoint: entry.endpoint.clone(),
                         login: entry.login.clone(),
                         anonymous: entry.anonymous,
+                        destination: entry.destination.clone(),
                     };
                     admit(&opened)?;
                     entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
@@ -223,8 +242,9 @@ impl ConnectionPool {
 
         // Create new connection, by the id resolved above and only while the
         // profile still connects where it did then.
-        let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, login) =
+        let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, target) =
             create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
+        let VaultTarget { login, destination } = target;
         // What this connection opens: the profile as the probe settled it.
         let identity = profile_identity(&saved_profile);
         let start_folder = profile_initial_path(&saved_profile);
@@ -237,6 +257,7 @@ impl ConnectionPool {
             endpoint: endpoint.clone(),
             login: login.clone(),
             anonymous,
+            destination: destination.clone(),
         };
         // Before any request of the connection itself: its connect, then the
         // overlay unlock, which may publish a missing marker.
@@ -307,6 +328,7 @@ impl ConnectionPool {
             endpoint,
             login,
             anonymous,
+            destination,
         };
 
         // Evict oldest if at capacity. Candidates are selected inside the map
@@ -384,6 +406,7 @@ impl ConnectionPool {
             endpoint: None,
             login: VaultLogin::default(),
             anonymous: false,
+            destination: String::new(),
         };
         self.connections
             .lock()
@@ -848,7 +871,7 @@ pub(crate) async fn create_provider_from_vault(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
-        VaultLogin,
+        VaultTarget,
     ),
     String,
 > {
@@ -881,7 +904,7 @@ pub(crate) async fn create_provider_from_vault_for_account(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
-        VaultLogin,
+        VaultTarget,
     ),
     String,
 > {
@@ -935,7 +958,7 @@ async fn create_provider_from_vault_with_reader(
         serde_json::Value,
         Option<i64>,
         Option<bool>,
-        VaultLogin,
+        VaultTarget,
     ),
     String,
 > {
@@ -1038,7 +1061,11 @@ async fn create_provider_from_vault_with_reader(
             matched.clone(),
             user_id,
             None,
-            VaultLogin((!username.is_empty()).then(|| username.to_string())),
+            VaultTarget {
+                login: VaultLogin((!username.is_empty()).then(|| username.to_string())),
+                // No `ProviderConfig` on this path: the options digest.
+                destination: crate::ai_core::credential_provider::profile_destination(matched),
+            },
         ));
     }
 
@@ -1207,6 +1234,9 @@ async fn create_provider_from_vault_with_reader(
         }
     }
 
+    // Where the provider lands, from the very config it is built with.
+    let destination =
+        crate::ai_core::credential_provider::connection_destination(&settled_profile, &config);
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
     let reconciled_answer =
@@ -1229,8 +1259,12 @@ async fn create_provider_from_vault_with_reader(
         } else {
             settled.answer
         },
-        // The user the credential resolved to, as the provider logs in.
-        VaultLogin((!username.is_empty()).then(|| username.to_string())),
+        // The user the credential resolved to, as the provider logs in, and
+        // where it lands.
+        VaultTarget {
+            login: VaultLogin((!username.is_empty()).then(|| username.to_string())),
+            destination,
+        },
     ))
 }
 
@@ -1991,7 +2025,7 @@ mod tests {
                 serde_json::Value,
                 Option<i64>,
                 Option<bool>,
-                VaultLogin,
+                VaultTarget,
             ),
             String,
         >,
@@ -2050,7 +2084,7 @@ mod tests {
                 serde_json::Value,
                 Option<i64>,
                 Option<bool>,
-                VaultLogin,
+                VaultTarget,
             ),
             String,
         >,
@@ -2836,6 +2870,330 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// The collection fixture of the destination tests: a temp vault with
+    /// one plain WebDAV profile `srv_coll` (no preset, so no `dav` probe) on
+    /// a local server that serves two real collections, `/team-a` (empty)
+    /// and `/team-b` (holding `orphan.txt`). `host_path` is the path the
+    /// host URL carries of its own; `base` the profile's `options.basePath`.
+    struct CollectionCase {
+        pool: std::sync::Arc<ConnectionPool>,
+        limiter: crate::mcp::security::RateLimiter,
+        local: tempfile::TempDir,
+        addr: std::net::SocketAddr,
+        user: i64,
+        _config: tempfile::TempDir,
+    }
+
+    async fn collection_case(host_path: &str, base: &str) -> CollectionCase {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::set_var("HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic collection master").unwrap();
+        CredentialStore::unlock_with_master("synthetic collection master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let mut script = DavScript::new();
+        for (collection, children) in [
+            ("/team-a", &[][..]),
+            ("/team-b", &[("orphan.txt", false)][..]),
+        ] {
+            for path in [collection.to_string(), format!("{collection}/")] {
+                script.insert(
+                    (path.clone(), "0".to_string()),
+                    (207, dav_collection_doc(&path)),
+                );
+            }
+            let listed = format!("{collection}/");
+            script.insert(
+                (listed.clone(), "1".to_string()),
+                (207, dav_listing_doc(&listed, children)),
+            );
+        }
+        let addr = serve_dav_script(script).await;
+        crate::user_partitions::store_credential_for_user(
+            &store,
+            user,
+            "server_srv_coll",
+            "server",
+            "fixture-secret",
+        )
+        .unwrap();
+        let case = CollectionCase {
+            pool: std::sync::Arc::new(ConnectionPool::new(2, std::time::Duration::from_secs(60))),
+            limiter: crate::mcp::security::RateLimiter::new(),
+            local: tempfile::TempDir::new().unwrap(),
+            addr,
+            user,
+            _config: dir,
+        };
+        std::fs::write(case.local.path().join("kept.txt"), b"local").unwrap();
+        save_collection_profile(&case, host_path, base);
+        case
+    }
+
+    /// Save `srv_coll` with `host_path` on its host and `base` as its
+    /// `options.basePath`; nothing else of the profile changes.
+    fn save_collection_profile(case: &CollectionCase, host_path: &str, base: &str) {
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = serde_json::json!({
+            "id": "srv_coll",
+            "name": "collections",
+            "protocol": "webdav",
+            "host": format!("http://{}{host_path}", case.addr),
+            "username": "coll-sentinel-user",
+            "initialPath": "/",
+            "options": {"basePath": base},
+        });
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, case.user, &[profile])
+            .unwrap();
+    }
+
+    async fn sync_collection(case: &CollectionCase, dry_run: bool) -> (serde_json::Value, bool) {
+        crate::mcp::tools::execute_tool(
+            "aeroftp_sync_tree",
+            &serde_json::json!({
+                "server": "srv_coll",
+                "local_dir": case.local.path().to_string_lossy(),
+                "remote_dir": "/",
+                "direction": "upload",
+                "delete_orphans": true,
+                "dry_run": dry_run,
+            }),
+            &case.pool,
+            &case.limiter,
+            None,
+        )
+        .await
+    }
+
+    /// Every request but a PROPFIND the local server received: a PUT, MOVE,
+    /// DELETE or MKCOL, as (method, path).
+    fn collection_writes() -> Vec<(String, String)> {
+        DAV_SERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, ..)| method != "PROPFIND")
+            .map(|(method, path, ..)| (method.clone(), path.clone()))
+            .collect()
+    }
+
+    /// The sync handler's admission of an apply of the fixture's sync, as
+    /// it runs inside the pool: on a connection already pooled when one is
+    /// (the handler drops its own entry first, so only a concurrent caller
+    /// pools one in time), else on a new one.
+    async fn admit_collection_apply(case: &CollectionCase) -> Result<OpenedAt, String> {
+        let local_dir = case.local.path().to_string_lossy().into_owned();
+        case.pool
+            .get_provider_admitted("srv_coll", None, |opened| {
+                crate::mcp::tools::sync_runs_where_previewed_in_test(
+                    "srv_coll", &local_dir, "/", false, opened,
+                )
+            })
+            .await
+            .map(|(_, opened)| opened)
+    }
+
+    /// The requests the pooled `srv_coll` connection served.
+    async fn pooled_requests(case: &CollectionCase) -> Option<u64> {
+        case.pool
+            .status()
+            .await
+            .iter()
+            .find(|entry| entry["profile_id"] == "srv_coll")
+            .and_then(|entry| entry["requests_served"].as_u64())
+    }
+
+    fn plan_deletes(value: &serde_json::Value) -> Vec<String> {
+        value["plan_by_op"]["delete"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry["path"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn assert_collection_preview(value: &serde_json::Value, is_error: bool) {
+        assert!(!is_error, "{value}");
+        assert_eq!(value["dry_run"], serde_json::json!(true), "{value}");
+        assert_eq!(value["errors"].as_array().map(Vec::len), Some(0), "{value}");
+    }
+
+    /// The refusal of an apply whose destination changed since its preview:
+    /// it says so and asks for a new preview, and spells neither the URL,
+    /// the collection nor the user.
+    fn assert_destination_refusal(
+        case: &CollectionCase,
+        value: &serde_json::Value,
+        is_error: bool,
+    ) {
+        let text = value.to_string();
+        assert!(is_error, "{value}");
+        assert!(
+            text.contains("destination of 'srv_coll' changed since the preview")
+                && text.contains("preview again"),
+            "{value}"
+        );
+        for secret in [
+            case.addr.to_string().as_str(),
+            "team-a",
+            "team-b",
+            "coll-sentinel-user",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+
+    /// Review on #1712 (comment 4883553151): a preview of `srv_coll` ran in
+    /// the collection `/team-a`; only `options.basePath` is then edited to
+    /// `/team-b`, where `orphan.txt` exists. Same profile id, host, login,
+    /// start folder, method and paths: the apply with `delete_orphans` is
+    /// refused because the destination changed, with no PUT, MOVE or
+    /// DELETE, on a new connection and on a pooled one alike. A new preview
+    /// of `/team-b` then admits the apply there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_sync_apply_never_runs_in_a_collection_its_preview_did_not_show() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_sync_apply_never_runs_in_a_collection_its_preview_did_not_show",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let case = collection_case("", "/team-a").await;
+
+        let (preview, preview_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, preview_error);
+        assert!(plan_deletes(&preview).is_empty(), "{preview}");
+        assert!(
+            DAV_SERVED
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, path, depth, _)| path == "/team-a/" && depth == "1"),
+            "the preview listed /team-a: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
+
+        // Only the base moves: the apply's new connection opens /team-b.
+        save_collection_profile(&case, "", "/team-b");
+        let (apply, apply_error) = sync_collection(&case, false).await;
+        assert_destination_refusal(&case, &apply, apply_error);
+        assert_eq!(collection_writes(), Vec::new());
+        assert!(
+            case.pool.status().await.is_empty(),
+            "the refused connection was never pooled"
+        );
+
+        // Another caller pools a connection to /team-b; the apply's
+        // admission then reuses it and is refused on that path too, before
+        // any request. The entry stays pooled: the reuse path refused, not
+        // a new connection.
+        case.pool.get_provider("srv_coll").await.unwrap();
+        assert_eq!(pooled_requests(&case).await, Some(1));
+        let before = DAV_SERVED.lock().unwrap().len();
+        let refused = admit_collection_apply(&case).await.unwrap_err();
+        assert_destination_refusal(&case, &serde_json::json!(refused), true);
+        assert_eq!(collection_writes(), Vec::new());
+        assert_eq!(
+            DAV_SERVED.lock().unwrap().len(),
+            before,
+            "no request at all"
+        );
+        assert_eq!(
+            pooled_requests(&case).await,
+            Some(1),
+            "the pooled connection was kept and handed to no one"
+        );
+
+        // A preview of /team-b shows its orphan; the apply then runs there.
+        let (preview, preview_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, preview_error);
+        assert!(
+            plan_deletes(&preview)
+                .iter()
+                .any(|path| path == "orphan.txt"),
+            "{preview}"
+        );
+        let (applied, _) = sync_collection(&case, false).await;
+        assert!(!applied.to_string().contains("preview again"), "{applied}");
+        let writes = collection_writes();
+        assert!(
+            !writes.is_empty() && writes.iter().all(|(_, path)| path.starts_with("/team-b/")),
+            "the apply ran in /team-b: {writes:?}"
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// The positive controls of the destination check: an apply whose base
+    /// is unchanged runs where its preview ran, on the pooled connection and
+    /// on a new one; and an edit of `options.basePath` that the WebDAV
+    /// builder ignores, because the host URL carries a path of its own, does
+    /// not refuse the apply, which runs in the collection the host names.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_sync_apply_runs_where_its_preview_ran_whatever_an_ignored_base_says() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_sync_apply_runs_where_its_preview_ran_whatever_an_ignored_base_says",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let case = collection_case("", "/team-a").await;
+        let admitted = |value: &serde_json::Value| !value.to_string().contains("preview again");
+
+        // Unchanged base: the admission on a pooled connection, then the
+        // handler's apply on a new one.
+        let (preview, preview_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, preview_error);
+        case.pool.get_provider("srv_coll").await.unwrap();
+        admit_collection_apply(&case)
+            .await
+            .expect("the pooled connection opens where the preview ran");
+        assert_eq!(
+            pooled_requests(&case).await,
+            Some(2),
+            "the admission reused the pooled connection"
+        );
+        case.pool.close_one("srv_coll").await;
+        DAV_SERVED.lock().unwrap().clear();
+        let (fresh, _) = sync_collection(&case, false).await;
+        assert!(admitted(&fresh), "{fresh}");
+        let writes = collection_writes();
+        assert!(
+            !writes.is_empty() && writes.iter().all(|(_, path)| path.starts_with("/team-a/")),
+            "the new connection's apply ran in /team-a: {writes:?}"
+        );
+
+        // The host names /team-a itself: its base is ignored by the builder,
+        // so an edit of the base alone moves nothing.
+        case.pool.close_one("srv_coll").await;
+        save_collection_profile(&case, "/team-a", "/team-a");
+        let (preview, preview_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, preview_error);
+        save_collection_profile(&case, "/team-a", "/team-b");
+        DAV_SERVED.lock().unwrap().clear();
+        let (ignored, _) = sync_collection(&case, false).await;
+        assert!(admitted(&ignored), "{ignored}");
+        let writes = collection_writes();
+        assert!(
+            !writes.is_empty() && writes.iter().all(|(_, path)| path.starts_with("/team-a/")),
+            "the apply ran in the collection the host names: {writes:?}"
+        );
+        CredentialStore::clear_cache();
+    }
+
     /// Fixture for the preview-record tests below: a temp vault whose DAV
     /// profile's probe is inconclusive (the real `dav` folder answers 500),
     /// so the saved answer selects the root. Tests can block or fail the
@@ -3105,6 +3463,7 @@ mod tests {
                 endpoint: crate::jianguoyun_dav_folder::endpoint_of(&saved).0,
                 login: VaultLogin(Some("a@b.c".to_string())),
                 anonymous: false,
+                destination: String::new(),
             };
             assert!(crate::mcp::tools::record_sync_preview_in_test(
                 "a folder the scan no longer resolves to",
@@ -3460,6 +3819,7 @@ mod tests {
             endpoint: crate::jianguoyun_dav_folder::endpoint_of(&saved).0,
             login: VaultLogin(Some("a@b.c".to_string())),
             anonymous: false,
+            destination: String::new(),
         };
 
         let before = dav_writes();

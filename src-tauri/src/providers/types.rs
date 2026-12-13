@@ -549,6 +549,60 @@ pub(crate) fn puter_export_wire_user(provider_id: Option<&str>, username: &str) 
 
 impl WebDavConfig {
     pub fn from_provider_config(config: &ProviderConfig) -> Result<Self, ProviderError> {
+        let url = Self::opened_url(config)?;
+        let username = config.username.clone().unwrap_or_default();
+        let initial_path = config
+            .initial_path
+            .as_ref()
+            .map(|p| crate::connection_manifest::expand_username_in_path(p, &username))
+            .transpose()
+            .map_err(ProviderError::InvalidConfig)?;
+        let provider_id = config
+            .extra
+            .get("provider_id")
+            .or_else(|| config.extra.get("providerId"))
+            .or_else(|| config.extra.get(super::mega_df::PROVIDER_ID_META_KEY))
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+
+        // Puter signs in with an API token only: the URL keeps the account
+        // (it names the WebDAV root), and only the user on the wire becomes
+        // the literal `-token`.
+        let username = if provider_id.as_deref() == Some(PUTER_PROVIDER_ID) {
+            puter_wire_user(&username)?
+        } else {
+            username
+        };
+
+        let verify_cert = config
+            .extra
+            .get("verify_cert")
+            .map(|v| v != "false")
+            .unwrap_or(true);
+        let anonymous = config
+            .extra
+            .get("anonymous")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+
+        Ok(Self {
+            url,
+            username,
+            password: secrecy::SecretString::from(config.password.clone().unwrap_or_default()),
+            initial_path,
+            provider_id,
+            verify_cert,
+            anonymous,
+        })
+    }
+
+    /// The URL a WebDAV provider built from `config` opens: scheme and port
+    /// resolved, `base_path` spliced only when the host carries no path of
+    /// its own, the `{username}` template filled. The one builder of that
+    /// URL: [`Self::from_provider_config`] opens it, and the MCP preview
+    /// binds an apply to it (`ai_core::credential_provider::connection_destination`),
+    /// so the two can never name different collections.
+    pub(crate) fn opened_url(config: &ProviderConfig) -> Result<String, ProviderError> {
         // Build WebDAV URL from host. Three knobs decide the scheme, in order:
         //   1. Explicit scheme prefix on `host` (`http://...` / `https://...`)
         //      always wins.
@@ -642,7 +696,8 @@ impl WebDavConfig {
         };
 
         // Keep {username} placeholders untouched through URL inspection and
-        // `base_path` splicing, then expand URL and path placeholders ONCE.
+        // `base_path` splicing, then expand the URL placeholder ONCE (the
+        // start folder's is expanded by `from_provider_config`).
         let username = config.username.clone().unwrap_or_default();
         let has_own_path = webdav_host_has_own_path(&raw_url);
 
@@ -665,51 +720,8 @@ impl WebDavConfig {
             }
         }
 
-        let url = crate::connection_manifest::expand_username_in_url(&raw_url, &username)
-            .map_err(ProviderError::InvalidConfig)?;
-        let initial_path = config
-            .initial_path
-            .as_ref()
-            .map(|p| crate::connection_manifest::expand_username_in_path(p, &username))
-            .transpose()
-            .map_err(ProviderError::InvalidConfig)?;
-        let provider_id = config
-            .extra
-            .get("provider_id")
-            .or_else(|| config.extra.get("providerId"))
-            .or_else(|| config.extra.get(super::mega_df::PROVIDER_ID_META_KEY))
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-
-        // Puter signs in with an API token only: the URL keeps the account
-        // (it names the WebDAV root), and only the user on the wire becomes
-        // the literal `-token`.
-        let username = if provider_id.as_deref() == Some(PUTER_PROVIDER_ID) {
-            puter_wire_user(&username)?
-        } else {
-            username
-        };
-
-        let verify_cert = config
-            .extra
-            .get("verify_cert")
-            .map(|v| v != "false")
-            .unwrap_or(true);
-        let anonymous = config
-            .extra
-            .get("anonymous")
-            .map(|v| v == "true")
-            .unwrap_or(false);
-
-        Ok(Self {
-            url,
-            username,
-            password: secrecy::SecretString::from(config.password.clone().unwrap_or_default()),
-            initial_path,
-            provider_id,
-            verify_cert,
-            anonymous,
-        })
+        crate::connection_manifest::expand_username_in_url(&raw_url, &username)
+            .map_err(ProviderError::InvalidConfig)
     }
 
     /// Returns true when the host targets a local-only WebDAV bridge (Filen

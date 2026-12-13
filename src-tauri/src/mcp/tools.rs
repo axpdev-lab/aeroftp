@@ -2522,6 +2522,9 @@ struct SyncPreviewWhere {
     endpoint: Option<String>,
     login: crate::mcp::pool::VaultLogin,
     anonymous: bool,
+    /// The destination digest of the connection that scanned
+    /// ([`crate::mcp::pool::OpenedAt::destination`]).
+    destination: String,
     applicable: bool,
 }
 
@@ -2633,6 +2636,13 @@ fn sync_runs_where_previewed(
                 changed.join(", ")
             ))
         }
+        // Same endpoint, login and folder, another destination: a WebDAV
+        // collection or an S3 bucket edited in the profile's options since
+        // the preview (review on #1712, comment 4883553151). Only that it
+        // changed is said: the digest stands for a URL and options.
+        Some(previewed) if previewed.destination != opened.destination => Err(format!(
+            "The destination of '{server}' changed since the preview of this sync ran (the collection, bucket or other location its saved options name), so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply."
+        )),
         Some(_) => Ok(()),
     }
 }
@@ -2685,6 +2695,7 @@ fn record_sync_preview(
                 endpoint: opened.endpoint.clone(),
                 login: opened.login.clone(),
                 anonymous: opened.anonymous,
+                destination: opened.destination.clone(),
                 applicable: false,
             },
         );
@@ -2731,6 +2742,7 @@ fn record_sync_preview(
             endpoint: opened.endpoint.clone(),
             login: opened.login.clone(),
             anonymous: opened.anonymous,
+            destination: opened.destination.clone(),
             applicable: true,
         },
     );
@@ -2747,6 +2759,21 @@ pub(crate) fn record_sync_preview_in_test(
     opened: &crate::mcp::pool::OpenedAt,
 ) -> Result<(), String> {
     record_sync_preview(scanned, local_dir, remote_dir, opened)
+}
+
+/// [`sync_runs_where_previewed`] for the pool's tests, which hand it to
+/// [`crate::mcp::pool::ConnectionPool::get_provider_admitted`] as the sync
+/// handler does, on a pooled connection the handler's own entry-time
+/// invalidate would otherwise always drop.
+#[cfg(test)]
+pub(crate) fn sync_runs_where_previewed_in_test(
+    server: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    dry_run: bool,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    sync_runs_where_previewed(server, local_dir, remote_dir, dry_run, opened)
 }
 
 /// [`preview_local_key`] for the same tests.
@@ -2831,6 +2858,7 @@ mod tests {
             endpoint: Some("https://dav.example.test/dav".to_string()),
             login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
+            destination: String::new(),
         };
         let check = |dry_run, opened: &OpenedAt| {
             super::sync_runs_where_previewed("never-previewed", "/l", "/", dry_run, opened)
@@ -2865,6 +2893,7 @@ mod tests {
             endpoint: endpoint.map(str::to_string),
             login: crate::mcp::pool::VaultLogin(Some(login.to_string())),
             anonymous,
+            destination: String::new(),
         };
         let at = |folder: &str, endpoint: Option<&str>, anonymous: bool| {
             at_as(folder, endpoint, "alice-sentinel-login", anonymous)
@@ -2925,6 +2954,144 @@ mod tests {
         }
     }
 
+    /// Review on #1712 (comment 4883553151): an apply is bound to the
+    /// destination its preview's connection was built for, beside the
+    /// folder, endpoint and login. The digest is
+    /// `connection_destination` of the config the provider is built with:
+    /// a WebDAV collection the builder splices from `options.basePath`, the
+    /// `{username}` template and the port all move it, a base the builder
+    /// ignores (the host carries its own path) does not; for S3 the bucket
+    /// does. The refusal names none of those values.
+    #[test]
+    fn a_sync_apply_is_bound_to_the_previews_destination() {
+        use crate::ai_core::credential_provider::connection_destination;
+        use crate::mcp::pool::OpenedAt;
+        use crate::providers::{ProviderConfig, ProviderType};
+        let destination = |protocol: &str, host: &str, user: &str, options: serde_json::Value| {
+            let profile = serde_json::json!({
+                "protocol": protocol, "host": host, "username": user, "options": options,
+            });
+            let mut extra = std::collections::HashMap::new();
+            crate::profile_loader::apply_profile_options(&mut extra, &profile);
+            let provider_type = if protocol == "s3" {
+                ProviderType::S3
+            } else {
+                ProviderType::WebDav
+            };
+            connection_destination(
+                &profile,
+                &ProviderConfig {
+                    name: "destination".to_string(),
+                    provider_type,
+                    host: host.to_string(),
+                    port: None,
+                    username: Some(user.to_string()),
+                    password: None,
+                    initial_path: Some("/".to_string()),
+                    extra,
+                },
+            )
+        };
+        let dav = |host: &str, user: &str, base: &str| {
+            destination("webdav", host, user, serde_json::json!({"basePath": base}))
+        };
+        let s3 = |bucket: &str| {
+            destination(
+                "s3",
+                "https://s3.example.test",
+                "key",
+                serde_json::json!({"bucket": bucket, "region": "eu-1"}),
+            )
+        };
+        let host = "https://dav.example.test";
+        // Moved: another base on a host without a path, another bucket,
+        // another expanded user, another port.
+        assert_ne!(dav(host, "alice", "/team-a"), dav(host, "alice", "/team-b"));
+        assert_ne!(s3("bucket-a-sentinel"), s3("bucket-b-sentinel"));
+        let template = "https://dav.example.test/{username}";
+        assert_ne!(dav(template, "alice", ""), dav(template, "bob", ""));
+        assert_ne!(
+            dav(host, "alice", "/team-a"),
+            dav("https://dav.example.test:8443", "alice", "/team-a")
+        );
+        // Not moved: the same values, a base the host's own path overrides,
+        // and a base written into the host instead of the options.
+        assert_eq!(dav(host, "alice", "/team-a"), dav(host, "alice", "/team-a"));
+        assert_eq!(s3("bucket-a-sentinel"), s3("bucket-a-sentinel"));
+        let own = "https://dav.example.test/team-a";
+        assert_eq!(dav(own, "alice", "/team-a"), dav(own, "alice", "/team-b"));
+        assert_eq!(dav(own, "alice", ""), dav(host, "alice", "/team-a"));
+        assert_ne!(dav(host, "alice", ""), dav(host, "alice", "/team-a"));
+
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |destination: String| OpenedAt {
+            profile_id: "srv_destination".to_string(),
+            start_folder: "/".to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://s3.example.test".to_string()),
+            login: crate::mcp::pool::VaultLogin(Some("key".to_string())),
+            anonymous: false,
+            destination,
+        };
+        for (previewed, applied) in [
+            (s3("bucket-a-sentinel"), s3("bucket-b-sentinel")),
+            (dav(host, "alice", "/team-a"), dav(host, "alice", "/team-b")),
+        ] {
+            super::record_sync_preview(
+                &super::preview_local_key(&local_dir),
+                &local_dir,
+                "/",
+                &at(previewed.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                super::sync_runs_where_previewed(
+                    "srv_destination",
+                    &local_dir,
+                    "/",
+                    false,
+                    &at(previewed.clone())
+                ),
+                Ok(()),
+                "the unchanged destination still applies"
+            );
+            let refused = super::sync_runs_where_previewed(
+                "srv_destination",
+                &local_dir,
+                "/",
+                false,
+                &at(applied.clone()),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("destination of 'srv_destination' changed since the preview")
+                    && refused.contains("preview again"),
+                "{refused}"
+            );
+            for secret in [
+                "sentinel",
+                "team-",
+                "example.test",
+                previewed.as_str(),
+                applied.as_str(),
+            ] {
+                assert!(!refused.contains(secret), "{secret} in {refused}");
+            }
+            // A dry run is never refused: it is how the new preview is made.
+            assert_eq!(
+                super::sync_runs_where_previewed(
+                    "srv_destination",
+                    &local_dir,
+                    "/",
+                    true,
+                    &at(applied)
+                ),
+                Ok(())
+            );
+        }
+    }
+
     /// Review on #1712 (I4363): a preview publishes under the local folder
     /// it resolved before its scan. B/child holds a preview made at `/`. A
     /// preview of L/child, which resolved to A/child at `/dav/`, sees the
@@ -2950,6 +3117,7 @@ mod tests {
             endpoint: Some("https://dav.example.test/dav".to_string()),
             login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
+            destination: String::new(),
         };
         super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"))
             .unwrap();
@@ -3052,6 +3220,7 @@ mod tests {
             endpoint: Some("https://dav.example.test/dav".to_string()),
             login: crate::mcp::pool::VaultLogin::default(),
             anonymous: false,
+            destination: String::new(),
         };
         assert_eq!(
             super::sync_runs_where_previewed(
