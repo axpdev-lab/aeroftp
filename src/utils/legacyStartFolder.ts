@@ -403,11 +403,27 @@ const urlHasOwnPath = (url: string): boolean => {
  * `{username}` filled with the user name as the backend fills a URL
  * ([`expandUsernameInUrl`]: encoded in a path segment or a query value, so
  * `x?y` stays one segment). Two connects that differ only in a base the
- * builder applies open two collections (review on #1712). Null when the URL
- * cannot be built (no server, or a user name the backend refuses): such a
- * connect opens nothing, so it lands nowhere another connection does.
+ * builder applies open two collections (review on #1712). Null when the
+ * connection names no server, or when the user name cannot fill the URL
+ * ([`webdavUserNameRefused`]).
  */
 export const webdavConnectUrl = (source: DestinationSource): string | null => {
+    const template = webdavUrlTemplate(source);
+    return template === null ? null : expandUsernameInUrl(template, source.username);
+};
+
+/** Whether `source` names a WebDAV URL whose `{username}` the backend
+ *  refuses to fill (a blank user name, `.`, `..`, a `\` or a control
+ *  character, or a host label it cannot be): such a connect is refused before
+ *  any request and opens nothing, so it lands nowhere another connection
+ *  does, not even where its twin would. */
+export const webdavUserNameRefused = (source: DestinationSource): boolean => {
+    const template = webdavUrlTemplate(source);
+    return template !== null && expandUsernameInUrl(template, source.username) === null;
+};
+
+/** [`webdavConnectUrl`] before `{username}` is filled. */
+const webdavUrlTemplate = (source: DestinationSource): string | null => {
     const url = endpointUrl(connectEndpoint(source));
     if (url === null) return null;
     const base = webdavConnectBasePath('webdav', source.options);
@@ -418,7 +434,7 @@ export const webdavConnectUrl = (source: DestinationSource): string | null => {
         const at = cut < 0 ? url.length : cut;
         opened = trimTrailingSlashes(url.slice(0, at)) + suffix + url.slice(at);
     }
-    return expandUsernameInUrl(opened, source.username);
+    return opened;
 };
 
 /** The host name a server field names, in lower case, and the port written
@@ -528,7 +544,7 @@ export const sameDestination = (profile: DestinationSource, live: DestinationSou
     if (protocol !== protocolOf(live)) return false;
     if (protocol === 'webdav') {
         return (profile.username ?? null) === (live.username ?? null)
-            && webdavConnectUrl(profile) !== null
+            && !webdavUserNameRefused(profile)
             && destinationKey(profile) === destinationKey(live);
     }
     if (HOST_AND_PORT_PROTOCOLS.has(protocol) || protocol === 's3') return destinationKey(profile) === destinationKey(live);
@@ -670,7 +686,7 @@ export const scanCaptureOf = (params: DestinationSource, root: string, start?: s
  *  the same user in the same authentication mode. */
 export const captureIsOf = (capture: ScanCapture, params: DestinationSource): boolean =>
     sameEndpoint(capture.endpoint, connectEndpoint(params))
-    && !(protocolOf(params) === 'webdav' && webdavConnectUrl(params) === null)
+    && !(protocolOf(params) === 'webdav' && webdavUserNameRefused(params))
     && capture.target === destinationKey(params);
 
 /**
