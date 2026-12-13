@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { connectionProtocol } from '../providers/connectionManifest';
-import type { ConnectionParams } from '../types';
+import { isFourSharedProvider, isOAuthProvider, type ConnectionParams, type ProviderType } from '../types';
 import { sameDestination } from './legacyStartFolder';
 import { loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
 
@@ -55,17 +55,37 @@ const sameWebdavCollection = (tab: ConnectionParams, wanted: ConnectionParams, p
         && webdavConnectBasePath(protocol, tab.options) === webdavConnectBasePath(protocol, wanted.options)
     );
 
+/** Protocols whose login is a credential the server checks as sent: an FTP,
+ *  SFTP or SCP user, an S3 access key, a WebDAV Basic or Digest user. `Alice`
+ *  and `alice` are two logins there. */
+const CREDENTIAL_LOGIN_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav']);
+
+/** Whether `tab` and `wanted` sign in as one login. On a credential protocol
+ *  the login as sent, case included (no login on both sides is one login).
+ *  An OAuth or 4shared connection carries a display name, not a login, and is
+ *  not compared; any other provider compares the login when both name one. */
+export const sameLogin = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean => {
+    const kind = protocol.trim().toLowerCase();
+    const [a, b] = [tab.username || '', wanted.username || ''];
+    if (CREDENTIAL_LOGIN_PROTOCOLS.has(kind)) return a === b;
+    if (isOAuthProvider(kind as ProviderType) || isFourSharedProvider(kind as ProviderType)) return true;
+    return !a || !b || a === b;
+};
+
 /** Whether a connect for `wanted` may reactivate the open tab whose
  *  connection is `tab` instead of connecting again (#128-C). Two tabs of
  *  one saved profile are the same account, but a request can carry a saved
- *  profile's id for another destination (a Quick Connect the profile lookup
- *  matched, a profile edited since the tab opened: another WebDAV
- *  collection, port or bucket), so the destination the connect lands on is
- *  compared as well (`sameDestination`, the rule the profile lookup uses);
- *  without saved profiles the whole target is. */
+ *  profile's id for another destination or login (a Quick Connect the
+ *  profile lookup matched, a profile edited since the tab opened: another
+ *  WebDAV collection, port, bucket, user or access key), so the login
+ *  (`sameLogin`) and the destination the connect lands on are compared as
+ *  well (`sameDestination`, the rule the profile lookup uses); without saved
+ *  profiles the whole target is. The probe that follows checks the old tab
+ *  against the slot, so it cannot vouch for the request (review R10 on
+ *  #1712). */
 export const reusesOpenTab = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean => {
     if (tab.protocol !== protocol) return false;
     return (tab.savedServerId && wanted.savedServerId)
-        ? tab.savedServerId === wanted.savedServerId && sameDestination(tab, wanted)
+        ? tab.savedServerId === wanted.savedServerId && sameLogin(tab, wanted, protocol) && sameDestination(tab, wanted)
         : sameQuickConnectTarget(tab, wanted, protocol);
 };

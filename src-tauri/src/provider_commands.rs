@@ -4485,6 +4485,26 @@ fn same_endpoint_with_path(
         && ports_agree
 }
 
+/// Whether the login of a provider is a credential its server checks as sent,
+/// so `Alice` and `alice` are two accounts: an FTP, FTPS, SFTP or SCP user
+/// (the server's account database, PAM, a virtual user file), an S3 access key
+/// (the key id the signature names), a WebDAV user (HTTP Basic and Digest
+/// carry it as written; htpasswd, Digest's realm hash and most servers compare
+/// it exactly, and a `{username}` URL fills it as written). Any other
+/// provider (mostly an e-mail login) keeps the comparison without ASCII case
+/// it had (review R10 on #1712).
+fn login_is_case_sensitive(provider_type: ProviderType) -> bool {
+    matches!(
+        provider_type,
+        ProviderType::Ftp
+            | ProviderType::Ftps
+            | ProviderType::Sftp
+            | ProviderType::Scp
+            | ProviderType::S3
+            | ProviderType::WebDav
+    )
+}
+
 /// Whether the slot holds the account `expected` names, judged from the
 /// effective config of the slot and the saved profile recorded when it
 /// connected. Protocol and user alone are not an identity: two servers with
@@ -4512,7 +4532,12 @@ fn slot_matches_identity(
         }
     }
     if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
-        if !expected.is_empty() && !expected.eq_ignore_ascii_case(actual) {
+        let same_login = if login_is_case_sensitive(config.provider_type) {
+            expected == actual
+        } else {
+            expected.eq_ignore_ascii_case(actual)
+        };
+        if !expected.is_empty() && !same_login {
             return false;
         }
     }
@@ -24533,6 +24558,89 @@ mod tests {
             &slot,
             Some("srv_b"),
             &probe_for("ftp.example.com", 2162, "other", Some("srv_b"))
+        ));
+    }
+
+    // Review R10 on #1712 (item 1): a profile edited from alice to bob keeps
+    // its id, so the profile alone does not tell the logins apart; on the
+    // protocols whose server checks the login as sent, `Alice` is not
+    // `alice` either.
+    #[test]
+    fn a_probe_for_another_login_of_the_same_profile_is_not_alive() {
+        for (provider_type, protocol) in [
+            (ProviderType::Sftp, "sftp"),
+            (ProviderType::Ftp, "ftp"),
+            (ProviderType::Ftps, "ftps"),
+            (ProviderType::Scp, "scp"),
+            (ProviderType::S3, "s3"),
+            (ProviderType::WebDav, "webdav"),
+        ] {
+            let mut slot = probe_config("box.example.test", 22, "alice");
+            slot.provider_type = provider_type;
+            if provider_type == ProviderType::S3 {
+                slot.extra.insert("bucket".to_string(), "b".to_string());
+            }
+            let tab = |user: &str, host: &str, port: Option<u16>| ProbeIdentity {
+                protocol: Some(protocol),
+                bucket: Some("b"),
+                port,
+                ..probe_for(host, 0, user, Some("srv_p"))
+            };
+            for other in ["bob", "Alice", "ALICE"] {
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        Some("srv_p"),
+                        &tab(other, "box.example.test", Some(22))
+                    ),
+                    "{protocol}: {other}"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(other, "box.example.test", Some(22))
+                        }
+                    ),
+                    "{protocol} without a profile: {other}"
+                );
+            }
+            // Positive control: the same login, the host in another case.
+            assert!(
+                slot_matches_identity(
+                    &slot,
+                    Some("srv_p"),
+                    &tab("alice", "BOX.Example.test", Some(22))
+                ),
+                "{protocol}"
+            );
+        }
+        // An SFTP slot on the default port: the port written or implied.
+        let mut sftp = probe_config("box.example.test", 22, "alice");
+        sftp.provider_type = ProviderType::Sftp;
+        for port in [Some(22), None] {
+            assert!(slot_matches_identity(
+                &sftp,
+                Some("srv_p"),
+                &ProbeIdentity {
+                    protocol: Some("sftp"),
+                    port,
+                    ..probe_for("box.example.test", 0, "alice", Some("srv_p"))
+                }
+            ));
+        }
+        // An e-mail login of a cloud API keeps its comparison without case.
+        let mut mega = probe_config("mega.nz", 443, "me@example.com");
+        mega.provider_type = ProviderType::Mega;
+        assert!(slot_matches_identity(
+            &mega,
+            Some("srv_mega"),
+            &ProbeIdentity {
+                protocol: Some("mega"),
+                ..probe_for("mega.nz", 443, "Me@Example.com", Some("srv_mega"))
+            }
         ));
     }
 

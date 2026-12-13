@@ -2637,6 +2637,31 @@ describe('Where a used-storage figure is saved', () => {
             expect(profileOwnsConnection({ id: 'P', name: 'Dav', protocol: 'webdav', host: 'https://dav.example.test', port: 443, username: '..', initialPath: '/photos', options: { basePath: '/dav/{username}' } } as ServerProfile, dotted)).toBe(false);
         });
 
+        // Review R10 on #1712 (item 1): P's live tab signed in as alice; P was
+        // edited to bob. A Quick Connect as bob adopts P, and the probe would
+        // answer alive for alice's tab: the connect goes on to sign in as bob.
+        it.each([
+            ['an SFTP user', 'sftp', 'box.example.test', 22, 'alice', 'bob', {}],
+            ['the case of an SFTP user', 'sftp', 'box.example.test', 22, 'Alice', 'alice', {}],
+            ['an S3 access key', 's3', 'https://s3.example.test', 443, 'AKIAFIXTUREONE', 'AKIAFIXTURETWO', { bucket: 'b' }],
+        ] as const)('a connect as another login (%s) of an edited profile does not reactivate its old tab', async (_label, protocol, host, port, before, after, options) => {
+            const edited = { id: 'P', name: 'Box', protocol, host, port, username: after, initialPath: '/photos', options: { ...options } };
+            const asked: ConnectionParams = { protocol: protocol as ProviderType, server: host, port, username: after, password: '', options: { ...options } };
+            const adopted = await adopt([edited], asked);
+            expect(adopted.savedServerId).toBe('P');
+            const open: ConnectionParams = { ...asked, username: before, savedServerId: 'P' };
+            const other = await connectWhileTabIsOpen(open, adopted, protocol);
+            expect(other.outcome).toBe('reconnects');
+            expect(other.ctx.setActiveSessionId).not.toHaveBeenCalled();
+            expect(other.ctx.setConnectionParams).not.toHaveBeenCalled();
+            expect(other.ctx.confirmBackendConnection).not.toHaveBeenCalled();
+            // Positive control: the tab of the same login, port written or
+            // implied and host in another case, is reactivated.
+            const same = await connectWhileTabIsOpen({ ...open, username: after, server: host.toUpperCase(), port: protocol === 'sftp' ? undefined : port }, adopted, protocol);
+            expect(same.outcome).toBeUndefined();
+            expect(same.ctx.setActiveSessionId).toHaveBeenCalledWith('s1');
+        });
+
         it("saves a bucket's encryption only on a profile that still names that bucket", async () => {
             const b2 = { id: 'B', name: 'B2', protocol: 'backblaze', host: 'api.backblazeb2.com', username: 'key-id', options: { bucket: 'bucket-a' } };
             const params: ConnectionParams = { protocol: 'backblaze', server: 'api.backblazeb2.com', username: 'key-id', password: '', options: { bucket: 'bucket-a' }, savedServerId: 'B' };
@@ -4117,6 +4142,28 @@ describe('A provider connect that could reuse a live session', () => {
         expect((ctx.invoke as ReturnType<typeof vi.fn>).mock.calls.map(([command]) => command)).not.toContain('provider_probe_alive');
     });
 });
+
+/** App's real provider branch of connectToFtpImpl up to its reconnect, with
+ *  the real reuse rule and probe arguments, for a connect of `wanted` while
+ *  the tab `open` is cached. The probe answers alive for whatever it is
+ *  asked: the old tab's slot is live. */
+async function connectWhileTabIsOpen(open: ConnectionParams, wanted: ConnectionParams, protocol: string) {
+    const start = APP.indexOf('    if (isProvider) {\n', APP.indexOf('  const connectToFtpImpl = async ('));
+    const end = APP.indexOf('      setLoading(true);\n', start);
+    const { code } = await transformWithOxc(`async () => {\n${APP.slice(start, end)}}\nreturn 'reconnects';\n}\n`, 'provider-reuse-login.ts');
+    const ctx: Record<string, unknown> = {
+        effectiveParams: wanted, protocol, isProvider: true, remoteDirInput: '', opts: undefined,
+        sessions: [{ id: 's1', connectionParams: open, remoteFiles: [], remotePath: '/photos', localPath: '/home/u' }],
+        invoke: vi.fn(async (command: string) => command === 'provider_probe_alive' || []),
+        notify: { error: vi.fn() }, t: (key: string) => key, connectStartFolder, probeAliveArgs,
+        loadedOptionOn, reusesOpenTab, quotaTabOf, confirmBackendConnection: vi.fn(), fetchStorageQuota: vi.fn(), showHiddenFiles: false,
+        logger: { debug: () => undefined },
+        connectPhase: 1, remoteConnectPhaseVersionRef: { current: 1 }, backendReplacementSeqRef: { current: 0 }, backendTeardownsRef: { current: 0 },
+    };
+    for (const setter of new Set(code.match(/\bset[A-Z]\w+/g))) ctx[setter] = vi.fn();
+    const outcome = await (new Function(...Object.keys(ctx), `return (${code.trim().replace(/;$/, '')})()`)(...Object.values(ctx)) as Promise<unknown>);
+    return { outcome, ctx };
+}
 
 describe('A provider connect that reuses a live session after a probe', () => {
     it.each([

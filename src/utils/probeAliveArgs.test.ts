@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 import APP from '../App.tsx?raw';
 import PROVIDER_COMMANDS from '../../src-tauri/src/provider_commands.rs?raw';
 import PROBE_ALIVE_SRC from './probeAliveArgs.ts?raw';
-import { probeAliveArgs, reusesOpenTab, sameQuickConnectTarget } from './probeAliveArgs';
+import { probeAliveArgs, reusesOpenTab, sameLogin, sameQuickConnectTarget } from './probeAliveArgs';
 import type { ConnectionParams } from '../types';
 
 describe('probeAliveArgs', () => {
@@ -111,6 +111,45 @@ describe('reusesOpenTab', () => {
             expect(reusesOpenTab(open, { ...open }, 'webdav')).toBe(true);
             expect(reusesOpenTab(open, { ...open, options: { basePath: `/dav/${encodeURIComponent(username)}` } }, 'webdav')).toBe(true);
         }
+    });
+
+    // Review R10 on #1712 (item 1): a profile edited from alice to bob keeps
+    // its id; a connect as bob must not reactivate alice's live tab, whose
+    // probe would answer for alice. The login counts as sent, case included,
+    // on the protocols whose server checks it that way.
+    it.each([
+        ['sftp', 'box.example.test', 'alice', 'bob'],
+        ['sftp', 'box.example.test', 'Alice', 'alice'],
+        ['ftp', 'ftp.example.test', 'alice', 'bob'],
+        ['scp', 'box.example.test', 'Alice', 'alice'],
+        ['webdav', 'https://dav.example.test', 'Alice', 'alice'],
+        ['s3', 'https://s3.example.test', 'AKIAFIXTUREONE', 'AKIAFIXTURETWO'],
+        ['s3', 'https://s3.example.test', 'AKIAFIXTURE', 'akiafixture'],
+    ] as const)('does not reuse a %s tab of the same profile for another login (%s: %s, %s)', (protocol, server, live, asked) => {
+        const tab: ConnectionParams = { protocol, server, port: 22, username: live, password: '', savedServerId: 'P', options: { bucket: 'b' } };
+        expect(reusesOpenTab(tab, { ...tab, username: asked }, protocol)).toBe(false);
+        expect(sameLogin(tab, { ...tab, username: asked }, protocol)).toBe(false);
+        // Positive control: the same login, the default port written or
+        // implied, the host spelled in another case.
+        expect(reusesOpenTab(tab, { ...tab }, protocol)).toBe(true);
+        if (protocol === 'sftp') {
+            expect(reusesOpenTab({ ...tab, port: undefined }, { ...tab, server: 'BOX.example.test' }, protocol)).toBe(true);
+        }
+    });
+
+    it('keeps the display-name providers and an absent login as before', () => {
+        // An OAuth profile carries no login; a renamed display name is the same account.
+        const drive: ConnectionParams = { protocol: 'googledrive', server: 'My Drive', username: '', password: '', savedServerId: 'G' };
+        expect(reusesOpenTab(drive, { ...drive, username: 'someone@example.com' }, 'googledrive')).toBe(true);
+        // A provider that is not a credential protocol compares a login only
+        // when both sides name one.
+        const mega: ConnectionParams = { protocol: 'mega', server: 'mega.nz', username: 'me@example.com', password: '', savedServerId: 'M' };
+        expect(reusesOpenTab(mega, { ...mega, username: '' }, 'mega')).toBe(true);
+        expect(reusesOpenTab(mega, { ...mega, username: 'you@example.com' }, 'mega')).toBe(false);
+        // No login on both sides of a credential protocol is one login.
+        const anon: ConnectionParams = { protocol: 'ftp', server: 'ftp.example.test', username: '', password: '', savedServerId: 'F' };
+        expect(reusesOpenTab(anon, { ...anon, username: undefined as unknown as string }, 'ftp')).toBe(true);
+        expect(reusesOpenTab(anon, { ...anon, username: 'bob' }, 'ftp')).toBe(false);
     });
 
     it('keeps the earlier rules for saved profiles and Quick Connect tabs', () => {
