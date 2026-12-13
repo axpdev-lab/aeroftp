@@ -32070,6 +32070,23 @@ fn resolve_url_or_profile(
     resolve_url_or_profile_with(url, cli, cli.profile.as_deref(), format)
 }
 
+/// UX-002: a URL given beside `--profile` is refused, whatever the profile
+/// is: the command would act on one of the two and ignore the other. Read from
+/// `cli.profile`, what the user typed, never from a profile override a caller
+/// passes for its own lookup (the benchmark compare connects each profile by
+/// name while `--profile` stays unset).
+fn refuse_url_beside_profile(url: &str, cli: &Cli, format: OutputFormat) -> Result<(), i32> {
+    if cli.profile.is_some() && url.contains("://") {
+        print_error(
+            format,
+            "Cannot specify both --profile and URL. Use either --profile <NAME> or a URL, not both.",
+            5,
+        );
+        return Err(5);
+    }
+    Ok(())
+}
+
 /// Like `resolve_url_or_profile` but with an explicit profile-name override.
 /// Used by multi-profile benchmark compare, where `--profile` stays unset and
 /// each profile is resolved by name in turn.
@@ -32079,15 +32096,7 @@ fn resolve_url_or_profile_with(
     profile_override: Option<&str>,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
-    // UX-002: Reject ambiguous invocations where both --profile and a URL are given
-    if cli.profile.is_some() && url.contains("://") {
-        print_error(
-            format,
-            "Cannot specify both --profile and URL. Use either --profile <NAME> or a URL, not both.",
-            5,
-        );
-        return Err(5);
-    }
+    refuse_url_beside_profile(url, cli, format)?;
 
     // If a profile is selected, the "url" field is actually the first positional
     // arg (path); we ignore the url and use the profile.
@@ -33605,6 +33614,12 @@ async fn connect_with_base_path_from(
     let mut saved_profile_for_settle: Option<serde_json::Value> = None;
     let mut settle_account: Option<i64> = None;
 
+    // UX-002 before anything opens: an MTP or OAuth profile below opens its
+    // device or its account and returns before the direct resolution
+    // (`resolve_url_or_profile_with`) that refuses it too (review on #1712,
+    // R10 finding 6).
+    refuse_url_beside_profile(url, cli, format)?;
+
     let verified_vault = match verified {
         Some(_) => Some(open_vault(cli).map_err(|e| {
             print_error(format, &e, 5);
@@ -33651,6 +33666,8 @@ async fn connect_with_base_path_from(
                         // profiles open by fingerprint match + open_device.
                         // Never route through ProviderFactory host create.
                         if protocol.eq_ignore_ascii_case("mtp") {
+                            #[cfg(test)]
+                            tests::reach_step("mtp-device-open");
                             let (provider, path) =
                                 connect_mtp_device_profile(&profile, cli, format).await?;
                             let provider = if apply_overlay {
@@ -33785,10 +33802,9 @@ async fn connect_with_base_path_from(
         // that same snapshot, so the `dav` probe below can never pair one
         // profile's probe rule with another profile's config (a list
         // reordered between two reads, review on #1712). A URL beside
-        // `--profile` still goes through `resolve_url_or_profile_with`, which
-        // refuses it.
+        // `--profile` was refused above.
         None => match saved_profile_for_settle.as_ref() {
-            Some(profile) if !(cli.profile.is_some() && url.contains("://")) => {
+            Some(profile) => {
                 let store = match open_vault(cli) {
                     Ok(s) => s,
                     Err(e) => {
@@ -93912,6 +93928,195 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_crypt_init_binds_only_the_profile_it_initialized",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The direct resolution keeps the UX-002 refusal (review on #1712, R10
+    /// finding 6): `cryptcheck` resolves its target there, with no connect
+    /// before it. The refusal reads `--profile` as typed, so it holds with
+    /// no profile override (where the URL would otherwise resolve); the URL
+    /// alone resolves to its server.
+    #[test]
+    fn the_direct_resolution_refuses_a_url_beside_profile() {
+        let url = "sftp://u@example.test/";
+        let mut cli = test_cli();
+        cli.profile = Some("any".to_string());
+        assert_eq!(
+            resolve_url_or_profile_with(url, &cli, None, OutputFormat::Text).err(),
+            Some(5)
+        );
+        cli.profile = None;
+        let (config, _) = resolve_url_or_profile_with(url, &cli, None, OutputFormat::Text)
+            .expect("the URL alone resolves");
+        assert_eq!(config.host, "example.test");
+    }
+
+    /// A URL beside `--profile` is refused (5) before an MTP profile opens
+    /// its device or an OAuth profile builds its token scope, in the
+    /// ordinary connect and in the verified one a `crypt` command uses
+    /// (review on #1712, R10 finding 6): the direct resolution that refused
+    /// it ran after both had returned. Nothing is opened, the URL's server
+    /// receives no request, and a headed `crypt init` writes no marker and no
+    /// kit. The positive controls: the profile alone, or with the `_`
+    /// placeholder, reaches the device open or the OAuth scope, and the URL
+    /// alone is connected.
+    #[test]
+    fn a_url_beside_an_mtp_or_oauth_profile_is_refused_before_it_opens() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_URL_BESIDE_DEVICE_OR_OAUTH_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let profiles = [
+                    serde_json::json!({
+                        "id": "mtp_x", "name": "mtp_x", "protocol": "mtp",
+                        "host": "Phone", "initialPath": "/",
+                    }),
+                    serde_json::json!({
+                        "id": "gh_x", "name": "gh_x", "protocol": "github",
+                        "host": "octo/repo", "username": "",
+                        "options": {"githubAuthMode": "authorize"},
+                    }),
+                ];
+                up::cli_replace_server_profiles_for_user(&store, alice, &profiles).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let folder = tempfile::tempdir().unwrap();
+                let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+                let addr = rt.block_on(serve_recorded_dav_folder(folder.path(), requests.clone()));
+                let url = format!("http://{addr}/");
+                let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                {
+                    let opens = opens.clone();
+                    tests::on_step(move |step| {
+                        if step == "mtp-device-open" {
+                            opens.fetch_add(1, SeqCst);
+                        }
+                    });
+                }
+                // How far the profile's connect went: its device open or its
+                // OAuth scope.
+                let reached = || opens.load(SeqCst) + tests::OAUTH_SCOPES.lock().unwrap().len();
+                let clear = || {
+                    opens.store(0, SeqCst);
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+                    requests.lock().unwrap().clear();
+                };
+                let local = tempfile::tempdir().unwrap();
+                for profile in &profiles {
+                    let id = profile["id"].as_str().unwrap();
+                    let mut cli = test_cli();
+                    cli.profile = Some(id.to_string());
+                    cli.quiet = true;
+                    for (case, given, refused) in [
+                        ("URL", url.as_str(), true),
+                        ("profile only", "", false),
+                        ("placeholder", "_", false),
+                    ] {
+                        let what = format!("{id}, {case}");
+
+                        // The ordinary connect.
+                        clear();
+                        let code = rt
+                            .block_on(connect_with_base_path(
+                                given,
+                                &cli,
+                                Some(id),
+                                OutputFormat::Text,
+                                false,
+                                None,
+                            ))
+                            .err();
+                        if refused {
+                            assert_eq!(code, Some(5), "{what}: refused");
+                            assert_eq!(reached(), 0, "{what}: nothing opened");
+                        } else {
+                            assert!(code.is_some(), "{what}: no device and no token");
+                            assert_eq!(reached(), 1, "{what}: the profile's connect ran");
+                        }
+                        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "{what}");
+
+                        // The verified connect of a headed init binding the
+                        // profile.
+                        clear();
+                        let kit = local.path().join(format!("{id}-{case}.txt"));
+                        let code = rt.block_on(cmd_crypt_init(
+                            given,
+                            "/v",
+                            "pw-url-beside-profile",
+                            None,
+                            None,
+                            true,
+                            false,
+                            emergency_kit_destination(
+                                Some(kit.to_str().unwrap()),
+                                None,
+                                OutputFormat::Text,
+                            )
+                            .unwrap(),
+                            false,
+                            None,
+                            false,
+                            "128",
+                            false,
+                            &cli,
+                            OutputFormat::Text,
+                        ));
+                        if refused {
+                            assert_eq!(code, 5, "{what}: init refused");
+                            assert_eq!(reached(), 0, "{what}: init opened nothing");
+                        } else {
+                            assert_ne!(code, 0, "{what}: no device and no token");
+                            assert_eq!(reached(), 1, "{what}: the init's connect ran");
+                        }
+                        assert!(!kit.exists(), "{what}: no kit");
+                        assert!(
+                            std::fs::read_dir(folder.path()).unwrap().next().is_none(),
+                            "{what}: no marker"
+                        );
+                        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "{what}");
+                    }
+                }
+
+                // The URL alone is connected.
+                clear();
+                let mut url_only = test_cli();
+                url_only.quiet = true;
+                let connected = rt.block_on(connect_with_base_path(
+                    &url,
+                    &url_only,
+                    None,
+                    OutputFormat::Text,
+                    false,
+                    None,
+                ));
+                assert!(connected.is_ok(), "the URL alone connects");
+                assert!(
+                    !requests.lock().unwrap().is_empty(),
+                    "the URL's server is used"
+                );
+                assert_eq!(reached(), 0, "no profile is opened");
+                tests::clear_step_hook();
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_url_beside_an_mtp_or_oauth_profile_is_refused_before_it_opens",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
