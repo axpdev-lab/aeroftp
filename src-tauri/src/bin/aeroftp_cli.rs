@@ -68601,6 +68601,13 @@ fn change_saved_profile_in_partition_checked<R>(
 /// ([`change_saved_profile_in_partition`]); never to the legacy blob alone.
 /// `basis` is what the caller decided from: the write, and so every secret
 /// that goes with it, is refused unless the stored profile still has it.
+///
+/// `Err` when the binding was not written. Once it is written, a secret the
+/// keystore does not store leaves the binding in place (no rollback of the
+/// binding or of the vault it names) and comes back as `Ok(Some(warning))`,
+/// the warning naming each secret to store again, never its value (review on
+/// #1712, R11 finding 5): transparent decrypt fails, or uses the secret
+/// stored before, until it is.
 #[allow(clippy::too_many_arguments)]
 fn bind_crypt_overlay_to_profile(
     store: &CredentialStore,
@@ -68612,7 +68619,7 @@ fn bind_crypt_overlay_to_profile(
     with_header: bool,
     use_default_salt: bool,
     basis: BindBasis<'_>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let account = uid.ok_or_else(|| PROFILE_SOURCE_UNVERIFIED.to_string())?;
     let mut binding = serde_json::json!({
         "enabled": true,
@@ -68635,23 +68642,69 @@ fn bind_crypt_overlay_to_profile(
         Ok(())
     })
     .map_err(|e| e.to_string())?;
-    if !password.is_empty() {
-        dual_store_server_cred(
+    let mut unstored = Vec::new();
+    if !password.is_empty()
+        && store_binding_secret(
             store,
             uid,
             &format!("aerocrypt_overlay_pw_{}", profile_id),
             password,
-        );
+        )
+        .is_err()
+    {
+        unstored.push("overlay password");
     }
     if let Some(path) = keyfile_path.filter(|p| !p.is_empty()) {
-        dual_store_server_cred(
+        if store_binding_secret(
             store,
             uid,
             &format!("aerocrypt_overlay_keyfile_path_{}", profile_id),
             path,
-        );
+        )
+        .is_err()
+        {
+            unstored.push("keyfile path");
+        }
     }
-    Ok(())
+    Ok((!unstored.is_empty()).then(|| unstored_binding_secrets_warning(&unstored)))
+}
+
+/// The warning of a binding written without some of its secrets: which ones
+/// to store again (`unstored`, by name), never their values, nor the
+/// keystore's error.
+fn unstored_binding_secrets_warning(unstored: &[&str]) -> String {
+    format!(
+        "the binding was written, but the keystore did not store its {}: transparent decrypt fails, or uses what was stored before, until 'crypt bind' stores it again",
+        unstored.join(" and its ")
+    )
+}
+
+/// Store `secret`, one of the secrets that go with a binding (its overlay
+/// password, its keyfile path), under `key` in the vault and the account's
+/// partition.
+fn store_binding_secret(
+    store: &CredentialStore,
+    uid: Option<i64>,
+    key: &str,
+    secret: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if tests::take_binding_secret_failure(key) {
+        return Err("injected keystore failure".to_string());
+    }
+    dual_store_server_cred_checked(store, uid, key, secret)
+}
+
+/// A line a crypt binding prints for the user: a note on stdout, a warning
+/// on stderr.
+fn print_bind_line(warning: bool, line: &str) {
+    if warning {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+    #[cfg(test)]
+    tests::record_printed_line(if warning { "stderr" } else { "stdout" }, line);
 }
 
 /// Best-effort bind after a successful `crypt init --profile` (non-fatal: the
@@ -68659,7 +68712,8 @@ fn bind_crypt_overlay_to_profile(
 /// init). Prints a one-line confirmation on success, a warning on failure,
 /// and returns what happened, which the init reports as `bound` (review on
 /// #1712, R10 finding 4): an init whose binding failed never says the profile
-/// is bound. `basis` is the profile the init matched: the binding is written
+/// is bound. A binding written without one of its secrets is bound, with a
+/// warning on stderr and no promise of a transparent decrypt (R11 finding 5). `basis` is the profile the init matched: the binding is written
 /// only while the stored profile still has it ([`CryptInitBasis`]).
 #[allow(clippy::too_many_arguments)]
 fn bind_after_init(
@@ -68676,7 +68730,7 @@ fn bind_after_init(
     basis: &CryptInitBasis,
     profile: &serde_json::Value,
     login: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let bound = bind_crypt_overlay_to_profile(
         store,
         uid,
@@ -68693,15 +68747,20 @@ fn bind_after_init(
         },
     );
     match &bound {
-        Ok(()) => {
+        Ok(Some(warning)) => print_bind_line(true, &format!("Warning: {warning}")),
+        Ok(None) => {
             if !cli.quiet && !matches!(format, OutputFormat::Json) {
-                println!(
-                    "Bound overlay to profile (transparent decrypt on connect; use --raw to bypass, 'crypt unbind' to remove)"
+                print_bind_line(
+                    false,
+                    "Bound overlay to profile (transparent decrypt on connect; use --raw to bypass, 'crypt unbind' to remove)",
                 );
             }
         }
         Err(e) => {
-            eprintln!("Warning: overlay created but profile binding failed: {e}");
+            print_bind_line(
+                true,
+                &format!("Warning: overlay created but profile binding failed: {e}"),
+            );
         }
     }
     bound
@@ -68709,14 +68768,17 @@ fn bind_after_init(
 
 /// The JSON answer of a `crypt init`: `bound` is true only when the binding
 /// was written (`bind` is `None` when the init binds nothing: `--no-bind`,
-/// or URL mode), and a failed binding is named in `bind_error`.
+/// or URL mode), a failed binding is named in `bind_error`, and a binding
+/// written without one of its secrets says which in `bind_warning`.
 fn crypt_init_json(
     mut answer: serde_json::Value,
-    bind: Option<&Result<(), String>>,
+    bind: Option<&Result<Option<String>, String>>,
 ) -> serde_json::Value {
-    answer["bound"] = serde_json::json!(matches!(bind, Some(Ok(()))));
-    if let Some(Err(e)) = bind {
-        answer["bind_error"] = serde_json::json!(e);
+    answer["bound"] = serde_json::json!(matches!(bind, Some(Ok(_))));
+    match bind {
+        Some(Err(e)) => answer["bind_error"] = serde_json::json!(e),
+        Some(Ok(Some(warning))) => answer["bind_warning"] = serde_json::json!(warning),
+        _ => {}
     }
     answer
 }
@@ -69112,7 +69174,7 @@ async fn cmd_crypt_bind(
         || same_scope
             .as_ref()
             .is_some_and(ftp_client_gui_lib::crypt_overlay_provider::overlay_uses_default_salt);
-    if let Err(e) = bind_crypt_overlay_to_profile(
+    let unstored = match bind_crypt_overlay_to_profile(
         &store,
         uid,
         &profile_id,
@@ -69123,21 +69185,36 @@ async fn cmd_crypt_bind(
         use_default_salt,
         BindBasis::Bind(&basis),
     ) {
-        print_error(format, &format!("Failed to bind overlay: {}", e), 5);
-        return 5;
+        Ok(unstored) => unstored,
+        Err(e) => {
+            print_error(format, &format!("Failed to bind overlay: {}", e), 5);
+            return 5;
+        }
+    };
+    // The binding is written: a secret the keystore did not store is a
+    // warning, never a promise of transparent decrypt (R11 finding 5).
+    if let Some(warning) = &unstored {
+        print_bind_line(true, &format!("Warning: {warning}"));
     }
     if matches!(format, OutputFormat::Json) {
-        print_json(&serde_json::json!({
+        let mut answer = serde_json::json!({
             "status": "ok",
             "bound": true,
             "profile": profile_query,
             "remoteScope": scope,
             "useDefaultSalt": use_default_salt,
-        }));
-    } else if !cli.quiet {
-        println!(
-            "Bound crypt overlay to profile '{}' at {} (transparent decrypt on connect; use --raw to bypass).",
-            profile_query, scope
+        });
+        if let Some(warning) = &unstored {
+            answer["bind_warning"] = serde_json::json!(warning);
+        }
+        print_json(&answer);
+    } else if !cli.quiet && unstored.is_none() {
+        print_bind_line(
+            false,
+            &format!(
+                "Bound crypt overlay to profile '{}' at {} (transparent decrypt on connect; use --raw to bypass).",
+                profile_query, scope
+            ),
         );
     }
     0
@@ -87023,6 +87100,43 @@ mod tests {
         PROFILE_WRITE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// One-shot keystore failure of the next binding secret whose key starts
+    /// with the armed prefix ([`super::store_binding_secret`]).
+    static BINDING_SECRET_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub(super) fn arm_binding_secret_failure(key_prefix: &str) {
+        *BINDING_SECRET_FAILURE.lock().unwrap() = Some(key_prefix.to_string());
+    }
+
+    pub(super) fn take_binding_secret_failure(key: &str) -> bool {
+        let mut armed = BINDING_SECRET_FAILURE.lock().unwrap();
+        let fires = armed
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix));
+        if fires {
+            *armed = None;
+        }
+        fires
+    }
+
+    /// Every line [`super::print_bind_line`] printed while a test collects
+    /// them, as `stdout: <line>` or `stderr: <line>`.
+    static PRINTED_LINES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+    pub(super) fn record_printed_line(stream: &str, line: &str) {
+        if let Some(printed) = PRINTED_LINES.lock().unwrap().as_mut() {
+            printed.push(format!("{stream}: {line}"));
+        }
+    }
+
+    /// The lines printed while `run` runs, with its result.
+    pub(super) fn collect_printed_lines<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
+        *PRINTED_LINES.lock().unwrap() = Some(Vec::new());
+        let result = run();
+        let printed = PRINTED_LINES.lock().unwrap().take().unwrap_or_default();
+        (result, printed)
+    }
+
     /// What a test runs when a command reaches a named step: another process
     /// editing a profile or switching the active account at that moment.
     type StepHook = Box<dyn FnMut(&str) + Send>;
@@ -93565,27 +93679,56 @@ mod tests {
             no_bind: bool,
             kit: &std::path::Path,
         ) -> (i32, Vec<serde_json::Value>) {
+            let ((code, printed), _) = self.init_as(
+                cli,
+                url,
+                path,
+                with_header,
+                no_bind,
+                None,
+                OutputFormat::Json,
+                kit,
+            );
+            (code, printed)
+        }
+
+        /// [`Self::init_json`] with a keyfile path for the binding and the
+        /// output format given: the exit code, the JSON answers and the
+        /// binding's lines ([`print_bind_line`]) it printed.
+        #[allow(clippy::too_many_arguments)]
+        fn init_as(
+            &self,
+            cli: &Cli,
+            url: &str,
+            path: &str,
+            with_header: bool,
+            no_bind: bool,
+            keyfile_path: Option<&str>,
+            format: OutputFormat,
+            kit: &std::path::Path,
+        ) -> ((i32, Vec<serde_json::Value>), Vec<String>) {
             let destination =
-                emergency_kit_destination(Some(kit.to_str().unwrap()), None, OutputFormat::Json)
-                    .unwrap();
-            let run = tests::collect_printed_json(|| {
-                self.rt.block_on(cmd_crypt_init(
-                    url,
-                    path,
-                    TWO_SERVERS_PASSWORD,
-                    None,
-                    None,
-                    with_header,
-                    false,
-                    destination,
-                    no_bind,
-                    None,
-                    false,
-                    "128",
-                    false,
-                    cli,
-                    OutputFormat::Json,
-                ))
+                emergency_kit_destination(Some(kit.to_str().unwrap()), None, format).unwrap();
+            let run = tests::collect_printed_lines(|| {
+                tests::collect_printed_json(|| {
+                    self.rt.block_on(cmd_crypt_init(
+                        url,
+                        path,
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        None,
+                        with_header,
+                        false,
+                        destination,
+                        no_bind,
+                        keyfile_path,
+                        false,
+                        "128",
+                        false,
+                        cli,
+                        format,
+                    ))
+                })
             });
             tests::clear_step_hook();
             run
@@ -94377,6 +94520,183 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_crypt_init_binds_only_the_collection_and_login_it_opened",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A binding whose secret the keystore did not store says so (review on
+    /// #1712, R11 finding 5). The binding lands, then the write of its
+    /// overlay password, or of its keyfile path, fails once: in a headed and
+    /// a headerless `crypt init` and in `crypt bind`, as JSON and as text.
+    /// The command still succeeds and the profile is bound (`bound: true`),
+    /// the marker or config and the kit are kept, the other secret is
+    /// stored, and the JSON answer carries a `bind_warning` naming the secret
+    /// to store again, also printed on stderr in both formats; the text
+    /// output no longer promises a transparent decrypt. Neither the password
+    /// nor the keyfile path appears in any output. With no failure the same
+    /// runs bind, store both secrets, carry no warning and print the
+    /// confirmation.
+    #[test]
+    fn a_binding_whose_secret_was_not_stored_says_so() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_BINDING_SECRET_NOT_STORED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let alice = world.alice;
+                let local = tempfile::tempdir().unwrap();
+                let keyfile = local.path().join("vault-keyfile.bin");
+                let keyfile = keyfile.to_str().unwrap().to_string();
+                let mut wrong: Vec<String> = Vec::new();
+                macro_rules! expect {
+                    ($ok:expr, $($what:tt)+) => {
+                        if !$ok {
+                            wrong.push(format!($($what)+));
+                        }
+                    };
+                }
+                let keyfile_secret = || {
+                    read_server_cred(
+                        &world.store,
+                        Some(alice),
+                        "aerocrypt_overlay_keyfile_path_crypt_a",
+                    )
+                };
+                let failures: [(Option<&str>, &str); 3] = [
+                    (None, ""),
+                    (Some("aerocrypt_overlay_pw_"), "overlay password"),
+                    (Some("aerocrypt_overlay_keyfile_path_"), "keyfile path"),
+                ];
+                let mut n = 0;
+                for (failing, factor) in failures {
+                    for form in ["headed init", "headerless init", "crypt bind"] {
+                        for format in [OutputFormat::Json, OutputFormat::Text] {
+                            n += 1;
+                            let what = format!("{form}, {format:?}, failing {failing:?}");
+                            world.reset([&[], &[]]);
+                            let mut cli = world.cli();
+                            cli.quiet = false;
+                            let kit = local.path().join(format!("kit-{n}.txt"));
+                            if let Some(prefix) = failing {
+                                tests::arm_binding_secret_failure(prefix);
+                            }
+                            let ((code, printed), lines) = if form == "crypt bind" {
+                                tests::collect_printed_lines(|| {
+                                    tests::collect_printed_json(|| {
+                                        world.rt.block_on(cmd_crypt_bind(
+                                            "/v",
+                                            TWO_SERVERS_PASSWORD,
+                                            Some(&keyfile),
+                                            false,
+                                            &cli,
+                                            format,
+                                        ))
+                                    })
+                                })
+                            } else {
+                                world.init_as(
+                                    &cli,
+                                    "",
+                                    "/v",
+                                    form == "headed init",
+                                    false,
+                                    Some(&keyfile),
+                                    format,
+                                    &kit,
+                                )
+                            };
+                            if let Some(prefix) = failing {
+                                expect!(
+                                    !tests::take_binding_secret_failure(prefix),
+                                    "{what}: the failure fired"
+                                );
+                            }
+                            expect!(code == 0, "{what}: the command succeeds, exit {code}");
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"] == "/v",
+                                "{what}: the profile is bound"
+                            );
+                            let pw_failed = failing == Some("aerocrypt_overlay_pw_");
+                            let keyfile_failed = failing == Some("aerocrypt_overlay_keyfile_path_");
+                            expect!(
+                                world.binding_secret(0).is_none() == pw_failed,
+                                "{what}: the overlay password is stored unless its write failed"
+                            );
+                            expect!(
+                                keyfile_secret().is_none() == keyfile_failed,
+                                "{what}: the keyfile path is stored unless its write failed"
+                            );
+                            if form != "crypt bind" {
+                                expect!(kit.is_file(), "{what}: the kit is kept");
+                                if form == "headed init" {
+                                    expect!(
+                                        world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                        "{what}: the marker is kept"
+                                    );
+                                } else {
+                                    expect!(world.local_config(0).is_some(), "{what}: config kept");
+                                }
+                            }
+                            let warnings: Vec<&String> =
+                                lines.iter().filter(|l| l.starts_with("stderr: ")).collect();
+                            let promise = lines.iter().any(|l| {
+                                l.starts_with("stdout: ") && l.contains("transparent decrypt")
+                            });
+                            if failing.is_some() {
+                                expect!(
+                                    warnings.len() == 1
+                                        && warnings[0].contains(factor)
+                                        && warnings[0].contains("crypt bind"),
+                                    "{what}: one warning naming the {factor}: {warnings:?}"
+                                );
+                                expect!(!promise, "{what}: no transparent decrypt promised");
+                            } else {
+                                expect!(warnings.is_empty(), "{what}: no warning: {warnings:?}");
+                                expect!(
+                                    promise == matches!(format, OutputFormat::Text),
+                                    "{what}: the confirmation is printed in text"
+                                );
+                            }
+                            if matches!(format, OutputFormat::Json) {
+                                expect!(printed.len() == 1, "{what}: one answer");
+                                let answer = printed.first().cloned().unwrap_or_default();
+                                expect!(answer["bound"] == true, "{what}: bound");
+                                let warning = answer["bind_warning"].as_str();
+                                match failing {
+                                    Some(_) => expect!(
+                                        warning.is_some_and(
+                                            |w| w.contains(factor) && w.contains("crypt bind")
+                                        ),
+                                        "{what}: the answer names the {factor}: {warning:?}"
+                                    ),
+                                    None => {
+                                        expect!(
+                                            warning.is_none(),
+                                            "{what}: no warning: {warning:?}"
+                                        )
+                                    }
+                                }
+                            }
+                            let output = format!("{printed:?} {lines:?}");
+                            expect!(
+                                !output.contains(TWO_SERVERS_PASSWORD)
+                                    && !output.contains(&keyfile),
+                                "{what}: no secret in the output: {output}"
+                            );
+                        }
+                    }
+                }
+                assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_binding_whose_secret_was_not_stored_says_so",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
