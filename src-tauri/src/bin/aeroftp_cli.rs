@@ -11964,6 +11964,30 @@ async fn connect_transfer_worker(
         .map_err(|code| format!("connection failed with exit code {}", code))
 }
 
+/// [`connect_transfer_worker`] for a command whose paths were planned on a
+/// scan connection that opened `planned`: a connection that opens another
+/// base (a Jianguoyun `dav` folder that appeared since the scan) is closed
+/// and refused, because the planned absolute paths would resolve under its
+/// root and land in another folder (review on #1712).
+async fn connect_transfer_worker_on_base(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    planned: &CliBase,
+) -> Result<Box<dyn StorageProvider>, String> {
+    let (mut provider, opened) = create_and_connect(url, cli, format)
+        .await
+        .map_err(|code| format!("connection failed with exit code {}", code))?;
+    if opened != *planned {
+        let _ = provider.disconnect().await;
+        return Err(format!(
+            "the remote folder changed while the command ran: this connection opened '{}' where the scan used '{}'; nothing was transferred on it",
+            opened, planned
+        ));
+    }
+    Ok(provider)
+}
+
 /// Jobs one worker connection carries before it is closed and the next job
 /// dials afresh: the pooled executor's `WARM_WORKER_MAX_FILES`, for the reason
 /// given there (an SFTP session reused across 5000 files ran out of handles on
@@ -31245,6 +31269,22 @@ async fn create_and_connect_for_agent(
         extra,
     };
 
+    // Jianguoyun `dav` settle, as the ordinary profile connect and the MCP
+    // pool do (`cli_settle`): the prevalidation opens, and reports, the
+    // folder the agent's tools will open, not the unsettled account root
+    // (review on #1712). A profile that is not a probe candidate is
+    // returned unchanged by `cli_settle`.
+    let mut config = config;
+    let mut settled_profile = matched.clone();
+    let settled = cli_settle(&config, Some((account, &store)), &mut settled_profile).await;
+    let initial_path = if settled.probed || settled.ignored_foreign_answer {
+        let start = profile_start_folder(&settled_profile);
+        config.initial_path = Some(start.clone());
+        start
+    } else {
+        initial_path
+    };
+
     let mut provider = ftp_client_gui_lib::providers::ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
 
@@ -33090,6 +33130,31 @@ impl CredentialIdentity {
     }
 }
 
+/// Whether two readings of a saved profile name one destination: the same
+/// endpoint and login, protocol, preset, start folder and connection
+/// options. The crypt binding is not part of it, so a binding-only edit is
+/// still the same destination (review on #1712).
+fn same_opened_destination(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let text = |p: &serde_json::Value, key: &str| {
+        p.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let options = |p: &serde_json::Value| {
+        let mut options = std::collections::HashMap::new();
+        ftp_client_gui_lib::profile_loader::apply_profile_options(&mut options, p);
+        options
+    };
+    ftp_client_gui_lib::jianguoyun_dav_folder::endpoint_of(a)
+        == ftp_client_gui_lib::jianguoyun_dav_folder::endpoint_of(b)
+        && text(a, "protocol") == text(b, "protocol")
+        && text(a, "providerId") == text(b, "providerId")
+        && text(a, "initialPath").trim_end_matches('/')
+            == text(b, "initialPath").trim_end_matches('/')
+        && options(a) == options(b)
+}
+
 /// The binding source of the profile a connection opened (review on #1712):
 /// that profile re-read by id from the list of the account it came from, so a
 /// binding edited since is current, and never the profile another process
@@ -33108,6 +33173,11 @@ fn opened_overlay_profile(
                 .and_then(|list| {
                     list.into_iter()
                         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+                        // A binding edited since is current only while the saved
+                        // profile still names the destination this connection
+                        // opened: a profile of the same id that was moved to
+                        // another target is not the one that was dialled.
+                        .filter(|p| same_opened_destination(p, opened))
                 })
         }
         _ => None,
@@ -57493,9 +57563,29 @@ struct BisyncSnapshot {
     synced_at: String,
     /// Map of relative_path → (size, mtime_iso_or_empty)
     files: HashMap<String, (u64, String)>,
+    /// The remote folder the run opened (the connect's settled base). A
+    /// history recorded for another folder is not history for this one;
+    /// absent in a snapshot an older CLI wrote.
+    #[serde(default)]
+    root: Option<String>,
 }
 
 const BISYNC_SNAPSHOT_FILE: &str = ".aeroftp-bisync.json";
+
+/// [`load_bisync_snapshot`] for a run that opened the remote folder `root`:
+/// a snapshot recorded for another folder is no history here, so it can
+/// authorize no deletion (review on #1712). A snapshot with no recorded
+/// folder (written by an older CLI) is kept, except for a run that opened a
+/// `dav` folder: the Jianguoyun settlement moves a legacy profile there on
+/// its first run after the upgrade, and the older CLI recorded the account
+/// root, so that history would authorize deletions in another folder.
+fn load_bisync_snapshot_for_root(local_dir: &str, root: Option<&str>) -> Option<BisyncSnapshot> {
+    load_bisync_snapshot(local_dir).filter(|snapshot| match (snapshot.root.as_deref(), root) {
+        (Some(recorded), Some(opened)) => recorded == opened,
+        (None, Some(opened)) => opened.trim_end_matches('/') != "/dav",
+        _ => true,
+    })
+}
 
 fn load_bisync_snapshot(local_dir: &str) -> Option<BisyncSnapshot> {
     let path = Path::new(local_dir).join(BISYNC_SNAPSHOT_FILE);
@@ -57581,6 +57671,9 @@ fn bisync_outcome(
     outcome
 }
 
+/// [`save_bisync_snapshot_at_root`] for a caller with no remote folder to
+/// record (the unit tests of the merge rules).
+#[cfg(test)]
 fn save_bisync_snapshot(
     local_dir: &str,
     local_entries: &[(String, u64, Option<String>)],
@@ -57589,6 +57682,29 @@ fn save_bisync_snapshot(
     listed: Option<&std::collections::HashSet<String>>,
     bound: &ftp_client_gui_lib::sync_core::ScanBound,
     left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
+) {
+    save_bisync_snapshot_at_root(
+        local_dir,
+        local_entries,
+        remote_entries,
+        outcome,
+        listed,
+        bound,
+        left_alone,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_bisync_snapshot_at_root(
+    local_dir: &str,
+    local_entries: &[(String, u64, Option<String>)],
+    remote_entries: &[(String, u64, Option<String>)],
+    outcome: &BisyncOutcome,
+    listed: Option<&std::collections::HashSet<String>>,
+    bound: &ftp_client_gui_lib::sync_core::ScanBound,
+    left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
+    root: Option<&str>,
 ) {
     // A `--files-from` run saw only the listed paths, and a bounded run left
     // every path its scans could not see alone, so either may rewrite only what
@@ -57620,7 +57736,7 @@ fn save_bisync_snapshot(
         .chain(remote_entries.iter())
         .map(|(path, _, _)| path.as_str())
         .collect();
-    let mut files = load_bisync_snapshot(local_dir)
+    let mut files = load_bisync_snapshot_for_root(local_dir, root)
         .map(|previous| previous.files)
         .unwrap_or_default();
     // Of the paths the run saw, one gone from both sides loses its entry; one
@@ -57636,6 +57752,7 @@ fn save_bisync_snapshot(
     let snapshot = BisyncSnapshot {
         synced_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         files,
+        root: root.map(str::to_string),
     };
     // S1: the snapshot lives on the LOCAL side, not the remote.
     // Ensure the local dir exists before writing: download-first runs
@@ -60814,7 +60931,18 @@ async fn cmd_sync(
 
     // Load previous snapshot for bisync delta detection (--direction both only)
     let prev_snapshot = if direction == "both" && !resync {
-        load_bisync_snapshot(local)
+        // The history counts only for the folder this run opened: after a
+        // root change (a Jianguoyun `dav` folder settled since the last run)
+        // it authorizes no deletion and no local removal (review on #1712).
+        let history = load_bisync_snapshot(local);
+        let usable = load_bisync_snapshot_for_root(local, Some(initial_path.path.as_str()));
+        if history.is_some() && usable.is_none() && !quiet {
+            eprintln!(
+                "Note: the bisync history in {} was recorded for another remote folder; ignored for this run, so no deletion is inferred from it",
+                local
+            );
+        }
+        usable
     } else {
         if resync && !quiet {
             eprintln!("--resync: ignoring previous snapshot, full scan");
@@ -61933,30 +62061,34 @@ async fn cmd_sync(
                 .collect();
 
             match create_and_connect(url, cli, format).await {
-                Ok((base, _)) => match run_shared_provider_upload_batch(
-                    base,
-                    &upload_files,
-                    cli,
-                    overall_pb.clone(),
-                    cancelled.clone(),
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        uploaded += outcome.uploaded;
-                        over_budget += outcome.over_budget;
-                        errors.extend(outcome.errors);
-                        absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
-                        false
+                Ok((base, opened)) if opened == initial_path => {
+                    match run_shared_provider_upload_batch(
+                        base,
+                        &upload_files,
+                        cli,
+                        overall_pb.clone(),
+                        cancelled.clone(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            uploaded += outcome.uploaded;
+                            over_budget += outcome.over_budget;
+                            errors.extend(outcome.errors);
+                            absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
+                            false
+                        }
+                        Err(base) => {
+                            legacy_upload_seed = Some(base);
+                            true
+                        }
                     }
-                    Err(base) => {
-                        legacy_upload_seed = Some(base);
-                        true
-                    }
-                },
-                // Could not open the shared base (transient): degrade to the
-                // legacy batch rather than dropping the uploads.
-                Err(_) => true,
+                }
+                // Could not open the shared base (transient), or it opened
+                // another folder than the scan: degrade to the legacy batch
+                // rather than dropping the uploads (its workers refuse a
+                // changed folder, `connect_transfer_worker_on_base`).
+                _ => true,
             }
         };
 
@@ -61969,7 +62101,7 @@ async fn cmd_sync(
                 leftover_upload_jobs,
                 &cancelled,
                 resolve_max_transfer(cli),
-                || connect_transfer_worker(url, cli, format),
+                || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                 |conn, (path, local_path, remote_path, _size)| {
                     let cancelled = cancelled.clone();
                     let aggregate = aggregate.clone();
@@ -62060,7 +62192,7 @@ async fn cmd_sync(
         conflict_jobs,
         &cancelled,
         resolve_max_transfer(cli),
-        || connect_transfer_worker(url, cli, format),
+        || connect_transfer_worker_on_base(url, cli, format, &initial_path),
         |conn, (orig_path, conflict_path)| {
             let cancelled = cancelled.clone();
             async move {
@@ -62377,37 +62509,41 @@ async fn cmd_sync(
         false
     } else {
         match create_and_connect(url, cli, format).await {
-            Ok((base, _)) => match run_shared_provider_download_batch(
-                base,
-                &download_files,
-                &remote_mtimes,
-                cli,
-                overall_pb.clone(),
-                cancelled.clone(),
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    downloaded += outcome.downloaded;
-                    for (local_path, state) in outcome.landed {
-                        if let Some(relative) = relative_of_local.get(&local_path) {
-                            landed.insert(relative.clone(), state);
+            Ok((base, opened)) if opened == initial_path => {
+                match run_shared_provider_download_batch(
+                    base,
+                    &download_files,
+                    &remote_mtimes,
+                    cli,
+                    overall_pb.clone(),
+                    cancelled.clone(),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        downloaded += outcome.downloaded;
+                        for (local_path, state) in outcome.landed {
+                            if let Some(relative) = relative_of_local.get(&local_path) {
+                                landed.insert(relative.clone(), state);
+                            }
                         }
+                        over_budget += outcome.over_budget;
+                        errors.extend(outcome.errors);
+                        absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
+                        download_segments = Some(outcome.download_segments);
+                        false
                     }
-                    over_budget += outcome.over_budget;
-                    errors.extend(outcome.errors);
-                    absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
-                    download_segments = Some(outcome.download_segments);
-                    false
+                    Err(base) => {
+                        legacy_download_seed = Some(base);
+                        true
+                    }
                 }
-                Err(base) => {
-                    legacy_download_seed = Some(base);
-                    true
-                }
-            },
-            // Could not open the shared base (transient): degrade to the
-            // legacy batch rather than dropping the downloads.
-            Err(_) => true,
+            }
+            // Could not open the shared base (transient), or it opened
+            // another folder than the scan: degrade to the legacy batch
+            // rather than dropping the downloads (its workers refuse a
+            // changed folder, `connect_transfer_worker_on_base`).
+            _ => true,
         }
     };
 
@@ -62420,7 +62556,7 @@ async fn cmd_sync(
             download_jobs,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (path, local_path, remote_path, _size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -62748,7 +62884,7 @@ async fn cmd_sync(
                 over_budget == 0 && !cancelled.load(Ordering::Relaxed),
             )
         };
-        save_bisync_snapshot(
+        save_bisync_snapshot_at_root(
             local,
             local_entries,
             &remote_entries,
@@ -62756,6 +62892,7 @@ async fn cmd_sync(
             files_from_set.as_ref(),
             &bound,
             &reported_links,
+            Some(initial_path.path.as_str()),
         );
         if !quiet {
             eprintln!(
@@ -95778,6 +95915,305 @@ mod tests {
         );
     }
 
+    /// Review on #1712: the agent pre-connect opens, and reports, the
+    /// settled Jianguoyun `dav` folder. A saved profile with no answer yet,
+    /// on a server that has a real `dav` folder, reports `/dav/` and lists
+    /// that folder; on a server without one (control) it reports `/`.
+    #[test]
+    fn the_agent_pre_connect_opens_the_settled_dav_folder() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_AGENT_SETTLED_DAV_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    for (with_folder, expected, answer) in
+                        [(true, "/dav/", "present"), (false, "/", "absent")]
+                    {
+                        let addr = if with_folder {
+                            serve_dav_with_a_dav_folder("/dav").await
+                        } else {
+                            serve_dav_without_a_dav_folder().await
+                        };
+                        let profile = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        assert!(ftp_client_gui_lib::jianguoyun_dav_folder::needs_probe(
+                            &profile
+                        ));
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            std::slice::from_ref(&profile),
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            user,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let (mut provider, path) = create_and_connect_for_agent("dav")
+                            .await
+                            .unwrap_or_else(|e| panic!("agent connect ({answer}): {e}"));
+                        assert_eq!(path, expected, "the reported start folder ({answer})");
+                        if with_folder {
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(
+                                names,
+                                ["dav-folder.txt"],
+                                "the provider is rooted at the real dav folder"
+                            );
+                        }
+                        let _ = provider.disconnect().await;
+                        let stored = up::cli_list_server_profiles_for_user(&store, user).unwrap();
+                        assert_eq!(stored[0]["jianguoyunDavFolder"], answer);
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_agent_pre_connect_opens_the_settled_dav_folder",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712: a refreshed overlay binding is accepted only for the
+    /// destination the connection opened. While the Jianguoyun probe is
+    /// pending, another process re-saves the profile (same id) either with
+    /// the host moved to another folder and an overlay bound (the connection
+    /// keeps the opened profile: no overlay, listing of the opened folder)
+    /// or with the overlay bound on the same destination (control: the new
+    /// binding is read, and with no stored password the connect is refused
+    /// with exit code 5).
+    #[test]
+    fn a_refreshed_overlay_binding_is_refused_for_another_destination() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_DESTINATION_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let profile = |addr: std::net::SocketAddr, folder: &str, bound: bool| {
+                        let mut p = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/{folder}"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        if bound {
+                            p["aeroCryptOverlay"] = serde_json::json!({
+                                "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                            });
+                        }
+                        p
+                    };
+                    for (moved, case) in [(true, "host moved"), (false, "binding only")] {
+                        let edit_store = open_vault(&cli).expect("open CLI test vault");
+                        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+                        let while_probed: WhileProbed = Box::new(move || {
+                            let addr = addr_rx.recv().unwrap();
+                            let folder = if moved { "elsewhere" } else { "dav" };
+                            up::cli_replace_server_profiles_for_user(
+                                &edit_store,
+                                alice,
+                                &[profile(addr, folder, true)],
+                            )
+                            .unwrap();
+                        });
+                        let addr = serve_dav_with_a_dav_folder_holding_the_probe(
+                            "/dav",
+                            Some(while_probed),
+                        )
+                        .await;
+                        addr_tx.send(addr).unwrap();
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            alice,
+                            &[profile(addr, "dav", false)],
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            alice,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let connected = connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("1"),
+                            OutputFormat::Text,
+                            true,
+                            None,
+                        )
+                        .await;
+                        if moved {
+                            let (mut provider, _, _, _) = connected.unwrap_or_else(|code| {
+                                panic!("{case}: the opened profile failed with exit code {code}")
+                            });
+                            assert!(
+                                !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                    provider.as_mut()
+                                ),
+                                "{case}: the other destination's binding is not applied"
+                            );
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(names, ["dav-folder.txt"], "{case}: the opened folder");
+                        } else {
+                            assert!(
+                                matches!(connected, Err(5)),
+                                "{case}: the refreshed binding of the same destination is read"
+                            );
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_refreshed_overlay_binding_is_refused_for_another_destination",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712: a transfer worker refuses a connection that opens
+    /// another root than the one the scan planned its paths on. The server
+    /// has a real `dav` folder, so the worker's connect settles to the
+    /// `dav` folder; a plan made on the account root is refused, a plan made
+    /// on that same connection's base is accepted (control).
+    #[test]
+    fn a_transfer_worker_refuses_a_root_other_than_the_planned_one() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_ROOT_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("dav".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_with_a_dav_folder("/dav").await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+
+                    // The scan had learned "absent": its base is the account root.
+                    let account_root = CliBase::with_start_folder("/", None);
+                    let refused = connect_transfer_worker_on_base(
+                        "",
+                        &cli,
+                        OutputFormat::Text,
+                        &account_root,
+                    )
+                    .await;
+                    let message = refused.err().expect("a worker on another root is refused");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: the base a connection of this profile opens now.
+                    let (mut scan, planned) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("scan connect failed: {code}"));
+                    let _ = scan.disconnect().await;
+                    let mut worker =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await
+                            .unwrap_or_else(|e| panic!("the unchanged root is accepted: {e}"));
+                    let names: Vec<String> = worker
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(names, ["dav-folder.txt"]);
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_transfer_worker_refuses_a_root_other_than_the_planned_one",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// N1 (review on #1712): `profile duplicate` saves a copy that keeps the
     /// source's Jianguoyun `dav` answer under a new id, read back from the
     /// account list it was written to.
@@ -96484,6 +96920,26 @@ mod tests {
             }
             panic!("{test_name} child failed: {status}\n{stderr}");
         }
+    }
+
+    /// The child launcher drops a developer's overlay password from the
+    /// child environment (review on #1712): the children below assert it is
+    /// unset, so an exported value must not reach them.
+    #[test]
+    fn the_child_launcher_drops_the_overlay_password() {
+        let root = crate::isolated_cli::root();
+        let cmd = crate::isolated_cli::command(&std::env::current_exe().unwrap(), root.path());
+        let removed = cmd.get_envs().any(|(key, value)| {
+            key.to_str() == Some("AEROFTP_CRYPT_OVERLAY_PASSWORD") && value.is_none()
+        });
+        assert!(
+            removed,
+            "the launcher must env_remove AEROFTP_CRYPT_OVERLAY_PASSWORD"
+        );
+        // Control: the launcher still sets the private data root variables.
+        assert!(cmd.get_envs().any(
+            |(key, value)| key.to_str() == Some("AEROFTP_MASTER_PASSWORD") && value.is_some()
+        ));
     }
 
     /// Set by the child runner to the child's private root.
@@ -97301,6 +97757,7 @@ mod tests {
         assert!(current(Some(T0), Some("Sep 24 19:41"), w, None));
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([("a.txt".to_string(), (12, T0_PLUS_60.to_string()))]),
         };
         assert!(
@@ -97361,6 +97818,7 @@ mod tests {
             HashMap::from([("a.txt".to_string(), (5120, Some(T0_PLUS_60.to_string())))]);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([("a.txt".to_string(), (5120, T0.to_string()))]),
         };
         let estimate = |snapshot| {
@@ -115144,6 +115602,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         fixture.local_file("b.txt", 1);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115311,6 +115770,79 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// Review on #1712: the bisync history is scoped to the remote folder the
+    /// run opened. History recorded at the account root is not history for
+    /// the settled `dav` folder, and a run at the new folder does not carry
+    /// the old folder's entries; the same folder keeps its history (control)
+    /// and a snapshot an older CLI wrote (no folder) is kept.
+    #[test]
+    fn bisync_history_of_another_remote_root_is_not_history() {
+        let fixture = FilesFromFixture::new();
+        let local = fixture.local();
+        let x = vec![(
+            "x.txt".to_string(),
+            3,
+            Some("2021-06-01T12:00:00".to_string()),
+        )];
+        save_bisync_snapshot_at_root(
+            &local,
+            &x,
+            &x,
+            &settled_all(&x),
+            None,
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("/"),
+        );
+        // Control: the same folder keeps its history.
+        let same = load_bisync_snapshot_for_root(&local, Some("/")).expect("same root");
+        assert!(same.files.contains_key("x.txt"));
+        // The settled folder is another root: no history.
+        assert!(
+            load_bisync_snapshot_for_root(&local, Some("/dav/")).is_none(),
+            "history of the account root must not drive deletions in /dav/"
+        );
+        // A run at the new folder, listing only y.txt, does not keep x.txt
+        // (an unlisted entry of the old folder).
+        let y = vec![(
+            "y.txt".to_string(),
+            4,
+            Some("2021-06-02T12:00:00".to_string()),
+        )];
+        let listed = std::collections::HashSet::from(["y.txt".to_string()]);
+        save_bisync_snapshot_at_root(
+            &local,
+            &y,
+            &y,
+            &settled_all(&y),
+            Some(&listed),
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("/dav/"),
+        );
+        let saved = load_bisync_snapshot(&local).expect("the snapshot is saved");
+        assert_eq!(saved.root.as_deref(), Some("/dav/"));
+        assert!(!saved.files.contains_key("x.txt"), "the old folder's entry");
+        assert!(saved.files.contains_key("y.txt"));
+        // A snapshot with no recorded folder (older CLI) is kept, but not
+        // for a run that opened the `dav` folder a legacy Jianguoyun profile
+        // settles in after the upgrade: the older CLI recorded another root.
+        let legacy = BisyncSnapshot {
+            synced_at: "2020-01-01T00:00:00Z".to_string(),
+            files: HashMap::from([("z.txt".to_string(), (1, "".to_string()))]),
+            root: None,
+        };
+        std::fs::write(
+            Path::new(&local).join(BISYNC_SNAPSHOT_FILE),
+            serde_json::to_string(&legacy).expect("serialize the snapshot"),
+        )
+        .expect("write the snapshot");
+        assert!(load_bisync_snapshot_for_root(&local, Some("/")).is_some());
+        assert!(load_bisync_snapshot_for_root(&local, Some("/photos")).is_some());
+        assert!(load_bisync_snapshot_for_root(&local, Some("/dav/")).is_none());
+        assert!(load_bisync_snapshot_for_root(&local, Some("/dav")).is_none());
+    }
+
     /// A `--files-from` run of `--direction both` saw only the listed paths,
     /// so the snapshot it saves rewrites only those and keeps the previous
     /// entries for every other path. A run without a list still replaces the
@@ -115321,6 +115853,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = fixture.local();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (2, FIXTURE_MTIME.to_string())),
@@ -115384,6 +115917,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115443,6 +115977,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115550,6 +116085,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("gone.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("old.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115601,6 +116137,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([("open.txt".to_string(), (1, FIXTURE_MTIME.to_string()))]),
         };
         let scanned = vec![("open.txt".to_string(), 2, Some(FIXTURE_MTIME.to_string()))];
@@ -117381,6 +117918,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let fixture = fixture_with_a_real_link_dir();
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            root: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
