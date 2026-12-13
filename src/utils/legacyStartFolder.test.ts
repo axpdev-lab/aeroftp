@@ -373,6 +373,23 @@ describe('resolveSavedKeepWritten', () => {
     });
 });
 
+describe('endpointUrl default port of a WebDAV preset', () => {
+    const filen = (server: string, port: number | null, providerId: string | null = 'filen-desktop-webdav') =>
+        endpointUrl(connectEndpoint({ server, port, providerId, username: 'u' }));
+
+    it('reads a written or unset port 0 as the preset default, as the Rust builder does', () => {
+        expect(filen('local.webdav.filen.io:0/dav', 8443)).toBe('http://local.webdav.filen.io:1900/dav');
+        expect(filen('local.webdav.filen.io/dav', null)).toBe('http://local.webdav.filen.io:1900/dav');
+        expect(filen('local.webdav.filen.io/dav', 0)).toBe('http://local.webdav.filen.io:1900/dav');
+    });
+
+    it('keeps a real port and the 443 default of a connect with no preset port', () => {
+        expect(filen('local.webdav.filen.io/dav', 443)).toBe('https://local.webdav.filen.io/dav');
+        expect(filen('local.webdav.filen.io:0/dav', null, null)).toBe('https://local.webdav.filen.io/dav');
+        expect(filen('local.webdav.filen.io/dav', null, 'ftp')).toBe('https://local.webdav.filen.io/dav');
+    });
+});
+
 describe('endpointUrl trailing slash trim', () => {
     const at = (host: string) => endpointUrl({ host, port: null, scheme: null, username: null });
 
@@ -744,6 +761,24 @@ describe('the WebDAV destination of a connect', () => {
         expect(sameDestination(dav('/dav?view=x/', 'https://dav.example.test/own'), dav('/dav?view=x', 'https://dav.example.test/own'))).toBe(true);
         // A query of the server URL stays after the spliced base.
         expect(webdavConnectUrl(dav('/dav/', 'https://dav.example.test?a=1/'))).toBe('https://dav.example.test/dav?a=1/');
+    });
+
+    it('reads a base path or a URL path with a long interior slash run in linear time', () => {
+        const run = '/'.repeat(50000);
+        // A URL that names its own path, with a base set (urlHasOwnPath runs).
+        const own = `https://dav.example.test/a${run}b`;
+        let started = performance.now();
+        expect(webdavConnectUrl(dav('/dav', own))).toBe(own);
+        expect(performance.now() - started).toBeLessThan(500);
+        // The base itself.
+        started = performance.now();
+        expect(webdavConnectUrl(dav(`/a${run}b`))).toBe(`https://dav.example.test/a${run}b`);
+        expect(performance.now() - started).toBeLessThan(500);
+        // Controls: a slash-only base is empty and ignored, a nonempty base is
+        // spliced, and interior slashes of a path are kept.
+        expect(webdavConnectUrl(dav('///'))).toBe('https://dav.example.test');
+        expect(webdavConnectUrl(dav('/dav'))).toBe('https://dav.example.test/dav');
+        expect(webdavConnectUrl(dav('/dav', 'https://dav.example.test/a//b'))).toBe('https://dav.example.test/a//b');
     });
 
     it('refuses a user name the URL cannot take on either side, symmetrically', () => {

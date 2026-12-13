@@ -1,4 +1,4 @@
-import { connectionProfileDefaults } from '../providers/connectionManifest';
+import { connectionProfileDefaults, getConnectionPreset } from '../providers/connectionManifest';
 import { resolveProfileS3Location } from '../providers/registry';
 import { isFourSharedProvider, isOAuthProvider, type ProviderType, type ServerProfile } from '../types';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
@@ -7,7 +7,7 @@ import { serverHost } from './serverHost';
 import { expandUsernameInPath, expandUsernameInUrl } from './usernameTemplate';
 
 /** The value without its trailing slashes, by a backward scan (a regex anchored at the end rescans a long slash run from each start position on some engines). */
-const trimTrailingSlashes = (value: string): string => {
+export const trimTrailingSlashes = (value: string): string => {
     let end = value.length;
     while (end > 0 && value[end - 1] === '/') end--;
     return value.slice(0, end);
@@ -199,7 +199,19 @@ export interface ConnectEndpoint {
      *  so an answer recorded in the other mode is not about it (review on
      *  #1712, M08). Sent to Rust as `SettleEndpoint::anonymous`. */
     anonymous?: boolean;
+    /** The port the connect's WebDAV preset opens when no port is written
+     *  (Filen Desktop's 1900), as `ProviderConfig::default_port` in Rust;
+     *  absent when the connect names no WebDAV preset port (the default is
+     *  then 443). Local to the GUI: Rust ignores it. */
+    defaultPort?: number;
 }
+
+/** The port a WebDAV preset opens when none is written, or null. */
+const webdavPresetPort = (providerId: string | null | undefined): number | null => {
+    const preset = providerId ? getConnectionPreset(providerId) : undefined;
+    const port = preset?.protocol === 'webdav' ? preset.defaults.port : undefined;
+    return typeof port === 'number' && port > 0 ? port : null;
+};
 
 /** The [`ConnectEndpoint`] of a connect's parameters or of a saved profile. */
 export const connectEndpoint = (
@@ -208,17 +220,22 @@ export const connectEndpoint = (
         host?: string | null;
         port?: number | null;
         username?: string | null;
+        providerId?: string | null;
         options?: object | null;
     },
-): ConnectEndpoint => ({
-    host: source.server ?? source.host ?? null,
-    port: source.port ?? null,
-    scheme: loadedWebdavScheme(source.options) ?? null,
-    username: source.username ?? null,
-    // As the loader and the provider read the option: `true` or `"true"`,
-    // under every spelling (review on #1712, D4).
-    anonymous: loadedOptionOn(source.options, 'anonymous'),
-});
+): ConnectEndpoint => {
+    const defaultPort = webdavPresetPort(source.providerId);
+    return {
+        host: source.server ?? source.host ?? null,
+        port: source.port ?? null,
+        scheme: loadedWebdavScheme(source.options) ?? null,
+        username: source.username ?? null,
+        // As the loader and the provider read the option: `true` or `"true"`,
+        // under every spelling (review on #1712, D4).
+        anonymous: loadedOptionOn(source.options, 'anonymous'),
+        ...(defaultPort !== null && { defaultPort }),
+    };
+};
 
 /**
  * The authority without its port when the port is the scheme's default
@@ -382,10 +399,14 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     // path, wins over the port field ([`readServerField`], the rule every
     // reader in Rust shares), so `host:8443/dav` with the field 8443 is one
     // port, not two, and `host/dav:123` opens 123. A written or field port 0
-    // is the default.
+    // is the default of the connect's preset, else 443.
     const [hostText, embeddedPort] = readServerField(host);
     const [authority, writtenPath] = split(hostText);
-    const port = (embeddedPort ?? endpoint.port) || 443;
+    // As `WebDavConfig::opened_url`: a port written in the field wins and a
+    // written 0 is the default (the preset's, else 443); with none written
+    // the port field applies, 0 or unset being the default too.
+    const fallbackPort = endpoint.defaultPort || 443;
+    const port = embeddedPort !== null ? (embeddedPort || fallbackPort) : (endpoint.port || fallbackPort);
     const chosen = endpoint.scheme?.toLowerCase();
     const scheme = chosen === 'http' || chosen === 'https'
         ? chosen
@@ -423,7 +444,10 @@ const urlHasOwnPath = (url: string): boolean => {
     if (found < 0 || rest[found] !== '/') return false;
     const path = rest.slice(found);
     const end = path.search(/[?#]/);
-    return (end < 0 ? path : path.slice(0, end)).trim().replace(/^\/+|\/+$/g, '') !== '';
+    // One forward scan for a character other than a slash: a slash-only path
+    // is empty, and an end-anchored regex would rescan an interior run from
+    // each of its slashes.
+    return /[^/]/.test((end < 0 ? path : path.slice(0, end)).trim());
 };
 
 /**
@@ -464,7 +488,7 @@ const webdavUrlTemplate = (source: DestinationSource): string | null => {
     if (url === null) return null;
     const base = webdavConnectBasePath('webdav', source.options);
     let opened = url;
-    if (base !== null && base.trim().replace(/^\/+|\/+$/g, '') !== '' && !urlHasOwnPath(url)) {
+    if (base !== null && /[^/]/.test(base.trim()) && !urlHasOwnPath(url)) {
         const suffix = base.startsWith('/') ? base : `/${base}`;
         const cut = url.search(/[?#]/);
         const at = cut < 0 ? url.length : cut;

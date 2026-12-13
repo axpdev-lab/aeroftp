@@ -64,6 +64,8 @@ function fixture(mode: Mode, options: {
   davFolder?: 'present' | 'absent';
   port?: number;
   livePort?: number;
+  /** The tab the render shows: the fixture's own, or the second one. */
+  activeId?: 'session-A' | 'session-B';
 } = {}) {
   const holdFirstProfileRead = options.holdFirstProfileRead ?? true;
   let profilesRequested!: () => void;
@@ -119,9 +121,12 @@ function fixture(mode: Mode, options: {
   const notify = { info: vi.fn(), success: vi.fn(), error: vi.fn() };
   // The active tab: the scan reads the capture its own connect made.
   const session = { id: 'session-A', remotePath: '/A', connectionParams: params, scanCapture: null as ScanCapture | null };
+  // A second tab of the same profile, listed first so a scan that reads the
+  // first tab of the list instead of the active one is caught.
+  const other = { id: 'session-B', remotePath: '/B', connectionParams: params, scanCapture: null as ScanCapture | null };
   const context = {
     fetchBucketEncryption: vi.fn(), quotaVersionRef: version, quotaConnectionRef: connection,
-    sessions: [session], activeSessionId: 'session-A',
+    sessions: [other, session], activeSessionId: options.activeId ?? 'session-A',
     connectionParams: params, liveConnectionParams: params, invoke, loadSavedServerProfiles: profiles,
     resolveLiveProfile: () => profile, persistQuotaToProfile: persist,
     connectionSupportsStorageQuota: () => mode !== 'no quota API',
@@ -150,7 +155,7 @@ function fixture(mode: Mode, options: {
     scan: () => Promise<void>;
     afterTransfer: (info: { direction: string; bytes: number }) => void;
   };
-  return { runtime, invoke, commands, scanArgs, params, session, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
+  return { runtime, invoke, commands, scanArgs, params, session, other, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
     activityLog, notify,
     release: () => release([profile]),
     // A switch or a disconnect changes the connection; both also invalidate
@@ -281,6 +286,35 @@ describe('App used-storage scan lifecycle', () => {
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
     }
+  });
+
+  // #1712 review: a switch the backend refused (busy) leaves the render on the
+  // tab it showed. switchSession is outside the executed slice, so the pinned
+  // property is what the refusal leaves: two tabs of one profile hold
+  // different captures, and the scan reads the one of the tab shown, twice,
+  // while a switch that went through shows the other.
+  it('keeps scanning the tab the render shows when the switch to another tab of the profile is refused', async () => {
+    const options = {
+      holdFirstProfileRead: false, protocol: 'webdav', providerId: 'jianguoyun', username: 'u',
+      host: 'https://dav.jianguoyun.com', livePort: 443, initialPath: '/dav/', davFolder: 'present',
+    } as const;
+    const refused = fixture('usable quota', options);
+    const tab1 = scanCaptureOf(refused.params, '/reports');
+    const tab2 = scanCaptureOf(refused.params, '/other');
+    refused.other.scanCapture = tab1;
+    refused.session.scanCapture = tab2;
+    await refused.runtime.scan();
+    await refused.runtime.scan();
+    expect(refused.scanArgs).toEqual([{ path: '/other' }, { path: '/other' }]);
+    // The refusal installed nothing on either tab.
+    expect(refused.session.scanCapture).toBe(tab2);
+    expect(refused.other.scanCapture).toBe(tab1);
+    // Control: a switch that went through shows tab 1 and scans its folder.
+    const switched = fixture('usable quota', { ...options, activeId: 'session-B' });
+    switched.other.scanCapture = scanCaptureOf(switched.params, '/reports');
+    switched.session.scanCapture = scanCaptureOf(switched.params, '/other');
+    await switched.runtime.scan();
+    expect(switched.scanArgs).toEqual([{ path: '/reports' }]);
   });
 
   it.each(['switch', 'disconnect'] as const)('discards a scan that finishes after a %s', async kind => {
@@ -508,8 +542,9 @@ describe('App used-storage scan root', () => {
     ['https://dav.jianguoyun.com/dav', '/dav/projects', false, '/dav/projects'],
     ['https://dav.jianguoyun.com', '/dav/', false, '/dav/'],
   ] as const)('a Jianguoyun profile on %s saved at %s (crypt %s) scans from %s', async (host, initialPath, cryptBound, root) => {
+    // The tab is the profile's own connection: it opened the saved server.
     const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath,
-      providerId: 'jianguoyun', host, cryptBound });
+      providerId: 'jianguoyun', host, cryptBound, livePort: 443 });
     await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
     const roots = f.invoke.mock.calls
       .filter(([command]) => command === 'provider_scan_used')
@@ -517,13 +552,45 @@ describe('App used-storage scan root', () => {
     expect(roots).toEqual([root]);
   });
 
-  // A saved "present" is about the endpoint the profile names: a live
-  // connection to the same bare host on another port opened the account root,
-  // so the scan starts there; the saved port scans the real `dav` folder.
+  // #1712 review: a tab the profile does not own keeps no claim on its start
+  // folder when it captured a folder of its own; with a capture it scans that.
+  it('scans the capture of a tab on another port than the profile names, not the profile start', async () => {
+    const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath: '/dav/',
+      providerId: 'jianguoyun', username: 'a@b.c', host: 'dav.jianguoyun.com/dav', davFolder: 'present', port: 8443, livePort: 443 });
+    f.session.scanCapture = scanCaptureOf(f.params, '/');
+    await (f.runtime.scan as (options: { automatic: boolean }) => Promise<void>)({ automatic: false });
+    expect(f.scanArgs).toEqual([{ path: '/' }]);
+  });
+
+  // #1712 review: the saved start cleared after the tab opened must not move
+  // the scan off the folder the tab's connect opened; a tab that opened no
+  // folder (the connect landed in the login folder) scans where it stands.
+  it('keeps the folder a tab opened when the saved start folder is cleared, and the current folder otherwise', async () => {
+    const options = { holdFirstProfileRead: false, protocol: 'webdav', providerId: 'jianguoyun', username: 'u',
+      host: 'https://dav.jianguoyun.com', livePort: 443, initialPath: '', davFolder: 'present' } as const;
+    const opened = fixture('usable quota', options);
+    opened.session.scanCapture = scanCaptureOf(opened.params, '/photos');
+    await opened.runtime.scan();
+    expect(opened.scanArgs).toEqual([{ path: '/photos' }]);
+    // Control: a capture of a connect that opened no folder (it carries `start`).
+    const landed = fixture('usable quota', options);
+    landed.session.scanCapture = scanCaptureOf(landed.params, '/', '/home/u');
+    await landed.runtime.scan();
+    expect(landed.scanArgs).toEqual([{ path: '/A' }]);
+    // Control: no capture at all.
+    const bare = fixture('usable quota', options);
+    await bare.runtime.scan();
+    expect(bare.scanArgs).toEqual([{ path: '/A' }]);
+  });
+
+  // A saved "present" is about the endpoint the profile names: a tab with no
+  // capture of its own on the same bare host and another port is not the
+  // profile's connection, so it scans the folder it stands in (#1712 review);
+  // the saved port scans the real `dav` folder.
   it.each([
     [8443, '/dav/'],
-    [443, '/'],
-    [8444, '/'],
+    [443, '/A'],
+    [8444, '/A'],
   ] as const)('a Jianguoyun profile with a stored dav folder on port 8443, live on %s, scans from %s', async (livePort, root) => {
     const f = fixture('no quota API', { holdFirstProfileRead: false, initialPath: '/dav/',
       providerId: 'jianguoyun', username: 'a@b.c', host: 'dav.jianguoyun.com/dav', davFolder: 'present', port: 8443, livePort });
@@ -532,5 +599,23 @@ describe('App used-storage scan root', () => {
       .filter(([command]) => command === 'provider_scan_used')
       .map(([, args]) => (args as { path: string }).path);
     expect(roots).toEqual([root]);
+  });
+});
+
+describe('scanMeasuresProfileStart on long paths', () => {
+  const params = { protocol: 'webdav', server: 'https://dav.example.test/dav', port: 443, username: 'u', savedServerId: 'P', options: {} };
+  const profileOf = (initialPath: string) => ({ id: 'P', protocol: 'webdav', host: 'https://dav.example.test/dav', port: 443, username: 'u', initialPath, options: {} });
+  const tab = { params, savedServerId: 'P', currentPath: '/photos', capture: null } as never;
+
+  it('compares a scan root with an interior slash run in linear time and keeps interior slashes', () => {
+    const run = '/'.repeat(50000);
+    const started = performance.now();
+    expect(scanMeasuresProfileStart(profileOf('/photos') as never, tab, `/a${run}b`, false)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
+    // Controls: trailing slashes are ignored, interior ones are kept, and a
+    // slash-only root is the root `/` of a profile that names no start.
+    expect(scanMeasuresProfileStart(profileOf('/photos') as never, tab, '/photos///', false)).toBe(true);
+    expect(scanMeasuresProfileStart(profileOf('/photos') as never, tab, '/photos//x', false)).toBe(false);
+    expect(scanMeasuresProfileStart(profileOf('') as never, tab, '///', false)).toBe(true);
   });
 });

@@ -37,6 +37,16 @@ describe('expandUsernameInUrl', () => {
     });
 });
 
+describe('the user name whitespace rule', () => {
+    it('judges blank and dot user names by the set Rust trims, from the shared table', () => {
+        expect(cases.whitespaceCases.length).toBeGreaterThanOrEqual(5);
+        for (const c of cases.whitespaceCases) {
+            expect(expandUsernameInUrl(cases.urlTemplate, c.user), `url ${JSON.stringify(c.user)}`).toBe(c.url);
+            expect(expandUsernameInPath(cases.pathTemplate, c.user), `path ${JSON.stringify(c.user)}`).toBe(c.path ?? cases.pathTemplate);
+        }
+    });
+});
+
 describe('expandUsernameInPath', () => {
     it('fills the template with the user name as written', () => {
         expect(expandUsernameInPath('/remote.php/dav/files/{username}/', 'alice@example.com'))

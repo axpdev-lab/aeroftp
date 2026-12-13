@@ -13,6 +13,25 @@ import cases from '../shared/username-template-cases.json';
 
 export const USERNAME_TEMPLATE = '{username}';
 
+/** Whether a UTF-16 code unit is Unicode White_Space, the set Rust's
+ *  `str::trim` strips. JS `trim()` differs: it also strips U+FEFF and not
+ *  U+0085, so a user name of U+FEFF followed by `..` is a name of its own on
+ *  the backend and must be one here. */
+const isRustWhitespace = (unit: number): boolean =>
+    (unit >= 0x09 && unit <= 0x0d) || unit === 0x20 || unit === 0x85 || unit === 0xa0 || unit === 0x1680
+    || (unit >= 0x2000 && unit <= 0x200a) || unit === 0x2028 || unit === 0x2029 || unit === 0x202f
+    || unit === 0x205f || unit === 0x3000;
+
+/** `str::trim` of Rust, by two linear scans. Used only to judge blank and
+ *  `.`/`..`; the user name itself is never trimmed. */
+const rustTrim = (value: string): string => {
+    let start = 0;
+    let end = value.length;
+    while (start < end && isRustWhitespace(value.charCodeAt(start))) start++;
+    while (end > start && isRustWhitespace(value.charCodeAt(end - 1))) end--;
+    return value.slice(start, end);
+};
+
 /** What the window shows instead of a location still holding the placeholder;
  *  the same text as the backend's `USERNAME_TEMPLATE_UNRESOLVED`. */
 export const USERNAME_TEMPLATE_UNRESOLVED: string = cases.unresolvedMessage;
@@ -40,7 +59,7 @@ export function expandUsernameInPath(template: string, username: string | null |
     // Inserted exactly as stored, never trimmed (the login sends it that
     // way); blankness and `.`/`..` are judged on the trimmed value.
     const u = username || '';
-    const t = u.trim();
+    const t = rustTrim(u);
     if (!t || /[/\\\p{Cc}]/u.test(u) || t === '.' || t === '..' || u.includes(USERNAME_TEMPLATE)) return template;
     // split/join, never String.replace: a `$&` in a user name is no pattern.
     return template.split(USERNAME_TEMPLATE).join(u);
@@ -80,8 +99,9 @@ const percentEncode = (value: string, set: ReadonlySet<string>): string => {
 export function expandUsernameInUrl(template: string, username: string | null | undefined): string | null {
     if (!template.includes(USERNAME_TEMPLATE)) return template;
     const u = username ?? '';
-    if (!u.trim() || u.includes(USERNAME_TEMPLATE)) return null;
-    if (u.trim() === '.' || u.trim() === '..' || u.includes('\\') || /\p{Cc}/u.test(u)) return null;
+    const t = rustTrim(u);
+    if (!t || u.includes(USERNAME_TEMPLATE)) return null;
+    if (t === '.' || t === '..' || u.includes('\\') || /\p{Cc}/u.test(u)) return null;
     const segment = percentEncode(u, URL_SEGMENT_ENCODED);
     const value = percentEncode(u, URL_QUERY_VALUE_ENCODED);
     const fill = (text: string, by: string) => text.split(USERNAME_TEMPLATE).join(by);

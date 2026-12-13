@@ -36,6 +36,10 @@ export const probeAliveArgs = (params: ConnectionParams | undefined, protocol?: 
         ...(resolvedProtocol === 'webdav' && {
             anonymous: loadedOptionOn(params?.options, 'anonymous'),
             tlsMode: connectTlsMode('webdav', params?.options) ?? null,
+            // The preset decides the port a written 0 or an unset one opens
+            // (Filen Desktop 1900), so the backend rebuilds the tab's target
+            // with it.
+            providerId: params?.providerId || null,
         }),
     };
 };

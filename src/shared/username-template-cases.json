@@ -302,5 +302,13 @@
       "scope": "/reports "
     }
   ],
+  "whitespaceCases": [
+    { "user": "﻿..", "path": "/remote.php/dav/files/﻿../", "url": "https://dav.example.test/dav/%EF%BB%BF../" },
+    { "user": "﻿", "path": "/remote.php/dav/files/﻿/", "url": "https://dav.example.test/dav/%EF%BB%BF/" },
+    { "user": "　..", "path": null, "url": null },
+    { "user": " .", "path": null, "url": null },
+    { "user": " ", "path": null, "url": null },
+    { "user": "\u0085..", "path": null, "url": null }
+  ],
   "unresolvedMessage": "This location still holds the {username} placeholder because the profile's user name cannot fill it (it is blank, contains '/', '\\' or a control character, is '.' or '..', or is literally {username}): set the user name, or write the folder in full instead of the placeholder"
 }

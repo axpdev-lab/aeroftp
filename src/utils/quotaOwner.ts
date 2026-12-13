@@ -4,7 +4,7 @@
 import { findActiveModeGroup } from '../components/providerModeGroups';
 import type { ConnectionParams, FtpSession, ServerProfile } from '../types';
 import { resolveUsernameTemplate } from './cryptScope';
-import { captureIsOf, liveProfileScanRoot, sameDestination, type ScanCapture } from './legacyStartFolder';
+import { captureIsOf, liveProfileScanRoot, sameDestination, trimTrailingSlashes, type ScanCapture } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { serverHost } from './serverHost';
 
@@ -123,24 +123,32 @@ const ownCapture = (tab: QuotaTab): ScanCapture | null =>
 
 /**
  * The folder a used-storage scan of `tab` reads. A tab bound to a profile
- * with a start folder scans the folder its own connect opened (its capture),
- * else that start folder; any other tab scans the folder it stands in. A
- * profile found by attributes alone never lends its folders: the tab did not
- * open them.
+ * scans the folder its own connect opened (its capture) when that connect was
+ * given a folder, whether or not the saved start still names it; failing
+ * that, the profile's start folder, only while the profile owns the
+ * connection; any other tab scans the folder it stands in. A profile found
+ * by attributes alone never lends its folders: the tab did not open them.
  */
 export const quotaScanRoot = (owner: QuotaOwner, tab: QuotaTab, automatic: boolean): string => {
     const live = tab.params;
     const base = { currentRemotePath: tab.currentPath, automatic, protocol: live.protocol, options: live.options };
     const profile = owner.profile;
-    if (!profile || !owner.bound || !profile.initialPath) return usedScanRoot(base);
-    return usedScanRoot({ ...base, profileRoot: ownCapture(tab)?.root ?? profileStartFolder(profile, live) });
+    if (!profile || !owner.bound) return usedScanRoot(base);
+    const capture = ownCapture(tab);
+    // A capture without `start` is a connect that was given a folder to open;
+    // one with `start` landed where the server put it and opened none.
+    const opened = capture && capture.start === undefined ? capture.root : null;
+    const root = profile.initialPath
+        ? capture?.root ?? (owner.owns ? profileStartFolder(profile, live) : null)
+        : opened;
+    return usedScanRoot(root ? { ...base, profileRoot: root } : base);
 };
 
 /** Protocols whose connect, given no folder, lands in the login folder the
  *  server picks rather than at `/`. */
 const LANDS_IN_LOGIN_FOLDER = new Set(['ftp', 'ftps', 'sftp', 'scp']);
 
-const atSlash = (path: string): string => path.replace(/\/+$/, '') || '/';
+const atSlash = (path: string): string => trimTrailingSlashes(path) || '/';
 
 /**
  * Whether a recursive scan of `scanRoot` over `tab` measured the used space

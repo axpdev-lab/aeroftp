@@ -695,6 +695,34 @@ mod tests {
         }
     }
 
+    /// The shared table's whitespace cases: `str::trim` strips Unicode
+    /// White_Space (U+0085 and U+3000 included, U+FEFF not), so a user name of
+    /// U+FEFF followed by `..` is a name of its own, not `..`.
+    #[test]
+    fn the_shared_whitespace_cases_follow_the_rust_trim_rule() {
+        let table: serde_json::Value = serde_json::from_str(include_str!(
+            "../../src/shared/username-template-cases.json"
+        ))
+        .unwrap();
+        let path_t = table["pathTemplate"].as_str().unwrap();
+        let url_t = table["urlTemplate"].as_str().unwrap();
+        let cases = table["whitespaceCases"].as_array().unwrap();
+        assert!(cases.len() >= 5);
+        for case in cases {
+            let user = case["user"].as_str().unwrap();
+            assert_eq!(
+                expand_username_in_path(path_t, user).ok(),
+                case["path"].as_str().map(str::to_string),
+                "path {user:?}"
+            );
+            assert_eq!(
+                expand_username_in_url(url_t, user).ok(),
+                case["url"].as_str().map(str::to_string),
+                "url {user:?}"
+            );
+        }
+    }
+
     /// The window shows the same refusal text as the backend: it reads it from
     /// the shared table, and this pins the backend constant to it.
     #[test]
