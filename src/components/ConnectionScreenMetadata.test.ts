@@ -2732,6 +2732,138 @@ describe('Where a used-storage figure is saved', () => {
     });
 });
 
+// Review on #1712 (R8 item 7): the debounced quota refresh after an upload
+// closes over the render of the tab the upload ran on. Once the quota
+// connection moved on (a switch, a connect, a reused live tab), the live
+// backend is another tab's: the refresh is dropped before it reads anything.
+describe('The quota refresh an upload schedules', () => {
+    const aParams: ConnectionParams = { protocol: 'backblaze', server: 'api.backblazeb2.com', username: 'key-a', password: '', options: { bucket: 'bucket-a' }, savedServerId: 'A' };
+    const bParams: ConnectionParams = { protocol: 'backblaze', server: 'api.backblazeb2.com', username: 'key-b', password: '', options: { bucket: 'bucket-b' }, savedServerId: 'B' };
+    // A opted in to a first scan and has no figure yet: a 0/0 answer read as
+    // A's would start one.
+    const profileA = { id: 'A', name: 'A', protocol: 'backblaze', host: 'api.backblazeb2.com', username: 'key-a', options: { bucket: 'bucket-a', autoScanUsedOnConnect: true } };
+    const profileB = { id: 'B', name: 'B', protocol: 'backblaze', host: 'api.backblazeb2.com', username: 'key-b', options: { bucket: 'bucket-b' } };
+    afterEach(() => { vi.useRealTimers(); });
+
+    /** App's real upload refresh in the render that shows tab A, on one
+     *  backend: `answer` is what its usage call says (B's once B is live). */
+    async function uploadRig(answer: { used: number; total: number }) {
+        vi.useFakeTimers();
+        const store = new Map<string, Record<string, unknown>>([['A', structuredClone(profileA)], ['B', structuredClone(profileB)]]);
+        const refs = { quotaVersionRef: { current: 3 }, quotaConnectionRef: { current: 7 }, scanInFlightRef: { current: false }, quotaRefreshTimer: { current: null } };
+        const shown: unknown[] = [];
+        const backend = { answer };
+        const invoke = vi.fn(async (command: string) => {
+            if (command === 'provider_storage_info') return { ...backend.answer, free: 0 };
+            if (command === 'provider_bucket_encryption') return { state: 'unknown' };
+            if (command === 'provider_scan_used') return { used: 10, file_count: 1, dir_count: 0, truncated: false, method: 'bfs' };
+            return undefined;
+        });
+        const sessions = [
+            { id: 'a', savedServerId: 'A', connectionParams: aParams, remotePath: '/', scanCapture: scanCaptureOf(aParams, '/') },
+            { id: 'b', savedServerId: 'B', connectionParams: bParams, remotePath: '/', scanCapture: scanCaptureOf(bParams, '/') },
+        ];
+        const slice = await runAppSlice(
+            appBetween('const isMegaCmdQuotaProfile = (', '\n};\n')
+            + appBetween('  const persistBucketEncryptionToProfile = async (', '\n  };\n')
+            + appBetween('  const persistQuotaToProfile = async (', '\n  };\n')
+            + appBetween('  const resolveLiveProfile = (', '\n  };\n')
+            + appBetween('  const fetchBucketEncryption = async (', '\n  };\n')
+            + appBetween('  const fetchStorageQuota = async (', '\n  };\n')
+            + appBetween('  const currentQuotaTab = (', '\n  };\n')
+            + appBetween('  const scanUsedStorage = async (', '\n  };\n')
+            + appBetween('  const dropQuotaRefresh = (', '\n  };\n')
+            + appBetween('  const handleQuotaAfterTransfer = (', '\n  };\n'), {
+                ...refs, usedScanStatus: null, invoke, sessions, activeSessionId: 'a', currentRemotePath: '/', liveConnectionParams: aParams,
+                loadSavedServerProfiles: async () => [...store.values()].map(p => structuredClone(p)),
+                mergeSavedServerProfile: async (id: string, update: (p: Record<string, unknown>) => Record<string, unknown>) => {
+                    const current = store.get(id);
+                    if (current) store.set(id, await update(current));
+                    return [...store.values()];
+                },
+                setServersRefreshKey: vi.fn(), setUsedScanStatus: vi.fn(),
+                setStorageQuota: (next: unknown) => {
+                    shown.push(typeof next === 'function' ? (next as (prev: unknown) => unknown)(shown[shown.length - 1] ?? null) : next);
+                },
+                quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection, profileHoldsAccount, profileMatchesConnection, usedScanRoot,
+                effectiveManualCap, resolveEffectiveQuota, s3PresetReportsUsage: () => false, connectionSupportsStorageQuota: () => true,
+                shouldPersistUsedScan: () => true, usedScanBoundKey: () => null, formatBytes: String,
+                listen: async () => () => undefined, notify: { info: vi.fn(), success: vi.fn(), error: vi.fn() },
+                activityLog: { log: vi.fn(() => 'scan-log'), updateEntry: vi.fn() }, t: (key: string) => key,
+            }, '{ handleQuotaAfterTransfer, fetchStorageQuota, dropQuotaRefresh }') as {
+                handleQuotaAfterTransfer: (info: { direction: string; bytes: number }) => void;
+                fetchStorageQuota: (protocol: string, params: ConnectionParams, lifecycle: unknown) => Promise<void>;
+                dropQuotaRefresh: () => void;
+            };
+        const settle = async () => { for (let i = 0; i < 10; i++) await vi.advanceTimersByTimeAsync(0); };
+        const calls = (command: string) => invoke.mock.calls.filter(([name]) => name === command).length;
+        return { slice, store, refs, shown, backend, invoke, settle, calls, tabB: quotaTabOf(sessions[1]) };
+    }
+
+    it.each([
+        ['a distinguishable quota', { used: 777, total: 9999 }],
+        ['0/0', { used: 0, total: 0 }],
+    ] as const)("drops A's refresh once B is live and answers with %s", async (_label, answer) => {
+        const rig = await uploadRig({ used: 5, total: 100 });
+        rig.slice.handleQuotaAfterTransfer({ direction: 'upload', bytes: 10 });
+        // B becomes live before the timer fires: a connect that reuses B's
+        // live tab reads B's quota as a new quota connection.
+        rig.backend.answer = answer;
+        await rig.slice.fetchStorageQuota('backblaze', bParams, { newConnection: true, tab: rig.tabB });
+        await rig.settle();
+        const afterB = { usage: rig.calls('provider_storage_info'), encryption: rig.calls('provider_bucket_encryption'),
+            shown: rig.shown.length, version: rig.refs.quotaVersionRef.current };
+        expect(afterB.usage).toBe(1);
+        await vi.advanceTimersByTimeAsync(1500);
+        await rig.settle();
+        // Nothing read, shown or counted for A, no scan on B's backend.
+        expect(rig.calls('provider_storage_info')).toBe(afterB.usage);
+        expect(rig.calls('provider_bucket_encryption')).toBe(afterB.encryption);
+        expect(rig.calls('provider_scan_used')).toBe(0);
+        expect(rig.shown).toHaveLength(afterB.shown);
+        expect(rig.refs.quotaVersionRef.current).toBe(afterB.version);
+        expect(rig.store.get('A')).toEqual(profileA);
+        expect(rig.refs.quotaRefreshTimer.current).toBeNull();
+    });
+
+    it('refreshes A once, after the last of its uploads, while A stays live', async () => {
+        const rig = await uploadRig({ used: 5, total: 100 });
+        rig.slice.handleQuotaAfterTransfer({ direction: 'upload', bytes: 10 });
+        await vi.advanceTimersByTimeAsync(1000);
+        rig.slice.handleQuotaAfterTransfer({ direction: 'upload', bytes: 10 });
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(rig.calls('provider_storage_info')).toBe(0);
+        await vi.advanceTimersByTimeAsync(500);
+        await rig.settle();
+        expect(rig.calls('provider_storage_info')).toBe(1);
+        expect(rig.calls('provider_bucket_encryption')).toBe(1);
+        expect(rig.shown[rig.shown.length - 1]).toMatchObject({ used: 5, total: 100 });
+        expect(rig.store.get('A')!.lastQuota).toMatchObject({ used: 5, total: 100, usedSource: 'api' });
+        expect(rig.store.get('B')).toEqual(profileB);
+    });
+
+    it('is dropped by a switch, a park and a disconnect, which move the quota connection on', async () => {
+        const rig = await uploadRig({ used: 5, total: 100 });
+        rig.slice.handleQuotaAfterTransfer({ direction: 'upload', bytes: 10 });
+        rig.slice.dropQuotaRefresh();
+        expect(rig.refs.quotaRefreshTimer.current).toBeNull();
+        await vi.advanceTimersByTimeAsync(1500);
+        await rig.settle();
+        expect(rig.invoke).not.toHaveBeenCalled();
+        // Each place that moves the counter on, but a connect's own quota
+        // read, drops the pending refresh right there.
+        const moves = APP.split('quotaConnectionRef.current++').slice(1).map(rest => rest.slice(0, 120));
+        expect(moves).toHaveLength(4);
+        expect(moves.filter(rest => /^;[^\n]*\n\s*dropQuotaRefresh\(\);/.test(rest))).toHaveLength(3);
+        for (const owner of ['  const switchSession = async (', '  const parkActiveSession = ', '  const disconnectFromFtp = async (']) {
+            const start = APP.indexOf(owner);
+            expect(start, owner).toBeGreaterThan(-1);
+            const body = APP.slice(start, APP.indexOf('quotaConnectionRef.current++', start) + 200);
+            expect(body, owner).toMatch(/quotaConnectionRef\.current\+\+;[^\n]*\n\s*dropQuotaRefresh\(\);/);
+        }
+    });
+});
+
 describe('Reviewed ownership of a connect', () => {
     /** App's backend accounting on fresh refs. */
     async function accountingOn(refs: Record<string, unknown>) {

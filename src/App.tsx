@@ -4656,14 +4656,27 @@ const App: React.FC = () => {
   //   stays explicit-only by design). Folder transfers report a file count,
   //   not bytes (bytes==0): skipped so the cache is never corrupted.
   const quotaRefreshTimer = useRef<number | null>(null);
+  // The pending refresh belongs to the connection its upload ran on: a
+  // connect, switch or disconnect drops it with that connection.
+  const dropQuotaRefresh = () => {
+    if (quotaRefreshTimer.current) window.clearTimeout(quotaRefreshTimer.current);
+    quotaRefreshTimer.current = null;
+  };
   const handleQuotaAfterTransfer = (info: { direction: string; bytes: number }) => {
     if (info.direction !== 'upload') return;
     const activeSession = sessions.find(s => s.id === activeSessionId);
     const protocol = liveConnectionParams.protocol;
     if (protocol && connectionSupportsStorageQuota(protocol as ProviderType, liveConnectionParams.options)) {
-      if (quotaRefreshTimer.current) window.clearTimeout(quotaRefreshTimer.current);
+      dropQuotaRefresh();
+      // The quota connection this upload ran on. The timer closes over this
+      // render's tab; once a connect, switch or disconnect moved the counter
+      // on, the live backend is another tab's, and its answer would be read
+      // and saved as this tab's (review on #1712): the refresh is dropped
+      // before it reads or bumps anything.
+      const uploadedOn = quotaConnectionRef.current;
       quotaRefreshTimer.current = window.setTimeout(() => {
         quotaRefreshTimer.current = null;
+        if (uploadedOn !== quotaConnectionRef.current) return;
         const s = sessions.find(x => x.id === activeSessionId);
         void fetchStorageQuota(protocol, s?.connectionParams);
       }, 1500);
@@ -5650,6 +5663,7 @@ const App: React.FC = () => {
     // the provider that replaces it (as switchSession does).
     quotaVersionRef.current++;
     quotaConnectionRef.current++;
+    dropQuotaRefresh();
     setStorageQuota(null);
     setActiveSessionId(null);
     setIsSyncNavigation(false);
@@ -9952,6 +9966,7 @@ const App: React.FC = () => {
       }
       quotaVersionRef.current++;
       quotaConnectionRef.current++;
+      dropQuotaRefresh();
       setStorageQuota(null);
       sessions.forEach(session => forgetSiteSession(session.id));
       if (activeSessionId) forgetSiteSession(activeSessionId);
@@ -10185,6 +10200,7 @@ const App: React.FC = () => {
     setShowRemotePanel(true); // Exit AeroFile mode when switching to a connection tab
     quotaVersionRef.current++; // Invalidate any in-flight quota response
     quotaConnectionRef.current++; // ...and any scan of the session left behind
+    dropQuotaRefresh(); // ...and the refresh an upload on it scheduled
     setStorageQuota(null); // Clear stale quota while reconnecting
     providerCapsVersionRef.current++; // Invalidate any in-flight capability response from the previous session
     setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
