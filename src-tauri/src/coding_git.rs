@@ -1631,7 +1631,7 @@ pub(crate) fn reject_outgoing_lfs_push(
             attr_stdin.push(0);
         }
         let source_flag = format!("--source={commit_oid}");
-        let mut attr_out = run_isolated_git_output_with_stdin(
+        let attr_out = run_isolated_git_output_with_stdin(
             root,
             &[
                 OsString::from("check-attr"),
@@ -1645,16 +1645,17 @@ pub(crate) fn reject_outgoing_lfs_push(
         if !attr_out.status.success() {
             let stderr = String::from_utf8_lossy(&attr_out.stderr);
             if stderr.contains("unknown option") && stderr.contains("source") {
-                // Git < 2.40 fallback when `--source` is unavailable.
-                attr_out = run_isolated_git_output_with_stdin(
-                    root,
-                    &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
-                    &attr_stdin,
-                )?;
+                // Git < 2.40 fallback: never inspect working-tree `.gitattributes`;
+                // inspect committed `.gitattributes` blobs in `commit_oid` instead
+                // and fail closed if any committed `.gitattributes` declares `filter=lfs`.
+                if committed_tree_declares_lfs_filter(root, commit_oid)? {
+                    return Err(
+                        "Refusing git push: outgoing commit(s) declare Git LFS attributes in committed .gitattributes, which is not supported while git hooks are disabled. Push manually from your terminal so Git LFS can upload its objects."
+                            .to_string(),
+                    );
+                }
+                continue;
             }
-        }
-        if !attr_out.status.success() {
-            let stderr = String::from_utf8_lossy(&attr_out.stderr);
             return Err(format!(
                 "Refusing git push: failed to inspect gitattributes for Git LFS ({}): {}",
                 exit_code(&attr_out.status),
@@ -1755,6 +1756,107 @@ pub(crate) fn reject_outgoing_lfs_push(
     }
 
     Ok(())
+}
+
+fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<bool, String> {
+    let tree_out = run_isolated_git_output(
+        root,
+        &[
+            OsString::from("ls-tree"),
+            OsString::from("-r"),
+            OsString::from("-z"),
+            OsString::from(commit_oid),
+        ],
+    )?;
+    if !tree_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_out.stderr);
+        return Err(format!(
+            "Refusing git push: failed to inspect committed tree for Git LFS ({}): {}",
+            exit_code(&tree_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let mut attr_oids = String::new();
+    for entry in tree_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let path = &entry[tab_pos + 1..];
+        let is_gitattributes = path == b".gitattributes" || path.ends_with(b"/.gitattributes");
+        if !is_gitattributes {
+            continue;
+        }
+        let meta = String::from_utf8_lossy(&entry[..tab_pos]);
+        let mut parts = meta.split_whitespace();
+        let _mode = parts.next();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let Some(oid) = parts.next() else {
+            continue;
+        };
+        if kind == "blob" && !oid.is_empty() {
+            attr_oids.push_str(oid);
+            attr_oids.push('\n');
+        }
+    }
+
+    if attr_oids.is_empty() {
+        return Ok(false);
+    }
+
+    let batch_out = run_isolated_git_output_with_stdin(
+        root,
+        &str_git_args(["cat-file", "--batch"]),
+        attr_oids.as_bytes(),
+    )?;
+    if !batch_out.status.success() {
+        let stderr = String::from_utf8_lossy(&batch_out.stderr);
+        return Err(format!(
+            "Refusing git push: failed to read committed .gitattributes blobs ({}): {}",
+            exit_code(&batch_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let raw = &batch_out.stdout;
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(nl_rel) = raw[cursor..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&raw[cursor..cursor + nl_rel]);
+        cursor += nl_rel + 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 3 || parts[1] != "blob" {
+            continue;
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            break;
+        };
+        if cursor + size > raw.len() {
+            break;
+        }
+        let content = &raw[cursor..cursor + size];
+        cursor = (cursor + size + 1).min(raw.len());
+        let text = String::from_utf8_lossy(content);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed
+                .split_whitespace()
+                .skip(1)
+                .any(|tok| tok == "filter=lfs")
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
@@ -3377,6 +3479,22 @@ UU conflict.txt
         // An uncommitted `.gitattributes` in the working tree must NOT trigger
         // a false positive against the already-committed ordinary file.
         fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("write attrs");
+        let head_oid = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            !committed_tree_declares_lfs_filter(repo.path(), &head_oid).expect("fallback check"),
+            "Git < 2.40 committed-tree fallback must ignore uncommitted .gitattributes"
+        );
         reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect("uncommitted .gitattributes must not cause a false positive");
 
@@ -3386,6 +3504,23 @@ UU conflict.txt
         fs::write(repo.path().join("tracked.bin"), b"\x04\x05\x06LFS").expect("write tracked");
         run(repo.path(), &["add", ".gitattributes", "tracked.bin"]);
         run(repo.path(), &["commit", "-qm", "add lfs attr and file"]);
+        let lfs_commit_oid = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("rev-parse lfs")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert!(
+            committed_tree_declares_lfs_filter(repo.path(), &lfs_commit_oid)
+                .expect("fallback detects committed lfs"),
+            "Git < 2.40 committed-tree fallback must detect committed filter=lfs"
+        );
         fs::remove_file(repo.path().join(".gitattributes")).expect("rm attrs");
         run(repo.path(), &["add", "-u", ".gitattributes"]);
         run(repo.path(), &["commit", "-qm", "remove attrs later"]);

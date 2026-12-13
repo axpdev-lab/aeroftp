@@ -16286,10 +16286,30 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
 
     let remote = resolve_github_push_remote(dir).await?;
 
-    // If `branch.<local>.remote` matches the selected push remote and
-    // `branch.<local>.merge` names a branch under `refs/heads/`, push to that
-    // upstream branch; otherwise push to the same branch name on `remote`.
-    let mut remote_branch = local_branch.clone();
+    let push_default =
+        match git_command_isolated(&["config", "--includes", "--get", "push.default"], dir).await {
+            Ok(out) if out.status.success() => {
+                let val = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .to_ascii_lowercase();
+                if val.is_empty() {
+                    "simple".to_string()
+                } else {
+                    val
+                }
+            }
+            _ => "simple".to_string(),
+        };
+
+    if push_default == "nothing" {
+        return Err(
+            "Refusing git push: repository push.default is set to 'nothing'. Push explicitly from your terminal."
+                .to_string(),
+        );
+    }
+
+    // Check upstream branch mapping for `local_branch` on `remote`.
+    let mut tracked_upstream: Option<String> = None;
     let tracked_remote_key = format!("branch.{local_branch}.remote");
     if let Ok(tracked_out) =
         git_command_isolated(&["config", "--includes", "--get", &tracked_remote_key], dir).await
@@ -16308,13 +16328,29 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
                             && !target.starts_with('-')
                             && !target.chars().any(|c| c.is_whitespace() || c.is_control())
                         {
-                            remote_branch = target.to_string();
+                            tracked_upstream = Some(target.to_string());
                         }
                     }
                 }
             }
         }
     }
+
+    // Honor `push.default=simple` safety: never silently push a differently-named
+    // local branch (e.g. `feature`) onto its upstream (`main`) unless `push.default`
+    // is explicitly configured as `upstream`/`tracking` (or `current` pushes to same name).
+    let remote_branch = match tracked_upstream {
+        Some(upstream) if upstream != local_branch => match push_default.as_str() {
+            "upstream" | "tracking" => upstream,
+            "current" | "matching" => local_branch.clone(),
+            _ => {
+                return Err(format!(
+                    "Refusing git push: local branch '{local_branch}' tracks '{remote}/{upstream}' with a different name under push.default={push_default}. Push explicitly from your terminal to avoid accidentally pushing to '{upstream}'."
+                ));
+            }
+        },
+        _ => local_branch.clone(),
+    };
 
     let refspec = format!("refs/heads/{local_branch}:refs/heads/{remote_branch}");
     Ok(GitHubPushTarget {
@@ -28249,6 +28285,70 @@ mod tests {
             run_git(dir.path(), &["rev-parse", "HEAD"]),
             "inspected HEAD branch must be pushed"
         );
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_target_respects_push_default_on_mismatched_upstream() {
+        let dir = tempfile::tempdir().expect("working repo");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", crate::coding_git::NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        // Create `feature` tracking `origin/main` (different remote branch name).
+        run_git(&["checkout", "-q", "-b", "feature"]);
+        run_git(&["config", "branch.feature.remote", "origin"]);
+        run_git(&["config", "branch.feature.merge", "refs/heads/main"]);
+
+        // Default `push.default=simple` must refuse pushing `feature` onto `main`.
+        let err = resolve_github_push_target(dir.path())
+            .await
+            .err()
+            .expect("mismatched upstream under default push.default=simple must be refused");
+        assert!(err.contains("push.default=simple"), "{err}");
+
+        // Explicit `push.default=upstream` allows pushing `feature` to `main`.
+        run_git(&["config", "push.default", "upstream"]);
+        let upstream_target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(upstream_target.remote_branch, "main");
+        assert_eq!(
+            upstream_target.refspec,
+            "refs/heads/feature:refs/heads/main"
+        );
+
+        // Explicit `push.default=current` pushes `feature` to `feature`.
+        run_git(&["config", "push.default", "current"]);
+        let current_target = resolve_github_push_target(dir.path()).await.unwrap();
+        assert_eq!(current_target.remote_branch, "feature");
+        assert_eq!(
+            current_target.refspec,
+            "refs/heads/feature:refs/heads/feature"
+        );
+
+        // Explicit `push.default=nothing` refuses.
+        run_git(&["config", "push.default", "nothing"]);
+        let err_nothing = resolve_github_push_target(dir.path())
+            .await
+            .err()
+            .expect("push.default=nothing must be refused");
+        assert!(err_nothing.contains("nothing"), "{err_nothing}");
     }
 
     // ============ Issue #233: in-flight transfer drain ============
