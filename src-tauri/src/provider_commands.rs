@@ -4351,6 +4351,33 @@ fn endpoint_of(text: &str) -> Endpoint<'_> {
     }
 }
 
+/// The endpoint an S3 connect with `config` reaches, as the provider builds
+/// it ([`crate::providers::types::s3_endpoint_and_path_style`]: the explicit
+/// endpoint, else the host, with the configured port placed in its authority
+/// and the scheme a schemeless gateway resolves to), in one spelling: scheme,
+/// host name in lower case, the port unless it is the scheme's default, the
+/// path without trailing slashes and the query. `None` for the AWS default
+/// endpoint. Two gateways on one host and two ports, or one host over http
+/// and https, are two endpoints (review R11 on #1712).
+pub(crate) fn s3_effective_endpoint(config: &ProviderConfig) -> Option<String> {
+    let endpoint = crate::providers::types::s3_endpoint_and_path_style(config).0?;
+    Some(match url::Url::parse(&endpoint) {
+        Ok(url) => format!(
+            "{}://{}{}{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default(),
+            url.path().trim_end_matches('/'),
+            url.query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default()
+        ),
+        Err(_) => endpoint,
+    })
+}
+
 /// The server field without a trailing `:port` ("127.0.0.1:2121" is
 /// "127.0.0.1"): users sometimes write the port there, but the port is its own
 /// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
@@ -4574,11 +4601,42 @@ fn slot_matches_identity(
             .map(|e| e.trim())
             .filter(|e| !e.is_empty()),
     ) {
-        (Some(endpoint), Some(actual)) if !same_endpoint(endpoint, actual, 0, 0, true) => {
+        (Some(endpoint), Some(actual))
+            if !is_s3 && !same_endpoint(endpoint, actual, 0, 0, true) =>
+        {
             return false;
         }
         (Some(_), None) | (None, Some(_)) if is_s3 => return false,
         _ => {}
+    }
+    // An S3 slot is the endpoint its connect reaches: the tab's is built
+    // from what its connect sent (endpoint, host, port field) by the same
+    // builder as the slot's, so the port (a separate field or the one in the
+    // URL), the fallback host and the scheme a schemeless gateway resolves to
+    // all count. Compared as URLs, two gateways on 9000 and 9001, or one
+    // gateway over http and https, are two slots; neither side needs a host
+    // or an id (review R11 on #1712).
+    if is_s3 {
+        let mut tab = ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host: connect_host(
+                ProviderType::S3,
+                expected.host.unwrap_or_default().to_string(),
+            ),
+            port: expected.port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        if let Some(endpoint) = expected.endpoint {
+            tab.extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+        }
+        if s3_effective_endpoint(&tab) != s3_effective_endpoint(config) {
+            return false;
+        }
     }
     match (
         expected.region.map(str::trim).filter(|r| !r.is_empty()),
@@ -25051,6 +25109,113 @@ mod tests {
             None,
             &tab(None, Some("Lab-1"), None)
         ));
+    }
+
+    // Review R11 on #1712 (F2): the S3 slot is the endpoint its connect
+    // reaches, built from the endpoint and the port field
+    // (`s3_endpoint_and_path_style`). Two gateways on one endpoint and the
+    // ports 9000 and 9001, or a schemeless gateway (resolved to http on
+    // 9000) and the same host over https, are two endpoints, with or
+    // without a profile id and with no host on either side.
+    #[test]
+    fn an_s3_tab_is_the_slot_of_the_endpoint_its_connect_reaches_port_and_scheme_included() {
+        let slot = |endpoint: &str, port: Option<u16>| {
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": "", "username": "AKIAFIXTURE", "password": "secret",
+                "bucket": "photos", "region": "lab-1", "endpoint": endpoint,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |endpoint: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(endpoint),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        let https = "https://gateway.example.test";
+        let schemeless = "gateway.example.test";
+        for profile in [None, Some("srv_s3")] {
+            for (slot_endpoint, slot_port, tab_endpoint, tab_port, same) in [
+                // Two ports of one gateway, both directions.
+                (https, Some(9000), https, Some(9001), false),
+                (https, Some(9001), https, Some(9000), false),
+                (https, Some(9000), https, None, false),
+                // HTTP implied by a schemeless gateway on 9000, against HTTPS.
+                (schemeless, Some(9000), https, Some(9000), false),
+                (https, Some(9000), schemeless, Some(9000), false),
+                (schemeless, None, "http://gateway.example.test", None, false),
+                // Positive controls: the same port, the DNS name in another
+                // case, the default port written or implied, the port written
+                // in the endpoint or in the field.
+                (https, Some(9000), https, Some(9000), true),
+                (
+                    https,
+                    Some(9000),
+                    "https://GATEWAY.Example.test/",
+                    Some(9000),
+                    true,
+                ),
+                (https, Some(443), https, None, true),
+                (
+                    schemeless,
+                    Some(9000),
+                    "GATEWAY.example.test",
+                    Some(9000),
+                    true,
+                ),
+                (
+                    schemeless,
+                    Some(9000),
+                    "http://gateway.example.test:9000",
+                    None,
+                    true,
+                ),
+            ] {
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot(slot_endpoint, slot_port),
+                        profile,
+                        &tab(tab_endpoint, tab_port, profile)
+                    ),
+                    same,
+                    "slot {slot_endpoint} on {slot_port:?}, tab {tab_endpoint} on {tab_port:?}, profile {profile:?}"
+                );
+            }
+        }
+    }
+
+    /// The shared case table of the S3 destination key
+    /// (`src/shared/s3-endpoint-cases.json`, read by legacyStartFolder.test.ts
+    /// too): the endpoint the provider's builder reaches, in the spelling the
+    /// probe and the GUI key compare.
+    #[test]
+    fn the_s3_effective_endpoint_follows_the_shared_case_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/s3-endpoint-cases.json")).unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let endpoint = case["endpoint"].as_str().unwrap();
+            let port = case["port"].as_u64().map(|port| port as u16);
+            let mut config = probe_config("", 0, "AKIAFIXTURE");
+            config.provider_type = ProviderType::S3;
+            config.port = port;
+            config
+                .extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+            assert_eq!(
+                s3_effective_endpoint(&config).as_deref(),
+                case["url"].as_str(),
+                "{endpoint} on {port:?}"
+            );
+        }
     }
 
     // Review R10 on #1712 (item 2B): the switch probes the slot directly. Both

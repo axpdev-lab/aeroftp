@@ -2510,6 +2510,15 @@ describe('Where a used-storage figure is saved', () => {
             ['the S3 signing region case', { protocol: 's3', host: 'https://gateway.example.test', port: 443, username: 'AKIAFIXTURE' },
                 { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'Lab-1' },
                 { options: { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'lab-1' } }],
+            // R11 review (F2): the connect places the port field in the
+            // endpoint's authority, and a schemeless gateway on 9000 is
+            // reached over http: two gateways on one host and two ports, or
+            // one host over http and https, are two destinations.
+            ['the S3 gateway port', { protocol: 's3', host: 'https://gateway.example.test', port: 9000, username: 'AKIAFIXTURE' },
+                { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'lab-1' }, { port: 9001 }],
+            ['the S3 scheme a gateway without one resolves', { protocol: 's3', host: 'gateway.example.test', port: 9000, username: 'AKIAFIXTURE' },
+                { bucket: 'b', endpoint: 'gateway.example.test', region: 'lab-1' },
+                { options: { bucket: 'b', endpoint: 'https://gateway.example.test', region: 'lab-1' } }],
         ];
         const profileOf = ([, server, dest]: Case, extra: Record<string, unknown> = { lastQuota: baseline }) => ({
             id: 'P', name: 'Profile', ...server, initialPath: '/photos',
@@ -2696,6 +2705,36 @@ describe('Where a used-storage figure is saved', () => {
             const same = await connectWhileTabIsOpen({ ...open, username: after, server: host.toUpperCase(), port: protocol === 'sftp' ? undefined : port }, adopted, protocol);
             expect(same.outcome).toBeUndefined();
             expect(same.ctx.setActiveSessionId).toHaveBeenCalledWith('s1');
+        });
+
+        // Review R11 on #1712 (F2): P's live tab is on the gateway's port
+        // 9000; P was edited to 9001 with the same access key, bucket and
+        // region. A Quick Connect to 9001 adopts P, and the probe would
+        // answer alive for the 9000 tab: the connect goes on to 9001, and the
+        // old tab's figures are not P's.
+        it('a connect to another port of an S3 gateway does not reactivate the tab of the old port', async () => {
+            const options = { bucket: 'photos', endpoint: 'https://gateway.example.test', region: 'lab-1' };
+            const edited = { id: 'P', name: 'Gateway', protocol: 's3', host: 'https://gateway.example.test', port: 9001, username: 'AKIAFIXTURE', initialPath: '/', options };
+            const asked: ConnectionParams = { protocol: 's3', server: 'https://gateway.example.test', port: 9001, username: 'AKIAFIXTURE', password: '', options: { ...options } };
+            // Before the edit, P on 9000 is not the connect to 9001.
+            expect((await adopt([{ ...edited, port: 9000 }], asked)).savedServerId).toBeUndefined();
+            const adopted = await adopt([edited], asked);
+            expect(adopted.savedServerId).toBe('P');
+            const open: ConnectionParams = { ...asked, port: 9000, savedServerId: 'P' };
+            const other = await connectWhileTabIsOpen(open, adopted, 's3');
+            expect(other.outcome).toBe('reconnects');
+            expect(other.ctx.setActiveSessionId).not.toHaveBeenCalled();
+            expect(other.ctx.confirmBackendConnection).not.toHaveBeenCalled();
+            // After the edit, the quota the 9000 tab reads is not saved on P.
+            const stale = await measure([edited], connectedTab(open, '/'), { usage: { used: 5, total: 100 } });
+            expect(stale.store.get('P')).toEqual(edited);
+            // Positive controls: the tab of the same port, its host name in
+            // another case, is reactivated, and its quota is P's.
+            const same = await connectWhileTabIsOpen({ ...open, port: 9001, options: { ...options, endpoint: 'https://GATEWAY.Example.test/' } }, adopted, 's3');
+            expect(same.outcome).toBeUndefined();
+            expect(same.ctx.setActiveSessionId).toHaveBeenCalledWith('s1');
+            const own = await measure([edited], connectedTab({ ...open, port: 9001 }, '/'), { usage: { used: 5, total: 100 } });
+            expect(own.store.get('P')!.lastQuota).toMatchObject({ total: 100 });
         });
 
         it("saves a bucket's encryption only on a profile that still names that bucket", async () => {

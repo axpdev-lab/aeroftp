@@ -1807,7 +1807,12 @@ pub(crate) fn s3_endpoint_and_path_style(config: &ProviderConfig) -> (Option<Str
 fn normalize_s3_endpoint(endpoint: &str, configured_port: Option<u16>) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    // A scheme is case-insensitive (RFC 3986): `HTTPS://host` is a URL, not
+    // a host named `https` with a path (review R11 on #1712).
+    let written_scheme = trimmed
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    if matches!(written_scheme.as_deref(), Some("http" | "https")) {
         if let Ok(mut url) = url::Url::parse(trimmed) {
             if url.port().is_none() {
                 if let Some(port) = configured_port {

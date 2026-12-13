@@ -4,8 +4,9 @@ import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
 import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
+import s3EndpointCases from '../shared/s3-endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -661,6 +662,37 @@ describe('endpointUrl on the shared endpoint table', () => {
             const options = 'scheme' in c ? { webdavScheme: c.scheme } : {};
             expect(endpointUrl(connectEndpoint({ server: c.server, port: c.port, username: 'a@b.c', options })), c.server).toBe(c.url);
         }
+    });
+});
+
+// Review R11 on #1712 (F2): the S3 destination key names the endpoint the
+// connect reaches, its port field and the scheme a schemeless gateway
+// resolves to included, as the Rust probe compares it.
+describe('the S3 endpoint a connect reaches', () => {
+    it('spells every case of the shared S3 table as the Rust side does', () => {
+        expect(s3EndpointCases.cases.length).toBeGreaterThan(10);
+        for (const c of s3EndpointCases.cases) {
+            expect(s3EffectiveEndpoint(c.endpoint, c.port), `${c.endpoint} on ${c.port}`).toBe(c.url);
+        }
+    });
+
+    it('tells two ports and two schemes of one gateway apart, with and without a host', () => {
+        const s3 = (endpoint: string, port: number | undefined, server = '') => ({
+            protocol: 's3', server, port, username: 'K', options: { bucket: 'photos', endpoint, region: 'lab-1' },
+        });
+        const https = 'https://gateway.example.test';
+        expect(sameDestination(s3(https, 9000), s3(https, 9001))).toBe(false);
+        expect(sameDestination(s3(https, 9001), s3(https, 9000))).toBe(false);
+        expect(sameDestination(s3(https, 9000, https), s3(https, 9001, https))).toBe(false);
+        expect(sameDestination(s3('gateway.example.test', 9000), s3(https, 9000))).toBe(false);
+        expect(sameDestination(s3(https, 9000), s3('gateway.example.test', 9000))).toBe(false);
+        // Positive controls: the same port, the DNS name in another case,
+        // the default port written or implied, the same region.
+        expect(sameDestination(s3(https, 9000), s3(https, 9000))).toBe(true);
+        expect(sameDestination(s3(https, 9000), s3('https://GATEWAY.Example.test/', 9000))).toBe(true);
+        expect(sameDestination(s3(https, 443), s3(https, undefined))).toBe(true);
+        expect(sameDestination(s3('gateway.example.test', 9000), s3('http://gateway.example.test:9000', undefined))).toBe(true);
+        expect(destinationKey(s3(https, 9000))).toBe(destinationKey(s3(https, 9000)));
     });
 });
 

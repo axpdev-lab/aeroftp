@@ -465,22 +465,83 @@ const bucketOf = (source: DestinationSource): string => {
     return typeof bucket === 'string' ? bucket : '';
 };
 
+/** Ports an S3 endpoint written without a scheme reaches over plain HTTP
+ *  (`infer_s3_endpoint_scheme` in providers/types.rs): MinIO, Garage and
+ *  the Filen local gateway serve HTTP there. */
+const S3_HTTP_PORTS: ReadonlySet<number> = new Set([80, 3900, 9000, 9001, 9002]);
+
+/** A loopback host name as WHATWG `URL` prints it (`is_loopback_host` in Rust). */
+const isLoopbackName = (name: string): boolean =>
+    name === 'localhost' || name === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(name);
+
+/** An S3 endpoint in one spelling: scheme and host name in lower case, the
+ *  port unless it is the scheme's default, the path without trailing slashes
+ *  (its case kept: a gateway may serve `/Team` and `/team` as two trees) and
+ *  the query; `s3_effective_endpoint` in provider_commands.rs spells it the
+ *  same way. A text that is no URL is compared as written. */
+const s3EndpointSpelling = (endpoint: string): string => {
+    try {
+        const url = new URL(endpoint);
+        return `${url.protocol}//${url.hostname}${url.port ? `:${url.port}` : ''}${trimTrailingSlashes(url.pathname)}${url.search}`;
+    } catch {
+        return endpoint;
+    }
+};
+
 /**
- * An S3 endpoint as the requests reach it: the scheme and the host name are
- * case-insensitive (the URL parser lowercases them), the path prefix is not
- * (`providers/s3.rs` `endpoint()` keeps it, and a gateway may serve `/Team`
- * and `/team` as two trees), and the trailing slashes are dropped as the
- * provider drops them. A text that is no `scheme://authority` URL is
- * compared as written, without its edge spaces.
+ * The endpoint an S3 connect reaches from the endpoint it sends and its port
+ * field, as `normalize_s3_endpoint` (providers/types.rs) builds it: a URL keeps
+ * its scheme and its own port, and takes the port field when it names none; a
+ * text without a scheme gets the scheme its port resolves to (`http` on 80,
+ * 3900 and 9000 to 9002 or on a loopback host, `https` otherwise) and the
+ * port field in its authority. Two gateways on one host and two ports, or one
+ * host over http and https, are two endpoints (review R11 on #1712).
  */
-const s3EndpointKey = (endpoint: string): string => {
-    const text = endpoint.trim();
-    const parts = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/is.exec(text);
-    if (!parts) return text;
-    const [, scheme, authority, rest] = parts;
-    const at = authority.lastIndexOf('@');
-    const host = authority.slice(0, at + 1) + authority.slice(at + 1).toLowerCase();
-    return trimTrailingSlashes(`${scheme.toLowerCase()}://${host}${rest}`);
+export const s3EffectiveEndpoint = (endpoint: string, port: number | null): string => {
+    const trimmed = trimTrailingSlashes(endpoint.trim());
+    const withPort = (url: URL, value: number): string => {
+        url.port = String(value);
+        return trimTrailingSlashes(url.toString());
+    };
+    if (/^https?:\/\//i.test(trimmed)) {
+        let url: URL;
+        try { url = new URL(trimmed); } catch { return s3EndpointSpelling(trimmed); }
+        const dflt = url.protocol === 'http:' ? 80 : 443;
+        return s3EndpointSpelling(url.port === '' && port !== null && port !== dflt ? withPort(url, port) : url.toString());
+    }
+    let parsed: URL | null = null;
+    try { parsed = new URL(`http://${trimmed}`); } catch { parsed = null; }
+    const explicit = parsed && parsed.port !== '' ? Number(parsed.port) : null;
+    const reached = explicit ?? port;
+    const scheme = reached !== null && S3_HTTP_PORTS.has(reached) ? 'http'
+        : reached === 443 ? 'https'
+            : reached !== null && isLoopbackName(parsed?.hostname ?? trimmed) ? 'http' : 'https';
+    const base = `${scheme}://${trimmed}`;
+    if (port !== null && explicit === null && port !== (scheme === 'http' ? 80 : 443)) {
+        try { return s3EndpointSpelling(withPort(new URL(base), port)); } catch { return `${base}:${port}`; }
+    }
+    return s3EndpointSpelling(base);
+};
+
+/** What `to_provider_config` keeps of a server field for S3: a trailing
+ *  `:digits` port is taken off (the port field carries it), as
+ *  `without_port_suffix` does in Rust. */
+const withoutPortSuffix = (host: string): string => {
+    const colon = host.lastIndexOf(':');
+    if (colon < 0) return host;
+    const port = host.slice(colon + 1);
+    return /^[0-9]+$/.test(port) && Number(port) <= 65535 ? host.slice(0, colon) : host;
+};
+
+/** The endpoint an S3 connect of `source` reaches, or null for the AWS
+ *  default: the endpoint it sends (`resolveProfileS3Location`), else its
+ *  server field when that is not the AWS default host, as
+ *  `s3_endpoint_and_path_style` picks it, then with its port field and the
+ *  scheme it resolves ([`s3EffectiveEndpoint`]). */
+const s3ConnectEndpoint = (source: DestinationSource, endpoint: string | null): string | null => {
+    const host = withoutPortSuffix(source.server ?? source.host ?? '');
+    const sent = endpoint?.trim() || (host !== '' && host !== 's3.amazonaws.com' ? host.trim() : '');
+    return sent ? s3EffectiveEndpoint(sent, source.port || null) : null;
 };
 
 /**
@@ -512,10 +573,12 @@ export const destinationKey = (source: DestinationSource): string => {
     }
     if (protocol === 's3') {
         const location = resolveProfileS3Location(source.providerId ?? undefined, source.options as Parameters<typeof resolveProfileS3Location>[1], source.server ?? source.host);
-        const endpoint = location.endpoint === null ? null : s3EndpointKey(location.endpoint);
-        // The signing region as the resolver gives it: the provider signs
-        // with it as written.
-        return JSON.stringify([protocol, bucketOf(source), endpoint, location.signingRegion.trim()]);
+        // The endpoint the connect reaches, its port and scheme included:
+        // two gateways on one host and two ports are two destinations for
+        // the adoption, the reuse of a tab and the quota owner alike. The
+        // signing region as the resolver gives it: the provider signs with
+        // it as written.
+        return JSON.stringify([protocol, bucketOf(source), s3ConnectEndpoint(source, location.endpoint), location.signingRegion.trim()]);
     }
     return JSON.stringify([protocol, serverHostAndPort(source)[0], bucketOf(source)]);
 };
