@@ -9,7 +9,9 @@
 
 use crate::credential_store::{CredentialError, CredentialStore};
 use crate::profile_auth_state::oauth_vault_key_for_protocol;
-use crate::storage_dedup::{dedup_key, normalize_host, normalize_user, ProfileView};
+use crate::storage_dedup::{
+    dedup_key, normalize_host, normalize_user, ProfileView, DEDUP_KEY_REVISION,
+};
 use crate::user_crypto::{self, SecretKey};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -2902,6 +2904,7 @@ fn insert_profile_rows(
         )
         .map_err(|e| format!("Insert profile: {e}"))?;
     }
+    mark_dedup_tags_current(tx, user_id)?;
     // Every tag of this list is now this machine's.
     tx.execute(
         "DELETE FROM global_state WHERE key = ?1",
@@ -3013,6 +3016,97 @@ fn retag_own_profiles_if_pending(
         tx.commit().map_err(|e| format!("Commit profile tags: {e}"))
     });
     match retagged {
+        Err(e) if e == "USER_LOCKED" || e == "SECURITY_RESET_PENDING" => Ok(()),
+        other => other,
+    }
+}
+
+/// The `global_state` key that holds the revision of the storage-key rules
+/// `user_id`'s cross-user tags were made by ([`DEDUP_KEY_REVISION`]); absent
+/// for a list written before the rules had one.
+fn dedup_tags_revision_key(user_id: i64) -> String {
+    format!("dedup_tags_revision_{user_id}")
+}
+
+/// Records that `user_id`'s cross-user tags were made by the rules of this
+/// build, on the connection or transaction that wrote them.
+fn mark_dedup_tags_current(conn: &Connection, user_id: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO global_state(key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            dedup_tags_revision_key(user_id),
+            DEDUP_KEY_REVISION,
+            now_ms()
+        ],
+    )
+    .map_err(|e| format!("Write dedup tags revision: {e}"))?;
+    Ok(())
+}
+
+/// Whether `user_id`'s cross-user tags were made by the rules of this build.
+fn dedup_tags_current(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    let revision: Option<String> = conn
+        .query_row(
+            "SELECT value FROM global_state WHERE key = ?1",
+            params![dedup_tags_revision_key(user_id)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Read dedup tags revision: {e}"))?;
+    Ok(revision.as_deref() == Some(DEDUP_KEY_REVISION))
+}
+
+/// Makes again, by the rules of this build, the cross-user tags
+/// (`server_profiles.dedup_key`) of `user_id`'s list when an older build made
+/// them ([`DEDUP_KEY_REVISION`]): a tag made by other rules matches no tag
+/// made by these, so the warning that another account holds the same drive
+/// would stay silent for that list, and an old tag would never be taken for
+/// a match by itself. Only that column is written: the list, its bytes and
+/// so its revision stay as they are. Nothing to do when the tags are
+/// current, or while the account is locked or waits for a security reset:
+/// its tags are made again at its unlock ([`migrate_credentials_for_user`]).
+fn refresh_profile_dedup_tags(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+) -> Result<(), String> {
+    if dedup_tags_current(conn, user_id)? {
+        return Ok(());
+    }
+    let root_secret = user_crypto::secret_key_from_bytes(root_key);
+    let refreshed = with_user_dek(conn, &root_secret, user_id, |uid, dek| {
+        let tx =
+            rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("Start dedup tags: {e}"))?;
+        let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = tx
+            .prepare(
+                "SELECT id, encrypted_blob, nonce FROM server_profiles
+                 WHERE user_id = ?1 ORDER BY id ASC",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![uid], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|e| format!("Read profile rows: {e}"))?;
+        // The seeds [`insert_profile_rows`] tagged the rows with, in its order.
+        let mut seen = HashSet::new();
+        for (index, (row_id, encrypted_blob, nonce)) in rows.iter().enumerate() {
+            let profile = decrypt_value(dek, nonce, encrypted_blob)?;
+            let seed = profile_uid_seed(&profile, index, &mut seen);
+            tx.execute(
+                "UPDATE server_profiles SET dedup_key = ?1 WHERE id = ?2",
+                params![profile_dedup_key(&root_secret, &profile, &seed)?, row_id],
+            )
+            .map_err(|e| format!("Write dedup tag: {e}"))?;
+        }
+        mark_dedup_tags_current(&tx, uid)?;
+        tx.commit().map_err(|e| format!("Commit dedup tags: {e}"))
+    });
+    match refreshed {
         Err(e) if e == "USER_LOCKED" || e == "SECURITY_RESET_PENDING" => Ok(()),
         other => other,
     }
@@ -7802,6 +7896,21 @@ pub fn migrate_credentials_eager_all(
     Ok(total)
 }
 
+/// The tags of an account's profile list that need its DEK, made again once
+/// it is open (at unlock, `migrate_credentials_for_user`): a pending retag,
+/// the token tags, and the storage dedup tags of an older key revision. A tag
+/// that cannot be written is logged and waits for the next unlock.
+fn remake_account_tags(conn: &Connection, root_key: &[u8; 32], user_id: i64) -> Result<(), String> {
+    retag_own_profiles_if_pending(conn, root_key, user_id)?;
+    if let Err(e) = fill_profile_token_tags(conn, root_key, user_id) {
+        tracing::warn!("Profile token tags of account {user_id} not written: {e}");
+    }
+    if let Err(e) = refresh_profile_dedup_tags(conn, root_key, user_id) {
+        tracing::warn!("Storage dedup tags of account {user_id} not written: {e}");
+    }
+    Ok(())
+}
+
 /// Lazy migration for one just-unlocked user. Called from the unlock bridges
 /// where the session DEK is primed and the store is available.
 pub fn migrate_credentials_for_user(
@@ -7810,10 +7919,7 @@ pub fn migrate_credentials_for_user(
     root_key: &[u8; 32],
     user_id: i64,
 ) -> Result<usize, String> {
-    retag_own_profiles_if_pending(conn, root_key, user_id)?;
-    if let Err(e) = fill_profile_token_tags(conn, root_key, user_id) {
-        tracing::warn!("Profile token tags of account {user_id} not written: {e}");
-    }
+    remake_account_tags(conn, root_key, user_id)?;
     if credentials_settled(conn, user_id)? {
         return Ok(0);
     }
@@ -10820,6 +10926,20 @@ pub fn cross_user_dedup_matches(
         return Ok(Vec::new());
     }
 
+    // Tags an older build made follow other rules: every list this key opens
+    // gets them made again first. A list it cannot open now (a locked
+    // passphrase account) keeps the old ones until its unlock, and is left
+    // out: an old tag is never a match by itself (`webdav-host:h:alice` was
+    // every port of `h`).
+    let mut stale = HashSet::new();
+    for user in list_users(conn)? {
+        if let Err(e) = refresh_profile_dedup_tags(conn, root_key, user.id) {
+            tracing::warn!("Storage dedup tags of account {} not written: {e}", user.id);
+        }
+        if !dedup_tags_current(conn, user.id)? {
+            stale.insert(user.id);
+        }
+    }
     let root_secret = user_crypto::secret_key_from_bytes(root_key);
     let uid_seed = value_str(profile, &["id"]).unwrap_or("");
     let dedup_tag = profile_dedup_key(&root_secret, profile, uid_seed)?;
@@ -10842,8 +10962,13 @@ pub fn cross_user_dedup_matches(
             })
         })
         .map_err(|e| format!("Query cross-user dedup: {e}"))?;
-    rows.collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| format!("Read cross-user dedup rows: {e}"))
+    let matches = rows
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| format!("Read cross-user dedup rows: {e}"))?;
+    Ok(matches
+        .into_iter()
+        .filter(|found| !stale.contains(&found.user_id))
+        .collect())
 }
 
 pub fn create_user(
@@ -24039,6 +24164,103 @@ mod tests {
         // intra-user dedup would over-trigger a cross-user warning popup).
         let matches = cross_user_dedup_matches(&conn, &root, default.id, &profile).expect("query");
         assert!(matches.is_empty());
+    }
+
+    /// A tag an older build made follows other rules: before revision 2 a
+    /// generic WebDAV key left the port out, so `nas.home` on 5006 was tagged
+    /// `webdav-host:nas.home:bob`, which every port of that host keys as now
+    /// on 443. The lookup makes the tags of every list it can open again
+    /// first, so the profile on 5006 warns and one on 443 does not; a locked
+    /// account keeps its old tags and is left out until its unlock.
+    #[test]
+    fn cross_user_dedup_makes_old_tags_again_before_it_matches() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let default = get_active_user(&conn).expect("active").expect("default");
+        let alice =
+            create_passphrase_less_user(&mut conn, &root, "alice", Some("A"), Some("#3b82f6"))
+                .expect("alice");
+        let locked = create_user(&mut conn, &root, "Locked", None, None, Some("pass")).unwrap();
+        let nas = |port: u64| {
+            json!({"id": "nas", "name": "NAS", "protocol": "webdav", "host": "nas.home",
+                   "port": port, "username": "bob"})
+        };
+        replace_server_profiles_for(&mut conn, &root, default.id, &[nas(5006)]).unwrap();
+        unlock_user(&conn, &root, locked.id, Some("pass")).unwrap();
+        replace_server_profiles_for(&mut conn, &root, locked.id, &[nas(5006)]).unwrap();
+        clear_user_session();
+        // A list this build saved is current, so it matches while its
+        // account is locked.
+        let mut found: Vec<i64> = cross_user_dedup_matches(&conn, &root, alice.id, &nas(5006))
+            .unwrap()
+            .into_iter()
+            .map(|found| found.user_id)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, vec![default.id, locked.id]);
+        // Both lists as the build before revision 2 left them.
+        let old = user_crypto::metadata_tag(
+            &user_crypto::secret_key_from_bytes(&root),
+            b"dedup-key",
+            "webdav-host:nas.home:bob",
+        )
+        .unwrap();
+        let blob = |user_id: i64| -> Vec<u8> {
+            conn.query_row(
+                "SELECT encrypted_blob FROM server_profiles WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let default_blob = blob(default.id);
+        for user_id in [default.id, locked.id] {
+            conn.execute(
+                "UPDATE server_profiles SET dedup_key = ?1 WHERE user_id = ?2",
+                params![old, user_id],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key = ?1",
+                params![dedup_tags_revision_key(user_id)],
+            )
+            .unwrap();
+        }
+
+        let holders = |profile: &Value| -> Vec<i64> {
+            cross_user_dedup_matches(&conn, &root, alice.id, profile)
+                .expect("query")
+                .into_iter()
+                .map(|found| found.user_id)
+                .collect()
+        };
+        assert_eq!(
+            holders(&nas(443)),
+            Vec::<i64>::new(),
+            "another port is another drive"
+        );
+        assert_eq!(
+            holders(&nas(5006)),
+            vec![default.id],
+            "the locked list waits"
+        );
+        assert!(dedup_tags_current(&conn, default.id).unwrap());
+        assert!(!dedup_tags_current(&conn, locked.id).unwrap());
+        assert_eq!(blob(default.id), default_blob, "only the tag is written");
+
+        unlock_user(&conn, &root, locked.id, Some("pass")).unwrap();
+        // What every unlock runs next (`migrate_credentials_for_user`).
+        remake_account_tags(&conn, &root, locked.id).unwrap();
+        assert!(
+            dedup_tags_current(&conn, locked.id).unwrap(),
+            "the unlock makes them again"
+        );
+        let mut found = holders(&nas(5006));
+        found.sort_unstable();
+        assert_eq!(found, vec![default.id, locked.id]);
+        assert_eq!(holders(&nas(443)), Vec::<i64>::new());
+        clear_user_session();
     }
 
     #[test]

@@ -355,7 +355,7 @@ describe('storageDedup', () => {
         { "host": "https://nas.example:443", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "webdavs://nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
-        { "host": "https://nas.example:80", "port": 0, "key": "webdav:nextcloud:nas.example:80:alice" },
+        { "host": "https://nas.example:80", "port": 0, "key": "webdav:nextcloud:nas.example:80~443:alice" },
         { "host": "https://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "http://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:80:alice" },
         { "host": "nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" },
@@ -388,7 +388,7 @@ describe('storageDedup', () => {
         { "host": "h.test/dav:99999", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
         { "host": "h.test/dav:abc", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
         { "host": "h.test:", "port": 443, "key": "webdav:nextcloud:h.test:alice" },
-        { "host": "[fe80::1]/dav:123", "port": 8443, "key": "webdav:nextcloud:[fe80::1]:443~8443:alice" },
+        { "host": "[fe80::1]/dav:123", "port": 8443, "key": "webdav:nextcloud:[fe80::1]:8443:alice" },
         { "host": "foo://h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:foo:8443:alice" }
     ];
     /* dedup-path-port-cases:end */
@@ -431,6 +431,11 @@ describe('storageDedup', () => {
         const pathPort = generic('a', 'nas.home/dav:5006', 443);
         expect(pathPort).not.toBe(generic('b', 'nas.home', 5006));
         expect(pathPort).not.toBe(generic('c', 'nas.home', 443));
+        // AeroCloud and the GUI cut the port off a URL with no path and open
+        // 443, MCP and the CLI open 8443: not the drive on 8443 alone.
+        expect(generic('d', 'https://nas.home:8443', 443)).not.toBe(generic('e', 'nas.home', 8443));
+        // With a path after the port every surface opens 8443: one drive.
+        expect(generic('f', 'https://nas.home:8443/dav', 443)).toBe(generic('e', 'nas.home', 8443));
     });
 
     it('a hosted Nextcloud key keeps both ports when the surfaces disagree', () => {
@@ -457,7 +462,14 @@ describe('storageDedup', () => {
         { "host": "nas.home:8443", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "http://nas.home", "port": 0, "key": "webdav-host:nas.home:80:alice" },
         { "host": "https://nas.home", "port": 8443, "key": "webdav-host:nas.home:alice" },
-        { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:5006~443:alice" }
+        { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:443~5006:alice" },
+        { "host": "https://nas.home:8443", "port": 443, "key": "webdav-host:nas.home:443~8443:alice" },
+        { "host": "https://nas.home:8443/dav", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
+        { "host": "nas.home:08443", "port": 443, "key": "webdav-host:nas.home:443~8443:alice" },
+        { "host": "[fe80::1]:5006/dav", "port": 443, "key": "webdav-host:[fe80::1]:5006:alice" },
+        { "host": "foo://nas.home:2121", "port": 8443, "key": "webdav-host:foo:8443:alice" },
+        { "host": "nas.home:5006/dav:123", "port": 8443, "key": "webdav-host:nas.home:5006:alice" },
+        { "host": "nas.home:0/dav", "port": 443, "key": "webdav-host:nas.home:0~443:alice" }
     ];
     /* dedup-generic-webdav-cases:end */
 

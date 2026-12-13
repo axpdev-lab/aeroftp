@@ -20,7 +20,6 @@ import { ContextMenu, useContextMenu } from '../ContextMenu';
 import type { ContextMenuItem } from '../ContextMenu';
 import { loadSavedServerProfiles, readSavedServerProfilesForWrite, storeSavedServerProfiles, savedProfilesGeneration, PROFILES_CHANGED_EVENT, type ProfilesChangedDetail } from '../../utils/serverProfileStore';
 import { useServersImportedReset } from './serversImportedReset';
-import { getStorageDedupKey } from '../../utils/storageDedup';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { getProviderById } from '../../providers';
 import { deriveProviderId, getServerSearchText, filterServersByQuery } from '../../utils/serverListFilter';
@@ -1477,18 +1476,19 @@ export function MyServersPanel({
             // Log the same two entries as an edit that overlaps an existing profile,
             // so the duplicate action is traceable: a "potential duplicate" warning
             // (the copy shares the source's endpoint+username) then a confirmation.
-            const dedupKey = getStorageDedupKey(copy);
+            // The profile ids, never the storage key: it can carry digits read
+            // from a query of the host, which may be a credential.
             logActivity(
                 'PROFILE_DUPLICATE',
                 `Duplicate profile detected: "${copy.name}" overlaps with "${source.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id} duplicateOf=${source.id}`,
             );
             logActivity(
                 'PROFILE_SAVE',
                 `Profile duplicated: "${source.name}" → "${copy.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id}`,
             );
         } catch (err) {
             logger.warn('Saved profile operation failed', err);

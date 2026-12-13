@@ -25,6 +25,7 @@ import {
     getProfileProtocolClass,
 } from '../types';
 import { canonicalPresetId } from '../providers/connectionManifest';
+import { splitInlineHostPort } from './launchUrlProfile';
 
 const OAUTH_PROTOCOLS: ReadonlyArray<ProviderType> = [
     'googledrive',
@@ -338,70 +339,143 @@ export const hostedNextcloudPresetForHost = (host: string | undefined): string |
         .find(([domain]) => bare === domain || bare.endsWith(`.${domain}`))?.[1];
 };
 
+/** What a Rust `u16` parses: ASCII digits, a leading `+` allowed, at most 65535. */
+const asU16 = (text: string): number | undefined =>
+    /^\+?\d+$/.test(text) && Number(text) <= 65535 ? Number(text) : undefined;
+
 /**
- * The port `cloud_provider_factory::parse_server_field` reads in a server
- * field: after a bracketed IPv6 host; else, when the field has a `/`, after
- * the host, then the last `:digits` after the first `/` (query and fragment
- * included); else after the last `:`. A port is what a Rust `u16` parses:
- * ASCII digits, a leading `+` allowed, at most 65535. Mirrors the Rust.
+ * The host and the port `cloud_provider_factory::parse_server_field` splits a
+ * server field into: a bracketed IPv6 host and the port after it; else, when
+ * the field has a `/`, the port after the host, then the last `:digits` after
+ * the first `/` (query and fragment included); else the port after the last
+ * `:`. A port is what a Rust `u16` parses (`asU16`). Mirrors the Rust.
  */
-const serverFieldPort = (server: string): number | undefined => {
-    const asPort = (text: string): number | undefined =>
-        /^\+?\d+$/.test(text) && Number(text) <= 65535 ? Number(text) : undefined;
+const parseServerField = (server: string): { host: string; port?: number } => {
     if (server.startsWith('[')) {
         const end = server.indexOf(']');
         if (end !== -1) {
             const rest = server.slice(end + 1);
-            return rest.startsWith(':') ? asPort(rest.slice(1).split('/')[0]) : undefined;
+            const host = server.slice(1, end);
+            return rest.startsWith(':') ? { host, port: asU16(rest.slice(1).split('/')[0]) } : { host };
         }
     }
     const slash = server.indexOf('/');
     if (slash !== -1) {
         const hostPart = server.slice(0, slash);
         const hostColon = hostPart.lastIndexOf(':');
-        const hostPort = hostColon === -1 ? undefined : asPort(hostPart.slice(hostColon + 1));
-        if (hostPort !== undefined) return hostPort;
+        const hostPort = hostColon === -1 ? undefined : asU16(hostPart.slice(hostColon + 1));
+        if (hostPort !== undefined) {
+            return { host: `${hostPart.slice(0, hostColon)}${server.slice(slash)}`, port: hostPort };
+        }
         const colon = server.lastIndexOf(':');
-        return colon > slash ? asPort(server.slice(colon + 1)) : undefined;
+        const pathPort = colon > slash ? asU16(server.slice(colon + 1)) : undefined;
+        return pathPort === undefined ? { host: server } : { host: server.slice(0, colon), port: pathPort };
     }
     const colon = server.lastIndexOf(':');
-    return colon === -1 ? undefined : asPort(server.slice(colon + 1));
+    const port = colon === -1 ? undefined : asU16(server.slice(colon + 1));
+    return port === undefined ? { host: server } : { host: server.slice(0, colon), port };
 };
 
 /**
- * The port AeroCloud opens for a WebDAV host with no scheme, read as the
- * connect reads it: `cloud_provider_factory::server_with_profile_port` writes
- * the port field after a host with no `:` of its own, and `parse_server_field`
- * (`serverFieldPort`) reads the server field so made. A host with a `:` is
- * read alone, its port field never used: `h.test/dav:123` opens 123, as does
- * `h.test/dav?v=a:123` and `h.test/dav:+123`, while `h.test/dav:123 ` (a
- * trailing space) and `h.test/dav:99999` read no port and open the default.
- * A port of `0` is the default too, as `ProviderConfig::effective_port`
- * reads it. On main the GUI, MCP and the CLI open the port field instead
- * (`effectiveWebDavEndpoint`); #1712 moves every reader to
- * `util::endpoint::read_server_field`, and this reading goes with it.
- * Mirrors the Rust `aerocloud_webdav_port`.
+ * The port of the URL `WebDavConfig::from_provider_config` builds from a WebDAV
+ * host and port, as a URL parser reads it: a known scheme is the URL as
+ * written, so its port is the one after the host or the scheme's; a host with
+ * no scheme gets the port after it unless it is 443 or 80 (no port is 443),
+ * the default of the scheme the builder then picks. `undefined` when it builds
+ * no URL a parser takes. Mirrors the Rust `webdav_url_port`.
  */
-const aeroCloudWebDavPort = (rawHost: string, fieldPort: number): number => {
+const webDavUrlPort = (rawHost: string, port: number): number | undefined => {
+    const host = rawHost.trim();
+    const effective = port || 443;
+    // The first `://` ends the scheme, as the Rust `split_once("://")` reads it.
+    const schemeEnd = host.indexOf('://');
+    let url: string;
+    if (schemeEnd !== -1) {
+        const known = webDavSchemePort(host);
+        if (known === undefined) return undefined;
+        url = `${known === 80 ? 'http' : 'https'}://${host.slice(schemeEnd + 3)}`;
+    } else {
+        const cut = host.search(/[/?#]/);
+        const authority = cut === -1 ? host : host.slice(0, cut);
+        const suffix = effective === 443 || effective === 80 ? '' : `:${effective}`;
+        url = `${effective === 80 ? 'http' : 'https'}://${authority}${suffix}${cut === -1 ? '' : host.slice(cut)}`;
+    }
+    try {
+        const parsed = new URL(url);
+        if (parsed.port) return Number(parsed.port);
+        return parsed.protocol === 'http:' ? 80 : 443;
+    } catch {
+        return undefined;
+    }
+};
+
+/**
+ * The port AeroCloud opens for a WebDAV profile, read as the connect reads it:
+ * `cloud_provider_factory::server_with_profile_port` writes the port field
+ * after a host with no `:` of its own, `parse_server_field`
+ * (`parseServerField`) splits the server field so made, and `WebDavConfig`
+ * builds the URL (`webDavUrlPort`). A host with a `:` is read alone, its port
+ * field never used: `h.test/dav:123` opens 123, as do `h.test/dav?v=a:123` and
+ * `h.test/dav:+123`, while `h.test/dav:123 ` (a trailing space) and
+ * `h.test/dav:99999` read no port and open 443, and `https://nas.home:8443`
+ * opens 443. Mirrors the Rust `aerocloud_webdav_port`.
+ */
+const aeroCloudWebDavPort = (rawHost: string, fieldPort: number): number | undefined => {
     const server = fieldPort && rawHost && !rawHost.includes(':') ? `${rawHost}:${fieldPort}` : rawHost;
-    return serverFieldPort(server) || defaultWebDavPort(rawHost);
+    const { host, port } = parseServerField(server);
+    return webDavUrlPort(host, port ?? 0);
 };
 
 /**
- * The host (without its port) and the port a WebDAV profile connects to, with
- * the port another surface opens when the two differ. A port written after
- * the host wins; a host with a scheme is the URL as it is, so its port is the
- * scheme's and the port field is not used. A host without a scheme is where
- * the surfaces part on main: AeroCloud opens the port at the end of its path
- * (`aeroCloudWebDavPort`), the GUI, MCP and the CLI open the port field, else
- * 443. The first is the port, the second comes back as `otherPort` when it
- * differs, so two profiles any surface reaches on different ports never share
- * a key. The port is kept out of the host so `:8443` in the host and in the
- * port field key alike. Mirrors the Rust `effective_webdav_endpoint`.
+ * The server field without a trailing `:port`, as
+ * `provider_commands::without_port_suffix` cuts it: the text after the last
+ * `:` when a Rust `u16` parses it. Mirrors that Rust function.
  */
-const effectiveWebDavEndpoint = (
-    server: ServerProfile,
-): { host: string; port: number; otherPort?: number } => {
+const withoutPortSuffix = (host: string): string => {
+    const colon = host.lastIndexOf(':');
+    return colon !== -1 && asU16(host.slice(colon + 1)) !== undefined ? host.slice(0, colon) : host;
+};
+
+/**
+ * The port the GUI opens for a WebDAV profile: the form splits a bare
+ * `host:port` into the port field (`splitInlineHostPort`),
+ * `ProviderConnectionParams::to_provider_config` cuts a trailing `:port` off
+ * the field (`withoutPortSuffix`), and `WebDavConfig` builds the URL from what
+ * is left and the port field (`webDavUrlPort`). So `https://nas.home:8443`
+ * opens 443 and a path port is cut and the port field opened. #1712 stops the
+ * cut for WebDAV (`connect_host`). Mirrors the Rust `gui_webdav_port`.
+ */
+const guiWebDavPort = (rawHost: string, fieldPort: number): number | undefined => {
+    const inline = splitInlineHostPort(rawHost);
+    if (inline) return webDavUrlPort(withoutPortSuffix(inline.host), inline.port);
+    return webDavUrlPort(withoutPortSuffix(rawHost), fieldPort);
+};
+
+/**
+ * The port MCP and the CLI open for a WebDAV profile: they hand the field
+ * whole and the port field to `WebDavConfig`. Mirrors the Rust
+ * `cli_webdav_port`.
+ */
+const cliWebDavPort = (rawHost: string, fieldPort: number): number | undefined =>
+    fieldPort > 65535 ? undefined : webDavUrlPort(rawHost, fieldPort);
+
+/**
+ * The host (without its port) a WebDAV profile connects to and every port a
+ * surface opens for it on main, lowest first: AeroCloud
+ * (`aeroCloudWebDavPort`), the GUI (`guiWebDavPort`), MCP and the CLI
+ * (`cliWebDavPort`). They read the server field apart: `h.test/dav:123` is 123
+ * for AeroCloud and the port field for the others, `https://nas.home:8443` is
+ * 8443 for MCP and the CLI and 443 for the others. A key that holds every port
+ * never gives one drive to two profiles that any surface opens on different
+ * ports; at worst it counts one server twice. A scheme the connect does not
+ * know builds no URL that names the host, so it keeps the port written after
+ * the host, else the port field. With no URL from any surface the port is the one written after the host, else the
+ * scheme's, else the port field. The port is kept out of the host so `:8443`
+ * in the host and in the port field key alike. #1712 moves every reader to
+ * `util::endpoint::read_server_field`, and the ports become one. Mirrors the
+ * Rust `effective_webdav_endpoint`.
+ */
+const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; ports: number[] } => {
     const normalized = normalizeHost(server.host);
     // The last `:` splits off the port when what follows is digits only
     // (none: `foo:` is `foo` with no port) and a host stands before it, as
@@ -409,27 +483,27 @@ const effectiveWebDavEndpoint = (
     const embedded = /^(.+):(\d*)$/.exec(normalized);
     const host = embedded ? embedded[1] : normalized;
     const written = embedded && embedded[2] !== '' ? Number(embedded[2]) : undefined;
-    const fixed = written ?? webDavSchemePort(server.host);
-    if (fixed !== undefined) return { host, port: fixed };
-    const fieldPort = server.port || defaultWebDavPort(server.host);
-    // A scheme the connect does not know is no path port either: its `//`
-    // is not a path.
     const raw = server.host ?? '';
-    if (raw.includes('://')) return { host, port: fieldPort };
-    const port = aeroCloudWebDavPort(raw, server.port || 0);
-    return port === fieldPort ? { host, port } : { host, port, otherPort: fieldPort };
+    const fieldPort = server.port || defaultWebDavPort(server.host);
+    // A scheme the connect does not know builds no URL (`webDavUrlPort`), so
+    // it falls to the port written after the host, else the port field.
+    const opened = [
+        aeroCloudWebDavPort(raw, server.port || 0),
+        guiWebDavPort(raw, server.port || 0),
+        cliWebDavPort(raw, server.port || 0),
+    ].filter((port): port is number => port !== undefined);
+    const ports = [...new Set(opened)].sort((x, y) => x - y);
+    if (ports.length === 0) ports.push(written ?? webDavSchemePort(raw) ?? fieldPort);
+    return { host, ports };
 };
 
 /**
- * The port part of a WebDAV key: none for 443 that every surface opens, the
- * port when they agree on another, `aerocloud~other` when they differ
- * (`effectiveWebDavEndpoint`), 443 included. Mirrors the Rust
- * `webdav_port_label`.
+ * The port part of a WebDAV key: none when every surface opens 443, else the
+ * ports they open joined by `~` (`effectiveWebDavEndpoint`), 443 included.
+ * Mirrors the Rust `webdav_port_label`.
  */
-const webDavPortLabel = (port: number, otherPort?: number): string | undefined => {
-    if (otherPort !== undefined) return `${port}~${otherPort}`;
-    return port === 443 ? undefined : String(port);
-};
+const webDavPortLabel = (ports: number[]): string | undefined =>
+    ports.length === 1 && ports[0] === 443 ? undefined : ports.join('~');
 
 /**
  * Compute the canonical dedup key for `server`. See the Phase 4 handoff for
@@ -479,8 +553,8 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             return `webdav:puter-webdav:${userOrId}`;
         }
         if (isUserHostedWebDavPreset(providerId)) {
-            const { host, port, otherPort } = effectiveWebDavEndpoint(server);
-            const label = webDavPortLabel(port, otherPort);
+            const { host, ports } = effectiveWebDavEndpoint(server);
+            const label = webDavPortLabel(ports);
             const portPart = label === undefined ? '' : `:${label}`;
             return `webdav:${providerId}:${host}${portPart}:${userOrId}`;
         }
@@ -493,9 +567,9 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         // too: one username on two of them is two accounts. Mirrors the Rust
         // `dedup_key`.
         if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
-            const { host, port, otherPort } = effectiveWebDavEndpoint(server);
+            const { host, ports } = effectiveWebDavEndpoint(server);
             const serverPart = hostedPresetHasRegionalServers(providerId) ? `${host}:` : '';
-            const label = webDavPortLabel(port, otherPort);
+            const label = webDavPortLabel(ports);
             return label === undefined
                 ? `webdav:${providerId}:${serverPart}${userOrId}`
                 : `webdav:${providerId}:${serverPart}${label}:${userOrId}`;
@@ -507,8 +581,8 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         // opens (`webDavPortLabel`), 443 left out as for the user-hosted
         // presets: the same host on another port is another server and
         // another quota.
-        const { host, port, otherPort } = effectiveWebDavEndpoint(server);
-        const label = webDavPortLabel(port, otherPort);
+        const { host, ports } = effectiveWebDavEndpoint(server);
+        const label = webDavPortLabel(ports);
         const portPart = label === undefined ? '' : `:${label}`;
         return `webdav-host:${host}${portPart}:${userOrId}`;
     }

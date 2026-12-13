@@ -4250,10 +4250,6 @@ fn endpoint_of(text: &str) -> Endpoint<'_> {
     }
 }
 
-/// The server field without a trailing `:port` ("127.0.0.1:2121" is
-/// "127.0.0.1"): users sometimes write the port there, but the port is its own
-/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
-/// builds its target from the host without it.
 /// The providers that never read `ProviderConfig::port`: their host (or
 /// base URL) is the only place a port can live.
 pub(crate) fn host_carries_port(provider_type: ProviderType) -> bool {
@@ -4263,7 +4259,11 @@ pub(crate) fn host_carries_port(provider_type: ProviderType) -> bool {
     )
 }
 
-fn without_port_suffix(host: &str) -> &str {
+/// The server field without a trailing `:port` ("127.0.0.1:2121" is
+/// "127.0.0.1"): users sometimes write the port there, but the port is its own
+/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
+/// builds its target from the host without it.
+pub(crate) fn without_port_suffix(host: &str) -> &str {
     match host.rfind(':') {
         Some(colon_idx) if host[colon_idx + 1..].parse::<u16>().is_ok() => &host[..colon_idx],
         _ => host,
