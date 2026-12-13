@@ -1278,12 +1278,21 @@ fn run_isolated_git_output_with_stdin(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(map_git_spawn_error)?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_bytes)
-            .map_err(|e| format!("Failed to write to git stdin: {e}"))?;
-    }
-    child.wait_with_output().map_err(map_git_spawn_error)
+    let stdin = child.stdin.take();
+    std::thread::scope(|s| {
+        let writer = stdin.map(|mut pipe| s.spawn(move || pipe.write_all(stdin_bytes)));
+        let out = child.wait_with_output().map_err(map_git_spawn_error)?;
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::BrokenPipe && !out.status.success() => {}
+                Ok(Err(e)) => return Err(format!("Failed to write to git stdin: {e}")),
+                Err(_) => return Err("Git stdin writer thread panicked".to_string()),
+            }
+        }
+        Ok(out)
+    })
 }
 
 fn base_isolated_git_command(root: &Path) -> Command {
@@ -1503,6 +1512,7 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
         "-m".into(),
         "--format=".into(),
         "--raw".into(),
+        "-z".into(),
         "--no-renames".into(),
         "--no-abbrev".into(),
         "--no-ext-diff".into(),
@@ -1545,16 +1555,20 @@ pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result
 
     let mut outgoing_oids: BTreeSet<String> = BTreeSet::new();
     let mut outgoing_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
-    for line in log_out.stdout.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if !line.starts_with(b":") {
+    let mut raw_tokens = log_out.stdout.split(|&b| b == 0);
+    while let Some(raw_meta) = raw_tokens.next() {
+        let trimmed_meta = raw_meta
+            .iter()
+            .position(|&b| b != b'\n' && b != b'\r')
+            .map(|idx| &raw_meta[idx..])
+            .unwrap_or(&[]);
+        if !trimmed_meta.starts_with(b":") {
             continue;
         }
-        let Some(tab_pos) = line.iter().position(|&b| b == b'\t') else {
-            continue;
+        let Some(path_bytes) = raw_tokens.next() else {
+            break;
         };
-        let meta = String::from_utf8_lossy(&line[1..tab_pos]);
-        let path_bytes = &line[tab_pos + 1..];
+        let meta = String::from_utf8_lossy(&trimmed_meta[1..]);
         let mut parts = meta.split_whitespace();
         let _old_mode = parts.next();
         let Some(new_mode) = parts.next() else {
@@ -3244,5 +3258,54 @@ UU conflict.txt
                 .any(|(k, _)| k == "GIT_AUTHOR_EMAIL" || k == "GIT_COMMITTER_EMAIL"),
             "{local_wins:?}"
         );
+    }
+
+    #[test]
+    fn run_isolated_git_output_with_stdin_handles_large_io_without_pipe_deadlock() {
+        let dir = init_repo();
+        // >128 KiB of stdin and >192 KiB of stdout exceeds both Win32 (4 KiB)
+        // and Linux/macOS (64 KiB) anonymous pipe buffers.
+        let mut payload = Vec::new();
+        for idx in 0..3000 {
+            payload.extend_from_slice(
+                format!("subdir/nested/component_name_{idx:05}/sample_file.txt\0").as_bytes(),
+            );
+        }
+        assert!(payload.len() > 128 * 1024);
+
+        let out = run_isolated_git_output_with_stdin(
+            dir.path(),
+            &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
+            &payload,
+        )
+        .expect("large check-attr pipe must not deadlock");
+        assert!(out.status.success());
+        assert!(out.stdout.len() > payload.len());
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_matches_non_ascii_lfs_paths() {
+        let bare = tempfile::tempdir().expect("bare remote");
+        run(bare.path(), &["init", "--bare", "-q"]);
+
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("attrs");
+        run(repo.path(), &["add", ".gitattributes"]);
+        run(repo.path(), &["commit", "-qm", "track lfs"]);
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        let unicode_dir = repo.path().join("caf\u{e9}");
+        fs::create_dir(&unicode_dir).expect("mkdir cafe");
+        fs::write(unicode_dir.join("model.bin"), b"\x00\x01\x02RAW").expect("write bin");
+        run(repo.path(), &["add", "caf\u{e9}/model.bin"]);
+        run(repo.path(), &["commit", "-qm", "add non-ascii lfs file"]);
+
+        let err = reject_outgoing_lfs_push(repo.path(), "origin")
+            .expect_err("non-ASCII path matching filter=lfs must be refused");
+        assert!(err.contains("Git LFS"), "{err}");
     }
 }
