@@ -6895,8 +6895,14 @@ impl StorageProvider for WebDavProvider {
         // the boundary is checked on the folder the request opens, not on the
         // path as typed, which `cd` alone used to refuse as above the root
         // while `list` of the same path worked (review on #1712).
+        // The empty path and `.` are the current folder, as `list` reads
+        // them: composed under the root they would name the root itself, so
+        // a `cd(".")` from `/dav/jg` would land on `/dav/` (review on #1712).
         let composed;
-        let path = if path == "/" {
+        let path = if path.is_empty() || path == "." {
+            composed = self.current_path.clone();
+            composed.as_str()
+        } else if path == "/" {
             root.as_str()
         } else {
             composed = self.resolve_root(path);
@@ -17873,6 +17879,102 @@ pub(crate) mod collection_redirect_tests {
         }
         assert_eq!(provider.current_path, "/dav/jg");
         assert_eq!(seen(&stub), vec!["PROPFIND /dav/jg/", "PROPFIND /dav/jg/"]);
+    }
+
+    /// Review on #1712: the empty path and `.` name the current folder in
+    /// `cd` as they do in `list`, under every kind of root: a settled
+    /// Jianguoyun `/dav/`, a detected Nextcloud files root, a URL that
+    /// already ends in the files root with a start folder, and the legacy
+    /// `/remote.php/webdav`. Neither moves the session to the root, `list(".")`
+    /// reads the same folder, `cd_up` still goes up one level, and a climb out
+    /// of the root is still refused before any request.
+    #[tokio::test]
+    async fn cd_to_the_current_folder_stays_in_it_under_every_root() {
+        struct Case {
+            url_path: &'static str,
+            server_root: Option<&'static str>,
+            initial_path: Option<&'static str>,
+            current: &'static str,
+            requested: &'static str,
+            parent: &'static str,
+        }
+        let cases = [
+            Case {
+                url_path: "",
+                server_root: Some("/dav/"),
+                initial_path: None,
+                current: "/dav/jg",
+                requested: "/dav/jg/",
+                parent: "/dav",
+            },
+            Case {
+                url_path: "",
+                server_root: Some("/remote.php/dav/files/u/"),
+                initial_path: None,
+                current: "/remote.php/dav/files/u/Docs",
+                requested: "/remote.php/dav/files/u/Docs/",
+                parent: "/remote.php/dav/files/u",
+            },
+            Case {
+                url_path: "/remote.php/dav/files/u",
+                server_root: None,
+                initial_path: Some("/Docs"),
+                current: "/Docs/a",
+                requested: "/remote.php/dav/files/u/Docs/a/",
+                parent: "/Docs",
+            },
+            Case {
+                url_path: "",
+                server_root: Some("/remote.php/webdav/"),
+                initial_path: None,
+                current: "/remote.php/webdav/Docs",
+                requested: "/remote.php/webdav/Docs/",
+                parent: "/remote.php/webdav",
+            },
+        ];
+        for case in cases {
+            let stub = spawn_downgrading_server(collection_answer).await;
+            let mut provider = provider(&format!("{}{}", stub.base, case.url_path));
+            provider.server_root = case.server_root.map(str::to_string);
+            provider.config.initial_path = case.initial_path.map(str::to_string);
+            provider.current_path = case.current.to_string();
+
+            for here in [".", ""] {
+                provider.cd(here).await.expect("the current folder");
+                assert_eq!(provider.current_path, case.current, "cd({here:?})");
+            }
+            assert_eq!(
+                seen(&stub),
+                vec![
+                    format!("PROPFIND {}", case.requested),
+                    format!("PROPFIND {}", case.requested),
+                ],
+                "{}",
+                case.current
+            );
+            let _ = provider.list(".").await;
+            assert_eq!(
+                seen(&stub).get(2).map(String::as_str),
+                Some(format!("PROPFIND {}", case.requested).as_str()),
+                "list(\".\") under {}",
+                case.current
+            );
+            for above in ["/..", "/../x"] {
+                let refused = provider.cd(above).await;
+                assert!(
+                    matches!(refused, Err(ProviderError::InvalidPath(_))),
+                    "{above}: {refused:?}"
+                );
+            }
+            assert_eq!(seen(&stub).len(), 3, "a refused climb sends nothing");
+            provider.cd_up().await.expect("one level up");
+            assert_eq!(
+                provider.current_path.trim_end_matches('/'),
+                case.parent,
+                "cd_up from {}",
+                case.current
+            );
+        }
     }
 
     /// The quota PROPFIND asks about the current directory, a collection.
