@@ -4398,10 +4398,23 @@ const App: React.FC = () => {
       const all = await loadSavedServerProfiles();
       const prof = scanOptions?.profileHint
         || resolveLiveProfile(all, cp, activeSession, scanOptions?.connectionParams?.savedServerId);
+      // The profile names the folder this connection opened only when the
+      // connection carries its id (a hint, the clicked card, the tab): a
+      // Quick Connect tab matched by host and user alone opened the folder
+      // it was given, never the profile's start folder or the folder another
+      // tab of that profile captured, so it scans the folder it stands in
+      // (review on #1712). Its figure is saved on the matched card only when
+      // that folder is the card's own start folder: any other folder's used
+      // is shown live and not persisted, as for an unmatched connection.
+      const boundById = !!scanOptions?.profileHint || [
+        scanOptions?.connectionParams?.savedServerId,
+        activeSession?.savedServerId,
+        activeSession?.connectionParams?.savedServerId,
+      ].some(id => id === prof?.id);
       if (prof) {
         quotaProfile = prof;
         profileId = prof.id;
-        if (prof.initialPath) {
+        if (prof.initialPath && boundById) {
           const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
           // The folder this connection opened, captured at connect: the
           // stored `dav` answer may have changed since (another writer
@@ -4419,6 +4432,13 @@ const App: React.FC = () => {
             // below itself (`/remote.php/dav/files/<user>/` twice).
             profileRoot: openedRoot ?? liveProfileScanRoot(resolved ?? prof.initialPath, prof, cp),
           });
+        }
+        if (!boundById) {
+          const atSlash = (path: string) => path.replace(/\/+$/, '') || '/';
+          const profileStart = prof.initialPath
+            ? liveProfileScanRoot(resolveUsernameTemplate(prof.initialPath, cp.username) ?? prof.initialPath, prof, cp)
+            : '/';
+          if (atSlash(profileStart) !== atSlash(scanRoot)) profileId = undefined;
         }
         const m = prof.options?.manualTotalBytes;
         if (typeof m === 'number' && m > 0) manualTotal = m;

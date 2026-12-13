@@ -1920,12 +1920,12 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
      *  the liveness probe answer that the backend still holds the tab's
      *  provider; `saved` is a tab of the saved profile, whose connect captured
      *  /photos, else a Quick Connect tab with no capture. */
-    async function switchThenScan({ liveSlot, saved }: { liveSlot: boolean; saved: boolean }) {
+    async function switchThenScan({ liveSlot, saved, profileListed = saved, at = '/photos/2026' }: { liveSlot: boolean; saved: boolean; profileListed?: boolean; at?: string }) {
         const tabParams = saved ? { ...davParams, savedServerId: 'P' } : { ...davParams };
         const firstCapture: ScanCapture | null = saved ? { endpoint: connectEndpoint(tabParams), root: '/photos' } : null;
         const target = {
             id: 'dav-tab', serverName: 'Photos', savedServerId: saved ? 'P' : undefined, status: 'cached',
-            remotePath: '/photos/2026', localPath: '/home/me', remoteFiles: [], localFiles: [],
+            remotePath: at, localPath: '/home/me', remoteFiles: [], localFiles: [],
             connectionParams: tabParams, scanCapture: firstCapture,
         };
         const other = {
@@ -1935,10 +1935,14 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         // The tab's own connect left its capture as the live one for P.
         const liveScanRoots = new Map<string, ScanCapture>();
         if (firstCapture) liveScanRoots.set('P', firstCapture);
+        // A Quick Connect tab to the saved profile's endpoint and user: the
+        // profile is listed, and another tab of it captured /photos.
+        if (!saved && profileListed) liveScanRoots.set('P', { endpoint: connectEndpoint(tabParams), root: '/photos' });
         const scanArgs: unknown[] = [];
+        const persistQuotaToProfile = vi.fn(async () => undefined);
         const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
             if (command === 'provider_probe_alive') return liveSlot;
-            if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: '/photos/2026' };
+            if (command === 'provider_change_dir' || command === 'provider_list_files') return { files: [], current_path: at };
             if (command === 'get_local_files') return [];
             if (command === 'provider_scan_used') {
                 scanArgs.push(args);
@@ -1972,11 +1976,11 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
             providerRootsAtInitialPath, scanCaptureAfterReconnect, restoreTabScanCapture,
             liveScanRootsRef: { current: liveScanRoots },
-            loadSavedServerProfiles: async () => saved ? [savedProfile] : [],
+            loadSavedServerProfiles: async () => profileListed ? [savedProfile] : [],
             serverHost, resolveUsernameTemplate, usedScanRoot, liveProfileScanRoot, sameEndpoint, connectEndpoint,
             effectiveManualCap: () => undefined, isMegaCmdQuotaProfile: () => false,
             resolveEffectiveQuota: (used: number, total: number) => ({ used, total }),
-            shouldPersistUsedScan: () => false, usedScanBoundKey: () => null, formatBytes: String,
+            shouldPersistUsedScan: () => true, persistQuotaToProfile, usedScanBoundKey: () => null, formatBytes: String,
             listen: async () => () => undefined,
         };
         const app = await runAppSlice(
@@ -1997,7 +2001,8 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         await app.scanUsedStorage();
         const tab = state.sessions.find(s => s.id === 'dav-tab')!;
         const providerConnects = runConnect.mock.calls.filter(([command]) => command === 'provider_connect');
-        return { switched, logger, notify, scanArgs, tab, providerConnects, liveScanRoots };
+        const persistedOn = persistQuotaToProfile.mock.calls.map(call => (call as unknown[])[0]);
+        return { switched, logger, notify, scanArgs, tab, providerConnects, liveScanRoots, persistedOn };
     }
 
     it('names the reopened folder after a real reconnect and the first folder on a live slot reuse', async () => {
@@ -2033,6 +2038,25 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
         expect(quick.liveScanRoots.size).toBe(0);
         expect(quick.scanArgs).toEqual([{ path: '/photos/2026' }]);
         expect(quick.notify.error).not.toHaveBeenCalled();
+    });
+    it('scans the folder a Quick Connect tab stands in when it only matches a saved profile by host and user', async () => {
+        // The tab carries no profile id: the saved profile P matches its
+        // endpoint and user, and another tab of P captured /photos. The tab
+        // was opened at /photos/2026 and scans that folder, never P's start
+        // folder or the other tab's capture (review on #1712).
+        const quick = await switchThenScan({ liveSlot: false, saved: false, profileListed: true });
+        expect(quick.switched).toBe(true);
+        expect(quick.providerConnects.map(([, params]) => params.initial_path)).toEqual(['/photos/2026']);
+        expect(quick.scanArgs).toEqual([{ path: '/photos/2026' }]);
+        // Another folder's used is shown, never saved as P's.
+        expect(quick.persistedOn.filter(Boolean)).toEqual([]);
+        expect(quick.notify.error).not.toHaveBeenCalled();
+
+        // The same tab standing in P's own start folder scans it and saves
+        // the figure on P's card.
+        const atStart = await switchThenScan({ liveSlot: false, saved: false, profileListed: true, at: '/photos' });
+        expect(atStart.scanArgs).toEqual([{ path: '/photos' }]);
+        expect(atStart.persistedOn).toEqual(['P']);
     });
 });
 
