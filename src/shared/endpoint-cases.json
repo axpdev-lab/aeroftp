@@ -91,6 +91,51 @@
       "server": "127.0.0.1:1900/dav",
       "port": 0,
       "url": "http://127.0.0.1:1900/dav"
+    },
+    {
+      "server": "h.test/dav:123",
+      "port": 443,
+      "url": "https://h.test:123/dav"
+    },
+    {
+      "server": "h.test/dav:123",
+      "port": 0,
+      "url": "https://h.test:123/dav"
+    },
+    {
+      "server": "h.test/dav?view=x:123",
+      "port": 443,
+      "url": "https://h.test/dav?view=x:123"
+    },
+    {
+      "server": "h.test/a:b",
+      "port": 8443,
+      "url": "https://h.test:8443/a:b"
+    },
+    {
+      "server": "h.test:80/dav:123",
+      "port": 443,
+      "url": "http://h.test/dav:123"
+    },
+    {
+      "server": "[2001:db8::1]/dav",
+      "port": 8443,
+      "url": "https://[2001:db8::1]:8443/dav"
+    },
+    {
+      "server": "[2001:db8::1]/dav:123",
+      "port": 443,
+      "url": "https://[2001:db8::1]:123/dav"
+    },
+    {
+      "server": "[::1]:1900/dav",
+      "port": 443,
+      "url": "http://[::1]:1900/dav"
+    },
+    {
+      "server": "h.test:0/dav",
+      "port": 8443,
+      "url": "https://h.test/dav"
     }
   ]
 }

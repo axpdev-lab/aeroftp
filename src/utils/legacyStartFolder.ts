@@ -319,6 +319,36 @@ const splitAuthorityPort = (authority: string): [string, number | null] => {
     return [prefix + bare, Number(portText)];
 };
 
+const SERVER_URL_SCHEMES: ReadonlySet<string> = new Set(['http', 'https', 'webdav', 'webdavs', 'dav', 'davs']);
+
+/**
+ * The one reading of a server field written without a scheme, as
+ * `util::endpoint::read_server_field` in Rust (the WebDAV builder, AeroCloud,
+ * AeroAgent and the `dav` answer identity all split it this way): the text
+ * without its port, and the port. A valid port after the host
+ * (`host:port/path`) is the port; else one closing a path that has no query
+ * or fragment (`host/path:port`, the form CloudPanel saves) is; a `:digits`
+ * inside a query or fragment is part of it. A bracketed IPv6 literal keeps
+ * its brackets and an unbracketed one is never split. A URL with an HTTP or
+ * WebDAV scheme is returned as written.
+ */
+export const readServerField = (server: string): [string, number | null] => {
+    const schemeAt = server.indexOf('://');
+    if (schemeAt >= 0 && SERVER_URL_SCHEMES.has(server.slice(0, schemeAt).toLowerCase())) return [server, null];
+    const found = server.search(/[/?#]/);
+    const end = found < 0 ? server.length : found;
+    const authority = server.slice(0, end);
+    const rest = server.slice(end);
+    const [bare, written] = splitAuthorityPort(authority);
+    if (written !== null && written <= 65535) return [bare + rest, written];
+    if (rest.startsWith('/') && !/[?#]/.test(rest)) {
+        const colon = rest.lastIndexOf(':');
+        const digits = colon < 0 ? '' : rest.slice(colon + 1);
+        if (/^[0-9]+$/.test(digits) && Number(digits) <= 65535) return [authority + rest.slice(0, colon), Number(digits)];
+    }
+    return [server, null];
+};
+
 export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
@@ -348,13 +378,14 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
         const [authority, path] = split(host.slice(schemeAt + 3));
         return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
     }
-    // A port written inside the authority wins over the port field, as the
-    // connection reads the pair (`parse_server_field` in Rust): the field is
-    // only embedded when the host carries no port of its own, so
-    // `host:8443/dav` with the field 8443 is one port, not two.
-    const [writtenAuthority, writtenPath] = split(host);
-    const [authority, embeddedPort] = splitAuthorityPort(writtenAuthority);
-    const port = embeddedPort ?? (endpoint.port || 443);
+    // A port written in the server field, after its host or closing its
+    // path, wins over the port field ([`readServerField`], the rule every
+    // reader in Rust shares), so `host:8443/dav` with the field 8443 is one
+    // port, not two, and `host/dav:123` opens 123. A written or field port 0
+    // is the default.
+    const [hostText, embeddedPort] = readServerField(host);
+    const [authority, writtenPath] = split(hostText);
+    const port = (embeddedPort ?? endpoint.port) || 443;
     const chosen = endpoint.scheme?.toLowerCase();
     const scheme = chosen === 'http' || chosen === 'https'
         ? chosen

@@ -10,7 +10,6 @@ use crate::credential_store::CredentialStore;
 use crate::providers::webdav::{CONFIRMED_COLLECTION, CONFIRMED_FILE, RESOURCETYPE_CONFIRMED};
 use crate::providers::{ProviderConfig, ProviderError, ProviderFactory, StorageProvider};
 use crate::user_partitions as users;
-use crate::util::endpoint::split_authority_port;
 
 /// The derived profile key: "present" or "absent"; missing means unknown.
 pub const FIELD: &str = "jianguoyunDavFolder";
@@ -127,17 +126,21 @@ pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
     let url = host.and_then(|host| {
         // The host and port are read exactly as the connection reads them:
         // the port field is embedded into the server string only when the
-        // host carries no `:` of its own, and `parse_server_field` parses
-        // the pair back out (`cloud_provider_factory::profile_creds`), so a
+        // host names no port of its own, and the factory's split parses the
+        // pair back out (`cloud_provider_factory::profile_creds`), so a
         // port already written inside the host is not appended a second time
         // and a port written behind the path is read as the connection
-        // reads it.
-        let server = match profile.get("port").and_then(Value::as_u64) {
-            Some(port) if !host.is_empty() && !host.contains(':') => format!("{host}:{port}"),
-            _ => host,
-        };
-        let (parsed_host, embedded_port) =
-            crate::cloud_provider_factory::parse_server_field(&server);
+        // reads it. The split is the one every reader shares
+        // (`util::endpoint::split_server_field`): a bracketed IPv6 literal
+        // keeps its brackets and its path.
+        let server = crate::cloud_provider_factory::server_field_with_port(
+            &host,
+            profile.get("port").and_then(Value::as_u64),
+        );
+        let (parsed_host, embedded_port) = crate::cloud_provider_factory::parse_server_field_for(
+            crate::providers::ProviderType::WebDav,
+            &server,
+        );
         endpoint_url(
             Some(parsed_host.as_str()),
             embedded_port.map(u64::from),
@@ -252,13 +255,18 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
         let authority = without_default_port(&authority, &scheme);
         return Some(format!("{scheme}://{authority}{path}"));
     }
-    let (authority, path) = split(host);
-    // A port written inside the authority wins over the port argument, as
-    // the connection reads the pair (`parse_server_field` on the server
-    // string): the argument is only embedded when the host carries no port
-    // of its own.
-    let (authority, embedded_port) = split_authority_port(&authority);
-    let port = embedded_port.or(port.filter(|p| *p != 0)).unwrap_or(443);
+    // A port written in the server field, after its host or closing its
+    // path, wins over the port argument, read by the one rule every reader
+    // of a server field shares (`util::endpoint::read_server_field`, the
+    // WebDAV builder's): the argument is only embedded when the host carries
+    // no port of its own. A written or argument port 0 is the default.
+    let (host_text, embedded_port) = crate::util::endpoint::read_server_field(host);
+    let (authority, path) = split(&host_text);
+    let port = embedded_port
+        .map(u64::from)
+        .or(port)
+        .filter(|p| *p != 0)
+        .unwrap_or(443);
     // The scheme a schemeless host gets is the one the WebDAV provider
     // resolves (`WebDavConfig::from_provider_config`): an explicit
     // `http`/`https` wins, the default port picks its own scheme, and any

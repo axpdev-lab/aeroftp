@@ -4394,15 +4394,16 @@ fn host_carries_port(provider_type: ProviderType) -> bool {
 /// The host a connect of `provider_type` builds its address from. Swift,
 /// GitLab and Immich build it from the host alone: a port written there is
 /// the only one they have. WebDAV takes the server field whole: the WebDAV
-/// builder (`WebDavConfig::opened_url`) parses its authority, a valid port
-/// written in it winning over the port field, a path or query after it kept
-/// as written and a bracketed IPv6 literal kept, the rule the GUI key
-/// (`endpointUrl`) and the `dav` answer identity
-/// (`jianguoyun_dav_folder::endpoint_url`) read it by. A textual cut of a
-/// trailing `:digits` made `dav.example.test:8443` with the port field 443
-/// open 443, cut `:123` off `h.test/dav:123` and the last group off a bare
-/// IPv6 address (review R11 on #1712). Every other provider has a written
-/// port taken off its host (the port field carries it).
+/// builder (`WebDavConfig::opened_url`) reads it by the rule every reader
+/// of a server field shares (`util::endpoint::read_server_field`, the GUI
+/// key's `endpointUrl` and the `dav` answer identity's
+/// `jianguoyun_dav_folder::endpoint_url` included): a valid port after the
+/// host or closing a path without a query (`h.test/dav:123`, the form
+/// CloudPanel saves) wins over the port field, a bracketed IPv6 literal is
+/// kept. A textual cut here made `dav.example.test:8443` with the port
+/// field 443 open 443, and the last group off a bare IPv6 address (review
+/// R11 on #1712). Every other provider has a written port taken off its
+/// host (the port field carries it).
 fn connect_host(provider_type: ProviderType, host: String) -> String {
     if host_carries_port(provider_type) || provider_type == ProviderType::WebDav {
         host
@@ -25329,6 +25330,63 @@ mod tests {
         }
     }
 
+    // Round 12 (B1) on #1712: an S3 server field with a bracketed IPv6
+    // literal reaches that address from every reader. The readers that split
+    // the field first (AeroCloud, AeroAgent, the AI worker) dropped the
+    // brackets, so the endpoint they built (`http://::1:9000`) named no host.
+    #[test]
+    fn an_s3_server_field_with_a_bracketed_ipv6_literal_reaches_it_from_every_reader() {
+        for (server, port, reached) in [
+            ("[::1]:9000", Some(9000), "http://[::1]:9000"),
+            ("[::1]:9000", None, "http://[::1]:9000"),
+            ("[::1]", Some(9000), "http://[::1]:9000"),
+            ("[2001:db8::1]:9000", Some(9000), "http://[2001:db8::1]:9000"),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+            // Positive controls: a DNS name, with its port written or apart.
+            ("gateway.example.test:9000", None, "http://gateway.example.test:9000"),
+            ("gateway.example.test", Some(9000), "http://gateway.example.test:9000"),
+        ] {
+            let config = |host: String, port: Option<u16>| {
+                let mut config = probe_config("", 0, "AKIAFIXTURE");
+                config.provider_type = ProviderType::S3;
+                config.host = host;
+                config.port = port;
+                config
+            };
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            let gui = serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap();
+            let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+                ProviderType::S3,
+                &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+            );
+            let (split_host, split_port) =
+                crate::cloud_provider_factory::server_address(ProviderType::S3, server, port);
+            for (reader, config) in [
+                ("gui", gui),
+                ("aerocloud", config(cloud_host, cloud_port)),
+                ("aeroagent and the AI worker", config(split_host, split_port)),
+            ] {
+                assert_eq!(
+                    s3_effective_endpoint(&config).as_deref(),
+                    Some(reached),
+                    "{server} on {port:?}: {reader}"
+                );
+            }
+        }
+    }
+
     // Review R10 on #1712 (item 2B): the switch probes the slot directly. Both
     // targets are built with the connect's scheme rule, the slot's `tls_mode`
     // and the tab's included, and the resolved schemes compare even when no
@@ -30539,8 +30597,9 @@ mod restored_transfer_owner_tests {
     // valid port written in it wins over the field, a path or query after
     // it is kept whole, a bracketed IPv6 literal stays. The connect cut a
     // trailing `:digits` off the text, so `dav.example.test:8443` with the
-    // field 443 (or none) opened 443, `h.test/dav:123` lost a path segment
-    // and a bare IPv6 address lost its last group.
+    // field 443 (or none) opened 443 and a bare IPv6 address lost its last
+    // group. A port closing a path (`h.test/dav:123`) is the port, as every
+    // reader takes it (round 12, `every_reader_of_a_webdav_server_field_opens_one_url`).
     #[test]
     fn a_webdav_server_field_opens_the_authority_it_names_whatever_the_port_field() {
         for (server, port, opened) in [
@@ -30587,7 +30646,7 @@ mod restored_transfer_owner_tests {
                 None,
                 "https://dav.example.test:8443/dav",
             ),
-            ("h.test/dav:123", Some(443), "https://h.test/dav:123"),
+            ("h.test/dav:123", Some(443), "https://h.test:123/dav"),
             (
                 "h.test/dav?view=x:123",
                 Some(443),
@@ -30601,18 +30660,16 @@ mod restored_transfer_owner_tests {
             // The stored `dav` answer is about the address this connect opens
             // (`jianguoyun_dav_folder::answers_for_config`): the profile and
             // its connect name one endpoint.
-            if !server.contains('[') && !server.contains("dav:") && !server.contains("x:") {
-                let mut profile = serde_json::json!({
-                    "protocol": "webdav", "host": server, "username": "alice",
-                });
-                if let Some(port) = port {
-                    profile["port"] = port.into();
-                }
-                assert!(
-                    crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
-                    "{server} with the port field {port:?}: the profile's answer is not about its connect"
-                );
+            let mut profile = serde_json::json!({
+                "protocol": "webdav", "host": server, "username": "alice",
+            });
+            if let Some(port) = port {
+                profile["port"] = port.into();
             }
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                "{server} with the port field {port:?}: the profile's answer is not about its connect"
+            );
         }
         // An unbracketed IPv6 address cannot carry a port and its last group
         // reads as one: refused before any request, never cut.
@@ -30652,9 +30709,11 @@ mod restored_transfer_owner_tests {
                     );
                 }
             }
-            // A path or query suffix is part of the collection, not a port.
+            // A port closing a path is the port; a `:digits` in a query is
+            // part of the collection.
             for (tab_server, slot_server, same) in [
                 ("h.test/dav:123", "h.test/dav:123", true),
+                ("h.test/dav:123", "h.test:123/dav", true),
                 ("h.test/dav:123", "h.test/dav", false),
                 ("h.test/dav?view=x:123", "h.test/dav?view=x", false),
                 ("[::1]:1900", "[::1]:1900", true),
@@ -30670,6 +30729,129 @@ mod restored_transfer_owner_tests {
                     same,
                     "tab {tab_server}, slot {slot_server}, profile {profile:?}"
                 );
+            }
+        }
+    }
+
+    /// The URL each reader of a saved WebDAV profile opens from its server
+    /// field and its port field: the GUI connect (`to_provider_config`), the
+    /// CLI and MCP loaders (the server field as written, the port field
+    /// apart), AeroCloud (`profile_creds` writes the port field into the
+    /// server field, the factory reads the pair back) and AeroAgent
+    /// (`ai_tools` through `server_address`, the server field read alone,
+    /// the port field the fallback). `None` when the reader refuses the
+    /// profile.
+    fn webdav_reader_urls(server: &str, port: Option<u16>) -> [(&'static str, Option<String>); 4] {
+        let open = |host: String, port: Option<u16>| {
+            let config = ProviderConfig {
+                name: String::new(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port,
+                username: Some("alice".to_string()),
+                password: None,
+                initial_path: None,
+                extra: HashMap::new(),
+            };
+            crate::providers::types::WebDavConfig::opened_url(&config).ok()
+        };
+        let gui = webdav_connect_config(server, port)
+            .ok()
+            .and_then(|config| crate::providers::types::WebDavConfig::opened_url(&config).ok());
+        let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+            ProviderType::WebDav,
+            &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+        );
+        let (agent_host, agent_port) =
+            crate::cloud_provider_factory::server_address(ProviderType::WebDav, server, port);
+        [
+            ("gui", gui),
+            ("cli and mcp", open(server.to_string(), port)),
+            ("aerocloud", open(cloud_host, cloud_port)),
+            ("aeroagent", open(agent_host, agent_port)),
+        ]
+    }
+
+    // Round 12 (B1) on #1712: one reading of a schemeless WebDAV server
+    // field for every reader. A port written after the host
+    // (`host:port/path`) or after the path (`host/path:port`, the form
+    // CloudPanel saves, read as a port on main by `parse_server_field`) is
+    // the port, and it wins over the port field; a `:digits` inside a query
+    // is part of the query; a bracketed IPv6 literal keeps its brackets and
+    // its path; an unbracketed one is refused by every reader. The GUI
+    // connect kept `/dav:123` as a path while AeroCloud, AeroAgent and the
+    // `dav` answer identity opened port 123, and the readers that split the
+    // field first dropped the brackets and the path of an IPv6 literal.
+    #[test]
+    fn every_reader_of_a_webdav_server_field_opens_one_url() {
+        let forms = [
+            "h.test",
+            "h.test:123",
+            "h.test/dav",
+            "h.test:123/dav",
+            "h.test/dav:123",
+            "h.test/dav?view=x:123",
+            "h.test/a:b",
+            "h.test:80/dav:123",
+            "h.test/x:80/dav:123",
+            "h.test:0/dav",
+            "[2001:db8::1]",
+            "[2001:db8::1]:123",
+            "[2001:db8::1]/dav",
+            "[2001:db8::1]:123/dav",
+            "[2001:db8::1]/dav:123",
+        ];
+        for server in forms {
+            for port in [None, Some(123), Some(8443)] {
+                let urls = webdav_reader_urls(server, port);
+                let gui = urls[0].1.clone();
+                assert!(gui.is_some(), "{server} on {port:?}: the GUI refused it");
+                for (reader, url) in &urls {
+                    assert_eq!(url, &gui, "{server} on {port:?}: {reader}");
+                }
+                // The `dav` answer identity names the same URL, and a stored
+                // answer is about the GUI connect of the profile.
+                let mut profile = serde_json::json!({
+                    "protocol": "webdav", "host": server, "username": "alice",
+                });
+                if let Some(port) = port {
+                    profile["port"] = port.into();
+                }
+                assert_eq!(
+                    crate::jianguoyun_dav_folder::endpoint_of(&profile).0,
+                    gui,
+                    "{server} on {port:?}: endpoint_of"
+                );
+                let config = webdav_connect_config(server, port).unwrap();
+                assert!(
+                    crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                    "{server} on {port:?}: the profile's answer is not about its connect"
+                );
+            }
+        }
+        for (server, opened) in [
+            ("h.test/dav:123", "https://h.test:123/dav"),
+            ("h.test:123/dav", "https://h.test:123/dav"),
+            ("h.test/dav?view=x:123", "https://h.test:8443/dav?view=x:123"),
+            ("h.test/a:b", "https://h.test:8443/a:b"),
+            ("h.test:80/dav:123", "http://h.test/dav:123"),
+            ("h.test/x:80/dav:123", "https://h.test:123/x:80/dav"),
+            ("[2001:db8::1]/dav", "https://[2001:db8::1]:8443/dav"),
+            ("[2001:db8::1]/dav:123", "https://[2001:db8::1]:123/dav"),
+        ] {
+            assert_eq!(
+                webdav_reader_urls(server, Some(8443))[0].1.as_deref(),
+                Some(opened),
+                "{server}"
+            );
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: every reader refuses it before any request.
+        for server in ["2001:db8::1", "fe80::1/dav", "2001:db8::1/dav:80"] {
+            for port in [None, Some(8443)] {
+                for (reader, url) in webdav_reader_urls(server, port) {
+                    assert_eq!(url, None, "{server} on {port:?}: {reader} opened it");
+                }
             }
         }
     }

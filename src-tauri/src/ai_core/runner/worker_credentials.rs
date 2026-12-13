@@ -200,12 +200,13 @@ fn snapshot_from_record(
         .filter(|value| !value.is_empty())
         .or_else(|| profile.get("host").and_then(Value::as_str))
         .ok_or("S3 worker endpoint missing")?;
-    let (host, embedded_port) = crate::cloud_provider_factory::parse_server_field(host);
     let port = profile
         .get("port")
         .and_then(Value::as_u64)
         .filter(|value| (1..=u16::MAX as u64).contains(value))
         .map(|value| value as u16);
+    let (host, port) =
+        crate::cloud_provider_factory::server_address(crate::providers::ProviderType::S3, host, port);
     let config = crate::providers::ProviderConfig {
         name: profile
             .get("name")
@@ -214,7 +215,7 @@ fn snapshot_from_record(
             .into(),
         provider_type: crate::providers::ProviderType::S3,
         host,
-        port: embedded_port.or(port),
+        port,
         username: profile
             .get("username")
             .and_then(Value::as_str)

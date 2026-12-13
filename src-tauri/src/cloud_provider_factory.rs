@@ -22,7 +22,9 @@ use secrecy::SecretString;
 use std::collections::HashMap;
 use tracing::info;
 
-/// Parse a server field that may contain an embedded port.
+/// Parse a server field that may contain an embedded port, for a provider
+/// that addresses a socket (FTP, FTPS, SFTP, SCP and the rest that are not
+/// URL builders, [`parse_server_field_for`]).
 ///
 /// Handles formats saved by CloudPanel:
 /// - `"hostname"` → `("hostname", None)`
@@ -37,65 +39,56 @@ use tracing::info;
 /// the WebDAV builder would then ignore for a host that carries its own
 /// scheme (review on #1712). The S3 builder reads the port of such a URL
 /// first too, so it opens the same endpoint either way.
+///
+/// The split is the one every reader of a server field makes
+/// ([`crate::util::endpoint::split_server_field`]); a bracketed IPv6 literal
+/// with nothing after it is returned without its brackets, the address a
+/// socket connect takes (A3-07).
 pub(crate) fn parse_server_field(server: &str) -> (String, Option<u16>) {
-    if let Some((scheme, _)) = server.split_once("://") {
-        if matches!(
-            scheme.to_ascii_lowercase().as_str(),
-            "http" | "https" | "webdav" | "webdavs" | "dav" | "davs"
-        ) {
-            return (server.to_string(), None);
-        }
+    let (host, port) = crate::util::endpoint::split_server_field(server);
+    match host.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+        Some(literal) if !literal.contains(['[', ']']) => (literal.to_string(), port),
+        _ => (host, port),
     }
-    // A3-07: Handle IPv6 addresses in bracket notation: [::1]:22, [2001:db8::1]
-    if server.starts_with('[') {
-        if let Some(bracket_end) = server.find(']') {
-            let host = &server[1..bracket_end];
-            let rest = &server[bracket_end + 1..];
-            let port = if let Some(stripped) = rest.strip_prefix(':') {
-                stripped
-                    .split('/')
-                    .next()
-                    .and_then(|p| p.parse::<u16>().ok())
-            } else {
-                None
-            };
-            return (host.to_string(), port);
+}
+
+/// The host and port a server field of `provider_type` opens, split the one
+/// way every reader splits it ([`crate::util::endpoint::split_server_field`]).
+/// WebDAV and S3 build a URL from the host, so a bracketed IPv6 literal
+/// keeps its brackets and a path after it stays: without them the URL names
+/// no host (`http://::1:9000`) or another collection (round 12 on #1712).
+/// Every other provider takes [`parse_server_field`].
+pub(crate) fn parse_server_field_for(
+    provider_type: ProviderType,
+    server: &str,
+) -> (String, Option<u16>) {
+    match provider_type {
+        ProviderType::WebDav | ProviderType::S3 => {
+            crate::util::endpoint::split_server_field(server)
         }
+        _ => parse_server_field(server),
     }
+}
 
-    // If server contains a path (slash), handle host:port/path vs host/path:port
-    if let Some(slash_pos) = server.find('/') {
-        let host_part = &server[..slash_pos];
-        let path_part = &server[slash_pos..];
+/// The host and port a reader that keeps the port field apart (AeroAgent's
+/// `ai_tools`, the AI worker) opens: the field split by
+/// [`parse_server_field_for`], a port it names winning over `field_port`.
+pub(crate) fn server_address(
+    provider_type: ProviderType,
+    server: &str,
+    field_port: Option<u16>,
+) -> (String, Option<u16>) {
+    let (host, embedded_port) = parse_server_field_for(provider_type, server);
+    (host, embedded_port.or(field_port))
+}
 
-        // Check for port in host part: "hostname:80/path"
-        if let Some(colon_pos) = host_part.rfind(':') {
-            if let Ok(port) = host_part[colon_pos + 1..].parse::<u16>() {
-                let hostname = &host_part[..colon_pos];
-                return (format!("{}{}", hostname, path_part), Some(port));
-            }
-        }
-
-        // Check for port appended to end (CloudPanel bug): "hostname/path:80"
-        if let Some(colon_pos) = server.rfind(':') {
-            if colon_pos > slash_pos {
-                if let Ok(port) = server[colon_pos + 1..].parse::<u16>() {
-                    return (server[..colon_pos].to_string(), Some(port));
-                }
-            }
-        }
-
-        return (server.to_string(), None);
-    }
-
-    // No path: just "hostname" or "hostname:port"
-    if let Some(colon_pos) = server.rfind(':') {
-        if let Ok(port) = server[colon_pos + 1..].parse::<u16>() {
-            return (server[..colon_pos].to_string(), Some(port));
-        }
-    }
-
-    (server.to_string(), None)
+/// A saved server field with the profile's port field written into it
+/// ([`crate::util::endpoint::server_field_with_port`]): a port the field
+/// names itself wins, and the port field is written after the host name, so
+/// a bracketed IPv6 literal or a path with a `:` in it keeps the port field
+/// (it was dropped for any field holding a `:`).
+pub(crate) fn server_field_with_port(host: &str, port: Option<u64>) -> String {
+    crate::util::endpoint::server_field_with_port(host, port)
 }
 
 /// Create and connect a provider for AeroCloud background sync.
@@ -1283,12 +1276,9 @@ fn profile_creds(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // Embed the profile port so parse_server_field picks it up (the host field
-    // usually carries no port of its own).
-    let server = match profile.get("port").and_then(|v| v.as_u64()) {
-        Some(port) if !host.is_empty() && !host.contains(':') => format!("{}:{}", host, port),
-        _ => host,
-    };
+    // Embed the profile port so the factory's split picks it up
+    // ([`parse_server_field_for`]): a port the host field carries itself wins.
+    let server = server_field_with_port(&host, profile.get("port").and_then(|v| v.as_u64()));
     Ok(SavedCreds {
         server,
         username,
@@ -1409,7 +1399,7 @@ fn direct_provider_config(
 
     // Parse host and embedded port from server field
     // CloudPanel may save "host:port" or "host/path:port" concatenated
-    let (parsed_host, embedded_port) = parse_server_field(&creds.server);
+    let (parsed_host, embedded_port) = parse_server_field_for(provider_type, &creds.server);
     let (extra, host) = connection_extra(
         profile.as_ref(),
         provider_type,

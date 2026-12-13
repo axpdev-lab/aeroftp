@@ -624,13 +624,16 @@ impl WebDavConfig {
         //      https. This keeps the public-internet default safe but unblocks
         //      local network drives such as Filen Desktop's WebDAV bridge
         //      (port 1900) and MEGAcmd (port 4443).
-        // A port written inside a schemeless host (`192.168.1.5:5005/dav`)
-        // is the port the URL reaches, so it is the port the scheme is
-        // resolved from, as every other reader of the server field takes it
-        // (`cloud_provider_factory::parse_server_field`, the dav folder
-        // identity): reading the separate field here would resolve another
-        // scheme for one URL depending on which surface built the config
-        // (review on #1712).
+        // A port written inside a schemeless host (`192.168.1.5:5005/dav`,
+        // or after its path, `nas/dav:5005`, the form CloudPanel saves) is
+        // the port the URL reaches and wins over the separate field, so it
+        // is the port the scheme is resolved from. The field is read by the
+        // one rule every reader of a server field shares
+        // (`util::endpoint::read_server_field`: AeroCloud, AeroAgent, the AI
+        // worker and the dav folder identity split it the same way), so one
+        // saved profile opens one URL whichever surface built the config
+        // (review on #1712, round 12). A written port 0 is no port: the
+        // default.
         let trimmed_host = config.host.trim();
         // An IPv6 address must be bracketed: unbracketed, its last group
         // reads as a port (`2001:db8::1` as `2001:db8:` on port 1), so it is
@@ -643,20 +646,13 @@ impl WebDavConfig {
         let (schemeless_host, embedded_port) = if trimmed_host.contains("://") {
             (trimmed_host.to_string(), None)
         } else {
-            let end = trimmed_host
-                .find(['/', '?', '#'])
-                .unwrap_or(trimmed_host.len());
-            let (authority, rest) = trimmed_host.split_at(end);
-            let (bare, written) = crate::util::endpoint::split_authority_port(authority);
-            match written
-                .and_then(|port| u16::try_from(port).ok())
-                .filter(|port| *port != 0)
-            {
-                Some(port) => (format!("{bare}{rest}"), Some(port)),
-                None => (trimmed_host.to_string(), None),
-            }
+            crate::util::endpoint::read_server_field(trimmed_host)
         };
-        let port = embedded_port.unwrap_or_else(|| config.effective_port());
+        let port = match embedded_port {
+            Some(0) => config.default_port(),
+            Some(port) => port,
+            None => config.effective_port(),
+        };
         let tls_mode = config
             .extra
             .get("tls_mode")

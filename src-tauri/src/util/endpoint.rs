@@ -103,9 +103,148 @@ pub(crate) fn split_authority_port(authority: &str) -> (String, Option<u64>) {
     }
 }
 
+/// Whether `server` is a URL with an HTTP or WebDAV scheme: its port
+/// belongs to its authority and its slashes are not a path.
+fn has_server_url_scheme(server: &str) -> bool {
+    server.split_once("://").is_some_and(|(scheme, _)| {
+        matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "webdav" | "webdavs" | "dav" | "davs"
+        )
+    })
+}
+
+/// The one reading of a server field written without a scheme, for the URL
+/// builders (`WebDavConfig::opened_url`, `jianguoyun_dav_folder::endpoint_url`,
+/// `endpointUrl` in src/utils/legacyStartFolder.ts is its GUI twin): the
+/// text without its port, and the port. A valid port after the host
+/// (`host:port/path`) is the port; else one closing a path that has no
+/// query or fragment (`host/path:port`, the form CloudPanel saves) is; a
+/// `:digits` inside a query or fragment is part of it. The port belongs to
+/// the host name, after any `user@` and after the `]` of a bracketed IPv6
+/// literal, which keeps its brackets; an unbracketed IPv6 literal is never
+/// split, its last group only looks like a port. A written port `0` is read
+/// as written, and every reader takes it as no port (the default). A URL
+/// with an HTTP or WebDAV scheme is returned as written.
+pub(crate) fn read_server_field(server: &str) -> (String, Option<u16>) {
+    if has_server_url_scheme(server) {
+        return (server.to_string(), None);
+    }
+    let end = server.find(['/', '?', '#']).unwrap_or(server.len());
+    let (authority, rest) = server.split_at(end);
+    let (bare, written) = split_authority_port(authority);
+    if let Some(port) = written.and_then(|port| u16::try_from(port).ok()) {
+        return (format!("{bare}{rest}"), Some(port));
+    }
+    if rest.starts_with('/') && !rest.contains(['?', '#']) {
+        if let Some(colon) = rest.rfind(':') {
+            let digits = &rest[colon + 1..];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(port) = digits.parse::<u16>() {
+                    return (format!("{authority}{}", &rest[..colon]), Some(port));
+                }
+            }
+        }
+    }
+    (server.to_string(), None)
+}
+
+/// [`read_server_field`] for a reader that hands the host on to a builder
+/// which reads it again (AeroCloud, AeroAgent and the AI worker set the
+/// host and the port of a `ProviderConfig` apart, and the WebDAV builder
+/// reads the host once more): when the text without the port would read as
+/// another port (`h:80/dav:123` leaves `h/dav:123`), the field is kept as
+/// written, its own port still in it, so the builder reads it the way this
+/// did.
+pub(crate) fn split_server_field(server: &str) -> (String, Option<u16>) {
+    let (host, port) = read_server_field(server);
+    if port.is_some() && read_server_field(&host).1.is_some() {
+        return (server.to_string(), port);
+    }
+    (host, port)
+}
+
+/// A saved server field with the profile's port field written into it, for
+/// the readers that take the pair as one string (AeroCloud's
+/// `profile_creds`): the port goes into the authority, after the host name
+/// and before any path, only when the field names no port of its own (a
+/// port written in the field wins, as every reader takes it). A field with a
+/// URL scheme, an empty one and one whose host is an unbracketed IPv6
+/// literal are returned as written.
+pub(crate) fn server_field_with_port(server: &str, port: Option<u64>) -> String {
+    let Some(port) = port else {
+        return server.to_string();
+    };
+    if server.is_empty() || server.contains("://") || read_server_field(server).1.is_some() {
+        return server.to_string();
+    }
+    let end = server.find(['/', '?', '#']).unwrap_or(server.len());
+    let (authority, rest) = server.split_at(end);
+    let name = &authority[authority.rfind('@').map_or(0, |at| at + 1)..];
+    if name.contains(':') && !(name.starts_with('[') && name.ends_with(']')) {
+        return server.to_string();
+    }
+    format!("{authority}:{port}{rest}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round 12 on #1712: the port field goes after the host name only when
+    /// the field names no port of its own, so a bracketed IPv6 literal and a
+    /// path with a `:` keep it; a field the split never reads a port from
+    /// (an unbracketed IPv6 literal, a URL) is left as written, as is an
+    /// empty one.
+    #[test]
+    fn the_port_field_goes_after_the_host_name_only_when_the_field_names_none() {
+        for (server, port, written) in [
+            ("h.test", Some(8443), "h.test:8443"),
+            ("h.test/dav", Some(8443), "h.test:8443/dav"),
+            ("h.test/a:b", Some(8443), "h.test:8443/a:b"),
+            ("h.test/dav?view=x:1", Some(8443), "h.test:8443/dav?view=x:1"),
+            ("u@h.test/dav", Some(8443), "u@h.test:8443/dav"),
+            ("[::1]", Some(22), "[::1]:22"),
+            ("[::1]/dav", Some(8443), "[::1]:8443/dav"),
+            ("h.test:123/dav", Some(8443), "h.test:123/dav"),
+            ("h.test/dav:123", Some(8443), "h.test/dav:123"),
+            ("::1", Some(22), "::1"),
+            ("2001:db8::1/dav", Some(8443), "2001:db8::1/dav"),
+            ("https://h.test/dav", Some(8443), "https://h.test/dav"),
+            ("", Some(8443), ""),
+            ("h.test", None, "h.test"),
+        ] {
+            assert_eq!(server_field_with_port(server, port), written, "{server}");
+        }
+    }
+
+    /// Round 12 on #1712: the host a reader hands on to the WebDAV builder,
+    /// read again, names the text and the port the field named, so the
+    /// builder opens what the reader read; `h.test:80/dav:123` keeps its own
+    /// port, since `h.test/dav:123` would read as port 123.
+    #[test]
+    fn a_split_server_field_reads_back_to_what_it_named() {
+        for (server, host, port) in [
+            ("h.test/dav:123", "h.test/dav", Some(123)),
+            ("h.test:123/dav", "h.test/dav", Some(123)),
+            ("h.test:80/dav:123", "h.test:80/dav:123", Some(80)),
+            ("h.test/dav:80:123", "h.test/dav:80:123", Some(123)),
+            ("h.test/dav?view=x:123", "h.test/dav?view=x:123", None),
+            ("[2001:db8::1]:123/dav", "[2001:db8::1]/dav", Some(123)),
+            ("[2001:db8::1]/dav:123", "[2001:db8::1]/dav", Some(123)),
+            ("2001:db8::1", "2001:db8::1", None),
+            ("https://h.test:8443/dav", "https://h.test:8443/dav", None),
+        ] {
+            assert_eq!(
+                split_server_field(server),
+                (host.to_string(), port),
+                "{server}"
+            );
+            let (again, again_port) = read_server_field(host);
+            assert_eq!(again, read_server_field(server).0, "{server}");
+            assert_eq!(again_port.or(port), port, "{server}");
+        }
+    }
 
     /// #1506 Requested 188: the host is what the URL parser says, so query,
     /// fragment, userinfo and port tricks cannot make a public host look local.
