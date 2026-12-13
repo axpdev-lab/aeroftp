@@ -6889,7 +6889,19 @@ impl StorageProvider for WebDavProvider {
             .filter(|root| !root.is_empty())
             .unwrap_or("/")
             .to_string();
-        let path = if path == "/" { root.as_str() } else { path };
+        // Any other path names a folder of this connection as `list` and
+        // every other verb read it (`resolve_root`, the URL chokepoint): under
+        // a root such as a settled Jianguoyun `/dav/`, `/jg` is `/dav/jg`, so
+        // the boundary is checked on the folder the request opens, not on the
+        // path as typed, which `cd` alone used to refuse as above the root
+        // while `list` of the same path worked (review on #1712).
+        let composed;
+        let path = if path == "/" {
+            root.as_str()
+        } else {
+            composed = self.resolve_root(path);
+            composed.as_str()
+        };
         // The target and the boundary are compared in the spelling a request
         // names (`canonical_path` hands the overlay the short form under a URL
         // that carries the files root, and `/docs` for a start folder written
@@ -17831,6 +17843,36 @@ pub(crate) mod collection_redirect_tests {
 
         assert_eq!(provider.current_path, "/remote.php/dav/files/u/");
         assert_eq!(seen(&stub), vec!["PROPFIND /remote.php/dav/files/u/"]);
+    }
+
+    /// Review on #1712: under a root (a settled Jianguoyun `/dav/`), `cd`
+    /// reads a path as `list` and every other verb do, under that root:
+    /// `/jg` opens `/dav/jg` instead of being refused as above the root, the
+    /// rooted spelling opens the same folder, and a path that climbs out of
+    /// the root is still refused before any request.
+    #[tokio::test]
+    async fn cd_reads_a_path_under_the_root_as_list_does() {
+        let stub = spawn_downgrading_server(collection_answer).await;
+        let mut provider = provider(&stub.base);
+        provider.server_root = Some("/dav/".to_string());
+        provider.current_path = "/dav/".to_string();
+
+        provider.cd("/jg").await.expect("a folder under the root");
+        assert_eq!(provider.current_path, "/dav/jg");
+        provider
+            .cd("/dav/jg")
+            .await
+            .expect("the same folder, rooted");
+        assert_eq!(provider.current_path, "/dav/jg");
+        for above in ["/..", "/dav/../jg", "/../x"] {
+            let refused = provider.cd(above).await;
+            assert!(
+                matches!(refused, Err(ProviderError::InvalidPath(_))),
+                "{above}: {refused:?}"
+            );
+        }
+        assert_eq!(provider.current_path, "/dav/jg");
+        assert_eq!(seen(&stub), vec!["PROPFIND /dav/jg/", "PROPFIND /dav/jg/"]);
     }
 
     /// The quota PROPFIND asks about the current directory, a collection.
