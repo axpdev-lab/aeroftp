@@ -3531,6 +3531,18 @@ pub fn update_server_profiles_for_under(
     commit_under: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
 ) -> Result<(Vec<Value>, bool), String> {
     let _lock = ProfileListLock::acquire(conn)?;
+    update_server_profiles_held(conn, root_key, user_id, apply, commit_under)
+}
+
+/// [`update_server_profiles_for_under`] for a caller that holds the
+/// [`ProfileListLock`] of `conn`'s database.
+fn update_server_profiles_held(
+    conn: &mut Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+    commit_under: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(Vec<Value>, bool), String> {
     let root_secret = user_crypto::secret_key_from_bytes(root_key);
     // The session before the reservation ([`SessionHold`]).
     let _session = hold_user_session(conn, user_id);
@@ -12212,6 +12224,35 @@ pub fn cli_update_server_profiles_for_user(
     // only while the vault session it was bound to is still open (review
     // on #1712, M06 and M15); any other store commits as before.
     let result = update_server_profiles_for_under(&mut conn, &root_key, user_id, apply, |commit| {
+        store.while_authorized(commit)
+    });
+    root_key.zeroize();
+    result
+}
+
+/// [`cli_update_server_profiles_for_user`] whose change lands only while
+/// `check` holds, with no credential published between the two: `check` runs
+/// under the [`ProfileListLock`] and then the exclusive credential publish
+/// lock, the order a profile and credential save takes them
+/// ([`save_profiles_and_credential_at_revision`], [`store_profile_credential`]),
+/// before the transaction opens and never inside it, and both stay held until
+/// the transaction commits. A credential read in `check` reads through the
+/// publish lock this thread holds. An error from `check` writes nothing and is
+/// returned as it is.
+pub fn cli_update_server_profiles_for_user_while(
+    store: &CredentialStore,
+    user_id: i64,
+    check: impl FnOnce() -> Result<(), String>,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+) -> Result<(Vec<Value>, bool), String> {
+    let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
+    init_or_migrate_cli(store).map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
+    let _lock = ProfileListLock::acquire(&conn)?;
+    let _publish = CredentialPublishLock::acquire_exclusive()?;
+    check()?;
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = update_server_profiles_held(&mut conn, &root_key, user_id, apply, |commit| {
         store.while_authorized(commit)
     });
     root_key.zeroize();

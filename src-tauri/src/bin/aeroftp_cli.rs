@@ -32563,6 +32563,39 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
     .start)
 }
 
+/// The login and the password a saved profile connects with: its saved
+/// credential (`stored`, the `server_<id>` secret) read as a structured
+/// record or as a bare password beside the profile's `username`, then a
+/// local bridge's defaults. The one reading of it: the connect builds its
+/// config from it, and `crypt init` checks with it that the login its connect
+/// resolved is still the profile's ([`crypt_init_login_unchanged`]).
+fn profile_login_and_password(
+    profile: &serde_json::Value,
+    stored: Option<&str>,
+) -> (String, String) {
+    let username = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let (mut user, mut password) = match stored {
+        Some(stored) => {
+            ftp_client_gui_lib::profile_loader::parse_server_credential(stored, &username)
+        }
+        None => (username, String::new()),
+    };
+    // Filen Desktop local bridges default to admin/admin unless the user changed
+    // them; the GUI applies that fallback at connect time but the saved profile
+    // stays blank, so the CLI must apply parity here (#368). Shared with the MCP
+    // pool via profile_loader to prevent drift. Explicit values win.
+    ftp_client_gui_lib::profile_loader::apply_local_bridge_credential_defaults(
+        profile.get("providerId").and_then(|v| v.as_str()),
+        &mut user,
+        &mut password,
+    );
+    (user, password)
+}
+
 /// Build a `ProviderConfig` from an ALREADY resolved saved-profile value.
 ///
 /// Split out of `profile_to_provider_config` so callers that do not have a
@@ -32609,11 +32642,6 @@ fn profile_value_to_provider_config(
         .get("port")
         .and_then(|v| v.as_u64())
         .map(|p| p as u16);
-    let username = profile
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let protocol = profile
         .get("protocol")
         .and_then(|v| v.as_str())
@@ -32656,22 +32684,7 @@ fn profile_value_to_provider_config(
             }
         }
     };
-    let (mut cred_user, mut cred_pass) = match stored_password {
-        Some(password_str) => {
-            ftp_client_gui_lib::profile_loader::parse_server_credential(&password_str, &username)
-        }
-        None => (username.clone(), String::new()),
-    };
-
-    // Filen Desktop local bridges default to admin/admin unless the user changed
-    // them; the GUI applies that fallback at connect time but the saved profile
-    // stays blank, so the CLI must apply parity here (#368). Shared with the MCP
-    // pool via profile_loader to prevent drift. Explicit values win.
-    ftp_client_gui_lib::profile_loader::apply_local_bridge_credential_defaults(
-        profile.get("providerId").and_then(|v| v.as_str()),
-        &mut cred_user,
-        &mut cred_pass,
-    );
+    let (cred_user, cred_pass) = profile_login_and_password(profile, stored_password.as_deref());
 
     let provider_type = match ProviderType::from_lowercase(protocol) {
         Some(kind)
@@ -33298,6 +33311,10 @@ struct ConnectMetadata {
     host: String,
     port: u16,
     username: String,
+    /// The login a saved profile's connect resolved from the profile and its
+    /// saved credential ([`profile_login_and_password`]); `None` for a URL,
+    /// a synthesized profile, an MTP device or an OAuth account.
+    profile_login: Option<String>,
 }
 
 impl ConnectMetadata {
@@ -33313,6 +33330,7 @@ impl ConnectMetadata {
             },
             port: config.effective_port(),
             username: config.username.clone().unwrap_or_default(),
+            profile_login: None,
         }
     }
 
@@ -33341,6 +33359,7 @@ impl ConnectMetadata {
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            profile_login: None,
         }
     }
 }
@@ -33428,14 +33447,31 @@ async fn create_and_connect_raw_verified(
     profile: &serde_json::Value,
     account: i64,
 ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    create_and_connect_raw_verified_login(url, cli, format, profile, account)
+        .await
+        .map(|(provider, base, _)| (provider, base))
+}
+
+/// [`create_and_connect_raw_verified`] with the login the connect resolved
+/// from the profile and its saved credential (`None` when it resolved none:
+/// an MTP device, an OAuth account).
+async fn create_and_connect_raw_verified_login(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase, Option<String>), i32> {
     #[cfg(test)]
     if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
         let base = CliBase::for_provider("/", provider.as_mut()).await;
-        return Ok((provider, base));
+        return Ok((provider, base, None));
     }
     #[cfg(test)]
     tests::reach_step("crypt-raw-connect");
-    connect_verified_profile(url, cli, format, false, profile, account).await
+    let (provider, base, metadata) =
+        connect_verified_profile(url, cli, format, false, profile, account).await?;
+    Ok((provider, base, metadata.profile_login))
 }
 
 /// [`create_and_connect`] to a saved profile its caller matched once
@@ -33462,7 +33498,9 @@ async fn create_and_connect_verified(
         let base = CliBase::for_provider("/", provider.as_mut()).await;
         return Ok((provider, base));
     }
-    connect_verified_profile(url, cli, format, true, profile, account).await
+    connect_verified_profile(url, cli, format, true, profile, account)
+        .await
+        .map(|(provider, base, _)| (provider, base))
 }
 
 async fn connect_verified_profile(
@@ -33472,13 +33510,13 @@ async fn connect_verified_profile(
     apply_overlay: bool,
     profile: &serde_json::Value,
     account: i64,
-) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+) -> Result<(Box<dyn StorageProvider>, CliBase, ConnectMetadata), i32> {
     let label = cli
         .profile
         .as_deref()
         .or_else(|| profile.get("id").and_then(|v| v.as_str()))
         .unwrap_or("");
-    let (mut provider, path, url_target, _metadata) = connect_with_base_path_from(
+    let (mut provider, path, url_target, metadata) = connect_with_base_path_from(
         url,
         cli,
         Some(label),
@@ -33491,7 +33529,7 @@ async fn connect_verified_profile(
     let base = CliBase::for_provider(path, provider.as_mut())
         .await
         .with_url_target(url_target);
-    Ok((provider, base))
+    Ok((provider, base, metadata))
 }
 
 /// Like `create_and_connect` but with an explicit profile-name override instead
@@ -33767,6 +33805,9 @@ async fn connect_with_base_path_from(
         }
     }
 
+    // The login the saved profile's config is built with, for a caller that
+    // binds what this connect opened (`crypt init`).
+    let mut profile_login = None;
     let (mut config, mut path) = match synth_profile {
         // Synthesized (in-memory) profile: same translation as a saved one, so
         // the fan-out cannot drift from the normal connect path. The credential
@@ -33812,18 +33853,23 @@ async fn connect_with_base_path_from(
                         return Err(5);
                     }
                 };
-                profile_value_to_provider_config(
+                let resolved = profile_value_to_provider_config(
                     profile,
                     ProfileSecrets::of_list(settle_account),
                     &store,
                     cli,
                     format,
-                )?
+                )?;
+                profile_login = resolved.0.username.clone();
+                resolved
             }
             _ => resolve_url_or_profile_with(url, cli, profile_override, format)?,
         },
     };
-    let metadata = ConnectMetadata::from_config(&config);
+    let metadata = ConnectMetadata {
+        profile_login,
+        ..ConnectMetadata::from_config(&config)
+    };
     let url_target = config.extra.get("url_target").cloned();
 
     // R21/G4: resolve and validate the download tuning before any network
@@ -66585,6 +66631,18 @@ impl CryptTarget {
     ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
         create_and_connect_raw_verified(url, cli, format, &self.profile, self.account).await
     }
+
+    /// [`Self::connect_raw`] with the login the connect resolved from the
+    /// profile and its saved credential: `crypt init` binds only while the
+    /// profile still resolves it ([`crypt_init_login_unchanged`]).
+    async fn connect_raw_with_login(
+        &self,
+        url: &str,
+        cli: &Cli,
+        format: OutputFormat,
+    ) -> Result<(Box<dyn StorageProvider>, CliBase, Option<String>), i32> {
+        create_and_connect_raw_verified_login(url, cli, format, &self.profile, self.account).await
+    }
 }
 
 /// The profile `--profile` names, for a `crypt` command that needs it to
@@ -68241,9 +68299,14 @@ fn overlay_bind_basis(profile: &serde_json::Value) -> OverlayBindBasis {
 
 /// What `crypt init` decided from, read from the profile it matched once
 /// ([`CryptTarget`]): where a connection to the profile lands (protocol,
-/// host, port, provider preset, MTP device, and the digest of its
-/// non-secret options: bucket, region, TLS mode and the like), the login it
-/// opens it with, and its Remote Path and binding ([`overlay_bind_basis`]).
+/// host, port, provider preset, MTP device, the digest of its non-secret
+/// options as written, bucket, region, TLS mode and the like, and the digest
+/// of the options and host its loader resolves from them, so a swap of two
+/// spellings of one option is a change: review on #1712, R11 finding 4),
+/// the login it opens it with, and its Remote Path and binding
+/// ([`overlay_bind_basis`]). The login the connect resolved from the
+/// profile's saved credential is checked apart
+/// ([`crypt_init_login_unchanged`]): it is not in the profile JSON.
 /// Another process can edit the profile, keeping its id, after the init
 /// matched it: the init stores its headerless config and writes its binding
 /// only while the stored profile still has all of this, or they would name a
@@ -68268,6 +68331,9 @@ fn crypt_init_basis(profile: &serde_json::Value) -> CryptInitBasis {
             field("providerId"),
             field("deviceFingerprint"),
             ftp_client_gui_lib::ai_core::credential_provider::profile_destination(profile),
+            ftp_client_gui_lib::ai_core::credential_provider::effective_profile_destination(
+                profile
+            ),
         ]),
         login: field("username"),
         bind: overlay_bind_basis(profile),
@@ -68278,6 +68344,45 @@ fn crypt_init_basis(profile: &serde_json::Value) -> CryptInitBasis {
 const CRYPT_INIT_PROFILE_CHANGED: &str =
     "the profile's destination, login, Remote Path or overlay binding changed after crypt init read it";
 
+/// Whether the saved credential of `profile` (the profile a `crypt init`
+/// matched) in `account`, read now as a connect reads it, still resolves the
+/// login `opened` that the init's raw connect resolved from it (review on
+/// #1712, R11 finding 4): another process can replace the credential with
+/// another login and keep the profile JSON as it was. `None`: the connect
+/// resolved no login from a saved credential (an MTP device, an OAuth
+/// account). The login never goes into the refusal.
+fn crypt_init_login_unchanged(
+    store: &CredentialStore,
+    account: i64,
+    profile: &serde_json::Value,
+    opened: Option<&str>,
+) -> Result<(), String> {
+    let Some(opened) = opened else {
+        return Ok(());
+    };
+    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let stored = if id.is_empty() {
+        None
+    } else {
+        CredentialIdentity::Account(account)
+            .read(store, &format!("server_{id}"))
+            .map_err(|_| "the profile's saved credential could not be read again".to_string())?
+    };
+    let (login, _) = profile_login_and_password(profile, stored.as_deref());
+    if login == opened {
+        Ok(())
+    } else {
+        Err(CRYPT_INIT_PROFILE_CHANGED.to_string())
+    }
+}
+
+/// The refusal of a `crypt init` binding, for why the profile changed.
+fn crypt_init_bind_refusal(why: &str) -> String {
+    format!(
+        "{why}; the binding was not written. The overlay and its Emergency Kit are kept: check the profile, then run 'crypt bind'"
+    )
+}
+
 /// What a binding write checks the stored profile against, inside its
 /// transaction, before it changes anything.
 enum BindBasis<'a> {
@@ -68285,11 +68390,29 @@ enum BindBasis<'a> {
     /// the intents from.
     Bind(&'a OverlayBindBasis),
     /// `crypt init`: the destination it initialized, its login, Remote Path
-    /// and binding.
-    Init(&'a CryptInitBasis),
+    /// and binding, read from `profile`, the profile it matched, and the
+    /// login its raw connect resolved from that profile's saved credential.
+    Init {
+        basis: &'a CryptInitBasis,
+        profile: &'a serde_json::Value,
+        login: Option<&'a str>,
+    },
 }
 
 impl BindBasis<'_> {
+    /// Why the write is refused for the credentials as stored now: checked
+    /// before the transaction opens, with no credential published until it
+    /// commits ([`change_saved_profile_in_partition_checked`]).
+    fn credential_refusal(&self, store: &CredentialStore, account: i64) -> Result<(), String> {
+        match self {
+            Self::Bind(_) => Ok(()),
+            Self::Init { profile, login, .. } => {
+                crypt_init_login_unchanged(store, account, profile, *login)
+                    .map_err(|why| crypt_init_bind_refusal(&why))
+            }
+        }
+    }
+
     /// Why the write is refused for the profile as `stored` now; `None`
     /// while it still has the basis.
     fn refusal(&self, stored: &serde_json::Value) -> Option<String> {
@@ -68298,11 +68421,8 @@ impl BindBasis<'_> {
                 "The profile's Remote Path or overlay binding changed since it was read; nothing was changed. Run the command again"
                     .to_string()
             }),
-            Self::Init(expected) => (crypt_init_basis(stored) != **expected).then(|| {
-                format!(
-                    "{CRYPT_INIT_PROFILE_CHANGED}; the binding was not written. The overlay and its Emergency Kit are kept: check the profile, then run 'crypt bind'"
-                )
-            }),
+            Self::Init { basis, .. } => (crypt_init_basis(stored) != **basis)
+                .then(|| crypt_init_bind_refusal(CRYPT_INIT_PROFILE_CHANGED)),
         }
     }
 }
@@ -68381,6 +68501,28 @@ fn change_saved_profile_in_partition<R>(
     profile_id: &str,
     change: impl FnOnce(&mut serde_json::Value) -> Result<R, String>,
 ) -> Result<R, ProfileChangeError> {
+    change_saved_profile_in_partition_checked(
+        store,
+        account,
+        profile_id,
+        None::<fn() -> Result<(), String>>,
+        change,
+    )
+}
+
+/// [`change_saved_profile_in_partition`] that first runs `check`, when
+/// given, under the profile list lock and the exclusive credential publish
+/// lock, both held until the transaction commits
+/// (`user_partitions::cli_update_server_profiles_for_user_while`): no
+/// credential lands between what `check` read and the change. A refusal of
+/// `check` writes nothing.
+fn change_saved_profile_in_partition_checked<R>(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    check: Option<impl FnOnce() -> Result<(), String>>,
+    change: impl FnOnce(&mut serde_json::Value) -> Result<R, String>,
+) -> Result<R, ProfileChangeError> {
     use ftp_client_gui_lib::user_partitions;
     #[cfg(test)]
     tests::reach_step("profile-transaction");
@@ -68400,6 +68542,21 @@ fn change_saved_profile_in_partition<R>(
         outcome = Some(result);
         write
     };
+    let mut refused = None;
+    let update = |apply| match check {
+        Some(check) => user_partitions::cli_update_server_profiles_for_user_while(
+            store,
+            account,
+            || {
+                check().map_err(|why| {
+                    refused = Some(why.clone());
+                    why
+                })
+            },
+            apply,
+        ),
+        None => user_partitions::cli_update_server_profiles_for_user(store, account, apply),
+    };
     #[cfg(test)]
     let written = if tests::take_profile_write_failure() {
         Err(format!(
@@ -68407,10 +68564,13 @@ fn change_saved_profile_in_partition<R>(
             user_partitions::PARTITION_UNAVAILABLE
         ))
     } else {
-        user_partitions::cli_update_server_profiles_for_user(store, account, apply)
+        update(apply)
     };
     #[cfg(not(test))]
-    let written = user_partitions::cli_update_server_profiles_for_user(store, account, apply);
+    let written = update(apply);
+    if let Some(why) = refused {
+        return Err(ProfileChangeError::Refused(why));
+    }
     match (written, outcome) {
         (_, Some(Err(why))) => Err(ProfileChangeError::Refused(why)),
         (Err(e), _) if e.starts_with(user_partitions::PARTITION_UNAVAILABLE) => {
@@ -68465,7 +68625,9 @@ fn bind_crypt_overlay_to_profile(
     if use_default_salt {
         binding["useDefaultSalt"] = serde_json::json!(true);
     }
-    change_saved_profile_in_partition(store, account, profile_id, |profile| {
+    let check = matches!(basis, BindBasis::Init { .. })
+        .then_some(|| basis.credential_refusal(store, account));
+    change_saved_profile_in_partition_checked(store, account, profile_id, check, |profile| {
         if let Some(why) = basis.refusal(profile) {
             return Err(why);
         }
@@ -68512,6 +68674,8 @@ fn bind_after_init(
     with_header: bool,
     use_default_salt: bool,
     basis: &CryptInitBasis,
+    profile: &serde_json::Value,
+    login: Option<&str>,
 ) -> Result<(), String> {
     let bound = bind_crypt_overlay_to_profile(
         store,
@@ -68522,7 +68686,11 @@ fn bind_after_init(
         keyfile_path,
         with_header,
         use_default_salt,
-        BindBasis::Init(basis),
+        BindBasis::Init {
+            basis,
+            profile,
+            login,
+        },
     );
     match &bound {
         Ok(()) => {
@@ -69217,14 +69385,20 @@ async fn cmd_crypt_init(
         None
     };
 
+    // The login the raw connect resolved from the profile's saved
+    // credential: the init binds only while the profile still resolves it.
     let connected = match &init_target {
-        Some(target) => target.connect_raw(url, cli, format).await,
-        None => create_and_connect_raw(url, cli, format).await,
+        Some(target) => target.connect_raw_with_login(url, cli, format).await,
+        None => create_and_connect_raw(url, cli, format)
+            .await
+            .map(|(provider, base)| (provider, base, None)),
     };
-    let (mut provider, initial_path) = match connected {
+    let (mut provider, initial_path, opened_login) = match connected {
         Ok(v) => v,
         Err(code) => return code,
     };
+    #[cfg(test)]
+    tests::reach_step("crypt-init-connected");
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
@@ -69262,7 +69436,11 @@ async fn cmd_crypt_init(
         ensure_crypt_init_scope(provider.as_mut(), &base_path).await;
         // The config goes under the profile's id: only while the profile
         // still names what this init opened (review on #1712, R10 finding 3).
-        if let Err(e) = crypt_init_profile_unchanged(&store, account, &profile_id, &init_basis) {
+        if let Err(e) = crypt_init_profile_unchanged(&store, account, &profile_id, &init_basis)
+            .and_then(|()| {
+                crypt_init_login_unchanged(&store, account, &profile, opened_login.as_deref())
+            })
+        {
             print_error(
                 format,
                 &format!("{e}; nothing was stored. Run the command again"),
@@ -69350,6 +69528,8 @@ async fn cmd_crypt_init(
                         false, // headerless init
                         use_default_salt,
                         &init_basis,
+                        &profile,
+                        opened_login.as_deref(),
                     )
                 });
 
@@ -69524,6 +69704,8 @@ async fn cmd_crypt_init(
                     true, // headed init (--with-header)
                     use_default_salt,
                     &crypt_init_basis(&target.profile),
+                    &target.profile,
+                    opened_login.as_deref(),
                 )
             });
 
@@ -93935,6 +94117,273 @@ mod tests {
         );
     }
 
+    /// `crypt init` binds only the collection and the login its raw connect
+    /// opened (review on #1712, R11 finding 4). A's options name its WebDAV
+    /// collection twice, `basePath` /B and `base_path` /A: the loader keeps
+    /// the last key, so the connect opens /A. Swapping the two values leaves
+    /// the options digest as it was (both keys are one option there) and
+    /// opens /B. Another process swaps them when the init reaches its raw
+    /// connect or its binding transaction; or it replaces A's saved
+    /// credential, Alice's login, with Bob's after the connect resolved it,
+    /// keeping the profile JSON as it was. A headerless init refuses (5)
+    /// before it stores its config when the change lands before that point;
+    /// otherwise the init keeps its marker or config and its kit on the
+    /// collection it opened, writes no binding and no binding secret, and
+    /// names the way on. /B and B receive no request, A's binding and the
+    /// credential stay as the other process left them, and no login appears
+    /// in the answer. Positive controls: A saved again with its options in
+    /// another order, and Alice's password rotated under the same login,
+    /// bind A.
+    #[test]
+    fn a_crypt_init_binds_only_the_collection_and_login_it_opened() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BINDS_WHAT_IT_OPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::ai_core::credential_provider::profile_destination;
+                use ftp_client_gui_lib::profile_loader::profile_connection_extra;
+                let world = TwoCryptServers::new();
+                let alice = world.alice;
+                let local = tempfile::tempdir().unwrap();
+                let mut wrong: Vec<String> = Vec::new();
+                macro_rules! expect {
+                    ($ok:expr, $($what:tt)+) => {
+                        if !$ok {
+                            wrong.push(format!($($what)+));
+                        }
+                    };
+                }
+                let with_options = |options: &str| {
+                    let mut profile = world.profiles[0].clone();
+                    profile["options"] = serde_json::from_str(options).unwrap();
+                    profile
+                };
+                let a = with_options(r#"{"basePath": "/B", "base_path": "/A"}"#);
+                let swapped = with_options(r#"{"basePath": "/A", "base_path": "/B"}"#);
+                let reordered = with_options(r#"{"base_path": "/A", "basePath": "/B"}"#);
+
+                // What the connect opens for each, as the loader resolves it.
+                let opened = |profile: &serde_json::Value| {
+                    let host = profile["host"].as_str().unwrap();
+                    let (extra, host) =
+                        profile_connection_extra(profile, ProviderType::WebDav, host);
+                    let base = extra["base_path"].clone();
+                    let config = ProviderConfig {
+                        name: "a".to_string(),
+                        provider_type: ProviderType::WebDav,
+                        host,
+                        port: profile["port"].as_u64().map(|p| p as u16),
+                        username: Some("u".to_string()),
+                        password: None,
+                        initial_path: Some("/".to_string()),
+                        extra,
+                    };
+                    let url =
+                        ftp_client_gui_lib::providers::WebDavConfig::from_provider_config(&config)
+                            .unwrap()
+                            .url;
+                    (base, url)
+                };
+                let (base_a, url_a) = opened(&a);
+                let (base_swapped, url_swapped) = opened(&swapped);
+                assert_eq!(
+                    profile_destination(&a),
+                    profile_destination(&swapped),
+                    "the options digest does not see the swap"
+                );
+                assert_eq!(
+                    (base_a.as_str(), base_swapped.as_str()),
+                    ("/A", "/B"),
+                    "the loader keeps the last of the two keys"
+                );
+                assert!(
+                    url_a.trim_end_matches('/').ends_with("/A"),
+                    "A opens /A: {url_a}"
+                );
+                assert!(
+                    url_swapped.trim_end_matches('/').ends_with("/B"),
+                    "the swap opens /B: {url_swapped}"
+                );
+                expect!(
+                    crypt_init_basis(&a) != crypt_init_basis(&swapped),
+                    "the basis must tell the swapped options apart: {:?}",
+                    crypt_init_basis(&a)
+                );
+                expect!(
+                    crypt_init_basis(&a) == crypt_init_basis(&reordered),
+                    "the same options in another order are the same basis"
+                );
+
+                let credential = |user: &str, password: &str| {
+                    serde_json::json!({"username": user, "password": password}).to_string()
+                };
+                let alice_login = credential("alice-login", "pw-alice");
+                let bob_login = credential("bob-login", "pw-bob");
+                let alice_rotated = credential("alice-login", "pw-alice-rotated");
+                let set_credential = move |secret: &str| {
+                    let store = open_vault(&test_cli()).unwrap();
+                    dual_store_server_cred_checked(&store, Some(alice), "server_crypt_a", secret)
+                        .unwrap();
+                };
+                let a_credential = || read_server_cred(&world.store, Some(alice), "server_crypt_a");
+                // A's profile as saved, without the generation the partition
+                // bumps when another process moves its endpoint and without
+                // the binding, checked on its own.
+                let saved = |mut profile: serde_json::Value| {
+                    let fields = profile.as_object_mut().unwrap();
+                    fields.remove(ftp_client_gui_lib::jianguoyun_dav_folder::GENERATION);
+                    fields.remove("aeroCryptOverlay");
+                    profile
+                };
+
+                #[derive(Clone, Copy, Debug, PartialEq)]
+                enum Change {
+                    /// The two spellings of the base path swap their values.
+                    Swap,
+                    /// A is saved again, its options in another order.
+                    Reorder,
+                    /// A's saved credential becomes Bob's login.
+                    Login,
+                    /// Alice's password changes, her login stays.
+                    Rotate,
+                }
+                let cases = [
+                    (Change::Swap, "crypt-raw-connect"),
+                    (Change::Swap, "profile-transaction"),
+                    (Change::Reorder, "profile-transaction"),
+                    (Change::Login, "crypt-init-connected"),
+                    (Change::Login, "profile-transaction"),
+                    (Change::Rotate, "crypt-init-connected"),
+                    (Change::Rotate, "profile-transaction"),
+                ];
+                let mut n = 0;
+                for (form, with_header) in [("headed", true), ("headerless", false)] {
+                    for (change, at) in cases {
+                        n += 1;
+                        let what = format!("{form} init, {change:?} at {at}");
+                        world.reset([&[], &[]]);
+                        for dir in ["A", "B"] {
+                            std::fs::create_dir(world.folders[0].path().join(dir)).unwrap();
+                        }
+                        ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                            &world.store,
+                            alice,
+                            &[a.clone(), world.profiles[1].clone()],
+                        )
+                        .unwrap();
+                        set_credential(&alice_login);
+                        let (expected_a, expected_credential) = match change {
+                            Change::Swap => (swapped.clone(), alice_login.clone()),
+                            Change::Reorder => (reordered.clone(), alice_login.clone()),
+                            Change::Login => (a.clone(), bob_login.clone()),
+                            Change::Rotate => (a.clone(), alice_rotated.clone()),
+                        };
+                        match change {
+                            Change::Swap | Change::Reorder => {
+                                world.save_a_at(at, expected_a.clone())
+                            }
+                            Change::Login | Change::Rotate => {
+                                let secret = expected_credential.clone();
+                                tests::on_step(move |step| {
+                                    if step == at {
+                                        set_credential(&secret);
+                                    }
+                                });
+                            }
+                        }
+                        let kit = local.path().join(format!("kit-{n}.txt"));
+                        let (code, printed) =
+                            world.init_json(&world.cli(), "", "/v", with_header, false, &kit);
+
+                        let on_b_collection: Vec<String> = world
+                            .requests(0)
+                            .into_iter()
+                            .filter(|r| r.split(' ').nth(1).is_some_and(|p| p.starts_with("/B")))
+                            .collect();
+                        expect!(
+                            on_b_collection.is_empty(),
+                            "{what}: requests on /B: {on_b_collection:?}"
+                        );
+                        expect!(world.requests(1).is_empty(), "{what}: requests on B");
+                        expect!(world.stored(1) == world.profiles[1], "{what}: B's profile");
+                        expect!(
+                            saved(world.stored(0)) == saved(expected_a.clone()),
+                            "{what}: A as the other process left it: {} vs {}",
+                            world.stored(0),
+                            expected_a
+                        );
+                        expect!(
+                            a_credential().as_deref() == Some(expected_credential.as_str()),
+                            "{what}: A's credential as the other process left it"
+                        );
+                        let refused = matches!(change, Change::Swap | Change::Login);
+                        if refused && !with_header && at != "profile-transaction" {
+                            expect!(code == 5, "{what}: refused before the config, exit {code}");
+                            expect!(printed.is_empty(), "{what}: no answer");
+                            expect!(world.local_config(0).is_none(), "{what}: no config");
+                            expect!(!kit.exists(), "{what}: no kit for no config");
+                            expect!(world.binding_secret(0).is_none(), "{what}: no password");
+                            continue;
+                        }
+                        expect!(code == 0, "{what}: the init succeeds, exit {code}");
+                        expect!(printed.len() == 1, "{what}: one answer");
+                        let answer = printed.first().cloned().unwrap_or_default();
+                        expect!(kit.is_file(), "{what}: the kit is kept");
+                        if with_header {
+                            expect!(
+                                world.folders[0].path().join("A/v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is on the collection the init opened"
+                            );
+                        } else {
+                            expect!(world.local_config(0).is_some(), "{what}: config kept");
+                        }
+                        let text = answer.to_string();
+                        expect!(
+                            !text.contains("alice-login") && !text.contains("bob-login"),
+                            "{what}: no login in the answer: {text}"
+                        );
+                        if refused {
+                            expect!(answer["bound"] == false, "{what}: not bound");
+                            let why = answer["bind_error"].as_str().unwrap_or("");
+                            expect!(
+                                why.contains("changed after crypt init read it")
+                                    && why.contains("crypt bind"),
+                                "{what}: the recovery is named: {why}"
+                            );
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]
+                                    == world.profiles[0]["aeroCryptOverlay"],
+                                "{what}: A's binding is unchanged"
+                            );
+                            expect!(world.binding_secret(0).is_none(), "{what}: no password");
+                        } else {
+                            expect!(answer["bound"] == true, "{what}: bound");
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"] == "/v",
+                                "{what}: A is bound"
+                            );
+                            expect!(
+                                world.binding_secret(0).as_deref() == Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        }
+                    }
+                }
+                assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_binds_only_the_collection_and_login_it_opened",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// The direct resolution keeps the UX-002 refusal (review on #1712, R10
     /// finding 6): `cryptcheck` resolves its target there, with no connect
     /// before it. The refusal reads `--profile` as typed, so it holds with
@@ -95713,7 +96162,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         };
         drop(open_stdin);
-        assert!(status.success(), "{test_name} child failed: {status}");
+        if !status.success() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+            }
+            panic!("{test_name} child failed: {status}\n{stderr}");
+        }
     }
 
     /// Set by the child runner to the child's private root.
@@ -97939,6 +98394,7 @@ mod tests {
                 host: "nas.example.net".to_string(),
                 port: 2200,
                 username: "nasuser".to_string(),
+                profile_login: None,
             }
         );
     }
@@ -98017,6 +98473,7 @@ mod tests {
                 host: "sftp.example.com".to_string(),
                 port: 22022,
                 username: "alice".to_string(),
+                profile_login: None,
             }
         );
     }

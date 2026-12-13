@@ -198,6 +198,32 @@ pub fn connection_destination(
     format!("{:x}", Sha256::digest(canonical.as_bytes()))
 }
 
+/// Where the saved profile `p` connects as its loader resolves it, as one
+/// opaque digest, never the values: the host it resolves and the options its
+/// connect really uses ([`crate::profile_loader::profile_connection_extra`]:
+/// the preset defaults, and of two keys that are one option the value the
+/// loader keeps), secrets left out. [`profile_destination`] digests the
+/// options as written and keeps both spellings of an option, so a profile
+/// whose `basePath` and `base_path` swap their values keeps its digest there
+/// and opens another collection; here it does not (review on #1712, R11
+/// finding 4).
+pub fn effective_profile_destination(p: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
+    let Some(provider_type) = crate::providers::ProviderType::from_lowercase(protocol) else {
+        return String::new();
+    };
+    let host = p.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    let (extra, resolved_host) =
+        crate::profile_loader::profile_connection_extra(p, provider_type, host);
+    let options: std::collections::BTreeMap<String, String> = extra
+        .into_iter()
+        .filter(|(key, _)| key != "profile_id" && !crate::ai_tools::is_secret_approval_key(key))
+        .collect();
+    let canonical = serde_json::json!([resolved_host, options]).to_string();
+    format!("{:x}", Sha256::digest(canonical.as_bytes()))
+}
+
 /// [`profile_destination`] without the options whose canonical key is in
 /// `excluded`.
 fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> String {
