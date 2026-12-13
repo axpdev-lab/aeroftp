@@ -255,6 +255,25 @@ describe('sameQuickConnectTarget', () => {
         expect(sameQuickConnectTarget(noServer, { ...noServer }, 'webdav')).toBe(true);
     });
 
+    // Review R11 on #1712 (R11G5): the tolerant fixture admits a side with
+    // no server at all. Against an empty server field whose /dav/{username}
+    // '..' cannot fill, both raw fields read '' and both keys read null, but
+    // only the empty field is refused: each one-sided guard must hold on
+    // its own, in both directions, with and without ids.
+    it('refuses the unfillable side when the other names no server at all, in both directions', () => {
+        const empty: ConnectionParams = { protocol: 'webdav', server: '', port: 443, username: '..', password: '', options: { basePath: '/dav/{username}' } };
+        const absent = { ...empty, server: undefined as unknown as string };
+        for (const [left, right] of [[absent, empty], [empty, absent]]) {
+            expect(sameQuickConnectTarget(left, right, 'webdav')).toBe(false);
+            expect(reusesOpenTab(left, right, 'webdav')).toBe(false);
+            expect(reusesOpenTab({ ...left, savedServerId: 'P' }, { ...right, savedServerId: 'P' }, 'webdav')).toBe(false);
+        }
+        // Positive control: two connections with no server compare, with
+        // and without ids.
+        expect(sameQuickConnectTarget(absent, { ...absent }, 'webdav')).toBe(true);
+        expect(reusesOpenTab({ ...absent, savedServerId: 'P' }, { ...absent, savedServerId: 'P' }, 'webdav')).toBe(true);
+    });
+
     it('sends the S3 bucket, endpoint and region to the probe', () => {
         const args = probeAliveArgs({ server: '', username: 'k', password: '', options: { bucket: 'photos', endpoint: 'https://minio.example:9000', region: 'eu-west-1' } }, 's3');
         expect([args.bucket, args.endpoint, args.region]).toEqual(['photos', 'https://minio.example:9000', 'eu-west-1']);
