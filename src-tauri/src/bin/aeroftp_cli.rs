@@ -68547,12 +68547,7 @@ fn change_saved_profile_in_partition_checked<R>(
         Some(check) => user_partitions::cli_update_server_profiles_for_user_while(
             store,
             account,
-            || {
-                check().map_err(|why| {
-                    refused = Some(why.clone());
-                    why
-                })
-            },
+            || check().inspect_err(|why| refused = Some(why.clone())),
             apply,
         ),
         None => user_partitions::cli_update_server_profiles_for_user(store, account, apply),
