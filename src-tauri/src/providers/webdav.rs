@@ -7563,6 +7563,11 @@ impl StorageProvider for WebDavProvider {
         self.single_file_mode.is_none()
     }
 
+    /// Yes once the connect's discovery found a file at the configured URL.
+    fn serves_single_file(&self) -> bool {
+        self.single_file_mode.is_some()
+    }
+
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
         self.stat_reporting(path, false).await
     }

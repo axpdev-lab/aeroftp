@@ -10,7 +10,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use crate::ai_core::credential_provider::{approved_target_unchanged, profile_identity};
+use crate::ai_core::credential_provider::{
+    approved_target_unchanged, profile_identity, RemotePaths,
+};
 use crate::credential_store::CredentialStore;
 use crate::profile_loader::{
     apply_local_bridge_credential_defaults, parse_server_credential, profile_connection_extra,
@@ -54,6 +56,9 @@ struct PooledConnection {
     /// Where this connection lands, as its [`OpenedAt::destination`]: a
     /// reused connection reports the destination it was built for.
     destination: String,
+    /// What the destination does not say, as the connection settled it
+    /// ([`OpenedShape`]): a reused connection reports the same.
+    shape: OpenedShape,
 }
 
 /// The login a vault connection authenticated with: the user name the saved
@@ -81,6 +86,14 @@ impl std::fmt::Debug for VaultLogin {
 pub struct VaultTarget {
     pub login: VaultLogin,
     pub destination: String,
+    /// [`crate::ai_core::credential_provider::ConnectionDestinations::literal`].
+    pub literal_destination: String,
+    /// The enabled crypt overlay binding of the profile this target was read
+    /// from ([`crate::ai_core::credential_provider::overlay_binding`], null
+    /// without one): the binding the destination carries, and the one the
+    /// overlay unlock must find again in the profile it reads
+    /// (`resolve_overlay_secrets_in`).
+    pub overlay: serde_json::Value,
 }
 
 /// Where a provider handed out by [`ConnectionPool::get_provider_opened`]
@@ -112,6 +125,32 @@ pub struct OpenedAt {
     /// two WebDAV collections of one host, or two buckets of one endpoint,
     /// at the same start folder with the same login are two trees.
     pub destination: String,
+    /// How the destination is to be read ([`OpenedShape`]).
+    pub shape: OpenedShape,
+}
+
+/// What a sync preview needs of a connection beside its destination digest.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OpenedShape {
+    /// How the provider reads remote paths: the key a sync is recorded under.
+    pub paths: RemotePaths,
+    /// What the address opened serves.
+    pub served: Served,
+    /// [`crate::ai_core::credential_provider::ConnectionDestinations::literal`].
+    pub literal_destination: String,
+}
+
+/// What the address a connection opened serves. A WebDAV address answers as
+/// a file or as a folder, and which one only the connect's discovery says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Served {
+    /// A folder, or a provider with no file mode.
+    #[default]
+    Directory,
+    /// A single file (`StorageProvider::serves_single_file`).
+    File,
+    /// A WebDAV connection that has not connected yet.
+    Unknown,
 }
 
 /// Process-wide monotonic anchor used to convert `Instant` to a 64-bit
@@ -198,12 +237,16 @@ impl ConnectionPool {
     /// `connect` and before the crypt overlay is unlocked: a refused call
     /// sends no request of its own to the remote, so the overlay never
     /// writes its marker (or anything else) on a tree the caller refuses
-    /// (review on #1712, comment 4900143291).
+    /// (review on #1712, comment 4900143291). A new WebDAV connection is
+    /// admitted twice: before its connect with the address mode unknown
+    /// ([`Served::Unknown`]), then right after the connect's discovery, still
+    /// before the overlay unlock, with the mode the server answered. A pooled
+    /// connection is admitted once, with the mode it was opened with.
     pub async fn get_provider_admitted(
         &self,
         server_query: &str,
         expected: Option<&str>,
-        admit: impl FnOnce(&OpenedAt) -> Result<(), String>,
+        admit: impl Fn(&OpenedAt) -> Result<(), String>,
     ) -> Result<(Arc<Mutex<Box<dyn StorageProvider>>>, OpenedAt), String> {
         let (profile_id, identity, saved_start) = resolve_profile_target(server_query)?;
         approved_target_unchanged(server_query, expected, identity.as_deref())?;
@@ -224,6 +267,7 @@ impl ConnectionPool {
                         login: entry.login.clone(),
                         anonymous: entry.anonymous,
                         destination: entry.destination.clone(),
+                        shape: entry.shape.clone(),
                     };
                     admit(&opened)?;
                     entry.last_used_ms.store(now_ms(), Ordering::Relaxed);
@@ -244,13 +288,31 @@ impl ConnectionPool {
         // profile still connects where it did then.
         let (provider, name, protocol, auth_deadline, saved_profile, saved_user, _settled, target) =
             create_provider_from_vault(&profile_id, identity.as_deref(), expected).await?;
-        let VaultTarget { login, destination } = target;
+        let VaultTarget {
+            login,
+            destination,
+            literal_destination,
+            overlay,
+        } = target;
+        // How the provider reads paths, and what its address serves: known
+        // from the type for every provider but WebDAV, whose address answers
+        // as a file or a folder only once connected.
+        let provider_type = provider.provider_type();
+        let shape = OpenedShape {
+            paths: RemotePaths::of(provider_type),
+            served: if provider_type == ProviderType::WebDav {
+                Served::Unknown
+            } else {
+                Served::Directory
+            },
+            literal_destination,
+        };
         // What this connection opens: the profile as the probe settled it.
         let identity = profile_identity(&saved_profile);
         let start_folder = profile_initial_path(&saved_profile);
         let (endpoint, _username) = crate::jianguoyun_dav_folder::endpoint_of(&saved_profile);
         let anonymous = crate::jianguoyun_dav_folder::anonymous(&saved_profile);
-        let opened = OpenedAt {
+        let mut opened = OpenedAt {
             profile_id: profile_id.clone(),
             moved_by_this_connect: start_folder != saved_start,
             start_folder: start_folder.clone(),
@@ -258,6 +320,7 @@ impl ConnectionPool {
             login: login.clone(),
             anonymous,
             destination: destination.clone(),
+            shape,
         };
         // Before any request of the connection itself: its connect, then the
         // overlay unlock, which may publish a missing marker.
@@ -268,6 +331,19 @@ impl ConnectionPool {
             let safe_msg = crate::providers::sanitize_api_error(&e.to_string());
             format!("Connection to '{}' failed: {}", server_query, safe_msg)
         })?;
+        // The discovery of the connect said whether the address serves a
+        // file or a folder: admitted again with that, before the overlay
+        // unlock, the pool entry and the sync.
+        if opened.shape.served == Served::Unknown {
+            opened.shape.served = if connected.serves_single_file() {
+                Served::File
+            } else {
+                Served::Directory
+            };
+            admit(&opened)?;
+        }
+        #[cfg(test)]
+        tests::after_the_connect();
 
         // Crypt-overlay chokepoint (Phase 2 T2.2): wrap the connected provider
         // fail-closed when the saved profile carries an enabled binding, so the
@@ -279,7 +355,11 @@ impl ConnectionPool {
         // Reuses the same `OverlayUnlockParams` that MCP Compare builds via
         // `resolve_overlay_secrets`. Fail-closed: a bound profile with no usable
         // secret returns Err and the raw provider is never pooled.
-        let (connected, crypt_notice) = match overlay_secrets_under(&profile_id, saved_user) {
+        // Read against the binding the admission compared: a profile whose
+        // overlay moved while the connection was made is refused here,
+        // before the unlock publishes anything, never opened on the new one.
+        let overlay_read = overlay_secrets_admitted(&profile_id, saved_user, &overlay);
+        let (connected, crypt_notice) = match overlay_read {
             Ok(Some((params, password, salt, keyfile_digest))) => {
                 // Tier 1 keyfile second factor: the digest comes resolved
                 // (fail-closed) from resolve_overlay_secrets, so a keyfile
@@ -329,6 +409,7 @@ impl ConnectionPool {
             login,
             anonymous,
             destination,
+            shape: opened.shape.clone(),
         };
 
         // Evict oldest if at capacity. Candidates are selected inside the map
@@ -407,6 +488,7 @@ impl ConnectionPool {
             login: VaultLogin::default(),
             anonymous: false,
             destination: String::new(),
+            shape: OpenedShape::default(),
         };
         self.connections
             .lock()
@@ -636,13 +718,30 @@ pub type OverlaySecrets = (
 /// moment of the read, so an account switch while the connection was built
 /// or during the read (A to B and back included) cannot hand another
 /// account's binding, or none, to this account's remote.
+#[cfg(test)]
 fn overlay_secrets_under(
     server_query: &str,
     captured: Option<i64>,
 ) -> Result<Option<OverlaySecrets>, String> {
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
-    resolve_overlay_secrets_in(&store, captured, server_query)
+    resolve_overlay_secrets_in(&store, captured, server_query, None)
+}
+
+/// `overlay_secrets_under` for the connection the pool admitted: the
+/// binding of the profile it reads (the one the unlock parameters are built
+/// from, no other read follows) must be `admitted`, the binding the
+/// destination digest of the admission carried. A moved scope, name
+/// encryption, kind or enabled flag refuses the connection here, before any
+/// unlock, marker or write (review on #1712, round 2, thread 4905323486).
+fn overlay_secrets_admitted(
+    server_query: &str,
+    captured: Option<i64>,
+    admitted: &serde_json::Value,
+) -> Result<Option<OverlaySecrets>, String> {
+    let store = CredentialStore::from_cache()
+        .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
+    resolve_overlay_secrets_in(&store, captured, server_query, Some(admitted))
 }
 
 /// [`resolve_overlay_secrets_in`] under the account active now, captured
@@ -651,7 +750,7 @@ pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecre
     let store = CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
     let account = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
-    resolve_overlay_secrets_in(&store, account, server_query)
+    resolve_overlay_secrets_in(&store, account, server_query, None)
 }
 
 /// One overlay secret read, as the readers above give it: a read that
@@ -680,6 +779,7 @@ fn resolve_overlay_secrets_in(
     store: &CredentialStore,
     account: Option<i64>,
     server_query: &str,
+    admitted: Option<&serde_json::Value>,
 ) -> Result<Option<OverlaySecrets>, String> {
     let profiles = match account {
         Some(id) => crate::user_partitions::mcp_list_server_profiles(store, Some(id))?,
@@ -708,6 +808,28 @@ fn resolve_overlay_secrets_in(
         None => crate::user_partitions::resolve_legacy_only_credential_checked(store, key),
     };
     let profile = find_unique_profile(&profiles, server_query)?;
+
+    // Persistence is not part of this comparison. The probe's answer
+    // (`jianguoyunDavFolder`) is the only thing a connect settles that a
+    // failed save leaves out of the saved profile, and it cannot move an
+    // overlay binding: a profile with an enabled overlay is never probed
+    // (`profile_needs_jianguoyun_dav_probe` passes the overlay as "keep
+    // written"), and `keeps_written_start` is true for it whatever the answer
+    // says, so its start folder and its scope fallback read the same with or
+    // without the field. A store that cannot be written therefore never
+    // refuses here; only an overlay that really moved does (CR13 round 3,
+    // decision 3).
+    // The binding of THIS read, the one every parameter below is built from,
+    // against the one the connection was admitted with: enabled, kind,
+    // scope (the start-folder fallback included), name and header options.
+    if let Some(admitted) = admitted {
+        if crate::ai_core::credential_provider::overlay_binding(profile) != *admitted {
+            return Err(
+                "The crypt overlay of the saved server changed while the connection was made; nothing was written. Run the call again."
+                    .to_string(),
+            );
+        }
+    }
 
     let enabled = profile
         .get("aeroCryptOverlay")
@@ -1061,11 +1183,7 @@ async fn create_provider_from_vault_with_reader(
             matched.clone(),
             user_id,
             None,
-            VaultTarget {
-                login: VaultLogin((!username.is_empty()).then(|| username.to_string())),
-                // No `ProviderConfig` on this path: the options digest.
-                destination: crate::ai_core::credential_provider::profile_destination(matched),
-            },
+            profile_auth_target(matched, username),
         ));
     }
 
@@ -1235,8 +1353,8 @@ async fn create_provider_from_vault_with_reader(
     }
 
     // Where the provider lands, from the very config it is built with.
-    let destination =
-        crate::ai_core::credential_provider::connection_destination(&settled_profile, &config);
+    let destinations =
+        crate::ai_core::credential_provider::connection_destinations(&settled_profile, &config);
     let provider = ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
     let reconciled_answer =
@@ -1263,9 +1381,28 @@ async fn create_provider_from_vault_with_reader(
         // where it lands.
         VaultTarget {
             login: VaultLogin((!username.is_empty()).then(|| username.to_string())),
-            destination,
+            destination: destinations.directory,
+            literal_destination: destinations.literal,
+            overlay: destinations.overlay,
         },
     ))
+}
+
+/// The [`VaultTarget`] of a provider `profile_auth` built for `profile`: no
+/// `ProviderConfig` exists on that path, so the destination is the options
+/// digest, bound to the overlay exactly as the factory path binds it (a
+/// scope moved between a preview and a new connection must not pass here
+/// either; review on #1712, round 2, thread 4905323486).
+fn profile_auth_target(profile: &serde_json::Value, username: &str) -> VaultTarget {
+    use crate::ai_core::credential_provider::{bind_overlay, overlay_binding, profile_destination};
+    let overlay = overlay_binding(profile);
+    let destination = bind_overlay(profile_destination(profile), &overlay);
+    VaultTarget {
+        login: VaultLogin((!username.is_empty()).then(|| username.to_string())),
+        literal_destination: destination.clone(),
+        destination,
+        overlay,
+    }
 }
 
 #[cfg(test)]
@@ -3194,6 +3331,455 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    /// The DAV multistatus a `Depth: 0` PROPFIND gets for a file.
+    fn dav_file_doc(href: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength><d:getlastmodified>Mon, 27 May 2026 08:50:22 GMT</d:getlastmodified><d:getcontenttype>text/plain</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+        )
+    }
+
+    /// Script `collection` (no trailing slash) as a real folder, asked with
+    /// or without its slash, listing `children` as `(name, is_dir)`.
+    fn script_folder(script: &mut DavScript, collection: &str, children: &[(&str, bool)]) {
+        for path in [collection.to_string(), format!("{collection}/")] {
+            script.insert(
+                (path.clone(), "0".to_string()),
+                (207, dav_collection_doc(&path)),
+            );
+        }
+        let listed = format!("{collection}/");
+        script.insert(
+            (listed.clone(), "1".to_string()),
+            (207, dav_listing_doc(&listed, children)),
+        );
+    }
+
+    /// [`collection_case`] on a script of the test's own: the same temp
+    /// vault, account and local folder, `srv_coll` saved with `base` as its
+    /// `options.basePath` on a host without a path.
+    async fn serving_case(base: &str, script: DavScript) -> CollectionCase {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::set_var("HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic collection master").unwrap();
+        CredentialStore::unlock_with_master("synthetic collection master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let addr = serve_dav_script(script).await;
+        crate::user_partitions::store_credential_for_user(
+            &store,
+            user,
+            "server_srv_coll",
+            "server",
+            "fixture-secret",
+        )
+        .unwrap();
+        let case = CollectionCase {
+            pool: std::sync::Arc::new(ConnectionPool::new(2, std::time::Duration::from_secs(60))),
+            limiter: crate::mcp::security::RateLimiter::new(),
+            local: tempfile::TempDir::new().unwrap(),
+            addr,
+            user,
+            _config: dir,
+        };
+        std::fs::write(case.local.path().join("kept.txt"), b"local").unwrap();
+        save_collection_profile(&case, "", base);
+        case
+    }
+
+    /// [`sync_collection`] of `remote_dir` instead of the root.
+    async fn sync_collection_at(
+        case: &CollectionCase,
+        remote_dir: &str,
+        dry_run: bool,
+    ) -> (serde_json::Value, bool) {
+        crate::mcp::tools::execute_tool(
+            "aeroftp_sync_tree",
+            &serde_json::json!({
+                "server": "srv_coll",
+                "local_dir": case.local.path().to_string_lossy(),
+                "remote_dir": remote_dir,
+                "direction": "upload",
+                "delete_orphans": true,
+                "dry_run": dry_run,
+            }),
+            &case.pool,
+            &case.limiter,
+            None,
+        )
+        .await
+    }
+
+    /// `srv_coll` saved with a crypt overlay anchored at `scope` (the
+    /// password comes from `AEROFTP_CRYPT_OVERLAY_PASSWORD`).
+    fn save_overlay_profile(addr: std::net::SocketAddr, user: i64, scope: &str) {
+        let store = CredentialStore::from_cache().unwrap();
+        let profile = serde_json::json!({
+            "id": "srv_coll",
+            "name": "collections",
+            "protocol": "webdav",
+            "host": format!("http://{addr}"),
+            "username": "coll-sentinel-user",
+            "initialPath": "/",
+            "options": {"basePath": "/team-a"},
+            "aeroCryptOverlay": {"enabled": true, "kind": "aerocrypt", "remoteScope": scope},
+        });
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+            .unwrap();
+    }
+
+    /// Round 2 of review on #1712 (thread 4905319306): a host without a path
+    /// with `basePath` `/item` opens the address `/item`, which a server can
+    /// answer as a file, and `/item/` opens the folder. The destination
+    /// digest ignores that slash, so the preview also records the mode the
+    /// connect's discovery found, and the apply is admitted on it, right
+    /// after the discovery and before anything is pooled or written, in both
+    /// directions. Two folders one slash apart stay one destination.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_webdav_address_serving_a_file_and_a_folder_is_not_one_destination() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_webdav_address_serving_a_file_and_a_folder_is_not_one_destination",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = DavScript::new();
+        // One server, two resources: a folder at `/item/`, and a file at
+        // `/item` (the scripted answer replaces the folder's for that spelling).
+        script_folder(&mut script, "/item", &[]);
+        script.insert(
+            ("/item".to_string(), "0".to_string()),
+            (207, dav_file_doc("/item")),
+        );
+        script_folder(&mut script, "/dir", &[]);
+        let case = serving_case("/item/", script).await;
+        let local_dir = case.local.path().to_string_lossy().into_owned();
+        let refused_as_another_resource = |error: &str| {
+            assert!(
+                error.contains("another kind of resource") && error.contains("preview again"),
+                "{error}"
+            );
+        };
+
+        // A preview of the folder; the base is then edited to the file's
+        // spelling: refused after the discovery, nothing written, nothing
+        // pooled.
+        let (preview, is_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, is_error);
+        save_collection_profile(&case, "", "/item");
+        let refused = admit_collection_apply(&case).await.unwrap_err();
+        refused_as_another_resource(&refused);
+        assert_eq!(collection_writes(), Vec::new());
+        assert!(case.pool.status().await.is_empty());
+
+        // The other direction: a preview that ran as the file, then the
+        // folder's spelling.
+        let (_, file) = case
+            .pool
+            .get_provider_opened("srv_coll", None)
+            .await
+            .unwrap();
+        assert_eq!(file.shape.served, Served::File);
+        let scanned = crate::mcp::tools::preview_local_key_in_test(&local_dir);
+        crate::mcp::tools::record_sync_preview_in_test(&scanned, &local_dir, "/", &file).unwrap();
+        // The file connection is pooled and reports the mode it was opened
+        // with; the unchanged address is admitted.
+        let hot = admit_collection_apply(&case).await.unwrap();
+        assert_eq!(hot.shape.served, Served::File);
+        assert_eq!(pooled_requests(&case).await, Some(2));
+        case.pool.close_one("srv_coll").await;
+        save_collection_profile(&case, "", "/item/");
+        let refused = admit_collection_apply(&case).await.unwrap_err();
+        refused_as_another_resource(&refused);
+        assert_eq!(collection_writes(), Vec::new());
+        assert!(case.pool.status().await.is_empty());
+
+        // Control: two confirmed folders one slash apart are one destination.
+        save_collection_profile(&case, "", "/dir/");
+        let (preview, is_error) = sync_collection(&case, true).await;
+        assert_collection_preview(&preview, is_error);
+        save_collection_profile(&case, "", "/dir");
+        let admitted = admit_collection_apply(&case)
+            .await
+            .expect("folder and folder, one slash apart");
+        assert_eq!(admitted.shape.served, Served::Directory);
+        CredentialStore::clear_cache();
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323491): a preview of
+    /// `/a/b` on the collection `/team-a`, the base then edited to
+    /// `/team-b`, a new connection: the apply of any other spelling of the
+    /// folder (`/a/./b`, `/a//b`, `a/b/`) is refused by that one preview,
+    /// with no request but the connect's, where its own key used to find no
+    /// record and the apply ran in B. The unchanged collection still applies
+    /// on a spelling with a dot.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_sync_apply_on_another_spelling_of_the_folder_is_bound_to_its_preview() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_sync_apply_on_another_spelling_of_the_folder_is_bound_to_its_preview",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let mut script = DavScript::new();
+        for team in ["/team-a", "/team-b"] {
+            let orphans: &[(&str, bool)] = if team == "/team-b" {
+                &[("orphan.txt", false)]
+            } else {
+                &[]
+            };
+            script_folder(&mut script, team, &[("a", true)]);
+            script_folder(&mut script, &format!("{team}/a"), &[("b", true)]);
+            script_folder(&mut script, &format!("{team}/a/b"), orphans);
+        }
+        let case = serving_case("/team-a", script).await;
+
+        let (preview, is_error) = sync_collection_at(&case, "/a/b", true).await;
+        assert_collection_preview(&preview, is_error);
+        save_collection_profile(&case, "", "/team-b");
+        for spelled in ["/a/./b", "/a//b", "/a/b", "a/b/", "//a/b"] {
+            let (apply, is_error) = sync_collection_at(&case, spelled, false).await;
+            assert_destination_refusal(&case, &apply, is_error);
+            assert_eq!(collection_writes(), Vec::new(), "{spelled}");
+            assert!(case.pool.status().await.is_empty(), "{spelled}");
+        }
+        // Control: the collection the preview showed applies on a spelling
+        // of the same folder with a dot.
+        save_collection_profile(&case, "", "/team-a");
+        let (applied, _) = sync_collection_at(&case, "/a/./b", false).await;
+        assert!(!applied.to_string().contains("preview again"), "{applied}");
+        CredentialStore::clear_cache();
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323486): the overlay step of
+    /// an admitted connection finds, in the profile it reads and builds its
+    /// parameters from, the binding the admission's destination digest
+    /// carried. A scope, an enabled flag or an overlay that moved since is
+    /// refused there, before any unlock, and never answered with the new
+    /// parameters; an unchanged binding is read as before.
+    #[test]
+    fn the_overlay_step_reads_the_binding_the_connection_was_admitted_with() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::the_overlay_step_reads_the_binding_the_connection_was_admitted_with",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        let previous_password = std::env::var_os("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::set_var(
+            "AEROFTP_CRYPT_OVERLAY_PASSWORD",
+            "synthetic overlay password",
+        );
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic admitted master").unwrap();
+        CredentialStore::unlock_with_master("synthetic admitted master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let profile = |overlay: Option<(&str, bool)>| {
+            let mut profile = serde_json::json!({
+                "id": "srv_bound", "name": "srv_bound", "protocol": "webdav",
+                "host": "https://a.example/dav", "username": "a", "initialPath": "/",
+            });
+            if let Some((scope, enabled)) = overlay {
+                profile["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": enabled, "kind": "aerocrypt", "remoteScope": scope,
+                });
+            }
+            profile
+        };
+        let save = |profile: serde_json::Value| {
+            crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .unwrap();
+        };
+        let binding = crate::ai_core::credential_provider::overlay_binding;
+
+        let admitted_profile = profile(Some(("/vault-a", true)));
+        save(admitted_profile.clone());
+        let admitted = binding(&admitted_profile);
+        assert!(!admitted.is_null());
+        // Unchanged: read, with the parameters of that very profile.
+        let (params, ..) = overlay_secrets_admitted("srv_bound", Some(user), &admitted)
+            .unwrap()
+            .expect("the bound overlay");
+        assert_eq!(
+            params.remote_scope,
+            crate::crypt_overlay_provider::profile_overlay_scope(&admitted_profile)
+        );
+        // Moved while the connection was made: scope, enabled, removed.
+        for moved in [
+            profile(Some(("/vault-b", true))),
+            profile(Some(("/vault-a", false))),
+            profile(None),
+        ] {
+            save(moved);
+            let refused = overlay_secrets_admitted("srv_bound", Some(user), &admitted)
+                .err()
+                .expect("a moved binding must be refused");
+            assert!(
+                refused.contains("changed while the connection was made"),
+                "{refused}"
+            );
+            assert!(!refused.contains("vault-"), "{refused}");
+        }
+        // An overlay added since an admission that had none.
+        save(admitted_profile.clone());
+        let refused = overlay_secrets_admitted("srv_bound", Some(user), &serde_json::Value::Null)
+            .err()
+            .expect("an overlay added since must be refused");
+        assert!(
+            refused.contains("changed while the connection was made"),
+            "{refused}"
+        );
+        // The unbound read (check_tree, the GUI parity readers) is as it was.
+        assert!(matches!(
+            overlay_secrets_under("srv_bound", Some(user)),
+            Ok(Some(_))
+        ));
+        match previous_password {
+            Some(value) => std::env::set_var("AEROFTP_CRYPT_OVERLAY_PASSWORD", value),
+            None => std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD"),
+        }
+        CredentialStore::clear_cache();
+    }
+
+    thread_local! {
+        static AFTER_CONNECT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The barrier right after a new connection's connect and discovery,
+    /// before its overlay step reads the profile.
+    pub(super) fn after_the_connect() {
+        if let Some(hook) = AFTER_CONNECT.with(|hook| hook.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323486): the profile's overlay
+    /// scope moves from `/vault-a` to `/vault-b` while a connection is made
+    /// (the saved profile is rewritten right after the connect). The scope
+    /// the connection was admitted with is A, so the overlay step refuses
+    /// before it unlocks anything: no request but the connect's reached the
+    /// server, no write, nothing pooled. The same connection without the
+    /// move gets past that check.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_overlay_scope_moved_while_connecting_is_refused_before_any_write() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_overlay_scope_moved_while_connecting_is_refused_before_any_write",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let previous_password = std::env::var_os("AEROFTP_CRYPT_OVERLAY_PASSWORD");
+        std::env::set_var(
+            "AEROFTP_CRYPT_OVERLAY_PASSWORD",
+            "synthetic overlay password",
+        );
+        let mut script = DavScript::new();
+        script_folder(&mut script, "/team-a", &[]);
+        let case = serving_case("/team-a", script).await;
+        let (addr, user) = (case.addr, case.user);
+        save_overlay_profile(addr, user, "/vault-a");
+
+        AFTER_CONNECT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                save_overlay_profile(addr, user, "/vault-b");
+            }));
+        });
+        let before = DAV_SERVED.lock().unwrap().len();
+        let error = case
+            .pool
+            .get_provider("srv_coll")
+            .await
+            .err()
+            .expect("the moved overlay must refuse the connection");
+        assert!(
+            error.contains("changed while the connection was made"),
+            "{error}"
+        );
+        assert_eq!(collection_writes(), Vec::new());
+        assert!(case.pool.status().await.is_empty());
+        assert!(
+            DAV_SERVED.lock().unwrap()[before..]
+                .iter()
+                .all(|(method, path, ..)| method == "PROPFIND" && !path.contains("vault")),
+            "only the connect's own requests: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
+
+        // Control: the binding the connection was admitted with is the one
+        // read, so the move check is not what stops this connection.
+        save_overlay_profile(addr, user, "/vault-a");
+        if let Err(error) = case.pool.get_provider("srv_coll").await {
+            assert!(
+                !error.contains("changed while the connection was made"),
+                "{error}"
+            );
+        }
+        match previous_password {
+            Some(value) => std::env::set_var("AEROFTP_CRYPT_OVERLAY_PASSWORD", value),
+            None => std::env::remove_var("AEROFTP_CRYPT_OVERLAY_PASSWORD"),
+        }
+        CredentialStore::clear_cache();
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323486): a provider that
+    /// `profile_auth` builds has no `ProviderConfig`, and its destination
+    /// was the options digest alone, so a moved overlay scope between a
+    /// preview and a new connection passed. It is bound to the overlay
+    /// exactly as the factory path binds it, and the binding is carried for
+    /// the overlay step.
+    #[test]
+    fn a_profile_auth_connection_carries_the_overlay_binding_in_its_destination() {
+        use crate::ai_core::credential_provider::{overlay_binding, profile_destination};
+        let profile = |scope: &str| {
+            serde_json::json!({
+                "id": "srv_gh", "name": "gh", "protocol": "github", "username": "u",
+                "options": {"mode": "authorize"},
+                "aeroCryptOverlay": {"enabled": true, "kind": "aerocrypt", "remoteScope": scope},
+            })
+        };
+        let a = profile_auth_target(&profile("/vault-a"), "u");
+        let b = profile_auth_target(&profile("/vault-b"), "u");
+        assert_ne!(a.destination, b.destination);
+        assert_ne!(a.overlay, b.overlay);
+        assert_eq!(a.overlay, overlay_binding(&profile("/vault-a")));
+        assert_eq!(
+            a.destination,
+            profile_auth_target(&profile("/vault-a"), "u").destination
+        );
+        assert_eq!(a.literal_destination, a.destination);
+        let plain = serde_json::json!({
+            "id": "srv_gh", "name": "gh", "protocol": "github", "username": "u",
+            "options": {"mode": "authorize"},
+        });
+        let target = profile_auth_target(&plain, "u");
+        assert!(target.overlay.is_null());
+        assert_eq!(target.destination, profile_destination(&plain));
+        assert_eq!(target.login, VaultLogin(Some("u".to_string())));
+    }
+
     /// Fixture for the preview-record tests below: a temp vault whose DAV
     /// profile's probe is inconclusive (the real `dav` folder answers 500),
     /// so the saved answer selects the root. Tests can block or fail the
@@ -3457,6 +4043,7 @@ mod tests {
                 .find(|p| p["id"] == "srv_dav")
                 .unwrap();
             let at_root = OpenedAt {
+                shape: Default::default(),
                 profile_id: "srv_dav".to_string(),
                 start_folder: "/".to_string(),
                 moved_by_this_connect: false,
@@ -3813,6 +4400,7 @@ mod tests {
             .find(|p| p["id"] == "srv_dav")
             .unwrap();
         let replacement = OpenedAt {
+            shape: Default::default(),
             profile_id: "srv_dav".to_string(),
             start_folder: "/dav/".to_string(),
             moved_by_this_connect: false,
@@ -4231,6 +4819,168 @@ mod tests {
         assert_eq!(settled, Some(true));
         provider.connect().await.unwrap();
         assert_eq!(provider.pwd().await.unwrap(), "/dav/");
+        CredentialStore::clear_cache();
+    }
+
+    /// CR13 round 3, decision 3: a saved or unsaved Jianguoyun answer never
+    /// moves the overlay binding of a profile. With an enabled overlay (with
+    /// or without a `remoteScope`) the binding, its scope and the start
+    /// folder read the same whatever `jianguoyunDavFolder` says, and the
+    /// profile is not probed at all, so there is no answer whose save could
+    /// fail. Without an overlay the answer does move the start folder, which
+    /// is what the probe and its approval check are for.
+    #[test]
+    fn a_dav_answer_never_moves_the_overlay_binding_of_a_profile() {
+        use crate::ai_core::credential_provider::overlay_binding;
+        let with_overlay = |remote_scope: Option<&str>, field: Option<&str>| {
+            let mut profile = jgyun_dav_profile(field);
+            profile["aeroCryptOverlay"] = serde_json::json!({"enabled": true, "kind": "aerocrypt"});
+            if let Some(scope) = remote_scope {
+                profile["aeroCryptOverlay"]["remoteScope"] = serde_json::json!(scope);
+            }
+            profile
+        };
+        for remote_scope in [None, Some("/dav/vault")] {
+            let reference = overlay_binding(&with_overlay(remote_scope, None));
+            assert!(!reference.is_null());
+            for field in [Some("present"), Some("absent"), Some("garbage")] {
+                let profile = with_overlay(remote_scope, field);
+                assert_eq!(
+                    overlay_binding(&profile),
+                    reference,
+                    "{remote_scope:?} {field:?}"
+                );
+                assert_eq!(profile_initial_path(&profile), "/dav/", "{field:?}");
+                assert!(
+                    !crate::jianguoyun_dav_folder::needs_probe(&profile),
+                    "a profile with an enabled overlay is never probed: {field:?}"
+                );
+            }
+        }
+        // Control: with no overlay the answer is what places the start folder
+        // and the profile is probed.
+        assert!(crate::jianguoyun_dav_folder::needs_probe(
+            &jgyun_dav_profile(None)
+        ));
+        assert_eq!(
+            profile_initial_path(&jgyun_dav_profile(Some("present"))),
+            "/dav/"
+        );
+        assert_eq!(
+            profile_initial_path(&jgyun_dav_profile(Some("absent"))),
+            "/"
+        );
+    }
+
+    /// CR13 round 3, decision 3: a certain answer whose save fails (a store
+    /// that cannot be written) does not make the connection unavailable. The
+    /// unapproved call builds on the settled snapshot, its binding is the one
+    /// the destination digest carries, and the overlay step admits that
+    /// binding against the saved profile (which holds no answer). An overlay
+    /// enabled by another writer meanwhile is a binding that moved and is
+    /// refused there.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn an_answer_that_could_not_be_saved_still_connects_on_the_same_binding() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::an_answer_that_could_not_be_saved_still_connects_on_the_same_binding",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic unsaved binding master").unwrap();
+        CredentialStore::unlock_with_master("synthetic unsaved binding master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let mut script = dav_connect_answers();
+        for path in ["/dav/dav", "/dav/dav/"] {
+            script.insert(
+                (path.to_string(), "0".to_string()),
+                (207, dav_collection_doc(path)),
+            );
+        }
+        let addr = serve_dav_script(script).await;
+        let mut profile = jgyun_dav_profile(None);
+        profile["host"] = serde_json::json!(format!("http://{addr}/dav"));
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+            .unwrap();
+        crate::user_partitions::store_credential_for_user(
+            &store,
+            user,
+            "server_srv_dav",
+            "server",
+            "fixture-secret",
+        )
+        .unwrap();
+        let saved = || {
+            crate::user_partitions::cli_list_server_profiles_for_user(&store, user)
+                .unwrap()
+                .into_iter()
+                .find(|p| p["id"] == "srv_dav")
+                .unwrap()
+        };
+        let db = crate::user_partitions::cli_db_path().unwrap();
+        let set_read_only = |read_only: bool| {
+            let mut paths = vec![db.clone()];
+            if !read_only {
+                for suffix in ["-wal", "-shm"] {
+                    let mut companion = db.clone().into_os_string();
+                    companion.push(suffix);
+                    paths.push(companion.into());
+                }
+            }
+            for path in paths.iter().filter(|path| path.exists()) {
+                let mut permissions = std::fs::metadata(path).unwrap().permissions();
+                permissions.set_readonly(read_only);
+                std::fs::set_permissions(path, permissions).unwrap();
+            }
+        };
+
+        set_read_only(true);
+        let built = create_provider_from_vault("srv_dav", None, None).await;
+        set_read_only(false);
+        let (_provider, _name, _proto, _deadline, settled_profile, account, settled, target) =
+            built.expect("a failed save alone does not refuse the connection");
+        // A certain answer, applied to the snapshot, not saved.
+        assert_eq!(settled, Some(true));
+        assert_eq!(
+            settled_profile[crate::jianguoyun_dav_folder::FIELD],
+            serde_json::json!("present")
+        );
+        assert_eq!(saved().get(crate::jianguoyun_dav_folder::FIELD), None);
+        // The binding the digest carries is the snapshot's, and the overlay
+        // step admits it against the saved profile: same binding, no secret.
+        assert!(target.overlay.is_null());
+        assert_eq!(
+            target.overlay,
+            crate::ai_core::credential_provider::overlay_binding(&settled_profile)
+        );
+        assert!(matches!(
+            overlay_secrets_admitted("srv_dav", account, &target.overlay),
+            Ok(None)
+        ));
+        // Control, incoherent binding: an overlay enabled since is refused
+        // before any unlock.
+        let mut bound = saved();
+        bound["aeroCryptOverlay"] = serde_json::json!({"enabled": true, "kind": "aerocrypt"});
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, &[bound])
+            .unwrap();
+        let refused = overlay_secrets_admitted("srv_dav", account, &target.overlay)
+            .err()
+            .expect("an overlay added since the admission is refused");
+        assert!(
+            refused.contains("changed while the connection was made"),
+            "{refused}"
+        );
         CredentialStore::clear_cache();
     }
 

@@ -3906,6 +3906,15 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Whether the address this provider connected to serves one file and
+    /// no folder (a WebDAV bridge of a single file). Known after `connect`;
+    /// false for every provider that has no such mode. The MCP sync preview
+    /// records it: `/item` serving a file and `/item/` serving a folder are
+    /// two trees.
+    fn serves_single_file(&self) -> bool {
+        false
+    }
+
     /// Get file/directory info
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError>;
 
