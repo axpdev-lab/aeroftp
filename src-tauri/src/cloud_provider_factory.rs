@@ -1017,17 +1017,24 @@ fn profile_creds(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // Embed the profile port so parse_server_field picks it up (the host field
-    // usually carries no port of its own).
-    let server = match profile.get("port").and_then(|v| v.as_u64()) {
-        Some(port) if !host.is_empty() && !host.contains(':') => format!("{}:{}", host, port),
-        _ => host,
-    };
+    let server = server_with_profile_port(&host, profile.get("port").and_then(|v| v.as_u64()));
     Ok(SavedCreds {
         server,
         username,
         password,
     })
+}
+
+/// The server field AeroCloud reads for a saved profile: the host with the
+/// profile's port written after it, so [`parse_server_field`] picks it up (the
+/// host field usually carries no port of its own). A host with a `:` of its
+/// own is read alone: its port field is never used, and with no port
+/// [`parse_server_field`] reads there the connect takes the default.
+pub(crate) fn server_with_profile_port(host: &str, port: Option<u64>) -> String {
+    match port {
+        Some(port) if !host.is_empty() && !host.contains(':') => format!("{}:{}", host, port),
+        _ => host.to_string(),
+    }
 }
 
 /// One credential of `account` (see [`saved_profile`]); with no account, the

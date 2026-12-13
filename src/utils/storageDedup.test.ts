@@ -368,17 +368,27 @@ describe('storageDedup', () => {
     // markers (`a_port_written_at_the_end_of_the_path_is_the_key_port`).
     /* dedup-path-port-cases:begin */
     const DEDUP_PATH_PORT_CASES: Array<{ host: string; port: number; key: string }> = [
-        { "host": "h.test/dav:123", "port": 443, "key": "webdav:nextcloud:h.test:123:alice" },
-        { "host": "h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:h.test:123:alice" },
+        { "host": "h.test/dav:123", "port": 443, "key": "webdav:nextcloud:h.test:123~443:alice" },
+        { "host": "h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": "h.test/dav:123", "port": 123, "key": "webdav:nextcloud:h.test:123:alice" },
+        { "host": " h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": " h.test/dav:123 ", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
+        { "host": "h.test/dav:443", "port": 443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "h.test/dav:443", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
+        { "host": "h.test/dav:0", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
+        { "host": "h.test/dav:0", "port": 443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "h.test/dav:+0", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
         { "host": "h.test/dav", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
         { "host": "h.test:8080/dav:123", "port": 443, "key": "webdav:nextcloud:h.test:8080:alice" },
         { "host": "https://h.test/dav:123", "port": 0, "key": "webdav:nextcloud:h.test:alice" },
-        { "host": "h.test/dav?v=a:123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
-        { "host": "h.test/dav#a:123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
-        { "host": "h.test/dav:+123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
-        { "host": "h.test/dav:99999", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
-        { "host": "h.test/dav:443", "port": 8443, "key": "webdav:nextcloud:h.test:alice" },
-        { "host": "h.test/dav:0", "port": 8443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "h.test/dav?v=a:123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": "h.test/dav#a:123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": "h.test?v=a:123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": "h.test/dav:+123", "port": 8443, "key": "webdav:nextcloud:h.test:123~8443:alice" },
+        { "host": "h.test/dav:99999", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
+        { "host": "h.test/dav:abc", "port": 8443, "key": "webdav:nextcloud:h.test:443~8443:alice" },
+        { "host": "h.test:", "port": 443, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "[fe80::1]/dav:123", "port": 8443, "key": "webdav:nextcloud:[fe80::1]:443~8443:alice" },
         { "host": "foo://h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:foo:8443:alice" }
     ];
     /* dedup-path-port-cases:end */
@@ -398,6 +408,44 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(pathPort)).not.toBe(getStorageDedupKey(defaultPort));
     });
 
+    it('two profiles a surface connects to different ports never share a key', () => {
+        // AeroCloud opens the port at the end of the path, the GUI, MCP and the
+        // CLI open the port field: each pair reaches two servers on one surface.
+        const nextcloud = (id: string, host: string, port: number) => getStorageDedupKey(make({
+            id, protocol: 'webdav', providerId: 'nextcloud', host, port, username: 'alice',
+        }));
+        const pairs: Array<[[string, number], [string, number]]> = [
+            // A trailing space: AeroCloud reads no port and opens 443, not 123.
+            [[' h.test/dav:123 ', 443], ['h.test', 123]],
+            // A port after a query: AeroCloud opens 123, not 8443.
+            [['h.test/dav?v=a:123', 8443], ['h.test/dav:8443', 443]],
+            // The GUI opens the port field 8443, not 123.
+            [['h.test/dav:123', 8443], ['h.test', 123]],
+        ];
+        for (const [[hostA, portA], [hostB, portB]] of pairs) {
+            expect(nextcloud('a', hostA, portA), `${hostA} vs ${hostB}`).not.toBe(nextcloud('b', hostB, portB));
+        }
+        const generic = (id: string, host: string, port: number) => getStorageDedupKey(make({
+            id, protocol: 'webdav', host, port, username: 'alice',
+        }));
+        const pathPort = generic('a', 'nas.home/dav:5006', 443);
+        expect(pathPort).not.toBe(generic('b', 'nas.home', 5006));
+        expect(pathPort).not.toBe(generic('c', 'nas.home', 443));
+    });
+
+    it('a hosted Nextcloud key keeps both ports when the surfaces disagree', () => {
+        // AeroCloud opens 443 and the GUI 8443: the key is not the 443 drive.
+        const felicloud = (host: string, port: number) => getStorageDedupKey(make({
+            id: 'f', protocol: 'webdav', providerId: 'felicloud', host, port, username: 'alice',
+        }));
+        expect(felicloud('cloud.felicloud.com/dav:443', 8443)).toBe('webdav:felicloud:443~8443:alice');
+        expect(felicloud('cloud.felicloud.com/dav:443', 443)).toBe('webdav:felicloud:alice');
+        const tabdigital = getStorageDedupKey(make({
+            id: 't', protocol: 'webdav', providerId: 'tabdigital', host: 'fie.nl.tab.digital/dav:443', port: 8443, username: 'alice',
+        }));
+        expect(tabdigital).toBe('webdav:tabdigital:fie.nl.tab.digital:443~8443:alice');
+    });
+
     // One table for both twins: the Rust test reads the JSON between the
     // markers (`a_generic_webdav_key_carries_the_port_the_connection_opens`).
     /* dedup-generic-webdav-cases:begin */
@@ -409,7 +457,7 @@ describe('storageDedup', () => {
         { "host": "nas.home:8443", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "http://nas.home", "port": 0, "key": "webdav-host:nas.home:80:alice" },
         { "host": "https://nas.home", "port": 8443, "key": "webdav-host:nas.home:alice" },
-        { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:5006:alice" }
+        { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:5006~443:alice" }
     ];
     /* dedup-generic-webdav-cases:end */
 

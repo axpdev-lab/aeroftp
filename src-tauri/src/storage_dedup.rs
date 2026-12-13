@@ -388,41 +388,42 @@ const LEGACY_HOSTED_NEXTCLOUD_IDS: &[(&str, &str)] = &[
     ("felicloud-webdav", "felicloud"),
 ];
 
-/// The port a host without a scheme writes at the end of its path
-/// (`h.test/dav:123`, the form CloudPanel saves, which AeroCloud connects to
-/// through `cloud_provider_factory::parse_server_field`): the digits after
-/// the last `:` of a path that carries no query or fragment, when they are a
-/// valid port. A `:digits` inside a query or a fragment is part of it, and
-/// a host with a scheme has no such port: its `//` is not a path. A written
-/// `:0` is the default port, as `ProviderConfig::effective_port` reads it,
-/// never the port field. Mirrors the TS `webDavPathPort`.
-fn webdav_path_port(raw_host: &str) -> Option<u64> {
-    let raw = raw_host.trim();
-    if raw.contains("://") {
-        return None;
-    }
-    let path = &raw[raw.find(['/', '?', '#'])?..];
-    if path.contains(['?', '#']) {
-        return None;
-    }
-    let digits = &path[path.rfind(':')? + 1..];
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match digits.parse::<u16>().ok()? {
-        0 => Some(default_webdav_port(raw)),
-        port => Some(u64::from(port)),
+/// The port AeroCloud opens for a WebDAV host with no scheme, read by the
+/// connect's own functions: `cloud_provider_factory::server_with_profile_port`
+/// writes the port field after a host with no `:` of its own, and
+/// `parse_server_field` reads the server field so made. A host with a `:`
+/// is read alone, its port field never used: `h.test/dav:123` opens 123, as
+/// does `h.test/dav?v=a:123` (the last `:digits` after the first `/`, query
+/// and fragment included) and `h.test/dav:+123` (a `u16` takes a leading
+/// `+`), while `h.test/dav:123 ` (a trailing space) and `h.test/dav:99999`
+/// read no port and open the default. A port of `0` is the default too, as
+/// `ProviderConfig::effective_port` reads it. On main the GUI, MCP and the
+/// CLI open the port field instead (`effective_webdav_endpoint`); #1712
+/// moves every reader to `util::endpoint::read_server_field`, and this
+/// reading goes with it. Mirrors the TS `aeroCloudWebDavPort`.
+fn aerocloud_webdav_port(raw_host: &str, field_port: u64) -> u64 {
+    let server = crate::cloud_provider_factory::server_with_profile_port(
+        raw_host,
+        (field_port != 0).then_some(field_port),
+    );
+    match crate::cloud_provider_factory::parse_server_field(&server).1 {
+        Some(port) if port != 0 => u64::from(port),
+        _ => default_webdav_port(raw_host),
     }
 }
 
 /// The host (without its port) and the port a WebDAV profile connects to,
-/// read as the connection reads the server field: a port written after the
-/// host wins; a host with a scheme is the URL as it is, so its port is the
-/// scheme's and the port field is not used; a host without a scheme takes a
-/// port written at the end of its path (`webdav_path_port`), then the port
-/// field, else 443. The port is kept out of the host so `:8443` in the host
-/// and in the port field key alike. Mirrors the TS `effectiveWebDavEndpoint`.
-fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
+/// with the port another surface opens when the two differ. A port written
+/// after the host wins; a host with a scheme is the URL as it is, so its
+/// port is the scheme's and the port field is not used. A host without a
+/// scheme is where the surfaces part on main: AeroCloud opens the port at
+/// the end of its path (`aerocloud_webdav_port`), the GUI, MCP and the CLI
+/// open the port field, else 443. The first is the port, the second comes
+/// back as the other port when it differs, so two profiles any surface
+/// reaches on different ports never share a key. The port is kept out of
+/// the host so `:8443` in the host and in the port field key alike. Mirrors
+/// the TS `effectiveWebDavEndpoint`.
+fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64, Option<u64>) {
     let normalized = normalize_host(profile.host);
     let (host, embedded_port) = match normalized.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
@@ -430,15 +431,33 @@ fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, u64) {
         }
         _ => (normalized, None),
     };
-    let port = embedded_port
-        .or_else(|| webdav_scheme_port(profile.host))
-        .or_else(|| webdav_path_port(profile.host))
-        .unwrap_or(if profile.port == 0 {
-            default_webdav_port(profile.host)
-        } else {
-            profile.port
-        });
-    (host, port)
+    if let Some(port) = embedded_port.or_else(|| webdav_scheme_port(profile.host)) {
+        return (host, port, None);
+    }
+    let field_port = if profile.port == 0 {
+        default_webdav_port(profile.host)
+    } else {
+        profile.port
+    };
+    // A scheme the connect does not know is no path port either: its `//`
+    // is not a path.
+    if profile.host.contains("://") {
+        return (host, field_port, None);
+    }
+    let port = aerocloud_webdav_port(profile.host, profile.port);
+    (host, port, (port != field_port).then_some(field_port))
+}
+
+/// The port part of a WebDAV key: none for 443 that every surface opens,
+/// the port when they agree on another, `aerocloud~other` when they differ
+/// (`effective_webdav_endpoint`), 443 included. Mirrors the TS
+/// `webDavPortLabel`.
+fn webdav_port_label(port: u64, other_port: Option<u64>) -> Option<String> {
+    match other_port {
+        Some(other) => Some(format!("{port}~{other}")),
+        None if port == 443 => None,
+        None => Some(port.to_string()),
+    }
 }
 
 /// A hosted Nextcloud preset whose accounts live on separate regional
@@ -524,35 +543,32 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         }
         if is_user_hosted_webdav_preset(profile.provider_id) {
             let pid = profile.provider_id.unwrap_or(proto);
-            let (host, port) = effective_webdav_endpoint(profile);
-            let port_part = if port == 443 {
-                String::new()
-            } else {
-                format!(":{port}")
-            };
+            let (host, port, other_port) = effective_webdav_endpoint(profile);
+            let port_part = webdav_port_label(port, other_port)
+                .map(|label| format!(":{label}"))
+                .unwrap_or_default();
             return format!("webdav:{}:{}{}:{}", pid, host, port_part, user_or_id());
         }
         // A hosted Nextcloud preset is keyed by its account, not by its
         // host. A port other than the default names another endpoint, so it
         // stays in the key: the port the connection reaches
-        // (`effective_webdav_endpoint`), 443 being one drive with no port at
-        // all, another port another. A preset whose accounts live on
+        // (`webdav_port_label`), 443 being one drive with no port at all,
+        // another port another, both when the surfaces disagree. A preset whose accounts live on
         // separate regional servers (`hosted_preset_has_regional_servers`)
         // keeps the server too: one username on two of them is two accounts.
         if let Some(pid) = profile
             .provider_id
             .filter(|id| crate::bridge_shared::is_hosted_nextcloud_preset(id))
         {
-            let (host, port) = effective_webdav_endpoint(profile);
+            let (host, port, other_port) = effective_webdav_endpoint(profile);
             let server = if hosted_preset_has_regional_servers(pid) {
                 format!("{host}:")
             } else {
                 String::new()
             };
-            return if port == 443 {
-                format!("webdav:{}:{}{}", pid, server, user_or_id())
-            } else {
-                format!("webdav:{}:{}{}:{}", pid, server, port, user_or_id())
+            return match webdav_port_label(port, other_port) {
+                None => format!("webdav:{}:{}{}", pid, server, user_or_id()),
+                Some(label) => format!("webdav:{}:{}{}:{}", pid, server, label, user_or_id()),
             };
         }
         if is_webdav_preset(profile.provider_id) {
@@ -560,14 +576,13 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
             return format!("webdav:{}:{}", pid, user_or_id());
         }
         // A server of no preset is its host and the port the connection
-        // opens, 443 left out as for the user-hosted presets: the same host on
-        // another port is another server and another quota.
-        let (host, port) = effective_webdav_endpoint(profile);
-        let port_part = if port == 443 {
-            String::new()
-        } else {
-            format!(":{port}")
-        };
+        // opens (`webdav_port_label`), 443 left out as for the user-hosted
+        // presets: the same host on another port is another server and
+        // another quota.
+        let (host, port, other_port) = effective_webdav_endpoint(profile);
+        let port_part = webdav_port_label(port, other_port)
+            .map(|label| format!(":{label}"))
+            .unwrap_or_default();
         return format!("webdav-host:{}{}:{}", host, port_part, user_or_id());
     }
 
@@ -1954,14 +1969,28 @@ mod tests {
         let other = p("a", "webdav", None, "nas.home", 5006, "alice", None, None);
         let standard = p("b", "webdav", None, "nas.home", 443, "alice", None, None);
         assert_ne!(dedup_key(&other), dedup_key(&standard));
+        // AeroCloud opens 5006, the GUI 443: neither drive above.
+        let path_port = p(
+            "c",
+            "webdav",
+            None,
+            "nas.home/dav:5006",
+            443,
+            "alice",
+            None,
+            None,
+        );
+        assert_ne!(dedup_key(&path_port), dedup_key(&other));
+        assert_ne!(dedup_key(&path_port), dedup_key(&standard));
     }
 
     /// A WebDAV host without a scheme that writes its port at the end of its
     /// path (`h.test/dav:123`, the form CloudPanel saves) keys with that port,
-    /// the one AeroCloud connects to (`parse_server_field`), not with the
-    /// port field: keyed with 443 it was one drive with `h.test:443` and the
-    /// quota of two servers was merged. The rows are the shared table both
-    /// twins read (`dedup-path-port-cases` in `storageDedup.test.ts`).
+    /// the one AeroCloud connects to (`parse_server_field`), and with the
+    /// port field the GUI, MCP and the CLI open when it differs: keyed with
+    /// 443 alone it was one drive with `h.test:443` and the quota of two
+    /// servers was merged. The rows are the shared table both twins read
+    /// (`dedup-path-port-cases` in `storageDedup.test.ts`).
     #[test]
     fn a_port_written_at_the_end_of_the_path_is_the_key_port() {
         let ts = include_str!("../../src/utils/storageDedup.test.ts");
@@ -2013,31 +2042,190 @@ mod tests {
             None,
         );
         assert_ne!(dedup_key(&path_port), dedup_key(&default_port));
-        // The port the key reads is the one AeroCloud splits out of the field.
-        for case in &cases {
+    }
+
+    /// The port AeroCloud opens and the port the GUI opens for a WebDAV
+    /// profile, each read from the connect's own builder: AeroCloud's
+    /// (`server_with_profile_port`, `parse_server_field`, the split host and
+    /// port into `WebDavConfig`) and the GUI's
+    /// (`ProviderConnectionParams::to_provider_config` into `WebDavConfig`;
+    /// MCP and the CLI hand the field and the port field to `WebDavConfig`
+    /// alike).
+    fn ports_the_surfaces_open(host: &str, field_port: u64) -> (u16, u16) {
+        let reached = |config: &crate::providers::ProviderConfig| -> u16 {
+            let url = crate::providers::WebDavConfig::from_provider_config(config)
+                .unwrap()
+                .url;
+            url::Url::parse(&url)
+                .unwrap_or_else(|e| panic!("{url}: {e}"))
+                .port_or_known_default()
+                .unwrap()
+        };
+        let server = crate::cloud_provider_factory::server_with_profile_port(
+            host,
+            (field_port != 0).then_some(field_port),
+        );
+        let (aerocloud_host, aerocloud_port) =
+            crate::cloud_provider_factory::parse_server_field(&server);
+        let aerocloud = reached(&crate::providers::ProviderConfig {
+            name: "n".to_string(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: aerocloud_host,
+            port: aerocloud_port,
+            username: Some("alice".to_string()),
+            password: Some("p".to_string()),
+            initial_path: None,
+            extra: std::collections::HashMap::new(),
+        });
+        let params: crate::provider_commands::ProviderConnectionParams =
+            serde_json::from_value(serde_json::json!({
+                "protocol": "webdav",
+                "server": host,
+                "port": field_port,
+                "username": "alice",
+                "password": "p",
+            }))
+            .unwrap();
+        let gui = reached(&params.to_provider_config().unwrap());
+        (aerocloud, gui)
+    }
+
+    /// The port part of the key names the ports the surfaces open
+    /// (`ports_the_surfaces_open`): one port when they agree, none when both
+    /// open 443, `aerocloud~gui` when they differ. Every row of the shared
+    /// tables whose host has no scheme and no port after the host: the GUI
+    /// cuts a port after the host off by text (`without_port_suffix`), the
+    /// connect defect #1712 fixes (`connect_host`, review R11 there); the key
+    /// keeps that port, the one AeroCloud, MCP and the CLI open.
+    #[test]
+    fn the_key_port_part_names_the_ports_aerocloud_and_the_gui_open() {
+        let ts = include_str!("../../src/utils/storageDedup.test.ts");
+        let table = |name: &str| -> Vec<serde_json::Value> {
+            let block = &ts[ts.find(&format!("/* {name}:begin */")).unwrap()
+                ..ts.find(&format!("/* {name}:end */")).unwrap()];
+            serde_json::from_str(&block[block.find("= [").unwrap() + 2..=block.rfind(']').unwrap()])
+                .unwrap()
+        };
+        let mut checked = 0;
+        let mut both = 0;
+        for case in table("dedup-path-port-cases")
+            .iter()
+            .chain(&table("dedup-generic-webdav-cases"))
+        {
             let host = case["host"].as_str().unwrap();
-            if host.contains("://") || host.contains(['?', '#']) || host.contains(":+") {
+            let field_port = case["port"].as_u64().unwrap();
+            if host.contains("://") || normalize_host(host).contains(':') {
                 continue;
             }
-            let (_, split) = crate::cloud_provider_factory::parse_server_field(host);
-            // A split `0` is no port: the connect takes the default
-            // (`ProviderConfig::effective_port`), 443 for a host with no scheme.
-            let split = split.map(|port| if port == 0 { 443 } else { port });
-            let field = case["port"].as_u64().unwrap();
+            let (aerocloud, gui) = ports_the_surfaces_open(host, field_port);
+            let expected = match (aerocloud, gui) {
+                (443, 443) => None,
+                (a, g) if a == g => Some(a.to_string()),
+                (a, g) => Some(format!("{a}~{g}")),
+            };
             let view = p(
                 "n",
                 "webdav",
                 Some("nextcloud"),
                 host,
-                field,
+                field_port,
                 "alice",
                 None,
                 None,
             );
+            let (_, port, other_port) = effective_webdav_endpoint(&view);
             assert_eq!(
-                effective_webdav_endpoint(&view).1,
-                split.map(u64::from).unwrap_or(field),
-                "{host}"
+                webdav_port_label(port, other_port),
+                expected,
+                "{host} port {field_port}: AeroCloud {aerocloud}, GUI {gui}"
+            );
+            checked += 1;
+            both += usize::from(aerocloud != gui);
+        }
+        assert!(checked >= 20 && both >= 10, "{checked} {both}");
+    }
+
+    /// A hosted Nextcloud key keeps both ports when the surfaces disagree:
+    /// AeroCloud opens 443, the GUI 8443, so the key is not the 443 drive.
+    /// Held equal to the TS test of the same name.
+    #[test]
+    fn a_hosted_nextcloud_key_keeps_both_ports_when_the_surfaces_disagree() {
+        let key = |pid: &str, host: &str, port: u64| {
+            dedup_key(&p(
+                "f",
+                "webdav",
+                Some(pid),
+                host,
+                port,
+                "alice",
+                None,
+                None,
+            ))
+        };
+        assert_eq!(
+            key("felicloud", "cloud.felicloud.com/dav:443", 8443),
+            "webdav:felicloud:443~8443:alice"
+        );
+        assert_eq!(
+            key("felicloud", "cloud.felicloud.com/dav:443", 443),
+            "webdav:felicloud:alice"
+        );
+        assert_eq!(
+            key("tabdigital", "fie.nl.tab.digital/dav:443", 8443),
+            "webdav:tabdigital:fie.nl.tab.digital:443~8443:alice"
+        );
+    }
+
+    /// The three pairs of CodeRabbit's review on #1718: each pair is two
+    /// servers on one surface, so the two keys differ.
+    #[test]
+    fn profiles_a_surface_opens_on_different_ports_never_share_a_key() {
+        let key = |host: &str, port: u64| {
+            dedup_key(&p(
+                "n",
+                "webdav",
+                Some("nextcloud"),
+                host,
+                port,
+                "alice",
+                None,
+                None,
+            ))
+        };
+        // (pair, (AeroCloud ports), (GUI ports))
+        let pairs = [
+            // A trailing space: AeroCloud reads no port and opens 443.
+            (
+                ((" h.test/dav:123 ", 443), ("h.test", 123)),
+                (443, 123),
+                (443, 123),
+            ),
+            // A port after a query: AeroCloud opens it.
+            (
+                (("h.test/dav?v=a:123", 8443), ("h.test/dav:8443", 443)),
+                (123, 8443),
+                (8443, 443),
+            ),
+            // The GUI opens the port field, not the port of the path.
+            (
+                (("h.test/dav:123", 8443), ("h.test", 123)),
+                (123, 123),
+                (8443, 123),
+            ),
+        ];
+        for (((host_a, port_a), (host_b, port_b)), aerocloud, gui) in pairs {
+            let (aerocloud_a, gui_a) = ports_the_surfaces_open(host_a, port_a);
+            let (aerocloud_b, gui_b) = ports_the_surfaces_open(host_b, port_b);
+            assert_eq!(
+                (aerocloud_a, aerocloud_b),
+                aerocloud,
+                "{host_a} vs {host_b}"
+            );
+            assert_eq!((gui_a, gui_b), gui, "{host_a} vs {host_b}");
+            assert_ne!(
+                key(host_a, port_a),
+                key(host_b, port_b),
+                "{host_a} vs {host_b}"
             );
         }
     }
