@@ -2550,6 +2550,34 @@ describe('Where a used-storage figure is saved', () => {
             expect(captureIsOf(scanCaptureOf(open, '/photos'), liveOf(c))).toBe(true);
         });
 
+        // The connect splits a port written in the host off and connects to
+        // it, over the port field (splitInlineHostPort, parse_server_field):
+        // a profile `box:2222` with port 22 lands on 2222, never on 22.
+        it('reads a port written in the host before the port field, as the connect does', async () => {
+            const profile = { id: 'P', name: 'Box', protocol: 'sftp', host: 'box.example.test:2222', port: 22, username: 'u', initialPath: '/photos' } as ServerProfile;
+            const live = (server: string, port: number): ConnectionParams => ({ protocol: 'sftp', server, port, username: 'u', password: '' });
+            const lands = live('box.example.test', 2222);
+            expect(profileOwnsConnection(profile, lands)).toBe(true);
+            expect(profileMatchesConnection(profile, lands)).toBe(true);
+            expect((await adopt([{ ...profile }], lands)).savedServerId).toBe('P');
+            // The field's 22 is not where the profile connects.
+            const field = live('box.example.test', 22);
+            expect(profileOwnsConnection(profile, field)).toBe(false);
+            expect(profileMatchesConnection(profile, field)).toBe(false);
+            expect((await adopt([{ ...profile }], field)).savedServerId).toBeUndefined();
+            // Both sides written the same way still land on one port.
+            expect(profileOwnsConnection(profile, live('box.example.test:2222', 22))).toBe(true);
+            // A bracketed IPv6 host splits its port too; an unbracketed one,
+            // and a number that is no port, leave the field standing.
+            const v6 = { ...profile, host: '[2001:db8::1]:2222' } as ServerProfile;
+            expect(profileOwnsConnection(v6, live('2001:db8::1', 2222))).toBe(true);
+            expect(profileOwnsConnection(v6, live('2001:db8::1', 22))).toBe(false);
+            expect(profileOwnsConnection({ ...profile, host: '2001:db8::1' } as ServerProfile, live('2001:db8::1', 22))).toBe(true);
+            const noPort = { ...profile, host: 'box.example.test:70000' } as ServerProfile;
+            expect(profileOwnsConnection(noPort, live('box.example.test:70000', 22))).toBe(true);
+            expect(profileOwnsConnection(noPort, live('box.example.test:70000', 2222))).toBe(false);
+        });
+
         it('reads one destination where the spellings differ but the connect lands on one', async () => {
             // An implicit default port and a written one.
             const sftp = { id: 'P', name: 'Box', protocol: 'sftp', host: 'box.example.test', username: 'u', initialPath: '/photos', options: {} };

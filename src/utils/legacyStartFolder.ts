@@ -427,8 +427,8 @@ const serverHostAndPort = (source: DestinationSource): [string, number | null] =
     return [name.toLowerCase(), written];
 };
 
-/** Protocols whose connection is a host and a port (`port` field, else a
- *  port written in the host, else the protocol's or preset's default). */
+/** Protocols whose connection is a host and a port (a port written in the
+ *  host, else the `port` field, else the protocol's or preset's default). */
 const HOST_AND_PORT_PROTOCOLS: ReadonlySet<string> = new Set(['ftp', 'ftps', 'sftp', 'scp']);
 
 const bucketOf = (source: DestinationSource): string => {
@@ -440,8 +440,8 @@ const bucketOf = (source: DestinationSource): string => {
  * Where a connect of `source` lands, as one string, for the protocols whose
  * destination is fully named by the connection: WebDAV the URL it opens
  * ([`webdavConnectUrl`]) and its authentication mode; FTP, FTPS, SFTP and SCP
- * the host and the effective port (the port field, else the port written in
- * the host, else the default: 22 written or implied is one port, 2222 is
+ * the host and the effective port (the port written in the host, else the
+ * port field, else the default: 22 written or implied is one port, 2222 is
  * another); S3 the bucket and the endpoint and signing region the connect
  * uses (`resolveProfileS3Location`); any other provider its host and the
  * container (`bucket`) it opens. The user is compared by the caller.
@@ -453,7 +453,14 @@ export const destinationKey = (source: DestinationSource): string => {
     }
     if (HOST_AND_PORT_PROTOCOLS.has(protocol)) {
         const [host, written] = serverHostAndPort(source);
-        const port = (source.port || null) ?? written ?? connectionProfileDefaults(protocol, source.providerId ?? undefined).port;
+        // The connect splits a port written in the host off and connects to
+        // it, over the port field (`splitInlineHostPort` in connectToFtp;
+        // `parse_server_field` takes the field only when the host carries no
+        // port): `box:2222` with port 22 connects to 2222.
+        // A written number outside 1..65535 is no port to the split: the
+        // field (or the default) stands.
+        const inline = written !== null && written >= 1 && written <= 65535 ? written : null;
+        const port = inline ?? (source.port || null) ?? connectionProfileDefaults(protocol, source.providerId ?? undefined).port;
         return JSON.stringify([protocol, host, port]);
     }
     if (protocol === 's3') {
