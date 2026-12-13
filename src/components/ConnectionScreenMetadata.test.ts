@@ -55,7 +55,7 @@ vi.mock('./IntroHub/DiscoverPanel', () => ({
 vi.mock('./IntroHub/PortableIsolationBanner', () => ({ PortableIsolationBanner: () => null }));
 
 import { ConnectionScreen } from './ConnectionScreen';
-import { PROVIDERS, presetNeedsUserEndpoint } from '../providers/registry';
+import { PROVIDERS, presetNeedsUserEndpoint, resolveProfileS3Location } from '../providers/registry';
 import { presetTextReferences, presetTexts, resolvePresetText } from '../providers/presetText';
 import type { ProviderConfig } from '../providers/types';
 import { BACKEND_SWAP_WAIT_MS, latestSettledBackendSwapToken, swapBackend, useOAuth2, type BackendSwapDetail } from '../hooks/useOAuth2';
@@ -2041,7 +2041,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
             isFilenDesktopBridge, withFilenBridgeCredentialDefaults, scpFallbackConnectParam,
             connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
-            providerRootsAtInitialPath, scanCaptureAfterReconnect,
+            providerRootsAtInitialPath, scanCaptureAfterReconnect, resolveProfileS3Location,
             isMegaCmdQuotaProfile: () => false,
             connectionSupportsStorageQuota: () => quota !== 'none',
             // The MEGAcmd bridge preflight runs its command under a token.
@@ -2255,6 +2255,28 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             expect(run.store.get('Old')).toEqual(old);
             expect(run.store.get('Q')).toEqual(qProfile);
         });
+
+    // Review R10 on #1712 (item 2B, 2C): the switch probes the backend slot
+    // directly, so its probe carries what the tab's connect sent: the WebDAV
+    // scheme override, and the S3 endpoint and signing region a preset left
+    // implicit in the options. The backend rebuilds the slot's target with
+    // the same values (a_webdav_slot_and_tab_compare_the_scheme_each_connect_resolves,
+    // an_s3_slot_is_its_exact_signing_region_and_its_endpoint).
+    it.each([
+        ['a WebDAV tab with a scheme override', { protocol: 'webdav', server: 'dav.example.test', port: 8443, username: 'u', password: '',
+            options: { webdavScheme: 'http', basePath: '/team' } }, ['tlsMode', 'tls_mode']],
+        ['an S3 tab of a preset with implicit options', { protocol: 's3', providerId: 'ibm-cos', server: '', port: 443, username: 'AKIAFIXTURE', password: '',
+            options: { bucket: 'b' } }, ['endpoint', 'endpoint', 'region', 'region']],
+    ] as const)('probes %s with the values its connect sends', async (_label, params, keys) => {
+        const run = await switchThenScan({ liveSlot: false, saved: false, tab: { params: params as unknown as ConnectionParams, opened: null }, settled: async () => undefined });
+        const probe = run.invoke.mock.calls.find(([command]) => command === 'provider_probe_alive')?.[1] as Record<string, unknown>;
+        expect(probe).toBeDefined();
+        const [, sent] = run.providerConnects[0] as [string, Record<string, unknown>];
+        for (let k = 0; k < keys.length; k += 2) {
+            expect(sent[keys[k + 1]], keys[k + 1]).toBeTruthy();
+            expect(probe[keys[k]], keys[k]).toBe(sent[keys[k + 1]]);
+        }
+    });
     });
 });
 

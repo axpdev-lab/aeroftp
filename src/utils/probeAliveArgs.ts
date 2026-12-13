@@ -2,9 +2,10 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { connectionProtocol } from '../providers/connectionManifest';
+import { resolveProfileS3Location } from '../providers/registry';
 import { isFourSharedProvider, isOAuthProvider, type ConnectionParams, type ProviderType } from '../types';
-import { sameDestination } from './legacyStartFolder';
-import { loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
+import { destinationKey, sameDestination } from './legacyStartFolder';
+import { connectTlsMode, loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
 
 /** The arguments of `provider_probe_alive` for the tab whose connection is
  *  `params`: the account it expects in the backend's single provider slot.
@@ -12,9 +13,16 @@ import { loadedOptionOn, webdavConnectBasePath } from './profileSecurity';
  *  probe also gets the saved profile, the endpoint, and an S3 tab's bucket,
  *  endpoint and region, and finds the slot not alive unless it holds that
  *  profile on that endpoint (or, without one, that host and port). An unset port is sent unset: the backend
- *  resolves the default the connection used. */
+ *  resolves the default the connection used. An S3 tab sends the endpoint
+ *  and signing region its connect sent (`resolveProfileS3Location`: a preset
+ *  can leave them implicit in the options), a WebDAV tab the scheme override
+ *  its connect sent (`connectTlsMode`), so the backend rebuilds the target
+ *  with the connect's own rule (review R10 on #1712). */
 export const probeAliveArgs = (params: ConnectionParams | undefined, protocol?: string | null) => {
     const resolvedProtocol = protocol ?? params?.protocol ?? null;
+    const s3 = resolvedProtocol === 's3' && params
+        ? resolveProfileS3Location(params.providerId, params.options, params.server)
+        : null;
     return {
         protocol: resolvedProtocol,
         username: params?.username || null,
@@ -22,10 +30,13 @@ export const probeAliveArgs = (params: ConnectionParams | undefined, protocol?: 
         host: params?.server || null,
         port: params?.port || null,
         bucket: params?.options?.bucket || null,
-        endpoint: params?.options?.endpoint || null,
-        region: params?.options?.region || null,
+        endpoint: s3 ? s3.endpoint : params?.options?.endpoint || null,
+        region: s3 ? s3.signingRegion : params?.options?.region || null,
         basePath: webdavConnectBasePath(resolvedProtocol ?? undefined, params?.options),
-        ...(resolvedProtocol === 'webdav' && { anonymous: loadedOptionOn(params?.options, 'anonymous') }),
+        ...(resolvedProtocol === 'webdav' && {
+            anonymous: loadedOptionOn(params?.options, 'anonymous'),
+            tlsMode: connectTlsMode('webdav', params?.options) ?? null,
+        }),
     };
 };
 
@@ -37,7 +48,8 @@ const effectivePort = (params: ConnectionParams, protocol: string) =>
 /** Whether an open tab without a saved profile, `tab`, is the target a
  *  connect asks for, `wanted`: same user, server, effective port, S3
  *  bucket, endpoint and region, and WebDAV base path (the connect places the
- *  URL under it, `webdavConnectBasePath`).
+ *  URL under it, `webdavConnectBasePath`), and for WebDAV and S3 the
+ *  destination the connect resolves (`sameResolvedTarget`).
  *  Only then may the connect reuse that tab's live session (#128-C). */
 export const sameQuickConnectTarget = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean =>
     (tab.username || '') === (wanted.username || '')
@@ -46,7 +58,23 @@ export const sameQuickConnectTarget = (tab: ConnectionParams, wanted: Connection
     && (tab.options?.bucket || '') === (wanted.options?.bucket || '')
     && (tab.options?.endpoint || '') === (wanted.options?.endpoint || '')
     && (tab.options?.region || '') === (wanted.options?.region || '')
-    && sameWebdavCollection(tab, wanted, protocol);
+    && sameWebdavCollection(tab, wanted, protocol)
+    && sameResolvedTarget(tab, wanted, protocol);
+
+/** Protocols whose fields alone do not name where the connect lands: a
+ *  WebDAV scheme follows the `webdavScheme` option and the host, an S3
+ *  endpoint and signing region follow the preset. */
+const RESOLVED_TARGET_PROTOCOLS: ReadonlySet<string> = new Set(['webdav', 's3']);
+
+/** Whether `tab` and `wanted` resolve to one destination under the explicit
+ *  `protocol` ([`destinationKey`]: the WebDAV URL with its scheme, the S3
+ *  endpoint and signing region): the same host, port and fields over http
+ *  and https are two transports (review R10 on #1712). */
+const sameResolvedTarget = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean => {
+    const kind = protocol.trim().toLowerCase();
+    if (!RESOLVED_TARGET_PROTOCOLS.has(kind)) return true;
+    return destinationKey({ ...tab, protocol: kind }) === destinationKey({ ...wanted, protocol: kind });
+};
 
 /** A WebDAV collection can expose different trees to anonymous and signed-in sessions. */
 const sameWebdavCollection = (tab: ConnectionParams, wanted: ConnectionParams, protocol: string): boolean =>

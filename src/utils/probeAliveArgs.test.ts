@@ -196,6 +196,43 @@ describe('sameQuickConnectTarget', () => {
         expect(sameQuickConnectTarget(dav, { ...dav, options: { basePath: '/other' } }, 'ftp')).toBe(true);
     });
 
+    // Review R10 on #1712 (item 2A): the fields alone do not name the
+    // transport. A schemeless host on 8443 is http for one tab and https for
+    // the other: the request must not go on over the other's session.
+    it.each([undefined, 'srv_dav'])('tells two WebDAV schemes on one host and port apart (one id: %s)', savedServerId => {
+        const dav = (scheme: string | undefined, server = 'dav.example.test', id?: string): ConnectionParams => ({
+            protocol: 'webdav', server, port: 8443, username: 'alice', password: '', savedServerId: id,
+            options: { basePath: '/team', ...(scheme && { webdavScheme: scheme }) },
+        });
+        expect(sameQuickConnectTarget(dav('http'), dav('https'), 'webdav')).toBe(false);
+        expect(reusesOpenTab(dav('http', undefined, savedServerId), dav('https'), 'webdav')).toBe(false);
+        expect(reusesOpenTab(dav('http'), dav('https', undefined, savedServerId), 'webdav')).toBe(false);
+        // A private host resolves auto to http: auto and https are two transports there.
+        expect(reusesOpenTab(dav('auto', '192.168.1.5', savedServerId), dav('https', '192.168.1.5'), 'webdav')).toBe(false);
+        // Positive control: auto on a public host is https, and the same scheme is one target.
+        expect(reusesOpenTab(dav('auto', undefined, savedServerId), dav('https'), 'webdav')).toBe(true);
+        expect(reusesOpenTab(dav('http', undefined, savedServerId), dav('http'), 'webdav')).toBe(true);
+    });
+
+    it('tells two S3 presets apart that leave the endpoint and region implicit', () => {
+        // The same fields under two presets reach two services.
+        const s3 = (providerId: string): ConnectionParams => ({ protocol: 's3', providerId, server: '', username: 'AKIAFIXTURE', password: '', options: { bucket: 'b' } });
+        expect(sameQuickConnectTarget(s3('ibm-cos'), s3('digitalocean-spaces'), 's3')).toBe(false);
+        expect(reusesOpenTab(s3('ibm-cos'), { ...s3('digitalocean-spaces'), savedServerId: 'S' }, 's3')).toBe(false);
+        expect(sameQuickConnectTarget(s3('ibm-cos'), s3('ibm-cos'), 's3')).toBe(true);
+    });
+
+    // Item 2B and 2C: the probe carries what the connect resolved.
+    it('sends the WebDAV scheme override and the S3 endpoint and region the connect resolves', () => {
+        const dav = probeAliveArgs({ protocol: 'webdav', server: 'dav.example.test', port: 8443, username: 'alice', password: '', options: { webdavScheme: 'http' } }, 'webdav');
+        expect(dav).toMatchObject({ tlsMode: 'http' });
+        expect(probeAliveArgs({ protocol: 'webdav', server: 'dav.example.test', username: 'alice', password: '' }, 'webdav')).toMatchObject({ tlsMode: null });
+        const ibm = probeAliveArgs({ protocol: 's3', providerId: 'ibm-cos', server: '', username: 'AKIAFIXTURE', password: '', options: { bucket: 'b' } }, 's3');
+        expect([ibm.endpoint, ibm.region]).toEqual(['https://s3.eu-de.cloud-object-storage.appdomain.cloud', 'eu-de']);
+        // A generic S3 tab with no region signs with us-east-1, as its connect does.
+        expect(probeAliveArgs({ protocol: 's3', server: '', username: 'k', password: '', options: { bucket: 'b' } }, 's3').region).toBe('us-east-1');
+    });
+
     it('sends the S3 bucket, endpoint and region to the probe', () => {
         const args = probeAliveArgs({ server: '', username: 'k', password: '', options: { bucket: 'photos', endpoint: 'https://minio.example:9000', region: 'eu-west-1' } }, 's3');
         expect([args.bucket, args.endpoint, args.region]).toEqual(['photos', 'https://minio.example:9000', 'eu-west-1']);

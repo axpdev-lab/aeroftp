@@ -4307,6 +4307,10 @@ struct ProbeIdentity<'a> {
     region: Option<&'a str>,
     /// WebDAV collection base path (`options.basePath` / `extra.base_path`).
     base_path: Option<&'a str>,
+    /// The WebDAV scheme override the tab's connect sent (`tls_mode`:
+    /// `http`, `https`, `auto`), so its target is rebuilt with the connect's
+    /// scheme rule.
+    tls_mode: Option<&'a str>,
     /// An anonymous WebDAV tree may differ even at the same profile and URL.
     anonymous: bool,
 }
@@ -4379,16 +4383,23 @@ fn without_port_suffix(host: &str) -> &str {
 /// any `?query` or `#fragment` as `WebDavProvider::build_url` does, and parsed,
 /// which normalizes it (`/./`, case). Parsed whole, a base path's trailing
 /// space would be trimmed; before the `/` it is part of the collection's name.
+/// `tls_mode` is the scheme override as the connect stores it (an empty one is
+/// not stored), so the scheme is the one the connect resolves: a scheme
+/// written in the host first, then the override, then the port and the host.
 /// `None` when the connect would refuse the settings.
 fn webdav_connect_target(
     host: &str,
     port: Option<u16>,
     username: Option<&str>,
     base_path: Option<&str>,
+    tls_mode: Option<&str>,
 ) -> Option<url::Url> {
     let mut extra = HashMap::new();
     if let Some(base_path) = base_path {
         extra.insert("base_path".to_string(), base_path.to_string());
+    }
+    if let Some(tls_mode) = tls_mode.filter(|mode| !mode.is_empty()) {
+        extra.insert("tls_mode".to_string(), tls_mode.to_string());
     }
     let config = ProviderConfig {
         name: String::new(),
@@ -4407,39 +4418,21 @@ fn webdav_connect_target(
     url::Url::parse(&format!("{}/{}", base.trim_end_matches('/'), tail)).ok()
 }
 
-/// The scheme a WebDAV host writes itself, as the connect reads it
-/// (`webdav`/`dav` are `http`, `webdavs`/`davs` are `https`). `None` when the
-/// host writes none: its scheme then also depends on a TLS choice a tab does
-/// not carry, so it cannot tell two targets apart.
-fn written_webdav_scheme(host: &str) -> Option<&'static str> {
-    match endpoint_of(host).scheme.as_deref() {
-        Some("http" | "webdav" | "dav") => Some("http"),
-        Some("https" | "webdavs" | "davs") => Some("https"),
-        _ => None,
-    }
-}
-
 /// Whether two WebDAV connect targets are the same collection: the same path
-/// and query, and, where `compare_host`, the same host and port, and the same
-/// scheme where both hosts write one (`written_schemes`). The port is each
-/// URL's own, as the request uses it: the one written in the URL, else the
-/// scheme's default (the connect writes a non-default configured port into
-/// the URL, and a host with its own scheme keeps that scheme's).
-fn same_webdav_target(
-    expected: &url::Url,
-    actual: &url::Url,
-    written_schemes: (Option<&str>, Option<&str>),
-    compare_host: bool,
-) -> bool {
+/// and query, and, where `compare_host`, the same scheme, host and port. Both
+/// targets come from [`webdav_connect_target`] with their own scheme
+/// override, so the scheme is the one each connect resolves, written in the
+/// host or not: `http` and `https` on one host and port are two transports
+/// (review R10 on #1712). The port is each URL's own, as the request uses it:
+/// the one written in the URL, else the scheme's default (the connect writes a
+/// non-default configured port into the URL, and a host with its own scheme
+/// keeps that scheme's).
+fn same_webdav_target(expected: &url::Url, actual: &url::Url, compare_host: bool) -> bool {
     let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
-    let schemes_agree = match written_schemes {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
     path(expected) == path(actual)
         && expected.query() == actual.query()
         && (!compare_host
-            || (schemes_agree
+            || (expected.scheme() == actual.scheme()
                 && expected.host_str() == actual.host_str()
                 && expected.port_or_known_default() == actual.port_or_known_default()))
 }
@@ -4552,22 +4545,35 @@ fn slot_matches_identity(
         (None, Some(_)) if config.provider_type == ProviderType::S3 => return false,
         _ => {}
     }
-    // An S3 custom endpoint and region, where both sides name them.
-    if let (Some(endpoint), Some(actual)) = (
+    // A custom endpoint and a region, where both sides name them. An S3 slot
+    // is its endpoint and signing region: a tab that names an endpoint the
+    // slot has not (or the reverse), or no region beside the slot's, cannot
+    // be shown to be the slot's account, and the region compares exactly, as
+    // the provider signs with its bytes (SigV4's credential scope, review R10
+    // on #1712).
+    let is_s3 = config.provider_type == ProviderType::S3;
+    match (
         expected.endpoint.map(str::trim).filter(|e| !e.is_empty()),
-        config.extra.get("endpoint"),
+        config
+            .extra
+            .get("endpoint")
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty()),
     ) {
-        if !same_endpoint(endpoint, actual, 0, 0, true) {
+        (Some(endpoint), Some(actual)) if !same_endpoint(endpoint, actual, 0, 0, true) => {
             return false;
         }
+        (Some(_), None) | (None, Some(_)) if is_s3 => return false,
+        _ => {}
     }
-    if let (Some(region), Some(actual)) = (
+    match (
         expected.region.map(str::trim).filter(|r| !r.is_empty()),
-        config.extra.get("region"),
+        config.extra.get("region").map(|r| r.trim()),
     ) {
-        if !region.eq_ignore_ascii_case(actual.trim()) {
-            return false;
-        }
+        (Some(region), Some(actual)) if is_s3 && region != actual => return false,
+        (Some(region), Some(actual)) if !region.eq_ignore_ascii_case(actual) => return false,
+        (None, Some(_)) if is_s3 => return false,
+        _ => {}
     }
     let port = expected
         .port
@@ -4599,23 +4605,19 @@ fn slot_matches_identity(
             expected.port.filter(|port| *port != 0),
             expected.username,
             expected.base_path,
+            expected.tls_mode,
         );
         let actual_target = webdav_connect_target(
             act_host.unwrap_or(NO_HOST),
             config.port,
             config.username.as_deref(),
             slot_base_path,
+            config.extra.get("tls_mode").map(String::as_str),
         );
         match (expected_target, actual_target) {
-            (Some(exp), Some(act)) => same_webdav_target(
-                &exp,
-                &act,
-                (
-                    exp_host.and_then(written_webdav_scheme),
-                    act_host.and_then(written_webdav_scheme),
-                ),
-                exp_host.is_some() && act_host.is_some(),
-            ),
+            (Some(exp), Some(act)) => {
+                same_webdav_target(&exp, &act, exp_host.is_some() && act_host.is_some())
+            }
             _ => false,
         }
     };
@@ -4686,6 +4688,7 @@ pub async fn provider_probe_alive(
     endpoint: Option<String>,
     region: Option<String>,
     base_path: Option<String>,
+    tls_mode: Option<String>,
     anonymous: Option<bool>,
 ) -> Result<bool, String> {
     let expected = ProbeIdentity {
@@ -4698,6 +4701,7 @@ pub async fn provider_probe_alive(
         endpoint: endpoint.as_deref(),
         region: region.as_deref(),
         base_path: base_path.as_deref(),
+        tls_mode: tls_mode.as_deref(),
         anonymous: anonymous.unwrap_or(false),
     };
     Ok(probe_alive_inner(&state, &expected, PROBE_ALIVE_TIMEOUT).await)
@@ -24481,6 +24485,7 @@ mod tests {
             host: Some(Box::leak(host.to_string().into_boxed_str())),
             port: Some(port),
             base_path: None,
+            tls_mode: None,
             anonymous: false,
             bucket: None,
             endpoint: None,
@@ -24891,7 +24896,9 @@ mod tests {
     }
 
     // #1514 round 2 (CodeRabbit): an S3 tab without a bucket, or on another
-    // endpoint or region, is not the slot's account.
+    // endpoint or region, is not the slot's account. The region compares
+    // exactly: the provider signs with its bytes, so `EU-WEST-1` is another
+    // credential scope than `eu-west-1` (review R10 on #1712).
     #[test]
     fn an_s3_tab_must_name_the_slots_bucket_endpoint_and_region() {
         let mut slot = probe_config("", 443, "key");
@@ -24917,28 +24924,187 @@ mod tests {
         assert!(slot_matches_identity(
             &slot,
             Some("srv_s3"),
+            &tab(Some("photos"), one, Some("eu-west-1"))
+        ));
+        assert!(!slot_matches_identity(
+            &slot,
+            Some("srv_s3"),
             &tab(Some("photos"), one, Some("EU-WEST-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(None, one, None)
+            &tab(None, one, Some("eu-west-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.two.example:9000"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.two.example:9000"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.one.example:9001"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.one.example:9001"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
             &tab(Some("photos"), one, Some("us-east-1"))
         ));
+    }
+
+    // Review R10 on #1712 (item 2C): an S3 slot is its endpoint and the
+    // signing region its provider signs with. The region compares exactly
+    // (`Lab-1` is not `lab-1`), the endpoint's host without case; a tab that
+    // names no region, or names an endpoint the slot has not (or the reverse),
+    // cannot be shown to be the slot's account.
+    #[test]
+    fn an_s3_slot_is_its_exact_signing_region_and_its_endpoint() {
+        let mut slot = probe_config("", 443, "AKIAFIXTURE");
+        slot.provider_type = ProviderType::S3;
+        slot.host = String::new();
+        slot.extra.insert("bucket".to_string(), "b".to_string());
+        slot.extra.insert(
+            "endpoint".to_string(),
+            "https://gateway.example.test".to_string(),
+        );
+        slot.extra.insert("region".to_string(), "Lab-1".to_string());
+        let tab = |endpoint, region, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            bucket: Some("b"),
+            endpoint,
+            region,
+            ..probe_for("", 443, "AKIAFIXTURE", profile)
+        };
+        let gateway = Some("https://gateway.example.test");
+        for profile in [None, Some("srv_s3")] {
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, Some("lab-1"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, None, profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(None, Some("Lab-1"), profile)
+            ));
+            // Positive control: the host name in another case, the region as
+            // signed.
+            assert!(slot_matches_identity(
+                &slot,
+                profile,
+                &tab(
+                    Some("HTTPS://Gateway.Example.Test/"),
+                    Some("Lab-1"),
+                    profile
+                )
+            ));
+        }
+        // An AWS slot (no endpoint) is not a tab of a custom endpoint.
+        let mut aws = slot.clone();
+        aws.extra.remove("endpoint");
+        assert!(!slot_matches_identity(
+            &aws,
+            None,
+            &tab(gateway, Some("Lab-1"), None)
+        ));
+        assert!(slot_matches_identity(
+            &aws,
+            None,
+            &tab(None, Some("Lab-1"), None)
+        ));
+    }
+
+    // Review R10 on #1712 (item 2B): the switch probes the slot directly. Both
+    // targets are built with the connect's scheme rule, the slot's `tls_mode`
+    // and the tab's included, and the resolved schemes compare even when no
+    // host writes one; a scheme written in the host still wins.
+    #[test]
+    fn a_webdav_slot_and_tab_compare_the_scheme_each_connect_resolves() {
+        let slot_with = |host: &str, tls_mode: Option<&str>| {
+            let mut slot = probe_config(host, 8443, "alice");
+            slot.provider_type = ProviderType::WebDav;
+            slot.extra
+                .insert("base_path".to_string(), "/team".to_string());
+            if let Some(mode) = tls_mode {
+                slot.extra.insert("tls_mode".to_string(), mode.to_string());
+            }
+            slot
+        };
+        let tab = |host: &'static str, tls_mode: Option<&'static str>, profile| ProbeIdentity {
+            protocol: Some("webdav"),
+            base_path: Some("/team"),
+            tls_mode,
+            ..probe_for(host, 8443, "alice", profile)
+        };
+        for profile in [None, Some("srv_dav")] {
+            // A public host on 8443: auto is https.
+            let auto = slot_with("dav.example.test", None);
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            // The slot's own override counts.
+            let http = slot_with("dav.example.test", Some("http"));
+            assert!(!slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            assert!(slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            // A private host on 8443: auto is http.
+            let lan = slot_with("192.168.1.5", None);
+            assert!(!slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("auto"), profile)
+            ));
+            // A scheme written in the host wins over the override.
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("https://dav.example.test:8443/team", Some("http"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("http://dav.example.test:8443/team", Some("https"), profile)
+            ));
+        }
     }
 
     // #1514 round 2 (CodeRabbit): WebDAV connects to the port in its URL.
@@ -25135,8 +25301,8 @@ mod tests {
             None,
             &written_port_tab("https://dav.example.test:8443/dav")
         ));
-        // Only a written scheme tells targets apart: a scheme-less host's also
-        // depends on a TLS choice the tab does not carry.
+        // A scheme-less slot host with an `http` override is the http target a
+        // tab writing `http://` names.
         let mut https_slot = probe_config("dav.example.test/dav", 8443, "u");
         https_slot.provider_type = ProviderType::WebDav;
         https_slot
@@ -25200,7 +25366,8 @@ mod tests {
         // The probe's target is the URL the connect builds for the slot.
         let connect =
             crate::providers::types::WebDavConfig::from_provider_config(&slot_cfg).unwrap();
-        let probe = webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/")).unwrap();
+        let probe =
+            webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/"), None).unwrap();
         assert_eq!(probe, url::Url::parse(&connect.url).unwrap());
         assert_eq!(probe.path().trim_end_matches('/'), "/dav/bob");
     }
@@ -29977,6 +30144,7 @@ mod restored_transfer_owner_tests {
                 endpoint: None,
                 region: None,
                 base_path: Some("/files/"),
+                tls_mode: Some("https"),
                 anonymous: false,
             };
             assert!(
