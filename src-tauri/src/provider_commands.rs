@@ -4256,7 +4256,7 @@ fn endpoint_of(text: &str) -> Endpoint<'_> {
 /// builds its target from the host without it.
 /// The providers that never read `ProviderConfig::port`: their host (or
 /// base URL) is the only place a port can live.
-fn host_carries_port(provider_type: ProviderType) -> bool {
+pub(crate) fn host_carries_port(provider_type: ProviderType) -> bool {
     matches!(
         provider_type,
         ProviderType::Swift | ProviderType::GitLab | ProviderType::Immich

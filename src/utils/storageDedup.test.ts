@@ -364,6 +364,38 @@ describe('storageDedup', () => {
     ];
     /* dedup-port-cases:end */
 
+    // One table for both twins: the Rust test reads the JSON between the
+    // markers (`a_port_written_at_the_end_of_the_path_is_the_key_port`).
+    /* dedup-path-port-cases:begin */
+    const DEDUP_PATH_PORT_CASES: Array<{ host: string; port: number; key: string }> = [
+        { "host": "h.test/dav:123", "port": 443, "key": "webdav:nextcloud:h.test:123:alice" },
+        { "host": "h.test/dav:123", "port": 8443, "key": "webdav:nextcloud:h.test:123:alice" },
+        { "host": "h.test/dav", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
+        { "host": "h.test:8080/dav:123", "port": 443, "key": "webdav:nextcloud:h.test:8080:alice" },
+        { "host": "https://h.test/dav:123", "port": 0, "key": "webdav:nextcloud:h.test:alice" },
+        { "host": "h.test/dav?v=a:123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
+        { "host": "h.test/dav#a:123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
+        { "host": "h.test/dav:+123", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
+        { "host": "h.test/dav:99999", "port": 8443, "key": "webdav:nextcloud:h.test:8443:alice" },
+        { "host": "h.test/dav:443", "port": 8443, "key": "webdav:nextcloud:h.test:alice" }
+    ];
+    /* dedup-path-port-cases:end */
+
+    it('a WebDAV path that ends in a port keys with that port', () => {
+        // `h.test/dav:123` is the form CloudPanel saves and AeroCloud opens
+        // port 123 for it: keyed with the port field 443 it was one drive
+        // with `h.test:443`, and the quota of two servers was merged.
+        for (const c of DEDUP_PATH_PORT_CASES) {
+            const key = getStorageDedupKey(make({
+                id: 'n', protocol: 'webdav', providerId: 'nextcloud', host: c.host, port: c.port, username: 'alice',
+            }));
+            expect(key, `${c.host} port ${c.port}`).toBe(c.key);
+        }
+        const pathPort = make({ id: 'a', protocol: 'webdav', providerId: 'nextcloud', host: 'h.test/dav:123', port: 443, username: 'alice' });
+        const defaultPort = make({ id: 'b', protocol: 'webdav', providerId: 'nextcloud', host: 'h.test:443', port: 443, username: 'alice' });
+        expect(getStorageDedupKey(pathPort)).not.toBe(getStorageDedupKey(defaultPort));
+    });
+
     it('a user-hosted WebDAV host with no port keys with the port its scheme connects to', () => {
         // `http://nas.example` connects to port 80: keyed with 443 it was two
         // drives beside `http://nas.example:80`, and the quota counted twice.

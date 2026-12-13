@@ -339,13 +339,32 @@ export const hostedNextcloudPresetForHost = (host: string | undefined): string |
 };
 
 /**
+ * The port a host without a scheme writes at the end of its path
+ * (`h.test/dav:123`, the form CloudPanel saves, which AeroCloud connects to
+ * through `cloud_provider_factory::parse_server_field`): the digits after the
+ * last `:` of a path that carries no query or fragment, when they are a valid
+ * port. A `:digits` inside a query or a fragment is part of it. Mirrors the
+ * Rust `webdav_path_port`.
+ */
+const webDavPathPort = (rawHost: string | undefined): number | undefined => {
+    const raw = (rawHost ?? '').trim();
+    const start = raw.search(/[/?#]/);
+    if (start === -1) return undefined;
+    const path = raw.slice(start);
+    if (/[?#]/.test(path)) return undefined;
+    const written = /:(\d+)$/.exec(path);
+    const port = written ? Number(written[1]) : undefined;
+    return port !== undefined && port <= 65535 ? port : undefined;
+};
+
+/**
  * The host (without its port) and the port a WebDAV profile connects to, read
- * as `WebDavConfig::from_provider_config` builds the URL: a port written in
- * the host wins; a host with a scheme is the URL as it is, so its port is the
- * scheme's and the port field is not used; a host without a scheme takes the
- * port field, else 443. The port is kept out of the host so `:8443` in the
- * host and in the port field key alike. Mirrors the Rust
- * `effective_webdav_endpoint`.
+ * as the connection reads the server field: a port written after the host
+ * wins; a host with a scheme is the URL as it is, so its port is the scheme's
+ * and the port field is not used; a host without a scheme takes a port written
+ * at the end of its path (`webDavPathPort`), then the port field, else 443.
+ * The port is kept out of the host so `:8443` in the host and in the port
+ * field key alike. Mirrors the Rust `effective_webdav_endpoint`.
  */
 const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: number } => {
     const normalized = normalizeHost(server.host);
@@ -353,7 +372,9 @@ const effectiveWebDavEndpoint = (server: ServerProfile): { host: string; port: n
     const host = embedded ? normalized.slice(0, embedded.index) : normalized;
     const port = embedded
         ? Number(embedded[1])
-        : webDavSchemePort(server.host) ?? (server.port || defaultWebDavPort(server.host));
+        : webDavSchemePort(server.host)
+            ?? webDavPathPort(server.host)
+            ?? (server.port || defaultWebDavPort(server.host));
     return { host, port };
 };
 

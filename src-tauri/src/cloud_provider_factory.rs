@@ -2876,6 +2876,53 @@ mod tests {
         assert_eq!(port, Some(8080));
     }
 
+    /// AeroCloud's direct-auth builder ([`direct_provider_config`]) and
+    /// AeroAgent ([`crate::ai_tools::agent_provider_type`]) split the server
+    /// field with [`parse_server_field`] and hand the port over apart. Swift,
+    /// GitLab and Immich never read `ProviderConfig::port`
+    /// (`host_carries_port`): routed through either reader, a field such as
+    /// `gateway.test:8443/group/project` would reach the standard port, while
+    /// the GUI connect, which keeps the field whole for them, reaches 8443.
+    /// Neither reader dispatches them, so every surface opens the endpoint
+    /// the GUI opens; a protocol added to either reader must first keep its
+    /// port where its provider reads it.
+    #[test]
+    fn no_reader_that_splits_the_server_field_opens_a_host_only_provider() {
+        use crate::provider_commands::host_carries_port;
+        let manifest = crate::connection_manifest::manifest();
+        let tokens: Vec<&str> = manifest
+            .protocols
+            .iter()
+            .flat_map(|spec| std::iter::once(&spec.token).chain(&spec.aliases))
+            .chain(manifest.aliases.keys())
+            .map(String::as_str)
+            .collect();
+        // The scan sees the three providers, so it is not vacuous.
+        for token in ["swift", "gitlab", "immich"] {
+            let kind = crate::connection_manifest::provider_type(token).expect(token);
+            assert!(
+                tokens.contains(&token) && host_carries_port(kind),
+                "{token}"
+            );
+        }
+        let mut dispatched = 0;
+        for token in tokens {
+            for (reader, kind) in [
+                ("AeroCloud", direct_provider_type(token)),
+                ("AeroAgent", crate::ai_tools::agent_provider_type(token)),
+            ] {
+                if let Some(kind) = kind {
+                    dispatched += 1;
+                    assert!(
+                        !host_carries_port(kind),
+                        "{reader} splits the server field of `{token}`, whose provider reads its port from the host alone"
+                    );
+                }
+            }
+        }
+        assert!(dispatched >= 30, "{dispatched}");
+    }
+
     /// Every existing Yandex Disk AeroCloud config is matched by this digest:
     /// a different value here changes every such identity, and each config
     /// would start a fresh index. The golden values were computed by hand from

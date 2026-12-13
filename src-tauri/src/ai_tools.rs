@@ -2101,6 +2101,38 @@ pub(crate) async fn create_temp_provider(
     create_temp_provider_expecting(server, None).await
 }
 
+/// The provider AeroAgent opens a saved profile of `protocol` with
+/// ([`create_temp_provider_expecting`]), `None` for a protocol it refuses.
+/// Every type here gets its server field split by
+/// [`crate::cloud_provider_factory::parse_server_field`] and its port handed
+/// over apart, so none may be one that reads its port from the host alone
+/// (`host_carries_port`), pinned by
+/// `no_reader_that_splits_the_server_field_opens_a_host_only_provider`.
+pub(crate) fn agent_provider_type(protocol: &str) -> Option<crate::providers::ProviderType> {
+    use crate::providers::ProviderType;
+    Some(match protocol {
+        "ftp" => ProviderType::Ftp,
+        "ftps" => ProviderType::Ftps,
+        "sftp" => ProviderType::Sftp,
+        "scp" => ProviderType::Scp,
+        "webdav" => ProviderType::WebDav,
+        "s3" => ProviderType::S3,
+        "mega" => ProviderType::Mega,
+        "proton" | "protondrive" => ProviderType::Proton,
+        "azure" => ProviderType::Azure,
+        "filen" => ProviderType::Filen,
+        "internxt" => ProviderType::Internxt,
+        "kdrive" => ProviderType::KDrive,
+        "jottacloud" => ProviderType::Jottacloud,
+        "filelu" => ProviderType::FileLu,
+        "koofr" => ProviderType::Koofr,
+        "opendrive" => ProviderType::OpenDrive,
+        "yandexdisk" => ProviderType::YandexDisk,
+        "twake" => ProviderType::Twake,
+        _ => return None,
+    })
+}
+
 /// [`create_temp_provider`] for a call approved for `server` while it
 /// connected to `expected`: the profile is checked against that identity on
 /// the same JSON the connection is opened with, so a profile edited to
@@ -2197,28 +2229,8 @@ pub(crate) async fn create_temp_provider_expecting(
         password,
     };
 
-    use crate::providers::ProviderType;
-    let provider_type = match server.protocol.as_str() {
-        "ftp" => ProviderType::Ftp,
-        "ftps" => ProviderType::Ftps,
-        "sftp" => ProviderType::Sftp,
-        "scp" => ProviderType::Scp,
-        "webdav" => ProviderType::WebDav,
-        "s3" => ProviderType::S3,
-        "mega" => ProviderType::Mega,
-        "proton" | "protondrive" => ProviderType::Proton,
-        "azure" => ProviderType::Azure,
-        "filen" => ProviderType::Filen,
-        "internxt" => ProviderType::Internxt,
-        "kdrive" => ProviderType::KDrive,
-        "jottacloud" => ProviderType::Jottacloud,
-        "filelu" => ProviderType::FileLu,
-        "koofr" => ProviderType::Koofr,
-        "opendrive" => ProviderType::OpenDrive,
-        "yandexdisk" => ProviderType::YandexDisk,
-        "twake" => ProviderType::Twake,
-        other => return Err(format!("Unsupported protocol: {}", other)),
-    };
+    let provider_type = agent_provider_type(&server.protocol)
+        .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?;
 
     let (parsed_host, embedded_port) =
         crate::cloud_provider_factory::parse_server_field(&creds.server);
