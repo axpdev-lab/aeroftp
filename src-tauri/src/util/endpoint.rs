@@ -187,23 +187,19 @@ pub(crate) fn server_field_with_port(server: &str, port: Option<u64>) -> String 
     format!("{authority}:{port}{rest}")
 }
 
-/// `server` with the port its authority writes replaced by `port`, for a
-/// reader whose explicit port must win over the one the field writes (an
-/// AeroCloud job's `port` param): [`split_server_field`] keeps
-/// `h:80/dav:123` whole, so the builder would read 80 again. Only a
-/// schemeless field whose authority names a port changes, the path and any
-/// tail stay as written; a URL keeps its own authority, and a field whose
-/// authority names no port is returned as it is (the separate port applies).
-pub(crate) fn with_authority_port(server: &str, port: u16) -> String {
-    if has_server_url_scheme(server) {
-        return server.to_string();
+/// Replace a WebDAV port retained by [`split_server_field`]. Both
+/// `h:80/dav:123` and CloudPanel's `h/dav:123:80` name the path `/dav:123`.
+/// Read the original port once, then put the job port in the authority so
+/// the builder cannot read the collection suffix as a second port.
+/// Full URLs keep their authority. With no embedded port, config.port applies.
+pub(crate) fn with_job_port(server: &str, port: u16) -> String {
+    let (text, embedded) = read_server_field(server);
+    if embedded.is_none() {
+        return text;
     }
-    let end = server.find(['/', '?', '#']).unwrap_or(server.len());
-    let (authority, rest) = server.split_at(end);
-    match split_authority_port(authority) {
-        (bare, Some(_)) => format!("{bare}:{port}{rest}"),
-        (_, None) => server.to_string(),
-    }
+    let end = text.find(['/', '?', '#']).unwrap_or(text.len());
+    let (authority, rest) = text.split_at(end);
+    format!("{authority}:{port}{rest}")
 }
 
 #[cfg(test)]

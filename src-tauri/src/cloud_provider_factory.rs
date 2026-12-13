@@ -1410,18 +1410,29 @@ fn direct_provider_config(
         &config.connection_params,
     );
 
-    // Port priority: connection_params > embedded in server field > provider default
-    let job_port = extra.get("port").and_then(|p| p.parse::<u16>().ok());
-    let port = job_port.or(embedded_port);
-    // The WebDAV builder reads a port the host still writes before the
-    // config's: a job port replaces it there too, or `h.test:80/dav:123`
-    // (kept whole by the split) would open port 80 whatever the job says
-    // (round 12 on #1712, R12-1).
-    let host = match (provider_type, job_port) {
-        (ProviderType::WebDav, Some(job_port)) => {
-            crate::util::endpoint::with_authority_port(&host, job_port)
+    // Only the job can override a WebDAV server field. The merged options
+    // can also contain a profile's options.port, even with no job params.
+    let (host, port) = if provider_type == ProviderType::WebDav {
+        let job_port = config
+            .connection_params
+            .get("port")
+            .and_then(|value| match value {
+                serde_json::Value::String(text) => text.parse::<u16>().ok(),
+                _ => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+            });
+        match job_port {
+            Some(port) => (
+                crate::util::endpoint::with_job_port(&host, port),
+                Some(port),
+            ),
+            None => (host, embedded_port),
         }
-        _ => host,
+    } else {
+        let port = extra
+            .get("port")
+            .and_then(|p| p.parse::<u16>().ok())
+            .or(embedded_port);
+        (host, port)
     };
 
     let mut provider_config = ProviderConfig {
@@ -2080,69 +2091,161 @@ mod tests {
         partitions::store_credential_for_user(&store, user, "server_srv_job", "server", "pw")
             .expect("store the password");
 
-        for (host, job_port, url, answers) in [
-            ("h.test:80/dav:123", None, "http://h.test/dav:123", true),
+        let mut mismatches = Vec::new();
+        for (host, option_port, job_port, url, answers) in [
             (
                 "h.test:80/dav:123",
-                Some(443),
+                None,
+                serde_json::Value::Null,
+                "http://h.test/dav:123",
+                true,
+            ),
+            (
+                "h.test:80/dav:123",
+                None,
+                serde_json::json!(443),
                 "https://h.test/dav:123",
                 false,
             ),
             (
                 "h.test:80/dav:123",
-                Some(8443),
+                None,
+                serde_json::json!(8443),
                 "https://h.test:8443/dav:123",
                 false,
             ),
-            ("[::1]:80/dav:123", None, "http://[::1]/dav:123", true),
             (
                 "[::1]:80/dav:123",
-                Some(443),
+                None,
+                serde_json::Value::Null,
+                "http://[::1]/dav:123",
+                true,
+            ),
+            (
+                "[::1]:80/dav:123",
+                None,
+                serde_json::json!(443),
                 "https://[::1]/dav:123",
                 false,
             ),
+            (
+                "[::1]:80/dav:123",
+                None,
+                serde_json::json!(8443),
+                "http://[::1]:8443/dav:123",
+                false,
+            ),
+            // CloudPanel appended the port after a collection ending in :digits.
+            (
+                "h.test/dav:80:123",
+                None,
+                serde_json::Value::Null,
+                "https://h.test:123/dav:80",
+                true,
+            ),
+            (
+                "h.test/dav:80:123",
+                None,
+                serde_json::json!(443),
+                "https://h.test/dav:80",
+                false,
+            ),
+            (
+                "h.test/dav:123:80",
+                None,
+                serde_json::json!(443),
+                "https://h.test/dav:123",
+                false,
+            ),
+            // An option in the profile is not an explicit job override.
+            (
+                "h.test:443/dav:123",
+                Some(80),
+                serde_json::Value::Null,
+                "https://h.test/dav:123",
+                true,
+            ),
+            (
+                "h.test:443/dav:123",
+                Some(80),
+                serde_json::json!("8443"),
+                "https://h.test:8443/dav:123",
+                false,
+            ),
+            (
+                "h.test:443/dav",
+                Some(80),
+                serde_json::Value::Null,
+                "https://h.test/dav",
+                true,
+            ),
             // Controls: the CloudPanel form without a job port, and a job
             // port beside a field whose authority names none.
-            ("h.test/dav:123", None, "https://h.test:123/dav", true),
-            ("h.test/dav", Some(8443), "https://h.test:8443/dav", false),
+            (
+                "h.test/dav:123",
+                None,
+                serde_json::Value::Null,
+                "https://h.test:123/dav",
+                true,
+            ),
+            (
+                "h.test/dav",
+                None,
+                serde_json::json!(8443),
+                "https://h.test:8443/dav",
+                false,
+            ),
             // A full URL keeps its own authority, as before.
             (
                 "http://h.test:80/dav:123",
-                Some(443),
+                None,
+                serde_json::json!(443),
                 "http://h.test:80/dav:123",
                 true,
             ),
         ] {
-            let profile = serde_json::json!({
+            let mut profile = serde_json::json!({
                 "id": "srv_job", "name": "Job", "protocol": "webdav",
                 "host": host, "username": "u",
                 "options": { "webdavScheme": "auto" },
             });
+            profile[crate::jianguoyun_dav_folder::FIELD] = "present".into();
+            // Each row supplies a fresh answer, even when reusing the profile id.
+            profile[crate::jianguoyun_dav_folder::STATED_FIELD] = true.into();
+            if let Some(port) = option_port {
+                profile["options"]["port"] = port.into();
+            }
             partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
                 .expect("store the profile");
             let config = CloudConfig {
                 protocol_type: "webdav".into(),
                 server_profile: "Job".into(),
                 server_profile_id: Some("srv_job".into()),
-                connection_params: match job_port {
-                    Some(port) => serde_json::json!({ "port": port }),
-                    None => serde_json::Value::Null,
+                connection_params: if job_port.is_null() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "port": job_port })
                 },
                 ..CloudConfig::default()
             };
+            let saved = saved_profile(&store, &config, Some(user)).unwrap().unwrap();
+            assert_eq!(saved[crate::jianguoyun_dav_folder::FIELD], "present");
             let (cloud_profile, provider_config) =
                 direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
                     .expect("the AeroCloud producer builds");
             let cloud_profile = cloud_profile.expect("the saved profile");
             let opened = crate::providers::types::WebDavConfig::opened_url(&provider_config)
                 .expect("the URL the WebDAV provider opens");
-            assert_eq!(opened, url, "{host} job port {job_port:?}");
-            assert_eq!(
-                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config),
-                answers,
-                "{host} job port {job_port:?} identity"
-            );
+            let matches =
+                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config);
+            let kept = cloud_profile
+                .get(crate::jianguoyun_dav_folder::FIELD)
+                .and_then(|v| v.as_str());
+            if opened != url || matches != answers || kept != answers.then_some("present") {
+                mismatches.push(format!("{host} job {job_port:?}: got {opened}, matches={matches}, kept={kept:?}, expected {url}, answers={answers}"));
+            }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
         CredentialStore::clear_cache();
     }
 
