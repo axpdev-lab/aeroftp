@@ -1734,23 +1734,14 @@ pub async fn execute_tool(
                     {
                         hook();
                     }
-                    // The preview record is published only now that a usable
-                    // preview completed: a dry run whose scan timed out or
-                    // failed (errors, or paths the scan could not see) leaves
-                    // the previous record untouched, so an apply stays bound
-                    // to the last completed preview, never to a folder no
-                    // completed preview showed. A preview whose local folder
-                    // moved during the scan publishes nothing; the caller is
-                    // told so below, and a later apply on the moved-to folder
-                    // finds no record and is refused.
-                    let mut preview_published = false;
-                    let mut preview_notice: Option<String> = None;
-                    if dry_run && report.errors.is_empty() && report.unseen_paths.is_empty() {
-                        match record_sync_preview(&local_key, &local_dir, &remote_dir, &opened) {
-                            Ok(()) => preview_published = true,
-                            Err(notice) => preview_notice = Some(notice),
-                        }
-                    }
+                    // Only a usable preview is recorded for an apply: a dry
+                    // run whose scan failed (errors, or paths the scan could
+                    // not see) leaves the previous record untouched, so an
+                    // apply stays bound to the last completed preview, never
+                    // to a folder no completed preview showed. The record is
+                    // published after the last await of this call, below.
+                    let usable_preview =
+                        dry_run && report.errors.is_empty() && report.unseen_paths.is_empty();
                     // Uniform error envelope: `errors: [{message, path?, operation?}]`.
                     // Also expose a lightweight `error` scalar for back-compat with
                     // consumers that treat the old single-string shape.
@@ -1981,16 +1972,6 @@ pub async fn execute_tool(
                     // to keep a response inside the MCP size limit, and two
                     // lists of a thousand paths each would defeat it.
                     if let Value::Object(map) = &mut payload {
-                        if dry_run {
-                            // Whether this dry run published a preview an
-                            // apply can be bound to: false when the scan was
-                            // unusable or the local folder moved during it,
-                            // with the reason in `preview_notice`.
-                            map.insert("preview_applicable".into(), Value::Bool(preview_published));
-                            if let Some(notice) = &preview_notice {
-                                map.insert("preview_notice".into(), notice.clone().into());
-                            }
-                        }
                         map.extend(sync_boundaries_json(&report, summary_only));
                         map.insert(
                             "download_segments".into(),
@@ -2013,7 +1994,42 @@ pub async fn execute_tool(
                     // overall duration of a sync, and it guarantees the next
                     // call (whether another sync or an upload_file) starts on
                     // a pristine control channel.
+                    #[cfg(test)]
+                    before_exit_invalidate(&opened.profile_id).await;
                     let _ = pool.invalidate(&server).await;
+                    // The preview is published here, after the last await of
+                    // the call, in the same synchronous stretch that returns
+                    // the answer: the MCP wall-clock timeout drops the call at
+                    // an await, so a preview the caller never receives (its
+                    // final invalidate waited on the pool map past the
+                    // deadline) leaves the previous record and any stale mark
+                    // untouched instead of authorizing an apply on a plan
+                    // nobody saw (review on #1712, comment 4893376656). A
+                    // preview whose local folder moved during the scan
+                    // publishes nothing; the caller is told so, and a later
+                    // apply on the moved-to folder finds no record and is
+                    // refused.
+                    if dry_run {
+                        let mut preview_published = false;
+                        let mut preview_notice: Option<String> = None;
+                        if usable_preview {
+                            match record_sync_preview(&local_key, &local_dir, &remote_dir, &opened)
+                            {
+                                Ok(()) => preview_published = true,
+                                Err(notice) => preview_notice = Some(notice),
+                            }
+                        }
+                        if let Value::Object(map) = &mut payload {
+                            // Whether this dry run published a preview an
+                            // apply can be bound to: false when the scan was
+                            // unusable or the local folder moved during it,
+                            // with the reason in `preview_notice`.
+                            map.insert("preview_applicable".into(), Value::Bool(preview_published));
+                            if let Some(notice) = preview_notice {
+                                map.insert("preview_notice".into(), notice.into());
+                            }
+                        }
+                    }
                     ok(payload)
                 }
             };
@@ -2414,6 +2430,40 @@ pub(crate) static BEFORE_PREVIEW_MAP_LOCK: std::sync::Mutex<Option<ArmedBarrier>
 /// A test barrier armed for one profile id.
 #[cfg(test)]
 pub(crate) type ArmedBarrier = (String, Box<dyn FnOnce() + Send>);
+
+/// A test gate armed for one profile id: the first `Notify` is signalled when
+/// the call arrives, the second releases it.
+#[cfg(test)]
+pub(crate) type ArmedGate = (
+    String,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+/// Test gate of the sync handler, right before its final pool invalidate,
+/// once the scan ended: a test holds the pool map there and lets the MCP
+/// timeout drop the call at that await (review on #1712, comment
+/// 4893376656). Armed for one profile id.
+#[cfg(test)]
+pub(crate) static BEFORE_EXIT_INVALIDATE: std::sync::Mutex<Option<ArmedGate>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn before_exit_invalidate(profile_id: &str) {
+    let gate = {
+        let mut armed = BEFORE_EXIT_INVALIDATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match armed.as_ref() {
+            Some((profile, ..)) if profile == profile_id => armed.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, arrived, proceed)) = gate {
+        arrived.notify_one();
+        proceed.notified().await;
+    }
+}
 
 /// The syncs, by the local folder as the call wrote it ([`preview_request_key`])
 /// rather than as it resolves, whose last preview was not applicable because

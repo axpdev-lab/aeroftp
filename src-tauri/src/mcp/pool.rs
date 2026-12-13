@@ -3047,6 +3047,151 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
+    #[tokio::test]
+    async fn a_preview_dropped_after_its_scan_keeps_the_record_of_the_completed_one() {
+        if crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_preview_dropped_after_its_scan_keeps_the_record_of_the_completed_one",
+        ) {
+            check_preview_dropped_after_its_scan(false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_dropped_after_its_scan_keeps_the_stale_mark() {
+        if crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "mcp::pool::tests::a_preview_dropped_after_its_scan_keeps_the_stale_mark",
+        ) {
+            check_preview_dropped_after_its_scan(true).await;
+        }
+    }
+
+    /// Review on #1712 (comment 4893376656): a replacement preview whose scan
+    /// of the moved folder completed, but whose call the MCP timeout drops at
+    /// its final pool invalidate (the pool map is held there), never reached
+    /// the caller. It must leave the completed preview's record, and a stale
+    /// mark when one stands, exactly as they were: the apply that follows is
+    /// refused with no write. Once a replacement completes and answers, its
+    /// plan shows `orphan.txt` and the apply runs.
+    #[allow(clippy::await_holding_lock)]
+    async fn check_preview_dropped_after_its_scan(stale: bool) {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let case = sync_preview_case().await;
+        let (preview, preview_error) = run_sync_preview_case(&case, true).await;
+        assert!(!preview_error, "{preview}");
+        assert_eq!(
+            preview["preview_applicable"],
+            serde_json::json!(true),
+            "{preview}"
+        );
+        let local_dir = case.local.path().to_string_lossy().to_string();
+        if stale {
+            // A later preview of these arguments whose local folder moved
+            // during its scan: the request is marked stale.
+            let store = CredentialStore::from_cache().unwrap();
+            let user = crate::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .unwrap()
+                .id;
+            let saved = crate::user_partitions::cli_list_server_profiles_for_user(&store, user)
+                .unwrap()
+                .into_iter()
+                .find(|p| p["id"] == "srv_dav")
+                .unwrap();
+            let at_root = OpenedAt {
+                profile_id: "srv_dav".to_string(),
+                start_folder: "/".to_string(),
+                moved_by_this_connect: false,
+                endpoint: crate::jianguoyun_dav_folder::endpoint_of(&saved).0,
+                login: VaultLogin(Some("a@b.c".to_string())),
+                anonymous: false,
+            };
+            assert!(crate::mcp::tools::record_sync_preview_in_test(
+                "a folder the scan no longer resolves to",
+                &local_dir,
+                "/",
+                &at_root,
+            )
+            .is_err());
+        }
+        save_present_before_preview();
+        let refusal = if stale {
+            "No completed preview of this sync is on record"
+        } else {
+            "The preview of this sync ran with"
+        };
+
+        let arrived = std::sync::Arc::new(tokio::sync::Notify::new());
+        let proceed = std::sync::Arc::new(tokio::sync::Notify::new());
+        *crate::mcp::tools::BEFORE_EXIT_INVALIDATE.lock().unwrap() =
+            Some(("srv_dav".to_string(), arrived.clone(), proceed.clone()));
+        let before = dav_writes();
+        let mut replacement = Box::pin(run_sync_preview_case(&case, true));
+        tokio::select! {
+            result = &mut replacement => panic!("the replacement answered before its final invalidate: {result:?}"),
+            signal = tokio::time::timeout(std::time::Duration::from_secs(10), arrived.notified()) =>
+                signal.expect("the replacement never finished its scan"),
+        }
+        // Its scan of the moved folder completed and showed the orphan.
+        assert!(DAV_SERVED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, path, depth, code)| method == "PROPFIND"
+                && path == "/dav/dav/"
+                && depth == "1"
+                && *code == 207));
+        // Hold the pool map, release the call into its final invalidate,
+        // and let the timeout drop it there, as the MCP server does.
+        let held = case.pool.connections.lock().await;
+        proceed.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut replacement)
+                .await
+                .is_err(),
+            "the final invalidate waits on the held pool map"
+        );
+        drop(replacement);
+        drop(held);
+
+        let (apply, apply_error) = run_sync_preview_case(&case, false).await;
+        assert!(
+            apply_error && apply.to_string().contains(refusal),
+            "{apply}"
+        );
+        assert!(
+            !apply.to_string().contains("while this call connected"),
+            "{apply}"
+        );
+        assert_eq!(dav_writes(), before, "{:?}", DAV_SERVED.lock().unwrap());
+
+        // Control: a replacement that answers publishes its plan, and the
+        // apply runs on the moved folder.
+        let (replacement, replacement_error) = run_sync_preview_case(&case, true).await;
+        assert!(!replacement_error, "{replacement}");
+        assert_eq!(
+            replacement["preview_applicable"],
+            serde_json::json!(true),
+            "{replacement}"
+        );
+        assert!(
+            replacement["plan_by_op"]["delete"]
+                .as_array()
+                .is_some_and(|entries| entries
+                    .iter()
+                    .any(|entry| entry["path"] == serde_json::json!("orphan.txt"))),
+            "{replacement}"
+        );
+        let (apply, _) = run_sync_preview_case(&case, false).await;
+        assert!(!apply.to_string().contains("preview again"), "{apply}");
+        assert!(
+            dav_writes() > before,
+            "the apply ran on the moved folder: {:?}",
+            DAV_SERVED.lock().unwrap()
+        );
+        CredentialStore::clear_cache();
+    }
+
     /// Control for `a_timed_out_preview_keeps_the_record_of_the_completed_one`:
     /// when the replacement dry run against the moved folder completes, its
     /// record replaces the root one and the apply runs on `/dav/`.
