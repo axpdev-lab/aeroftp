@@ -16256,73 +16256,41 @@ fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
 }
 
 /// Resolve the remote name that `git push` will target for `dir` using fully
-/// isolated git queries (never trusts an unrelated decoy remote).
+/// isolated git config queries in Git's documented precedence order:
+/// `branch.<name>.pushRemote` -> `remote.pushDefault` -> `branch.<name>.remote` -> `"origin"`.
+/// Never derives the remote name by splitting a ref string on `/`, so remote
+/// names containing `/` (e.g. `team/fork`) are preserved intact.
 async fn resolve_github_push_remote(dir: &std::path::Path) -> Result<String, String> {
-    let mut candidate: Option<String> = None;
-
-    if let Ok(out) = git_command_isolated(
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{push}",
-        ],
-        dir,
-    )
-    .await
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some((remote, _)) = text.trim().split_once('/') {
-                if !remote.is_empty() {
-                    candidate = Some(remote.to_string());
+    let branch =
+        match git_command_isolated(&["symbolic-ref", "--quiet", "--short", "HEAD"], dir).await {
+            Ok(out) if out.status.success() => {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some(name)
                 }
             }
-        }
+            _ => None,
+        };
+
+    let mut keys: Vec<String> = Vec::with_capacity(3);
+    if let Some(ref branch_name) = branch {
+        keys.push(format!("branch.{branch_name}.pushRemote"));
+    }
+    keys.push("remote.pushDefault".to_string());
+    if let Some(ref branch_name) = branch {
+        keys.push(format!("branch.{branch_name}.remote"));
     }
 
-    if candidate.is_none() {
-        if let Ok(out) = git_command_isolated(
-            &["config", "--includes", "--get", "remote.pushDefault"],
-            dir,
-        )
-        .await
-        {
+    let mut candidate: Option<String> = None;
+    for key in &keys {
+        if let Ok(out) = git_command_isolated(&["config", "--includes", "--get", key], dir).await {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 if !text.is_empty() {
                     candidate = Some(text);
-                }
-            }
-        }
-    }
-
-    if candidate.is_none() {
-        if let Ok(branch_out) =
-            git_command_isolated(&["rev-parse", "--abbrev-ref", "HEAD"], dir).await
-        {
-            if branch_out.status.success() {
-                let branch = String::from_utf8_lossy(&branch_out.stdout)
-                    .trim()
-                    .to_string();
-                if !branch.is_empty() && branch != "HEAD" {
-                    for key in [
-                        format!("branch.{branch}.pushRemote"),
-                        format!("branch.{branch}.remote"),
-                    ] {
-                        if let Ok(out) =
-                            git_command_isolated(&["config", "--includes", "--get", &key], dir)
-                                .await
-                        {
-                            if out.status.success() {
-                                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                                if !text.is_empty() {
-                                    candidate = Some(text);
-                                    break;
-                                }
-                            }
-                        }
-                    }
+                    break;
                 }
             }
         }
@@ -16341,7 +16309,7 @@ async fn resolve_github_push_remote(dir: &std::path::Path) -> Result<String, Str
 /// SEC-GH-002/003: Validate and canonicalize a local path for git operations.
 /// Returns the canonical path only if it is a real directory containing a `.git` folder.
 fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, String> {
-    let canonical = std::fs::canonicalize(local_path)
+    let canonical = crate::coding_git::canonicalize_plain(std::path::Path::new(local_path))
         .map_err(|e| format!("Invalid local path '{}': {}", local_path, e))?;
     let meta = std::fs::metadata(&canonical)
         .map_err(|e| format!("Cannot access '{}': {}", canonical.display(), e))?;
@@ -16356,9 +16324,15 @@ fn validate_local_git_path(local_path: &str) -> Result<std::path::PathBuf, Strin
 
 /// Helper: run an async git command with non-interactive environment guards.
 /// Used for user-initiated `git push` where global SSH/credential config is required
-/// while hooks, `ext::` transport, fsmonitor, and inherited redirection vars stay blocked.
+/// while hooks, non-HTTPS/SSH protocols, submodule push, signing, lazy fetch,
+/// fsmonitor, and inherited redirection vars stay blocked.
 async fn git_command(args: &[&str], dir: &std::path::Path) -> Result<std::process::Output, String> {
     let mut cmd = tokio::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     for var in crate::coding_git::STRIPPED_GIT_ENV_VARS {
         // Keep user's ambient GIT_SSH / GIT_SSH_COMMAND if explicitly set by their shell,
         // while clearing repository-redirection and config-injection variables.
@@ -16377,13 +16351,26 @@ async fn git_command(args: &[&str], dir: &std::path::Path) -> Result<std::proces
         "-c",
         "core.askPass=",
         "-c",
+        "protocol.allow=never",
+        "-c",
         "protocol.ext.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
+        "-c",
+        "push.gpgSign=false",
+        "-c",
+        "push.recurseSubmodules=no",
+        "-c",
+        "submodule.recurse=false",
     ])
     .args(args)
     .current_dir(dir)
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GIT_ASKPASS", "")
     .env("GIT_PAGER", "cat")
+    .env("GIT_NO_LAZY_FETCH", "1")
     .output()
     .await
     .map_err(|e| format!("Failed to run git {}: {}", args.first().unwrap_or(&""), e))
@@ -16598,7 +16585,26 @@ pub async fn github_push_local(
         ));
     }
 
-    let output = git_command(&["push", "--no-verify", "--", &push_remote], &canonical).await?;
+    let lfs_check_dir = canonical.clone();
+    let lfs_remote = push_remote.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_outgoing_lfs_push(&lfs_check_dir, &lfs_remote)
+    })
+    .await
+    .map_err(|e| format!("Git LFS check task failed: {}", e))??;
+
+    let output = git_command(
+        &[
+            "push",
+            "--no-verify",
+            "--no-signed",
+            "--recurse-submodules=no",
+            "--",
+            &push_remote,
+        ],
+        &canonical,
+    )
+    .await?;
 
     if output.status.success() {
         Ok(serde_json::json!({
@@ -20065,10 +20071,10 @@ mod tests {
         normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
         normalize_remote_files_for_compare, oauth_callback_endpoint, push_url_matches_github_repo,
         rclone_decrypted_size, remote_matches_repo, resolve_compare_overlay_keys,
-        run_cancellable_connect, run_cancellable_listing, sanitize_remote_filename,
-        verify_path_containment, ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState,
-        ProviderConnectionParams, ProviderState, TransferOperationGuard, CONNECT_CANCELLED,
-        LISTING_CANCELLED,
+        resolve_github_push_remote, run_cancellable_connect, run_cancellable_listing,
+        sanitize_remote_filename, verify_path_containment, ConnectTokenGuard,
+        ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams, ProviderState,
+        TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
     };
     use crate::crypt_compare::decrypt_rel_rclone;
     use crate::rclone_crypt::{
@@ -28005,6 +28011,63 @@ mod tests {
             "axpdev-lab",
             "aeroftp"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_resolve_github_push_remote_precedence_and_slash_names() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", crate::coding_git::NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.name", "Aero Test"]);
+        run_git(&["config", "user.email", "aero@example.test"]);
+        std::fs::write(dir.path().join("README.md"), "hi\n").expect("write");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-qm", "init"]);
+
+        // Default fallback when nothing is configured -> "origin".
+        assert_eq!(
+            resolve_github_push_remote(dir.path()).await.unwrap(),
+            "origin"
+        );
+
+        // New branch with no upstream: branch.<name>.pushRemote beats remote.pushDefault,
+        // and remote names containing '/' (e.g. `team/fork`) are never truncated.
+        run_git(&["checkout", "-q", "-b", "topic"]);
+        run_git(&["config", "remote.pushDefault", "origin"]);
+        run_git(&["config", "branch.topic.remote", "upstream"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path()).await.unwrap(),
+            "origin"
+        );
+
+        run_git(&["config", "branch.topic.pushRemote", "team/fork"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path()).await.unwrap(),
+            "team/fork"
+        );
+
+        // Without remote.pushDefault or pushRemote, branch.<name>.remote wins.
+        run_git(&["config", "--unset", "branch.topic.pushRemote"]);
+        run_git(&["config", "--unset", "remote.pushDefault"]);
+        run_git(&["config", "branch.topic.remote", "team/fork"]);
+        assert_eq!(
+            resolve_github_push_remote(dir.path()).await.unwrap(),
+            "team/fork"
+        );
     }
 
     // ============ Issue #233: in-flight transfer drain ============

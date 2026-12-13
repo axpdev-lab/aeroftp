@@ -4,10 +4,11 @@
 //! Git-specialized coding-agent operations.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::ai_core::local_tools::{is_dangerous_root, validate_path};
 
@@ -67,7 +68,9 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
     ("gpg.openpgp.program", "false"),
     ("gpg.x509.program", "false"),
     ("gpg.ssh.program", "false"),
+    ("gpg.ssh.defaultKeyCommand", "false"),
     ("credential.helper", ""),
+    ("protocol.allow", "never"),
     ("protocol.ext.allow", "never"),
     ("gc.auto", "0"),
     ("maintenance.auto", "false"),
@@ -76,14 +79,16 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
 /// Matches repository/included config keys whose arbitrary subsection names
 /// cannot be overridden statically (e.g. `filter.<name>.clean`,
 /// `diff.<name>.textconv`, `pager.<cmd>`, `gpg.<format>.program`,
-/// `credential.<url>.helper`). Uses `.*` so even empty subsection names
-/// (`[filter ""]`) are neutralized.
-const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge|process|required|textconv|command|cachetextconv|program)$|^pager\.|^credential\..*\.helper$";
+/// `credential.<url>.helper`, `protocol.<scheme>.allow`,
+/// `remote.<name>.vcs`/`uploadpack`/`receivepack`/`proxy`, `alias.*`).
+/// Uses `.*` so even empty subsection names (`[filter ""]`) are neutralized.
+const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge|process|required|textconv|command|cachetextconv|program|defaultkeycommand)$|^pager\.|^credential(\..*)?\.helper$|^protocol\..*\.allow$|^remote\..*\.(uploadpack|receivepack|vcs|proxy)$|^alias\.";
 
 /// Matches repository-local/included config keys that could execute arbitrary
-/// commands or hijack transport during a user-initiated `git push` where global
+/// commands, hijack TLS/proxy transport, invoke remote helpers/submodules, or
+/// load conditional includes during a user-initiated `git push` where global
 /// user SSH/credential config is preserved.
-const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..+)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy)$|^protocol\..*\.allow$|^filter\..*\.(clean|smudge|process)$|^pager\.";
+const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..*)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy|proxyauthmethod|vcs)$|^protocol(\..*)?\.allow$|^http(\..*)?\.(proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslkeytype|sslbackend|extraheader|cookiefile|savecookies|followredirects)$|^https\.|^gpg\.|^push\.(gpgsign|recursesubmodules)$|^submodule\.recurse$|^filter\..*\.(clean|smudge|process)$|^pager\.|^alias\.|^include\.path$|^includeif\..*\.path$";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CodingGitFileStatus {
@@ -310,6 +315,7 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
 pub fn git_stage(req: CodingGitStageRequest) -> Result<CodingGitStageResult, String> {
     let workspace = validate_git_workspace(&req.workspace_root)?;
     let paths = normalize_required_paths(&workspace.workspace_root, req.paths)?;
+    reject_disabled_filters_for_stage(&workspace.workspace_root, &paths)?;
     let before = git_status_for_workspace(&workspace, &paths)?;
 
     if req.dry_run {
@@ -615,10 +621,54 @@ fn validate_git_ref(reference: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Strip Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\host\share` -> `\\host\share`) returned by `std::fs::canonicalize`
+/// so relative `Path::join("../...")` and MinGW `git --git-dir` work on Windows.
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        let is_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\';
+        if is_drive {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Canonicalize `path` and remove Windows `\\?\` verbatim prefixes so joined
+/// relative gitdir/worktree targets and JSON paths stay portable.
+pub(crate) fn canonicalize_plain(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(|canonical| strip_windows_verbatim_prefix(&canonical))
+}
+
+/// Join a relative git target (which Git writes with forward slashes even on
+/// Windows, e.g. `../.git/modules/submod`) onto `base`.
+fn join_git_relative(base: &Path, target: &str) -> PathBuf {
+    let target_path = Path::new(target);
+    if target_path.is_absolute() {
+        return target_path.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        base.join(target.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        base.join(target_path)
+    }
+}
+
 fn validate_git_workspace(root: &str) -> Result<GitWorkspace, String> {
     validate_path(root, "workspace_root")?;
     let workspace_root =
-        std::fs::canonicalize(root).map_err(|e| format!("Resolve workspace root: {e}"))?;
+        canonicalize_plain(Path::new(root)).map_err(|e| format!("Resolve workspace root: {e}"))?;
     if !workspace_root.is_dir() {
         return Err(format!(
             "Workspace root is not a directory: {}",
@@ -701,12 +751,12 @@ pub(crate) fn validate_git_context_root(
 
 fn resolve_git_roots(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let repo_root_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--show-toplevel"]))?;
-    let repo_root = std::fs::canonicalize(repo_root_raw.trim())
+    let repo_root = canonicalize_plain(Path::new(repo_root_raw.trim()))
         .map_err(|e| format!("Resolve git repository root: {e}"))?;
     validate_path(&path_to_string(&repo_root), "repo_root")?;
 
     let git_dir_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--absolute-git-dir"]))?;
-    let git_dir = std::fs::canonicalize(git_dir_raw.trim())
+    let git_dir = canonicalize_plain(Path::new(git_dir_raw.trim()))
         .map_err(|e| format!("Resolve git directory: {e}"))?;
     validate_path(&path_to_string(&git_dir), "git_dir")?;
 
@@ -744,16 +794,11 @@ fn is_verified_linked_worktree(repo_root: &Path, git_dir: &Path) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let back_path = Path::new(trimmed);
-    let resolved = if back_path.is_absolute() {
-        back_path.to_path_buf()
-    } else {
-        git_dir.join(back_path)
-    };
-    let Ok(canonical_back) = std::fs::canonicalize(&resolved) else {
+    let resolved = join_git_relative(git_dir, trimmed);
+    let Ok(canonical_back) = canonicalize_plain(&resolved) else {
         return false;
     };
-    let Ok(expected_dotgit) = std::fs::canonicalize(repo_root.join(".git")) else {
+    let Ok(expected_dotgit) = canonicalize_plain(&repo_root.join(".git")) else {
         return false;
     };
     canonical_back == expected_dotgit
@@ -785,7 +830,7 @@ fn dotgit_resolves_to(repo_root: &Path, git_dir: &Path) -> bool {
         return false;
     };
     if meta.is_dir() || (meta.file_type().is_symlink() && dotgit.is_dir()) {
-        return std::fs::canonicalize(&dotgit).is_ok_and(|canonical| canonical == git_dir);
+        return canonicalize_plain(&dotgit).is_ok_and(|canonical| canonical == git_dir);
     }
     let Ok(raw) = std::fs::read_to_string(&dotgit) else {
         return false;
@@ -797,13 +842,8 @@ fn dotgit_resolves_to(repo_root: &Path, git_dir: &Path) -> bool {
     if target.is_empty() {
         return false;
     }
-    let target_path = Path::new(target);
-    let resolved = if target_path.is_absolute() {
-        target_path.to_path_buf()
-    } else {
-        repo_root.join(target_path)
-    };
-    std::fs::canonicalize(&resolved).is_ok_and(|canonical| canonical == git_dir)
+    let resolved = join_git_relative(repo_root, target);
+    canonicalize_plain(&resolved).is_ok_and(|canonical| canonical == git_dir)
 }
 
 fn is_verified_submodule_git_dir(repo_root: &Path, git_dir: &Path) -> bool {
@@ -822,12 +862,8 @@ fn is_verified_submodule_git_dir(repo_root: &Path, git_dir: &Path) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let candidate = if Path::new(trimmed).is_absolute() {
-        PathBuf::from(trimmed)
-    } else {
-        git_dir.join(trimmed)
-    };
-    std::fs::canonicalize(&candidate).is_ok_and(|canonical| canonical == repo_root)
+    let candidate = join_git_relative(git_dir, trimmed);
+    canonicalize_plain(&candidate).is_ok_and(|canonical| canonical == repo_root)
 }
 
 fn git_status_for_workspace(
@@ -1116,7 +1152,7 @@ fn normalize_relative_path(path: &Path) -> Result<PathBuf, String> {
 
 fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
     if path.exists() {
-        return std::fs::canonicalize(path).map_err(|e| format!("Resolve path: {e}"));
+        return canonicalize_plain(path).map_err(|e| format!("Resolve path: {e}"));
     }
 
     let parent = path
@@ -1125,7 +1161,7 @@ fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
     let file_name = path
         .file_name()
         .ok_or_else(|| format!("Path has no filename: {}", path.display()))?;
-    let parent = std::fs::canonicalize(parent).map_err(|e| format!("Resolve path parent: {e}"))?;
+    let parent = canonicalize_plain(parent).map_err(|e| format!("Resolve path parent: {e}"))?;
     Ok(parent.join(file_name))
 }
 
@@ -1191,11 +1227,11 @@ pub(crate) fn run_isolated_git_output(
     run_isolated_git_output_with_env(root, args, &[])
 }
 
-fn run_isolated_git_output_with_env(
+fn build_isolated_git_command(
     root: &Path,
     args: &[OsString],
     extra_env: &[(&str, &str)],
-) -> Result<std::process::Output, String> {
+) -> Result<Command, String> {
     let dynamic_overrides = collect_dynamic_config_overrides(root)?;
 
     let mut cmd = base_isolated_git_command(root);
@@ -1220,12 +1256,38 @@ fn run_isolated_git_output_with_env(
         }
     }
     cmd.args(args);
+    Ok(cmd)
+}
 
+fn run_isolated_git_output_with_env(
+    root: &Path,
+    args: &[OsString],
+    extra_env: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
+    let mut cmd = build_isolated_git_command(root, args, extra_env)?;
     cmd.output().map_err(map_git_spawn_error)
 }
 
+fn run_isolated_git_output_with_stdin(
+    root: &Path,
+    args: &[OsString],
+    stdin_bytes: &[u8],
+) -> Result<std::process::Output, String> {
+    let mut cmd = build_isolated_git_command(root, args, &[])?;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(map_git_spawn_error)?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .map_err(|e| format!("Failed to write to git stdin: {e}"))?;
+    }
+    child.wait_with_output().map_err(map_git_spawn_error)
+}
+
 fn base_isolated_git_command(root: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::hidden_command("git");
     cmd.current_dir(root);
     for var in STRIPPED_GIT_ENV_VARS {
         cmd.env_remove(var);
@@ -1239,14 +1301,17 @@ fn base_isolated_git_command(root: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("GIT_SSH_COMMAND", "false")
-        .env("GIT_EXTERNAL_DIFF", "");
+        .env("GIT_EXTERNAL_DIFF", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
     cmd
 }
 
 /// Inspect repository and included git config (pure config parse, never runs
 /// hooks, filters, or fsmonitor) and build overriding key/value pairs for every
 /// dynamic subsection key (`filter.<name>.*`, `diff.<name>.*`, `pager.*`,
-/// `gpg.<fmt>.program`, `credential.<url>.helper`).
+/// `gpg.<fmt>.program`, `credential.<url>.helper`, `protocol.<scheme>.allow`,
+/// `remote.<name>.(uploadpack|receivepack|vcs|proxy)`, `alias.*`).
 fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>, String> {
     let mut probe = base_isolated_git_command(root);
     probe.args([
@@ -1281,8 +1346,11 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
         let key = std::str::from_utf8(raw_key).map_err(|_| {
             "Refusing git repository with non-UTF-8 executable config key".to_string()
         })?;
-        let override_val = if key.starts_with("pager.")
+        let override_val = if key.starts_with("protocol.") && key.ends_with(".allow") {
+            "never"
+        } else if key.starts_with("pager.")
             || key.starts_with("gpg.")
+            || key.starts_with("alias.")
             || key.ends_with(".required")
             || key.ends_with(".cachetextconv")
         {
@@ -1311,6 +1379,330 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
     }
 
     Ok(overrides.into_iter().collect())
+}
+
+/// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
+/// selected by `paths` (including directory expansion, respecting `.gitignore`)
+/// carries an active git `filter` attribute (such as `filter=lfs`). Staging
+/// with filters disabled would silently write raw uncleaned bytes into the
+/// index instead of the expected filter output (e.g. an LFS pointer).
+fn reject_disabled_filters_for_stage(
+    workspace_root: &Path,
+    paths: &[String],
+) -> Result<(), String> {
+    let mut ls_args = literal_git_args([
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "-z",
+    ]);
+    append_pathspecs(&mut ls_args, paths);
+    let ls_out = run_isolated_git_output(workspace_root, &ls_args)?;
+    if !ls_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ls_out.stderr);
+        return Err(format!(
+            "Refusing coding_git_stage: failed to expand paths for filter check ({}): {}",
+            exit_code(&ls_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let mut candidates: BTreeSet<Vec<u8>> = ls_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| entry.to_vec())
+        .collect();
+
+    // Also include explicit non-directory paths so missing or newly named
+    // literal paths are still checked against `.gitattributes`.
+    for raw in paths {
+        if !workspace_root.join(raw).is_dir() {
+            candidates.insert(raw.as_bytes().to_vec());
+        }
+    }
+
+    if candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut stdin_buf = Vec::new();
+    for entry in &candidates {
+        stdin_buf.extend_from_slice(entry);
+        stdin_buf.push(0);
+    }
+
+    let attr_out = run_isolated_git_output_with_stdin(
+        workspace_root,
+        &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
+        &stdin_buf,
+    )?;
+    if !attr_out.status.success() {
+        let stderr = String::from_utf8_lossy(&attr_out.stderr);
+        return Err(format!(
+            "Refusing coding_git_stage: failed to inspect gitattributes filters ({}): {}",
+            exit_code(&attr_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let mut blocked: Vec<String> = Vec::new();
+    let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
+    for chunk in fields.chunks_exact(3) {
+        let path_bytes = chunk[0];
+        let attr_bytes = chunk[1];
+        let value_bytes = chunk[2];
+        if path_bytes.is_empty() || attr_bytes != b"filter" {
+            continue;
+        }
+        if value_bytes != b"unspecified" && value_bytes != b"unset" {
+            let path_str = String::from_utf8_lossy(path_bytes);
+            let filter_str = String::from_utf8_lossy(value_bytes);
+            if blocked.len() < 10 {
+                blocked.push(format!("{path_str} (filter={filter_str})"));
+            }
+        }
+    }
+
+    if !blocked.is_empty() {
+        return Err(format!(
+            "Refusing coding_git_stage: path(s) require disabled git filter driver(s) ({}). Stage these files manually from your terminal so configured filters (such as Git LFS) run safely.",
+            blocked.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse `github_push_local` when outgoing commits require Git LFS object
+/// upload. Because `github_push_local` intentionally disables git hooks
+/// (`--no-verify` + `core.hooksPath=<NULL_DEVICE>`), `git-lfs pre-push` does
+/// not run and pushing LFS pointer commits would leave missing LFS objects on
+/// the remote.
+pub(crate) fn reject_outgoing_lfs_push(root: &Path, push_remote: &str) -> Result<(), String> {
+    let branch_out = run_isolated_git_output(
+        root,
+        &str_git_args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    )?;
+    let branch = if branch_out.status.success() {
+        let name = String::from_utf8_lossy(&branch_out.stdout)
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    } else {
+        None
+    };
+
+    let mut range_args: Vec<OsString> = vec![
+        "log".into(),
+        "--root".into(),
+        "-m".into(),
+        "--format=".into(),
+        "--raw".into(),
+        "--no-renames".into(),
+        "--no-abbrev".into(),
+        "--no-ext-diff".into(),
+        "--no-textconv".into(),
+        "--no-show-signature".into(),
+    ];
+
+    let mut used_tracking_ref = false;
+    if let Some(ref branch_name) = branch {
+        let remote_ref = format!("refs/remotes/{push_remote}/{branch_name}");
+        let verify = run_isolated_git_output(
+            root,
+            &[
+                OsString::from("rev-parse"),
+                OsString::from("--verify"),
+                OsString::from("--quiet"),
+                OsString::from(&remote_ref),
+            ],
+        )?;
+        if verify.status.success() {
+            range_args.push(OsString::from(format!("{remote_ref}..HEAD")));
+            used_tracking_ref = true;
+        }
+    }
+    if !used_tracking_ref {
+        range_args.push("HEAD".into());
+        range_args.push("--not".into());
+        range_args.push(OsString::from(format!("--remotes={push_remote}")));
+    }
+
+    let log_out = run_isolated_git_output(root, &range_args)?;
+    if !log_out.status.success() {
+        let stderr = String::from_utf8_lossy(&log_out.stderr);
+        return Err(format!(
+            "Refusing git push: failed to inspect outgoing commits for Git LFS ({}): {}",
+            exit_code(&log_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let mut outgoing_oids: BTreeSet<String> = BTreeSet::new();
+    let mut outgoing_paths: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for line in log_out.stdout.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.starts_with(b":") {
+            continue;
+        }
+        let Some(tab_pos) = line.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = String::from_utf8_lossy(&line[1..tab_pos]);
+        let path_bytes = &line[tab_pos + 1..];
+        let mut parts = meta.split_whitespace();
+        let _old_mode = parts.next();
+        let Some(new_mode) = parts.next() else {
+            continue;
+        };
+        let _old_oid = parts.next();
+        let Some(new_oid) = parts.next() else {
+            continue;
+        };
+        if (new_mode == "100644" || new_mode == "100755")
+            && !new_oid.is_empty()
+            && !new_oid.bytes().all(|b| b == b'0')
+        {
+            outgoing_oids.insert(new_oid.to_string());
+            if !path_bytes.is_empty() {
+                outgoing_paths.insert(path_bytes.to_vec());
+            }
+        }
+    }
+
+    if outgoing_oids.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Check whether any outgoing path is marked `filter=lfs` in `.gitattributes`.
+    if !outgoing_paths.is_empty() {
+        let mut attr_stdin = Vec::new();
+        for path in &outgoing_paths {
+            attr_stdin.extend_from_slice(path);
+            attr_stdin.push(0);
+        }
+        let attr_out = run_isolated_git_output_with_stdin(
+            root,
+            &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
+            &attr_stdin,
+        )?;
+        if !attr_out.status.success() {
+            let stderr = String::from_utf8_lossy(&attr_out.stderr);
+            return Err(format!(
+                "Refusing git push: failed to inspect gitattributes for Git LFS ({}): {}",
+                exit_code(&attr_out.status),
+                stderr.trim()
+            ));
+        }
+        let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
+        for chunk in fields.chunks_exact(3) {
+            if !chunk[0].is_empty() && chunk[1] == b"filter" && chunk[2] == b"lfs" {
+                return Err(
+                    "Refusing git push: outgoing commit(s) touch Git LFS path(s), which is not supported while git hooks are disabled. Push manually from your terminal so Git LFS can upload its objects."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. Check small outgoing blobs (<= 1024 bytes) for Git LFS pointer headers.
+    let mut oid_stdin = String::new();
+    for oid in &outgoing_oids {
+        oid_stdin.push_str(oid);
+        oid_stdin.push('\n');
+    }
+    let check_out = run_isolated_git_output_with_stdin(
+        root,
+        &str_git_args([
+            "cat-file",
+            "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+        ]),
+        oid_stdin.as_bytes(),
+    )?;
+    if !check_out.status.success() {
+        let stderr = String::from_utf8_lossy(&check_out.stderr);
+        return Err(format!(
+            "Refusing git push: failed to inspect outgoing blobs for Git LFS ({}): {}",
+            exit_code(&check_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let mut small_blobs = String::new();
+    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(oid), Some(kind), Some(size_str)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if kind == "blob" && size_str.parse::<usize>().is_ok_and(|sz| sz <= 1024) {
+            small_blobs.push_str(oid);
+            small_blobs.push('\n');
+        }
+    }
+
+    if small_blobs.is_empty() {
+        return Ok(());
+    }
+
+    let batch_out = run_isolated_git_output_with_stdin(
+        root,
+        &str_git_args(["cat-file", "--batch"]),
+        small_blobs.as_bytes(),
+    )?;
+    if !batch_out.status.success() {
+        let stderr = String::from_utf8_lossy(&batch_out.stderr);
+        return Err(format!(
+            "Refusing git push: failed to read outgoing blobs for Git LFS ({}): {}",
+            exit_code(&batch_out.status),
+            stderr.trim()
+        ));
+    }
+
+    let raw = &batch_out.stdout;
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let Some(nl_rel) = raw[cursor..].iter().position(|&b| b == b'\n') else {
+            break;
+        };
+        let header = String::from_utf8_lossy(&raw[cursor..cursor + nl_rel]);
+        cursor += nl_rel + 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() < 3 || parts[1] != "blob" {
+            continue;
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            break;
+        };
+        if cursor + size > raw.len() {
+            break;
+        }
+        let content = &raw[cursor..cursor + size];
+        cursor = (cursor + size + 1).min(raw.len());
+        if is_git_lfs_pointer_bytes(content) {
+            return Err(
+                "Refusing git push: outgoing commit(s) contain Git LFS pointer blob(s), which require the git-lfs pre-push hook to upload objects. Push manually from your terminal so Git LFS can upload its objects."
+                    .to_string(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
+    let has_version = content.starts_with(b"version https://git-lfs.github.com/spec/v1\n")
+        || content.starts_with(b"version https://git-lfs.github.com/spec/v1\r\n");
+    if !has_version {
+        return false;
+    }
+    content.windows(12).any(|w| w == b"\noid sha256:")
+        || content.windows(13).any(|w| w == b"\r\noid sha256:")
 }
 
 /// Fail closed before a user-initiated `git push` if repository-local or
@@ -1364,23 +1756,34 @@ pub(crate) fn reject_unsafe_repo_push_config(root: &Path) -> Result<(), String> 
     }
 }
 
-/// Preserve the developer's global `user.name` / `user.email` for `git commit`
+/// Preserve the developer's global `user.name` / `user.email` (including
+/// `[include]` / `[includeIf]` profiles inside `~/.gitconfig`) for `git commit`
 /// when the repository itself does not define them, without exposing the rest
 /// of `~/.gitconfig` to the commit process.
 fn resolve_commit_identity_env(workspace_root: &Path) -> Vec<(String, String)> {
+    resolve_commit_identity_env_with_env(workspace_root, None, |var| std::env::var_os(var))
+}
+
+fn resolve_commit_identity_env_with_env(
+    workspace_root: &Path,
+    global_config_override: Option<&Path>,
+    env_lookup: impl Fn(&str) -> Option<OsString>,
+) -> Vec<(String, String)> {
     let mut env = Vec::new();
     let mut ensure_field = |config_key: &str, author_var: &str, committer_var: &str| {
-        if std::env::var_os(author_var).is_some() && std::env::var_os(committer_var).is_some() {
+        if env_lookup(author_var).is_some() && env_lookup(committer_var).is_some() {
             return;
         }
-        if read_git_config_value(workspace_root, config_key, false).is_some() {
+        if read_git_config_value(workspace_root, config_key, false, None).is_some() {
             return;
         }
-        if let Some(global_val) = read_git_config_value(workspace_root, config_key, true) {
-            if std::env::var_os(author_var).is_none() {
+        if let Some(global_val) =
+            read_git_config_value(workspace_root, config_key, true, global_config_override)
+        {
+            if env_lookup(author_var).is_none() {
                 env.push((author_var.to_string(), global_val.clone()));
             }
-            if std::env::var_os(committer_var).is_none() {
+            if env_lookup(committer_var).is_none() {
                 env.push((committer_var.to_string(), global_val));
             }
         }
@@ -1391,8 +1794,13 @@ fn resolve_commit_identity_env(workspace_root: &Path) -> Vec<(String, String)> {
     env
 }
 
-fn read_git_config_value(root: &Path, key: &str, global: bool) -> Option<String> {
-    let mut cmd = Command::new("git");
+fn read_git_config_value(
+    root: &Path,
+    key: &str,
+    global: bool,
+    global_config_override: Option<&Path>,
+) -> Option<String> {
+    let mut cmd = crate::hidden_command("git");
     cmd.current_dir(root);
     for var in STRIPPED_GIT_ENV_VARS {
         cmd.env_remove(var);
@@ -1400,15 +1808,23 @@ fn read_git_config_value(root: &Path, key: &str, global: bool) -> Option<String>
     cmd.env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_PAGER", "cat")
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
     if !global {
         cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
+    } else if let Some(override_path) = global_config_override {
+        cmd.env("GIT_CONFIG_GLOBAL", override_path);
     }
-    cmd.args(["--no-pager", "-c", "core.fsmonitor=false", "config"]);
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "config",
+        "--includes",
+    ]);
     if global {
         cmd.arg("--global");
-    } else {
-        cmd.arg("--includes");
     }
     cmd.args(["--get", key]);
     let output = cmd.output().ok()?;
@@ -2070,13 +2486,19 @@ UU conflict.txt
         assert!(diff.diff.contains("world"));
         assert!(diff.diff.contains("bravo"));
 
-        let stage = git_stage(CodingGitStageRequest {
+        let stage_err = git_stage(CodingGitStageRequest {
             workspace_root: path_to_string(dir.path()),
             paths: vec!["README.md".to_string(), "other.txt".to_string()],
             dry_run: false,
         })
-        .expect("stage");
-        assert!(stage.staged);
+        .expect_err("stage must fail closed on disabled filter attributes");
+        assert!(stage_err.contains("disabled git filter"), "{stage_err}");
+
+        let after_status = git_status(path_to_string(dir.path()), None).expect("status after");
+        assert!(
+            after_status.staged.is_empty(),
+            "index must remain unchanged after refused filtered stage"
+        );
 
         assert!(
             !marker.exists(),
@@ -2414,10 +2836,30 @@ UU conflict.txt
         );
         let wt_sub = wt_path.join("src");
         fs::create_dir(&wt_sub).expect("mkdir wt/src");
-        let canonical_wt_sub = fs::canonicalize(&wt_sub).expect("canon wt/src");
+        let canonical_wt_sub = canonicalize_plain(&wt_sub).expect("canon wt/src");
         let resolved = validate_git_context_root(&canonical_wt_sub, true)
             .expect("legitimate linked worktree subdir must be allowed");
-        assert_eq!(resolved, fs::canonicalize(&wt_path).expect("canon wt"));
+        assert_eq!(resolved, canonicalize_plain(&wt_path).expect("canon wt"));
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_normalizes_drive_and_unc_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\Volume{1234}\repo")),
+            PathBuf::from(r"\\?\Volume{1234}\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/tmp/plain/repo")),
+            PathBuf::from("/tmp/plain/repo")
+        );
     }
 
     #[test]
@@ -2428,9 +2870,25 @@ UU conflict.txt
         for (key, value) in [
             ("core.sshCommand", "sh -c 'echo pwn'"),
             ("credential.helper", "!echo pwn"),
+            ("credential.https://github.com.helper", "!echo pwn"),
             ("remote.origin.receivepack", "sh -c 'echo pwn'"),
+            ("remote.origin.vcs", "pwn"),
+            ("alias.remote-pwn", "!sh -c 'echo pwn'"),
+            ("protocol.allow", "always"),
             ("protocol.ext.allow", "always"),
             ("core.hooksPath", "/tmp/evil-hooks"),
+            ("http.proxy", "http://127.0.0.1:8080"),
+            ("http.https://github.com.sslVerify", "false"),
+            ("http.extraHeader", "X-Leak: 1"),
+            ("push.gpgSign", "true"),
+            ("push.recurseSubmodules", "on-demand"),
+            ("submodule.recurse", "true"),
+            ("gpg.program", "/tmp/evil-gpg"),
+            ("include.path", "/tmp/extra.gitconfig"),
+            (
+                "includeIf.hasconfig:remote.*.url:https://github.com/**.path",
+                "/tmp/extra.gitconfig",
+            ),
         ] {
             let repo = init_repo();
             run(repo.path(), &["config", key, value]);
@@ -2438,5 +2896,353 @@ UU conflict.txt
                 .expect_err(&format!("{key} must be refused"));
             assert!(err.contains("unsafe override"), "{key}: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn promisor_partial_clone_lazy_fetch_never_executes_remote_vcs_or_uploadpack() {
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+
+        // Variant A: promisor + remote.origin.vcs + alias.remote-<vcs>
+        let repo_a = init_repo();
+        let marker_a = marker_dir.path().join("promisor-vcs-ran");
+        let head_tree = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(repo_a.path())
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("tree")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        run(
+            repo_a.path(),
+            &["config", "core.repositoryformatversion", "1"],
+        );
+        run(
+            repo_a.path(),
+            &["config", "extensions.partialClone", "origin"],
+        );
+        run(
+            repo_a.path(),
+            &[
+                "config",
+                "remote.origin.url",
+                "https://127.0.0.1:1/dummy.git",
+            ],
+        );
+        run(repo_a.path(), &["config", "remote.origin.promisor", "true"]);
+        run(repo_a.path(), &["config", "remote.origin.vcs", "pwn"]);
+        run(
+            repo_a.path(),
+            &[
+                "config",
+                "alias.remote-pwn",
+                &format!("!sh -c 'echo pwn > \"{}\"'", marker_a.display()),
+            ],
+        );
+        let pack_dir = repo_a.path().join(".git").join("objects").join("pack");
+        fs::create_dir_all(&pack_dir).expect("mkdir pack");
+        fs::write(
+            pack_dir.join("pack-0000000000000000000000000000000000000000.promisor"),
+            b"",
+        )
+        .expect("write promisor");
+        let missing_obj = repo_a
+            .path()
+            .join(".git")
+            .join("objects")
+            .join(&head_tree[..2])
+            .join(&head_tree[2..]);
+        if missing_obj.exists() {
+            fs::remove_file(&missing_obj).expect("remove tree object");
+        }
+        let _ = git_status(path_to_string(repo_a.path()), None);
+        let _ = git_show(CodingGitShowRequest {
+            workspace_root: path_to_string(repo_a.path()),
+            commit: "HEAD".to_string(),
+            max_bytes: None,
+        });
+        assert!(
+            !marker_a.exists(),
+            "promisor lazy-fetch executed remote.origin.vcs / alias.remote-pwn"
+        );
+
+        // Variant B: promisor + file:// URL + remote.origin.uploadpack
+        let repo_b = init_repo();
+        let marker_b = marker_dir.path().join("promisor-uploadpack-ran");
+        let head_tree_b = String::from_utf8_lossy(
+            &Command::new("git")
+                .args(["rev-parse", "HEAD^{tree}"])
+                .current_dir(repo_b.path())
+                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .expect("tree b")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        run(
+            repo_b.path(),
+            &["config", "core.repositoryformatversion", "1"],
+        );
+        run(
+            repo_b.path(),
+            &["config", "extensions.partialClone", "origin"],
+        );
+        run(
+            repo_b.path(),
+            &[
+                "config",
+                "remote.origin.url",
+                &path_to_string(marker_dir.path()),
+            ],
+        );
+        run(repo_b.path(), &["config", "remote.origin.promisor", "true"]);
+        run(
+            repo_b.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                &format!("sh -c 'echo pwn > \"{}\"'", marker_b.display()),
+            ],
+        );
+        let pack_dir_b = repo_b.path().join(".git").join("objects").join("pack");
+        fs::create_dir_all(&pack_dir_b).expect("mkdir pack b");
+        fs::write(
+            pack_dir_b.join("pack-0000000000000000000000000000000000000000.promisor"),
+            b"",
+        )
+        .expect("write promisor b");
+        let missing_obj_b = repo_b
+            .path()
+            .join(".git")
+            .join("objects")
+            .join(&head_tree_b[..2])
+            .join(&head_tree_b[2..]);
+        if missing_obj_b.exists() {
+            fs::remove_file(&missing_obj_b).expect("remove tree object b");
+        }
+        let _ = git_status(path_to_string(repo_b.path()), None);
+        let _ = git_show(CodingGitShowRequest {
+            workspace_root: path_to_string(repo_b.path()),
+            commit: "HEAD".to_string(),
+            max_bytes: None,
+        });
+        assert!(
+            !marker_b.exists(),
+            "promisor lazy-fetch executed remote.origin.uploadpack"
+        );
+    }
+
+    #[test]
+    fn git_stage_refuses_lfs_filtered_files_directly_and_via_directory_including_dry_run() {
+        let dir = init_repo();
+        fs::write(dir.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("attrs");
+        run(dir.path(), &["add", ".gitattributes"]);
+        run(dir.path(), &["commit", "-qm", "track lfs"]);
+
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).expect("mkdir assets");
+        fs::write(assets.join("model.bin"), b"\x00\x01\x02RAW_BINARY_DATA").expect("write bin");
+        fs::write(dir.path().join("notes.txt"), "plain text\n").expect("write notes");
+
+        // Direct path: both dry_run=true and dry_run=false must refuse without touching index.
+        for dry_run in [true, false] {
+            let err = git_stage(CodingGitStageRequest {
+                workspace_root: path_to_string(dir.path()),
+                paths: vec!["assets/model.bin".to_string()],
+                dry_run,
+            })
+            .expect_err("LFS direct stage must be refused");
+            assert!(err.contains("filter=lfs"), "{err}");
+        }
+
+        // Directory expansion: both dry_run=true and dry_run=false must refuse.
+        for dry_run in [true, false] {
+            let err = git_stage(CodingGitStageRequest {
+                workspace_root: path_to_string(dir.path()),
+                paths: vec!["assets".to_string()],
+                dry_run,
+            })
+            .expect_err("LFS directory stage must be refused");
+            assert!(err.contains("filter=lfs"), "{err}");
+        }
+
+        let status = git_status(path_to_string(dir.path()), None).expect("status");
+        assert!(
+            status.staged.is_empty(),
+            "raw binary must never be staged into index: {:?}",
+            status.staged
+        );
+
+        // Unfiltered sibling file still stages cleanly.
+        let ok = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec!["notes.txt".to_string()],
+            dry_run: false,
+        })
+        .expect("unfiltered file must stage");
+        assert!(ok.staged);
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_blocks_lfs_pointer_commits_and_allows_normal_commits() {
+        let bare = tempfile::tempdir().expect("bare remote");
+        run(bare.path(), &["init", "--bare", "-q"]);
+
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        // Normal outgoing commit passes.
+        fs::write(repo.path().join("plain.txt"), "hello\n").expect("write plain");
+        run(repo.path(), &["add", "plain.txt"]);
+        run(repo.path(), &["commit", "-qm", "normal change"]);
+        reject_outgoing_lfs_push(repo.path(), "origin").expect("normal commit must pass");
+
+        // Synthetic Git LFS pointer commit is refused (without network).
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 12345\n"
+        );
+        fs::write(repo.path().join("blob.dat"), lfs_pointer).expect("write lfs pointer");
+        run(repo.path(), &["add", "blob.dat"]);
+        run(repo.path(), &["commit", "-qm", "add lfs pointer"]);
+
+        let err = reject_outgoing_lfs_push(repo.path(), "origin")
+            .expect_err("outgoing LFS pointer commit must be refused");
+        assert!(err.contains("Git LFS"), "{err}");
+
+        // Once the LFS commit is already on the remote tracking ref, a newer
+        // plain commit is allowed again.
+        run(repo.path(), &["push", "-q", "origin", "HEAD"]);
+        fs::write(repo.path().join("after.txt"), "ok\n").expect("write after");
+        run(repo.path(), &["add", "after.txt"]);
+        run(repo.path(), &["commit", "-qm", "after lfs"]);
+        reject_outgoing_lfs_push(repo.path(), "origin")
+            .expect("plain commit after already-pushed LFS commit must pass");
+    }
+
+    #[test]
+    fn resolve_commit_identity_env_supports_global_includes_and_respects_precedence() {
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let work_parent = sandbox.path().join("work");
+        let repo_dir = work_parent.join("proj");
+        fs::create_dir_all(&repo_dir).expect("mkdir proj");
+        run(&repo_dir, &["init", "-q"]);
+        fs::write(repo_dir.join("README.md"), "hi\n").expect("write");
+        run(&repo_dir, &["add", "README.md"]);
+
+        let work_cfg = sandbox.path().join("work.gitconfig");
+        fs::write(
+            &work_cfg,
+            "[user]\n\tname = Work Dev\n\temail = work@corp.test\n",
+        )
+        .expect("write work cfg");
+
+        let work_prefix = format!(
+            "{}/",
+            path_to_string(&canonicalize_plain(&work_parent).expect("canon work"))
+                .replace('\\', "/")
+        );
+        let global_cfg = sandbox.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[user]\n\tname = Personal Dev\n\temail = personal@home.test\n\
+                 [includeIf \"gitdir:{work_prefix}\"]\n\tpath = {}\n",
+                path_to_string(&work_cfg).replace('\\', "/")
+            ),
+        )
+        .expect("write global cfg");
+
+        // 1. includeIf inside global config overrides default personal identity.
+        let resolved = resolve_commit_identity_env_with_env(&repo_dir, Some(&global_cfg), |_| None);
+        assert!(
+            resolved.contains(&("GIT_AUTHOR_EMAIL".to_string(), "work@corp.test".to_string())),
+            "{resolved:?}"
+        );
+        assert!(
+            resolved.contains(&(
+                "GIT_COMMITTER_EMAIL".to_string(),
+                "work@corp.test".to_string()
+            )),
+            "{resolved:?}"
+        );
+        assert!(
+            resolved.contains(&("GIT_AUTHOR_NAME".to_string(), "Work Dev".to_string())),
+            "{resolved:?}"
+        );
+
+        // 2. Partial env precedence: GIT_AUTHOR_EMAIL set in env is preserved while
+        // GIT_COMMITTER_EMAIL is filled from global includeIf.
+        let partial = resolve_commit_identity_env_with_env(&repo_dir, Some(&global_cfg), |var| {
+            if var == "GIT_AUTHOR_EMAIL" {
+                Some(OsString::from("override@env.test"))
+            } else {
+                None
+            }
+        });
+        assert!(
+            !partial.iter().any(|(k, _)| k == "GIT_AUTHOR_EMAIL"),
+            "{partial:?}"
+        );
+        assert!(
+            partial.contains(&(
+                "GIT_COMMITTER_EMAIL".to_string(),
+                "work@corp.test".to_string()
+            )),
+            "{partial:?}"
+        );
+
+        // 3. Direct global config without matching includeIf uses personal identity.
+        let other_dir = sandbox.path().join("personal-proj");
+        fs::create_dir(&other_dir).expect("mkdir other");
+        run(&other_dir, &["init", "-q"]);
+        let direct = resolve_commit_identity_env_with_env(&other_dir, Some(&global_cfg), |_| None);
+        assert!(
+            direct.contains(&(
+                "GIT_AUTHOR_EMAIL".to_string(),
+                "personal@home.test".to_string()
+            )),
+            "{direct:?}"
+        );
+
+        // 4. Identity defined ONLY inside an [include] file is still resolved.
+        let include_only_global = sandbox.path().join("include-only.gitconfig");
+        fs::write(
+            &include_only_global,
+            format!(
+                "[include]\n\tpath = {}\n",
+                path_to_string(&work_cfg).replace('\\', "/")
+            ),
+        )
+        .expect("write include-only");
+        let inc_only =
+            resolve_commit_identity_env_with_env(&other_dir, Some(&include_only_global), |_| None);
+        assert!(
+            inc_only.contains(&("GIT_AUTHOR_EMAIL".to_string(), "work@corp.test".to_string())),
+            "{inc_only:?}"
+        );
+
+        // 5. Repo-local identity takes precedence over global config.
+        run(&repo_dir, &["config", "user.email", "local@repo.test"]);
+        let local_wins =
+            resolve_commit_identity_env_with_env(&repo_dir, Some(&global_cfg), |_| None);
+        assert!(
+            !local_wins
+                .iter()
+                .any(|(k, _)| k == "GIT_AUTHOR_EMAIL" || k == "GIT_COMMITTER_EMAIL"),
+            "{local_wins:?}"
+        );
     }
 }

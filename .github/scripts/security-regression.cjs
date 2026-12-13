@@ -299,9 +299,12 @@ function checkGitConfigIsolation() {
   const requiredCodingGitTokens = [
     '.env("GIT_CONFIG_NOSYSTEM", "1")',
     '.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)',
+    '.env("GIT_NO_LAZY_FETCH", "1")',
+    '.env("GIT_PROTOCOL_FROM_USER", "0")',
     '("core.fsmonitor", "false")',
     '("core.hooksPath", NULL_DEVICE)',
     '("log.showSignature", "false")',
+    '("protocol.allow", "never")',
     '("protocol.ext.allow", "never")',
     '"--no-textconv"',
     '"--no-ext-diff"',
@@ -311,6 +314,9 @@ function checkGitConfigIsolation() {
     'collect_dynamic_config_overrides',
     'has_intermediate_dotgit',
     'dotgit_resolves_to',
+    'canonicalize_plain',
+    'reject_disabled_filters_for_stage',
+    'reject_outgoing_lfs_push',
     'reject_unsafe_repo_push_config',
   ];
 
@@ -332,9 +338,13 @@ function checkGitConfigIsolation() {
     providerCmds.includes('crate::coding_git::run_isolated_git_output(') &&
       providerCmds.includes('crate::coding_git::validate_git_context_root(') &&
       providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
+      providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push(') &&
       providerCmds.includes('push_url_matches_github_repo(') &&
+      providerCmds.includes('"protocol.allow=never"') &&
       providerCmds.includes('"protocol.ext.allow=never"') &&
-      providerCmds.includes('&["push", "--no-verify", "--", &push_remote]'),
+      providerCmds.includes('"--no-verify"') &&
+      providerCmds.includes('"--no-signed"') &&
+      providerCmds.includes('"--recurse-submodules=no"'),
     `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection and harden github_push_local`
   );
 }

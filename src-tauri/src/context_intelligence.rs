@@ -990,8 +990,8 @@ fn collect_git_context_sync(path: &str) -> Result<GitContext, String> {
     if !base.exists() {
         return Err(format!("Path does not exist: {}", path));
     }
-    let canonical =
-        std::fs::canonicalize(base).map_err(|e| format!("Failed to resolve path: {}", e))?;
+    let canonical = crate::coding_git::canonicalize_plain(base)
+        .map_err(|e| format!("Failed to resolve path: {}", e))?;
     if !canonical.is_dir() {
         return Err(format!("Not a directory: {}", path));
     }
