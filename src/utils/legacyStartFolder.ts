@@ -481,6 +481,10 @@ export const liveProfileScanRoot = (
 export interface ScanCapture {
     endpoint: ConnectEndpoint;
     root: string;
+    /** The folder the connect landed in when it was given no folder to open
+     *  (the login folder the server picks): the start of a profile that names
+     *  none. Absent when the connect opened a folder of its own. */
+    start?: string | null;
 }
 
 /**

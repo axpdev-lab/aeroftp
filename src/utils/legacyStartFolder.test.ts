@@ -601,12 +601,15 @@ describe('tab scan capture (review on #1712, M12)', () => {
         const create = appSource.slice(appSource.indexOf('  const createSession = async'), appSource.indexOf('  // Favicon detection'));
         expect(create).toContain('scanCapture: ScanCapture | null = null');
         expect(create).not.toContain('liveScanRootsRef.current.get(');
-        // Both provider connects hand their own capture to createSession.
-        expect(appSource).toMatch(/providerReplacedAt,\n\s*providerScanCapture,\n/);
-        expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedScanCapture,\n/);
+        // Both provider connects hand their own capture to createSession,
+        // with the login folder they landed in when given no folder.
+        expect(appSource).toMatch(/providerReplacedAt,\n\s*tabScanCapture,\n/);
+        expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedTabScanCapture,\n/);
+        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = providerScanCapture && !resolvedRemoteDir\n          ? { ...providerScanCapture, start: response.current_path }\n          : providerScanCapture;');
+        expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
-        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true })');
+        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })');
         expect(restore).toBeGreaterThan(0);
         expect(restore).toBeLessThan(quota);
         const close = appSource.slice(appSource.indexOf('  const closeSession = useLatestCallback'));
@@ -643,7 +646,7 @@ describe('tab scan capture (review on #1712, M12)', () => {
         // and restored as the live capture before the quota scan runs.
         const recapture = sw.indexOf('scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive)');
         const restore = sw.indexOf('restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture })');
-        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true })', restore);
+        const quota = sw.indexOf('fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) })', restore);
         expect(recapture).toBeGreaterThan(0);
         expect(restore).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(restore);

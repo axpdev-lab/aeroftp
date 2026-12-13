@@ -6,7 +6,8 @@ import app from '../App.tsx?raw';
 import { describe, expect, it, vi } from 'vitest';
 import { shouldPersistUsedScan } from './usedScanPersist';
 import { usedScanRoot } from './protonPaths';
-import { connectEndpoint, liveProfileScanRoot, restoreTabScanCapture, sameEndpoint } from './legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, sameEndpoint, type ScanCapture } from './legacyStartFolder';
+import { profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart } from './quotaOwner';
 
 // Execute the actual App closures without mounting Monaco/Tauri. Only their
 // surrounding component is omitted; no lifecycle implementation is copied here.
@@ -117,9 +118,11 @@ function fixture(mode: Mode, options: {
   const scanRoots = new Map<string, { endpoint: ReturnType<typeof connectEndpoint>; root: string }>();
   const activityLog = { log: vi.fn(() => 'log'), updateEntry: vi.fn() };
   const notify = { info: vi.fn(), success: vi.fn(), error: vi.fn() };
+  // The active tab: the scan reads the capture its own connect made.
+  const session = { id: 'session-A', remotePath: '/A', connectionParams: params, scanCapture: null as ScanCapture | null };
   const context = {
     fetchBucketEncryption: vi.fn(), quotaVersionRef: version, quotaConnectionRef: connection,
-    sessions: [{ id: 'session-A', connectionParams: params }], activeSessionId: 'session-A',
+    sessions: [session], activeSessionId: 'session-A',
     connectionParams: params, liveConnectionParams: params, invoke, loadSavedServerProfiles: profiles,
     resolveLiveProfile: () => profile, persistQuotaToProfile: persist,
     connectionSupportsStorageQuota: () => mode !== 'no quota API',
@@ -130,6 +133,7 @@ function fixture(mode: Mode, options: {
     scanInFlightRef: { current: false }, usedScanStatus: null, storageQuota: null,
     currentRemotePath: '/A', resolveUsernameTemplate: (path: string) => path,
     liveProfileScanRoot, sameEndpoint, connectEndpoint,
+    quotaTabOf, resolveQuotaOwner, quotaScanRoot, scanMeasuresProfileStart, profileOwnsConnection,
     liveScanRootsRef: { current: scanRoots }, setUsedScanStatus: vi.fn(),
     notify, activityLog,
     t: (key: string) => key, formatBytes: String, shouldPersistUsedScan, usedScanRoot,
@@ -147,7 +151,7 @@ function fixture(mode: Mode, options: {
     scan: () => Promise<void>;
     afterTransfer: (info: { direction: string; bytes: number }) => void;
   };
-  return { runtime, invoke, commands, scanArgs, params, scanRoots, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
+  return { runtime, invoke, commands, scanArgs, params, scanRoots, session, persist, mergeProfile, display, quota, flush, profiles, profilesReady, version, connection,
     activityLog, notify,
     release: () => release([profile]),
     // A switch or a disconnect changes the connection; both also invalidate
@@ -162,7 +166,8 @@ function fixture(mode: Mode, options: {
 
 const settle = () => new Promise<void>(resolve => setTimeout(resolve, 0));
 const scanWrites = (persist: { mock: { calls: unknown[][] } }) =>
-  persist.mock.calls.filter(([, write]) => (write as { usedSource?: string }).usedSource === 'scan');
+  persist.mock.calls.filter(([, write]) => (write as { usedSource?: string }).usedSource === 'scan')
+    .map(([id, write]) => [id, write]);
 const cancelledLabel = (log: { updateEntry: { mock: { calls: unknown[][] } } }) =>
   log.updateEntry.mock.calls.filter(([, update]) => (update as { message?: string }).message === 'transfer.cancelled');
 
@@ -198,7 +203,7 @@ describe.each(modes)('App quota lifecycle: %s', mode => {
     expect(scans).toEqual(mode === 'InfiniCloud' ? [] : [{ command: 'provider_scan_used', backend: 'A' }]);
     expect(f.persist).toHaveBeenCalledWith('A', expect.objectContaining({
       used: mode === 'InfiniCloud' ? 5 : 123,
-    }));
+    }), expect.any(Function));
   });
 });
 
@@ -242,11 +247,11 @@ describe('App used-storage scan lifecycle', () => {
     expect(f.scanArgs).toEqual([{ path: '/dav/' }]);
     // The connection opened `/` (the answer was `absent` then): the newer
     // `present` must not move the scan off the folder it opened.
-    f.scanRoots.set('A', { endpoint: connectEndpoint(f.params), root: '/' });
+    f.session.scanCapture = { endpoint: connectEndpoint(f.params), root: '/' };
     await f.runtime.scan();
     expect(f.scanArgs[1]).toEqual({ path: '/' });
-    // A reconnect recaptures: the entry now names the folder it opened.
-    f.scanRoots.set('A', { endpoint: connectEndpoint(f.params), root: '/dav/' });
+    // A reconnect recaptures: the tab's capture now names the folder it opened.
+    f.session.scanCapture = { endpoint: connectEndpoint(f.params), root: '/dav/' };
     await f.runtime.scan();
     expect(f.scanArgs[2]).toEqual({ path: '/dav/' });
   });
@@ -259,27 +264,26 @@ describe('App used-storage scan lifecycle', () => {
       });
       const endpoint = connectEndpoint(f.params);
       // Tab 1 connects profile A at /reports and keeps its capture; tab 2,
-      // a Quick Connect of the same profile, opens /other afterwards.
-      const tab1 = { savedServerId: 'A', scanCapture: { endpoint, root: '/reports' } };
-      restoreTabScanCapture(f.scanRoots, tab1);
-      const tab2 = { savedServerId: 'A', scanCapture: { endpoint, root: '/other' } };
-      restoreTabScanCapture(f.scanRoots, tab2);
+      // a Quick Connect of the same profile, opens /other afterwards. The
+      // scan reads the capture of the tab the render shows, never another
+      // tab's (the live map a later connect overwrote).
+      const tab1 = { endpoint, root: '/reports' };
+      const tab2 = { endpoint, root: '/other' };
+      f.scanRoots.set('A', tab1);
+      f.session.scanCapture = tab2;
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
-      // A switch to tab 1 that the backend refused (busy) restores nothing:
-      // the live connection is still tab 2's.
+      // A switch to tab 1 that the backend refused (busy) leaves tab 2 shown.
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
       // Back on tab 1: its own folder, whatever the saved answer says now.
-      restoreTabScanCapture(f.scanRoots, tab1);
+      f.session.scanCapture = tab1;
+      f.scanRoots.set('A', tab2);
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/reports' });
-      restoreTabScanCapture(f.scanRoots, tab2);
+      f.session.scanCapture = tab2;
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
-      // A tab with no capture of its own leaves none behind for the profile.
-      restoreTabScanCapture(f.scanRoots, { savedServerId: 'A', scanCapture: null });
-      expect(f.scanRoots.has('A')).toBe(false);
     }
   });
 

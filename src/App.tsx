@@ -518,6 +518,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
+import { profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
 import { translationsInEveryLanguage, useTranslation } from './i18n';
@@ -3958,10 +3959,15 @@ const App: React.FC = () => {
       fileCount?: number;
       versioningBytes?: number;
     },
+    /** Whether the figure still describes the profile as stored now: an edit
+     *  of its endpoint, account or start folder while the read or scan ran
+     *  leaves the stored figure as it was (review on #1712). */
+    stillOwns?: (server: ServerProfile) => boolean,
   ) => {
     if (!profileId) return;
     try {
       await mergeSavedServerProfile(profileId, server => {
+        if (stillOwns && !stillOwns(server)) return server;
         // Single effective-quota rule (item 4a): the API total wins; when
         // it is 0 (B2, no-quota S3/WebDAV/FTP) fall back to the profile's
         // manual override so the cached My Servers bar still renders.
@@ -4080,16 +4086,10 @@ const App: React.FC = () => {
       const byId = all.find(s => s.id === cand);
       if (byId) return byId;
     }
-    const liveProto = cp.protocol || 'ftp';
-    const liveUser = cp.username;
-    const liveHostRaw = cp.server || '';
-    const liveHost = serverHost(liveHostRaw.split('/')[0]);
-    const matchesLive = (s: ServerProfile): boolean =>
-      (s.protocol || 'ftp') === liveProto
-      && s.username === liveUser
-      && (s.host === liveHostRaw
-        || serverHost((s.host || '').split('/')[0]) === liveHost);
-    const matches = all.filter(matchesLive);
+    // Protocol, user and host; for WebDAV the whole endpoint (scheme, host,
+    // effective port, base URL, user, anonymity): two servers that share a
+    // user name and a folder layout are not one account (review on #1712).
+    const matches = all.filter(s => profileMatchesConnection(s, cp));
     return matches.length === 1 ? matches[0] : undefined;
   };
 
@@ -4098,7 +4098,7 @@ const App: React.FC = () => {
   // command answers from the bucket listing read at connect, so this costs no
   // request, and it refuses on every other provider, which is why the call is
   // gated by protocol rather than by catching the refusal.
-  const fetchBucketEncryption = async (protocol?: string, freshSessionParams?: ConnectionParams) => {
+  const fetchBucketEncryption = async (protocol: string | undefined, tab: QuotaTab) => {
     // Typed against the union on purpose. `protocol` arrives as a bare string,
     // so a wrong literal here compiles and the guard simply never opens, which
     // is how this shipped reading `'b2'`, a value no profile ever carries. As a
@@ -4113,12 +4113,10 @@ const App: React.FC = () => {
         algorithm?: string;
       }>('provider_bucket_encryption');
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
-      // Resolved here, as the quota read does it: the session is state on the
-      // component, not something this scope inherits.
-      const activeSession = sessions.find(s => s.id === activeSessionId);
-      const liveCp = freshSessionParams || liveConnectionParams;
-      const profileId = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId)?.id;
-      void persistBucketEncryptionToProfile(profileId, read);
+      // Resolved against the tab the quota read is about, as the quota read
+      // does it: never the session of the render that started the read.
+      const owner = resolveQuotaOwner(all, tab);
+      void persistBucketEncryptionToProfile(owner.owns ? owner.profile?.id : undefined, read);
     } catch (e) {
       console.warn('[BucketEncryption] read failed:', e);
     }
@@ -4127,9 +4125,16 @@ const App: React.FC = () => {
   const fetchStorageQuota = async (
     protocol?: string,
     freshSessionParams?: ConnectionParams,
-    lifecycle?: { newConnection?: boolean },
+    lifecycle?: {
+      newConnection?: boolean;
+      /** The tab this read is about, from the connect, reuse or switch that
+       *  made it live: the render that calls here still holds the outgoing
+       *  tab's session and folder, so neither is read for it. */
+      tab?: QuotaTab;
+    },
   ) => {
-    void fetchBucketEncryption(protocol, freshSessionParams);
+    const tab = lifecycle?.tab ?? currentQuotaTab(freshSessionParams);
+    void fetchBucketEncryption(protocol, tab);
     // A caller that has just connected opens a new quota connection. The
     // automatic scan below inherits `connection`, so it stays tied to the
     // backend this fetch resolved its profile against.
@@ -4141,17 +4146,17 @@ const App: React.FC = () => {
     // again, reading the new provider and persisting its data under the old ID.
 
     // InfiniCloud: use REST API for quota (more accurate than WebDAV PROPFIND)
-    // freshSessionParams provides enriched options (infinicloudNode) immediately after connect,
-    // before the session state is updated by React
-    const activeSession = sessions.find(s => s.id === activeSessionId);
-    const opts = freshSessionParams?.options || liveConnectionParams.options;
-    const pid = freshSessionParams?.providerId || liveConnectionParams.providerId;
+    // The tab's params carry the enriched options (infinicloudNode) right
+    // after connect, before the session state is updated by React.
+    const liveCp = tab.params;
+    const opts = liveCp.options;
+    const pid = liveCp.providerId;
     if (pid === 'infinicloud' && opts?.apiKey && opts?.infinicloudNode) {
       try {
         const quota = await invoke<{ total: number; used: number; available: number }>('infinicloud_quota', {
           node: opts.infinicloudNode,
-          username: freshSessionParams?.username || liveConnectionParams.username || '',
-          password: freshSessionParams?.password || liveConnectionParams.password || '',
+          username: liveCp.username || '',
+          password: liveCp.password || '',
           apiKey: opts.apiKey,
         });
         if (version === quotaVersionRef.current) {
@@ -4162,9 +4167,11 @@ const App: React.FC = () => {
         // written onto a different profile's card across open sessions.
         const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const profileId = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId)?.id;
-        void persistQuotaToProfile(profileId, { used: quota.used, total: quota.total, usedSource: 'api' });
+        // An account figure: saved on the profile that owns this connection.
+        const owner = resolveQuotaOwner(all, tab);
+        void persistQuotaToProfile(owner.owns ? owner.profile?.id : undefined,
+          { used: quota.used, total: quota.total, usedSource: 'api' },
+          server => profileOwnsConnection(server, liveCp));
       } catch (e) {
         console.warn('[StorageQuota] InfiniCloud quota failed:', e);
         if (version === quotaVersionRef.current) setStorageQuota(null);
@@ -4188,9 +4195,12 @@ const App: React.FC = () => {
         // open session's.
         const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const prof = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId);
-        const profileId = prof?.id;
+        // The tab's own profile, or the one its connection alone matches.
+        // The API figure is the account's: it is saved only on a profile
+        // that owns this connection.
+        const owner = resolveQuotaOwner(all, tab);
+        const prof = owner.profile;
+        const profileId = owner.owns ? prof?.id : undefined;
         // A user-set manual cap is a TRUE override and wins even over an
         // API total (SFTP statfs = whole server disk, not the user's
         // allotment), so resolve it from the matched profile (source of
@@ -4236,12 +4246,7 @@ const App: React.FC = () => {
             }
           }
           if (autoScan && !hasScanBaseline) {
-            void scanUsedStorage({
-              automatic: true,
-              connectionParams: liveCp,
-              profileHint: prof,
-              connection,
-            });
+            void scanUsedStorage({ automatic: true, tab, connection });
           }
           return;
         }
@@ -4250,19 +4255,16 @@ const App: React.FC = () => {
         if (version === quotaVersionRef.current) {
           setStorageQuota({ used: eff.used, total: eff.total, free: info.free });
         }
-        void persistQuotaToProfile(profileId, { used: info.used, total: info.total, usedSource: 'api', versioningBytes: info.versioningBytes });
+        void persistQuotaToProfile(profileId,
+          { used: info.used, total: info.total, usedSource: 'api', versioningBytes: info.versioningBytes },
+          server => profileOwnsConnection(server, liveCp));
         const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
         const hasScanBaseline = !!prof?.lastQuota && (prof.lastQuota.usedSource === 'scan' || prof.lastQuota.used > 0);
         const scanEligibleProtocol =
           ['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav'].includes(protocol) ||
           isMegaCmdQuotaProfile(liveCp, prof);
         if (autoScan && scanEligibleProtocol && !hasScanBaseline) {
-          void scanUsedStorage({
-            automatic: true,
-            connectionParams: liveCp,
-            profileHint: prof,
-            connection,
-          });
+          void scanUsedStorage({ automatic: true, tab, connection });
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
@@ -4286,8 +4288,7 @@ const App: React.FC = () => {
       try {
         const all = await loadSavedServerProfiles();
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const prof = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId);
+        const prof = resolveQuotaOwner(all, tab).profile;
         if (prof) {
           const q = prof.lastQuota;
           // The saved profile is the source of truth for the manual cap
@@ -4323,12 +4324,7 @@ const App: React.FC = () => {
             if (manualTotal && manualTotal > 0 && version === quotaVersionRef.current && !q) {
               setStorageQuota({ used: 0, total: manualTotal, free: manualTotal });
             }
-            void scanUsedStorage({
-              automatic: true,
-              connectionParams: liveCp,
-              profileHint: prof,
-              connection,
-            });
+            void scanUsedStorage({ automatic: true, tab, connection });
             seeded = true;
           } else if (manualTotal && manualTotal > 0 && !q) {
             // A manual cap is configured but nothing scanned yet: show
@@ -4346,6 +4342,17 @@ const App: React.FC = () => {
     }
   };
 
+  // The tab this render shows, for a quota read or a scan this render starts
+  // itself (the status bar action, the refresh after an upload). A connect,
+  // reuse or switch hands its own tab over instead (`QuotaTab`).
+  const currentQuotaTab = (params?: ConnectionParams): QuotaTab => {
+    const active = sessions.find(s => s.id === activeSessionId);
+    const shown = active
+      ? quotaTabOf(active, currentRemotePath)
+      : { savedServerId: null, currentPath: currentRemotePath, capture: null };
+    return { ...shown, params: params || liveConnectionParams, savedServerId: params?.savedServerId || shown.savedServerId };
+  };
+
   // Item 4b: explicit "used storage" scan for the connected provider.
   // Triggered by the StatusBar action or by the per-profile opt-in on first
   // connect. Computes `used` recursively (S3 flat / WebDAV infinity / BFS),
@@ -4354,9 +4361,10 @@ const App: React.FC = () => {
   // show it without rescanning.
   const scanUsedStorage = async (scanOptions?: {
     automatic?: boolean;
-    connectionParams?: ConnectionParams;
-    profileHint?: ServerProfile;
-    /** quotaConnectionRef value the caller resolved `profileHint` against. */
+    /** The tab to scan, from the connect, reuse or switch that made it live
+     *  (see `QuotaTab`); the tab this render shows otherwise. */
+    tab?: QuotaTab;
+    /** quotaConnectionRef value the caller read `tab` against. */
     connection?: number;
   }) => {
     // Synchronous re-entry latch: usedScanStatus?.running is React state
@@ -4374,76 +4382,30 @@ const App: React.FC = () => {
     const version = ++quotaVersionRef.current;
     const connection = scanOptions?.connection ?? quotaConnectionRef.current;
     const connectionChanged = () => connection !== quotaConnectionRef.current;
-    const activeSession = sessions.find(s => s.id === activeSessionId);
-    const cp = scanOptions?.connectionParams || liveConnectionParams;
+    // One decision for the automatic scans and the status bar one: the tab,
+    // never the session or folder of a render that showed another tab.
+    const tab = scanOptions?.tab ?? currentQuotaTab();
+    const automatic = scanOptions?.automatic === true;
+    const cp = tab.params;
     const opts = cp.options;
-    // Resolve the saved profile against the LIVE connection identity (see
-    // resolveLiveProfile). A stale connectionParams.savedServerId must
-    // never win here: it caused the scanned `used` to be written onto a
-    // different profile's card (cross-profile contamination). When no
-    // profile matches confidently the result is still shown live but is
-    // NOT persisted (profileId stays undefined) rather than corrupting
-    // another card.
+    // The profile the tab carries the id of, else the only one its
+    // connection matches (see resolveQuotaOwner). A candidate found by
+    // attributes lends no folder: the tab scans where it stands. A figure is
+    // saved only on a profile that owns the connection, and a folder's used
+    // only when that folder is the profile's own start; otherwise it is shown
+    // live and not persisted rather than corrupting another card.
     let manualTotal: number | undefined;
-    const scanRootArgs = {
-      currentRemotePath,
-      automatic: scanOptions?.automatic === true,
-      protocol: cp.protocol,
-      options: opts,
-    };
-    let scanRoot = usedScanRoot(scanRootArgs);
-    let profileId: string | undefined;
-    let quotaProfile: ServerProfile | undefined;
+    let scanRoot = usedScanRoot({ currentRemotePath: tab.currentPath, automatic, protocol: cp.protocol, options: opts });
+    let owner: QuotaOwner = { bound: false, owns: false };
     try {
       const all = await loadSavedServerProfiles();
-      const prof = scanOptions?.profileHint
-        || resolveLiveProfile(all, cp, activeSession, scanOptions?.connectionParams?.savedServerId);
-      // The profile names the folder this connection opened only when the
-      // connection carries its id (a hint, the clicked card, the tab): a
-      // Quick Connect tab matched by host and user alone opened the folder
-      // it was given, never the profile's start folder or the folder another
-      // tab of that profile captured, so it scans the folder it stands in
-      // (review on #1712). Its figure is saved on the matched card only when
-      // that folder is the card's own start folder: any other folder's used
-      // is shown live and not persisted, as for an unmatched connection.
-      const boundById = !!scanOptions?.profileHint || [
-        scanOptions?.connectionParams?.savedServerId,
-        activeSession?.savedServerId,
-        activeSession?.connectionParams?.savedServerId,
-      ].some(id => id === prof?.id);
-      if (prof) {
-        quotaProfile = prof;
-        profileId = prof.id;
-        if (prof.initialPath && boundById) {
-          const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
-          // The folder this connection opened, captured at connect: the
-          // stored `dav` answer may have changed since (another writer
-          // recorded one), and recomputing from it would scan a folder the
-          // connection never opened (review on #1712). A capture counts
-          // only for the profile and endpoint this connection names.
-          const captured = liveScanRootsRef.current.get(prof.id);
-          const openedRoot = captured && sameEndpoint(captured.endpoint, connectEndpoint(cp))
-            ? captured.root
-            : undefined;
-          scanRoot = usedScanRoot({
-            ...scanRootArgs,
-            // The start folder the connection opens, `/` for a stripped root:
-            // falling back to the legacy path scanned the root a second time
-            // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: openedRoot ?? liveProfileScanRoot(resolved ?? prof.initialPath, prof, cp),
-          });
-        }
-        if (!boundById) {
-          const atSlash = (path: string) => path.replace(/\/+$/, '') || '/';
-          const profileStart = prof.initialPath
-            ? liveProfileScanRoot(resolveUsernameTemplate(prof.initialPath, cp.username) ?? prof.initialPath, prof, cp)
-            : '/';
-          if (atSlash(profileStart) !== atSlash(scanRoot)) profileId = undefined;
-        }
-        const m = prof.options?.manualTotalBytes;
-        if (typeof m === 'number' && m > 0) manualTotal = m;
-      }
-    } catch { /* fall back to currentRemotePath + session opts */ }
+      owner = resolveQuotaOwner(all, tab);
+      scanRoot = quotaScanRoot(owner, tab, automatic);
+      const m = owner.profile?.options?.manualTotalBytes;
+      if (typeof m === 'number' && m > 0) manualTotal = m;
+    } catch { /* fall back to the tab's folder + session opts */ }
+    const quotaProfile = owner.profile;
+    const profileId = owner.owns ? quotaProfile?.id : undefined;
     if (manualTotal === undefined) manualTotal = opts?.manualTotalBytes;
     // Drop a stale manual cap for providers that now serve their own quota
     // (MEGAcmd mega-df, Koofr/OpenDrive WebDAV) so it cannot override the
@@ -4511,7 +4473,7 @@ const App: React.FC = () => {
     if (isMegaCmdQuotaProfile(cp, quotaProfile)) {
       try {
         const [used, total] = await invoke<[number, number]>('mega_df_query', {
-          profileId: profileId || '',
+          profileId: quotaProfile?.id || '',
         });
         const eff = resolveEffectiveQuota(used, total, manualTotal);
         if (version === quotaVersionRef.current) {
@@ -4521,12 +4483,14 @@ const App: React.FC = () => {
             free: eff.total > eff.used ? eff.total - eff.used : 0,
           });
         }
+        // The account's quota, wherever the tab stands: saved on the
+        // profile that owns the connection.
         await persistQuotaToProfile(profileId, {
           used,
           total,
           usedSource: 'api',
           used_at: new Date().toISOString(),
-        });
+        }, server => profileOwnsConnection(server, cp));
         const doneDetail = formatBytes(used);
         notify.success(t('statusBar.usedScanDone'), doneDetail);
         activityLog.updateEntry(scanLogId, {
@@ -4626,14 +4590,19 @@ const App: React.FC = () => {
         // authoritative "used" across sessions (an S3 listing cut at the
         // provider cap used to land here because the GUI fast path never
         // read `fast.truncated`). Shown for this run, deliberately not saved.
+        // A folder's total is the profile's used only when that folder is the
+        // profile's own start, with a known id too: a tab standing below it
+        // (a Quick Connect opened there, a tab reconnected there) measured a
+        // subtree. Checked again on the stored profile when it is written.
         if (shouldPersistUsedScan(res)) {
-          await persistQuotaToProfile(profileId, {
+          const measured = (server: ServerProfile) => scanMeasuresProfileStart(server, tab, scanRoot, automatic);
+          await persistQuotaToProfile(quotaProfile && profileId && measured(quotaProfile) ? profileId : undefined, {
             used: res.used,
             total: 0,
             usedSource: 'scan',
             used_at: new Date().toISOString(),
             fileCount: res.file_count,
-          });
+          }, measured);
         }
         // Which word a lower bound carries is decided in one tested place that
         // mirrors `size_bound_marker` on the Rust side: a cancelled scan is
@@ -9385,9 +9354,14 @@ const App: React.FC = () => {
       if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint) && (overlayHint || await getEnabledProfileOverlay(overlaySavedId))) {
         setPendingOverlayUnlock(overlaySavedId);
       }
-      // Pass effectiveParams so persistQuotaToProfile receives the saved server id
-      // (connectionParams state is async, may still be stale when this runs).
-      fetchStorageQuota(protocol, effectiveParams, { newConnection: true });
+      // The new tab, as this connect made it: the render running here still
+      // shows the outgoing tab (its session, its folder).
+      fetchStorageQuota(protocol, effectiveParams, { newConnection: true, tab: {
+        params: effectiveParams,
+        savedServerId: effectiveParams.savedServerId || null,
+        currentPath: oauthResponse?.current_path || oauthInitialPath,
+        capture: null,
+      } });
       return;
     }
 
@@ -9478,7 +9452,7 @@ const App: React.FC = () => {
               setLocalFiles(localFilesData);
             } catch { /* keep the current local pane on failure */ }
             setCurrentLocalPath(reusable.localPath);
-            fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true });
+            fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true, tab: quotaTabOf(reusable) });
             return;
           }
         }
@@ -9744,6 +9718,12 @@ const App: React.FC = () => {
           await changeLocalDirectory(quickConnectDirs.localDir);
         }
 
+        // Given no folder, the connect landed in the login folder the server
+        // picks: the start of a profile that names none, kept with the tab.
+        const tabScanCapture: ScanCapture | null = providerScanCapture && !resolvedRemoteDir
+          ? { ...providerScanCapture, start: response.current_path }
+          : providerScanCapture;
+
         // Create session with provider options preserved
         const sessionParams: ConnectionParams = {
           protocol: protocol,
@@ -9767,7 +9747,7 @@ const App: React.FC = () => {
           undefined,
           overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
           providerReplacedAt,
-          providerScanCapture,
+          tabScanCapture,
         ) === 'stale') return;
         if (overlayHint && overlaySavedId) {
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
@@ -9779,7 +9759,12 @@ const App: React.FC = () => {
         if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint) && (overlayHint || await getEnabledProfileOverlay(overlaySavedId))) {
           setPendingOverlayUnlock(overlaySavedId);
         }
-        fetchStorageQuota(protocol, sessionParams, { newConnection: true });
+        fetchStorageQuota(protocol, sessionParams, { newConnection: true, tab: {
+          params: sessionParams,
+          savedServerId: sessionParams.savedServerId || null,
+          currentPath: response.current_path,
+          capture: tabScanCapture,
+        } });
       } catch (error) {
         // W3.1: a user-initiated cancel is not a failure. runConnect already
         // showed the calm "cancelled" toast; skip the error path and the
@@ -10594,7 +10579,9 @@ const App: React.FC = () => {
       // since (review on #1712, M12).
       restoreTabScanCapture(liveScanRootsRef.current, { ...targetSession, scanCapture });
       // Fetch storage quota after successful reconnection
-      fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true });
+      // The tab switched to, standing where this switch listed it: the render
+      // running here still shows the outgoing tab (review on #1712).
+      fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, scanCapture }, response.current_path) });
       // Refresh provider capabilities for the newly active session (e.g. switching between AWS S3 and Fastly S3 where isConnected and protocol stay unchanged)
       void refreshProviderCaps(protocol);
       setLockedFiles(new Map());
@@ -22456,7 +22443,12 @@ const App: React.FC = () => {
                   // Pass normalizedParams so persistQuotaToProfile picks up
                   // savedServerId from the saved profile (connectionParams state
                   // is intentionally not mutated during onSavedServerConnect).
-                  fetchStorageQuota(normalizedParams.protocol, normalizedParams, { newConnection: true });
+                  fetchStorageQuota(normalizedParams.protocol, normalizedParams, { newConnection: true, tab: {
+                    params: normalizedParams,
+                    savedServerId: normalizedParams.savedServerId || null,
+                    currentPath: savedOauthResp?.current_path || savedOauthInitialPath,
+                    capture: null,
+                  } });
                   // Reset form for next "Add New Server"
                   setConnectionParams({ server: '', username: '', password: '' });
                   setQuickConnectDirs({ remoteDir: '', localDir: '' });
@@ -22683,6 +22675,11 @@ const App: React.FC = () => {
                       resolvedLocalPath2 = await connectScope.step(() => safeChangeLocalDirectory(localInitialPath));
                     }
 
+                    // Given no folder, the connect landed in the login folder
+                    // the server picks: the start of a profile that names none.
+                    const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath
+                      ? { ...savedScanCapture, start: response.current_path }
+                      : savedScanCapture;
                     if (await connectScope.step(() => createSession(
                       providerName,
                       connectedParams,
@@ -22692,7 +22689,7 @@ const App: React.FC = () => {
                       undefined,
                       overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
                       savedProviderReplacedAt,
-                      savedScanCapture,
+                      savedTabScanCapture,
                     )) === 'stale') return 'failed' as const;
                     if (overlayHint && overlaySavedId) {
                       markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
@@ -22703,7 +22700,12 @@ const App: React.FC = () => {
                     // reload hit "Not connected"; the effect runs once the connection
                     // state has settled, exactly like the manual Refresh that works.
                     if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint)) setPendingOverlayUnlock(overlaySavedId);
-                    fetchStorageQuota(connectedParams.protocol, connectedParams, { newConnection: true });
+                    fetchStorageQuota(connectedParams.protocol, connectedParams, { newConnection: true, tab: {
+                      params: connectedParams,
+                      savedServerId: connectedParams.savedServerId || normalizedParams.savedServerId || null,
+                      currentPath: response.current_path,
+                      capture: savedTabScanCapture,
+                    } });
                     // Clear the standalone connect-failure marker (#180 /
                     // 4486730822). Separate signal from health.
                     {
