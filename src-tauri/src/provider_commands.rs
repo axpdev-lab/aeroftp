@@ -2760,15 +2760,7 @@ impl ProviderConnectionParams {
             self.server.clone()
         };
 
-        // Swift, GitLab and Immich build their address from the host alone:
-        // a port written there is the only one they have, so it stays.
-        let host = if host_carries_port(provider_type) {
-            host
-        } else if provider_type == ProviderType::WebDav {
-            webdav_connect_host(&host).to_string()
-        } else {
-            without_port_suffix(&host).to_string()
-        };
+        let host = connect_host(provider_type, host);
 
         let mut config = ProviderConfig {
             name: format!("{}@{}", self.username, host),
@@ -4372,18 +4364,23 @@ fn host_carries_port(provider_type: ProviderType) -> bool {
     )
 }
 
-/// The host a WebDAV connect builds its URL from, as the server field is
-/// written: a port after a schemeless host is taken off (the port field
-/// carries it), but a server written as a URL (`https://h.test:8443`) keeps
-/// its port, since the WebDAV builder takes such a host as the address and
-/// adds no port to it: stripped, `:8443` would connect to 443 (review on
-/// #1712). The connect and the liveness probe both read the host through
-/// this, so a slot and its tab name one address.
-fn webdav_connect_host(host: &str) -> &str {
-    if host.contains("://") {
+/// The host a connect of `provider_type` builds its address from. Swift,
+/// GitLab and Immich build it from the host alone: a port written there is
+/// the only one they have. WebDAV takes the server field whole: the WebDAV
+/// builder (`WebDavConfig::opened_url`) parses its authority, a valid port
+/// written in it winning over the port field, a path or query after it kept
+/// as written and a bracketed IPv6 literal kept, the rule the GUI key
+/// (`endpointUrl`) and the `dav` answer identity
+/// (`jianguoyun_dav_folder::endpoint_url`) read it by. A textual cut of a
+/// trailing `:digits` made `dav.example.test:8443` with the port field 443
+/// open 443, cut `:123` off `h.test/dav:123` and the last group off a bare
+/// IPv6 address (review R11 on #1712). Every other provider has a written
+/// port taken off its host (the port field carries it).
+fn connect_host(provider_type: ProviderType, host: String) -> String {
+    if host_carries_port(provider_type) || provider_type == ProviderType::WebDav {
         host
     } else {
-        without_port_suffix(host)
+        without_port_suffix(&host).to_string()
     }
 }
 
@@ -4614,9 +4611,9 @@ fn slot_matches_identity(
     // compares its collection only.
     let webdav_matches = |exp_host: Option<&str>, act_host: Option<&str>| -> bool {
         const NO_HOST: &str = "webdav.invalid";
-        // The tab carries the server field as written; the slot's host went
-        // through the connect's preprocessing, so the tab's does here too.
-        let exp_host = exp_host.map(webdav_connect_host);
+        // The tab carries the server field as written, and the slot's host
+        // is the server field its connect took whole ([`connect_host`]): the
+        // builder parses both the same way.
         let expected_target = webdav_connect_target(
             exp_host.unwrap_or(NO_HOST),
             expected.port.filter(|port| *port != 0),
@@ -20693,8 +20690,18 @@ mod tests {
                 .host,
             "https://photos.example:2283"
         );
+        // WebDAV opens the authority the server field names, its port
+        // included, whatever the port field says (review R11 on #1712).
+        let webdav = params("webdav", "files.example:2121")
+            .to_provider_config()
+            .unwrap();
+        assert_eq!(webdav.host, "files.example:2121");
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&webdav).unwrap(),
+            "https://files.example:2121"
+        );
         // Every other provider still strips a port from the server field.
-        for protocol in ["ftp", "sftp", "webdav", "azure", "koofr"] {
+        for protocol in ["ftp", "sftp", "azure", "koofr"] {
             assert_eq!(
                 params(protocol, "files.example:2121")
                     .to_provider_config()
@@ -30211,6 +30218,184 @@ mod restored_transfer_owner_tests {
             "https://h.test:8443/dav"
         );
         assert_eq!(without_port_suffix("h.test"), "h.test");
+    }
+
+    /// The config a WebDAV connect of `server` with the port field `port`
+    /// builds (`to_provider_config`, the My Servers and Quick Connect path).
+    fn webdav_connect_config(server: &str, port: Option<u16>) -> Result<ProviderConfig, String> {
+        let mut params = serde_json::json!({
+            "protocol": "webdav", "server": server,
+            "username": "alice", "password": "secret",
+        });
+        if let Some(port) = port {
+            params["port"] = port.into();
+        }
+        serde_json::from_value::<ProviderConnectionParams>(params)
+            .unwrap()
+            .to_provider_config()
+    }
+
+    /// The probe identity of a WebDAV tab whose connect sent `server` and
+    /// `port` as written.
+    fn webdav_tab(
+        server: &'static str,
+        port: Option<u16>,
+        profile: Option<&'static str>,
+    ) -> ProbeIdentity<'static> {
+        ProbeIdentity {
+            protocol: Some("webdav"),
+            username: Some("alice"),
+            profile_id: profile,
+            host: Some(server),
+            port,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            base_path: None,
+            tls_mode: None,
+            anonymous: false,
+        }
+    }
+
+    // Review R11 on #1712 (F1): a saved WebDAV profile opened from My Servers
+    // sends the server field and the port field apart. The server field is
+    // the authority the WebDAV builder parses (`WebDavConfig::opened_url`): a
+    // valid port written in it wins over the field, a path or query after
+    // it is kept whole, a bracketed IPv6 literal stays. The connect cut a
+    // trailing `:digits` off the text, so `dav.example.test:8443` with the
+    // field 443 (or none) opened 443, `h.test/dav:123` lost a path segment
+    // and a bare IPv6 address lost its last group.
+    #[test]
+    fn a_webdav_server_field_opens_the_authority_it_names_whatever_the_port_field() {
+        for (server, port, opened) in [
+            (
+                "dav.example.test:8443",
+                None,
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443/dav",
+                Some(443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test/dav",
+                Some(8443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            ("dav.example.test", None, "https://dav.example.test"),
+            ("[::1]:1900", Some(443), "http://[::1]:1900"),
+            ("[::1]:1900/dav", None, "http://[::1]:1900/dav"),
+            (
+                "https://dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "https://dav.example.test:8443/dav",
+                None,
+                "https://dav.example.test:8443/dav",
+            ),
+            ("h.test/dav:123", Some(443), "https://h.test/dav:123"),
+            (
+                "h.test/dav?view=x:123",
+                Some(443),
+                "https://h.test/dav?view=x:123",
+            ),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+        ] {
+            let config = webdav_connect_config(server, port).unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server} with the port field {port:?}");
+            // The stored `dav` answer is about the address this connect opens
+            // (`jianguoyun_dav_folder::answers_for_config`): the profile and
+            // its connect name one endpoint.
+            if !server.contains('[') && !server.contains("dav:") && !server.contains("x:") {
+                let mut profile = serde_json::json!({
+                    "protocol": "webdav", "host": server, "username": "alice",
+                });
+                if let Some(port) = port {
+                    profile["port"] = port.into();
+                }
+                assert!(
+                    crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                    "{server} with the port field {port:?}: the profile's answer is not about its connect"
+                );
+            }
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: refused before any request, never cut.
+        for server in ["2001:db8::1", "https://2001:db8::1/dav", "::1"] {
+            let refused = webdav_connect_config(server, Some(443))
+                .and_then(|config| {
+                    crate::providers::types::WebDavConfig::opened_url(&config)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap_err();
+            assert!(refused.contains("brackets"), "{server}: {refused}");
+        }
+    }
+
+    // Review R11 on #1712 (F1): the liveness probe rebuilds the tab's target
+    // from the server field as the connect does, so a tab of
+    // `dav.example.test:8443` with the port field 443 is not the slot of
+    // `dav.example.test` on 443, and is the slot on 8443.
+    #[test]
+    fn a_webdav_tab_written_with_its_port_is_the_slot_of_that_port_only() {
+        for profile in [None, Some("srv_dav")] {
+            for port in [None, Some(443), Some(8443)] {
+                let tab = webdav_tab("dav.example.test:8443", port, profile);
+                for (server, slot_port, same) in [
+                    ("dav.example.test:8443", port, true),
+                    ("dav.example.test", Some(8443), true),
+                    ("https://dav.example.test:8443", None, true),
+                    ("dav.example.test", Some(443), false),
+                    ("dav.example.test", None, false),
+                    ("https://dav.example.test", Some(8443), false),
+                ] {
+                    let slot = webdav_connect_config(server, slot_port).unwrap();
+                    assert_eq!(
+                        slot_matches_identity(&slot, profile, &tab),
+                        same,
+                        "tab port {port:?}, slot {server} on {slot_port:?}, profile {profile:?}"
+                    );
+                }
+            }
+            // A path or query suffix is part of the collection, not a port.
+            for (tab_server, slot_server, same) in [
+                ("h.test/dav:123", "h.test/dav:123", true),
+                ("h.test/dav:123", "h.test/dav", false),
+                ("h.test/dav?view=x:123", "h.test/dav?view=x", false),
+                ("[::1]:1900", "[::1]:1900", true),
+                ("[::1]:1900", "[::1]", false),
+            ] {
+                let slot = webdav_connect_config(slot_server, Some(443)).unwrap();
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot,
+                        profile,
+                        &webdav_tab(tab_server, Some(443), profile)
+                    ),
+                    same,
+                    "tab {tab_server}, slot {slot_server}, profile {profile:?}"
+                );
+            }
+        }
     }
 
     #[test]

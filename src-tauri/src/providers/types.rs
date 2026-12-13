@@ -494,6 +494,16 @@ pub(crate) fn webdav_host_has_own_path(host: &str) -> bool {
         .is_some_and(|idx| !before_query[idx..].trim().trim_matches('/').is_empty())
 }
 
+/// Whether the authority of a WebDAV server field (`[scheme://][user@]host`,
+/// up to its first `/`, `?` or `#`) is an IPv6 address without brackets: a
+/// host name with more than one `:`, which no `host:port` can be.
+fn authority_is_bare_ipv6(host: &str) -> bool {
+    let rest = host.split_once("://").map_or(host, |(_, rest)| rest);
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let name = &authority[authority.rfind('@').map_or(0, |at| at + 1)..];
+    !name.starts_with('[') && name.matches(':').count() > 1
+}
+
 /// Puter's preset id, and the literal user Puter's WebDAV expects for token auth.
 const PUTER_PROVIDER_ID: &str = "puter-webdav";
 const PUTER_TOKEN_USER: &str = "-token";
@@ -622,6 +632,14 @@ impl WebDavConfig {
         // scheme for one URL depending on which surface built the config
         // (review on #1712).
         let trimmed_host = config.host.trim();
+        // An IPv6 address must be bracketed: unbracketed, its last group
+        // reads as a port (`2001:db8::1` as `2001:db8:` on port 1), so it is
+        // refused here, before any request, rather than cut or guessed.
+        if authority_is_bare_ipv6(trimmed_host) {
+            return Err(ProviderError::InvalidConfig(
+                "An IPv6 address in the WebDAV server field must be written in brackets, such as [2001:db8::1]".to_string(),
+            ));
+        }
         let (schemeless_host, embedded_port) = if trimmed_host.contains("://") {
             (trimmed_host.to_string(), None)
         } else {
