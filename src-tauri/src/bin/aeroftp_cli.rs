@@ -66398,6 +66398,50 @@ fn resolve_crypt_migration_target(
     ),
     i32,
 > {
+    let (store, _, profile_id, account) = resolve_crypt_migration_profile(cli, format)?;
+    Ok((store, Some(account), profile_id))
+}
+
+/// [`resolve_crypt_migration_target`] for `crypt to-headed` and
+/// `to-headerless`, which end by recording the vault's headed intent on the
+/// profile's binding ([`set_profile_crypt_with_header`]): that intent is
+/// checked on the verified profile here, before any remote effect, so a
+/// binding of another overlay kind refuses the migration with the server
+/// untouched (review on #1712). Returns the account the profile was read
+/// under.
+fn resolve_crypt_header_migration_target(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<
+    (
+        ftp_client_gui_lib::credential_store::CredentialStore,
+        i64,
+        String,
+    ),
+    i32,
+> {
+    let (store, profile, profile_id, account) = resolve_crypt_migration_profile(cli, format)?;
+    if let Err(e) = binding_with_header_intent(profile.get("aeroCryptOverlay"), true) {
+        print_error(format, &e, 5);
+        return Err(5);
+    }
+    Ok((store, account, profile_id))
+}
+
+/// The `--profile` of a crypt migration, as its verified list holds it, with
+/// its id and the account the list was read under.
+fn resolve_crypt_migration_profile(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<
+    (
+        ftp_client_gui_lib::credential_store::CredentialStore,
+        serde_json::Value,
+        String,
+        i64,
+    ),
+    i32,
+> {
     let Some(profile_query) = cli.profile.as_deref() else {
         print_error(
             format,
@@ -66413,8 +66457,9 @@ fn resolve_crypt_migration_target(
             return Err(5);
         }
     };
-    let (profile_id, account) = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    Ok((store, Some(account), profile_id))
+    let (profile, profile_id, account) =
+        resolve_profile_for_query(cli, &store, profile_query, format)?;
+    Ok((store, profile, profile_id, account))
 }
 
 fn read_cli_headerless_config(cli: &Cli, format: OutputFormat) -> Result<Option<String>, i32> {
@@ -67057,10 +67102,11 @@ async fn cmd_crypt_to_headerless(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let (store, account, profile_id) = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
+    let uid = Some(account);
     let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
@@ -67199,7 +67245,7 @@ async fn cmd_crypt_to_headerless(
     }
     // Clear headed intent so connect no longer tries to auto-heal a marker the
     // user deliberately removed (tracker #421 #7).
-    if let Err(e) = set_profile_crypt_with_header(cli, &store, &profile_id, false) {
+    if let Err(e) = set_profile_crypt_with_header(&store, account, &profile_id, false) {
         eprintln!("Warning: marker removed but could not clear profile withHeader: {e}");
     }
     crypt_migration_result(cli, format, &base_path, "headed", "headerless", true);
@@ -67218,10 +67264,11 @@ async fn cmd_crypt_to_headed(
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::overlay;
 
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let (store, account, profile_id) = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
+    let uid = Some(account);
     let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
@@ -67407,7 +67454,7 @@ async fn cmd_crypt_to_headed(
 
     // Persist headed intent on the profile so subsequent connect/CLI wrap will
     // auto-heal if the marker is deleted again (tracker #421 #7).
-    if let Err(e) = set_profile_crypt_with_header(cli, &store, &profile_id, true) {
+    if let Err(e) = set_profile_crypt_with_header(&store, account, &profile_id, true) {
         eprintln!("Warning: marker published but could not set profile withHeader: {e}");
     }
 
@@ -67932,6 +67979,15 @@ enum ProfileChangeError {
     Write(String),
 }
 
+impl ProfileChangeError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Write(_) => 4,
+            Self::Refused(_) | Self::Unverified => 5,
+        }
+    }
+}
+
 impl std::fmt::Display for ProfileChangeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -68175,28 +68231,38 @@ fn cmd_crypt_set_form(
             return 5;
         }
     };
-    let profile_id = match resolve_profile_id_for_query(cli, &store, profile_query, format) {
-        Ok((id, _)) => id,
-        Err(code) => return code,
-    };
-    let profiles = match load_active_user_profiles(cli, &store) {
-        Ok(profiles) => profiles,
-        Err(e) => {
-            print_error(format, &format!("Could not load the profiles: {e}"), 5);
-            return 5;
-        }
-    };
-    let current = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id.as_str()))
-        .and_then(|p| p.get("aeroCryptOverlay"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let overlay = match binding_with_recorded_forms(&current, password_form, salt_form) {
+    // The profile and its account from one verified list (review on #1712):
+    // its binding is checked here, and the forms are then recorded on the
+    // binding the account's partition holds inside the write, only those two
+    // fields changing. No other read of the list decides what is written.
+    let (profile, profile_id, account) =
+        match resolve_profile_for_query(cli, &store, profile_query, format) {
+            Ok(found) => found,
+            Err(code) => return code,
+        };
+    let verified = profile
+        .get("aeroCryptOverlay")
+        .unwrap_or(&serde_json::Value::Null);
+    if let Err(e) = binding_with_recorded_forms(verified, password_form, salt_form) {
+        print_error(format, &e, 5);
+        return 5;
+    }
+    let overlay = match change_saved_profile_in_partition(&store, account, &profile_id, |stored| {
+        let overlay = binding_with_recorded_forms(
+            stored
+                .get("aeroCryptOverlay")
+                .unwrap_or(&serde_json::Value::Null),
+            password_form,
+            salt_form,
+        )?;
+        stored["aeroCryptOverlay"] = overlay.clone();
+        Ok(overlay)
+    }) {
         Ok(overlay) => overlay,
         Err(e) => {
-            print_error(format, &e, 5);
-            return 5;
+            let code = e.exit_code();
+            print_error(format, &format!("Could not save the profile: {e}"), code);
+            return code;
         }
     };
     let recorded = (
@@ -68209,12 +68275,6 @@ fn cmd_crypt_set_form(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     );
-    if let Err(e) =
-        update_profile_field_in_vault(cli, &store, &profile_id, "aeroCryptOverlay", overlay)
-    {
-        print_error(format, &format!("Could not save the profile: {e}"), 4);
-        return 4;
-    }
     if matches!(format, OutputFormat::Json) {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -68232,33 +68292,56 @@ fn cmd_crypt_set_form(
     0
 }
 
+/// `overlay` (a profile's `aeroCryptOverlay`, absent or not an object: none)
+/// with the headed intent `with_header` recorded: `enabled`, `kind` and
+/// `withHeader` set, every other field as it was. Refused for a binding of
+/// another overlay kind, which a headed intent would turn into an AeroCrypt
+/// one.
+fn binding_with_header_intent(
+    overlay: Option<&serde_json::Value>,
+    with_header: bool,
+) -> Result<serde_json::Value, String> {
+    let mut overlay = overlay
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = overlay.as_object_mut() else {
+        return Err("The profile's overlay binding is not an object".to_string());
+    };
+    match obj.get("kind").and_then(|v| v.as_str()) {
+        None | Some("aerocrypt") => {}
+        Some(kind) => {
+            return Err(format!(
+                "This profile's overlay is {kind}, not AeroCrypt: its headed intent cannot be recorded. Nothing was changed"
+            ))
+        }
+    }
+    obj.insert("enabled".into(), serde_json::json!(true));
+    obj.insert("kind".into(), serde_json::json!("aerocrypt"));
+    obj.insert("withHeader".into(), serde_json::json!(with_header));
+    Ok(overlay)
+}
+
 /// Set or clear `aeroCryptOverlay.withHeader` on a saved profile without
 /// touching secrets. Used by `crypt to-headed` / `to-headerless` so connect-time
-/// heal knows the vault's headed intent (tracker #421 item #7).
+/// heal knows the vault's headed intent (tracker #421 item #7). The intent is
+/// recorded on the binding the partition of `account` (the one the profile
+/// was read under) holds inside the write, only its own fields changing; a
+/// profile gone or bound to another overlay kind meanwhile is refused, and so
+/// is a write the partition cannot take: never the legacy blob (review on
+/// #1712).
 fn set_profile_crypt_with_header(
-    cli: &Cli,
     store: &CredentialStore,
+    account: i64,
     profile_id: &str,
     with_header: bool,
 ) -> Result<(), String> {
-    let profiles = load_active_user_profiles(cli, store)?;
-    let profile = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .ok_or_else(|| format!("Profile {profile_id} not found"))?;
-    let mut overlay = profile
-        .get("aeroCryptOverlay")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !overlay.is_object() {
-        overlay = serde_json::json!({});
-    }
-    if let Some(obj) = overlay.as_object_mut() {
-        obj.insert("enabled".into(), serde_json::json!(true));
-        obj.insert("kind".into(), serde_json::json!("aerocrypt"));
-        obj.insert("withHeader".into(), serde_json::json!(with_header));
-    }
-    update_profile_field_in_vault(cli, store, profile_id, "aeroCryptOverlay", overlay).map(|_| ())
+    change_saved_profile_in_partition(store, account, profile_id, |stored| {
+        let overlay = binding_with_header_intent(stored.get("aeroCryptOverlay"), with_header)?;
+        stored["aeroCryptOverlay"] = overlay;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// `crypt kit-verify`: re-parse a saved Emergency Kit / marker and confirm it
@@ -92050,6 +92133,423 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_crypt_bind_decides_from_its_one_verified_profile",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A server of named files in memory, shared with the test that hands it
+    /// to a command: what a crypt migration probes, reads, stages, publishes
+    /// and deletes.
+    struct MarkerFilesProvider {
+        files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for MarkerFilesProvider {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Sftp
+        }
+        fn display_name(&self) -> String {
+            "marker-files".to_string()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".to_string())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            let body = self.download_to_bytes(remote_path).await?;
+            std::fs::write(local_path, body)
+                .map_err(|e| ProviderError::TransferFailed(e.to_string()))
+        }
+        async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(remote_path)
+                .cloned()
+                .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))
+        }
+        async fn upload(
+            &mut self,
+            local_path: &str,
+            remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            let body = std::fs::read(local_path)
+                .map_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+            self.files
+                .lock()
+                .unwrap()
+                .insert(remote_path.to_string(), body);
+            Ok(())
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path)
+                .map(|_| ())
+                .ok_or_else(|| ProviderError::NotFound(path.to_string()))
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+            let mut files = self.files.lock().unwrap();
+            let body = files
+                .remove(from)
+                .ok_or_else(|| ProviderError::NotFound(from.to_string()))?;
+            files.insert(to.to_string(), body);
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            let size = self.size(path).await?;
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            Ok(RemoteEntry::file(name, path.to_string(), size))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|body| body.len() as u64)
+                .ok_or_else(|| ProviderError::NotFound(path.to_string()))
+        }
+        async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+            Ok(self.files.lock().unwrap().contains_key(path))
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("marker-files".to_string())
+        }
+    }
+
+    /// `crypt set-form`, `to-headed` and `to-headerless` change only their
+    /// own fields of the binding Alice's partition holds (review on #1712, R8
+    /// finding 4). The legacy blob holds the same profile ids with another
+    /// scope and other flags. With every list read after the first one
+    /// failing, and again with only the second one failing, no field of the
+    /// blob's binding enters Alice's profile: set-form adds the two forms,
+    /// the migrations set the headed intent, and every other field of the
+    /// profile and of its binding stays as Alice saved it (the ordinary
+    /// success alike). A profile another process deletes or binds to another
+    /// overlay kind before the write is refused (exit 5, nothing written), and
+    /// so is a write the partition cannot take (never the legacy blob). A
+    /// migration of a profile bound to rclone-crypt is refused before it
+    /// connects.
+    #[test]
+    fn a_binding_update_changes_only_its_fields_of_the_partition_binding() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_BINDING_UPDATE_IN_PARTITION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli_for = |profile: &str| {
+                    let mut cli = test_cli();
+                    cli.profile = Some(profile.to_string());
+                    cli.quiet = true;
+                    cli
+                };
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let profile = |id: &str, overlay: serde_json::Value| {
+                    serde_json::json!({
+                        "id": id, "name": id, "protocol": "sftp",
+                        "host": "127.0.0.1", "port": 9, "username": "u",
+                        "initialPath": "/", "note": "kept", "aeroCryptOverlay": overlay,
+                    })
+                };
+                let alices = vec![
+                    profile(
+                        "rc_f",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/a",
+                            "filenameEncryption": "standard", "directoryNameEncryption": true,
+                        }),
+                    ),
+                    profile(
+                        "enc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "aerocrypt", "remoteScope": "/A",
+                            "filenameEncryption": "standard", "directoryNameEncryption": true,
+                            "withHeader": true,
+                        }),
+                    ),
+                    profile(
+                        "rc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/r",
+                        }),
+                    ),
+                ];
+                let blobs = vec![
+                    profile(
+                        "rc_f",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/b",
+                            "filenameEncryption": "off", "directoryNameEncryption": false,
+                            "suffix": ".bin",
+                        }),
+                    ),
+                    profile(
+                        "enc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "aerocrypt", "remoteScope": "/B",
+                            "filenameEncryption": "off", "withHeader": false,
+                            "useDefaultSalt": true,
+                        }),
+                    ),
+                    alices[2].clone(),
+                ];
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(&store, alice, &alices).unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&blobs).unwrap(),
+                        )
+                        .unwrap();
+                };
+                let stored = |id: &str| {
+                    up::cli_list_server_profiles_for_user(&store, alice)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p["id"] == id)
+                };
+                let blob = || -> serde_json::Value {
+                    serde_json::from_str(&store.get("config_server_profiles").unwrap()).unwrap()
+                };
+                // Alice's profile `index` with `fields` set on its binding.
+                let alices_with = |index: usize, fields: &[(&str, serde_json::Value)]| {
+                    let mut expected = alices[index].clone();
+                    for (key, value) in fields {
+                        expected["aeroCryptOverlay"][*key] = value.clone();
+                    }
+                    expected
+                };
+                type Arm = fn(usize);
+                let arms: [(&str, Arm); 3] = [
+                    (
+                        "every read after the first",
+                        tests::arm_profile_list_failure_from,
+                    ),
+                    ("the second read only", tests::arm_profile_list_failure),
+                    ("no failure", |_| tests::disarm_profile_list_failure()),
+                ];
+                let set_form = |profile: &str| {
+                    cmd_crypt_set_form(
+                        Some(RecordedFormArg::Clear),
+                        Some(RecordedFormArg::Obscured),
+                        &cli_for(profile),
+                        OutputFormat::Text,
+                    )
+                };
+                let forms = [
+                    ("passwordForm", serde_json::json!("clear")),
+                    ("saltForm", serde_json::json!("obscured")),
+                ];
+
+                // set-form: only the two forms, on Alice's binding.
+                for (label, arm) in arms {
+                    reset();
+                    arm(1);
+                    assert_eq!(set_form("rc_f"), 0, "set-form ({label})");
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(
+                        stored("rc_f").unwrap(),
+                        alices_with(0, &forms),
+                        "set-form ({label})"
+                    );
+                }
+
+                // set-form refusals: the profile deleted, or bound to another
+                // kind, by another process before the write; the partition
+                // unavailable for it. Nothing is written.
+                for edit in ["delete", "kind"] {
+                    reset();
+                    let what = edit.to_string();
+                    tests::on_step(move |step| {
+                        if step != "profile-transaction" {
+                            return;
+                        }
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_update_server_profiles_for_user(&store, alice, |list| {
+                            match what.as_str() {
+                                "delete" => list.retain(|p| p["id"] != "rc_f"),
+                                _ => list[0]["aeroCryptOverlay"]["kind"] = "aerocrypt".into(),
+                            }
+                            true
+                        })
+                        .unwrap();
+                    });
+                    assert_eq!(set_form("rc_f"), 5, "set-form after {edit}");
+                    tests::clear_step_hook();
+                    let after = stored("rc_f");
+                    match edit {
+                        "delete" => assert_eq!(after, None),
+                        _ => assert_eq!(
+                            after.unwrap(),
+                            alices_with(0, &[("kind", "aerocrypt".into())]),
+                            "the kind change alone"
+                        ),
+                    }
+                }
+                reset();
+                let before = (stored("rc_f"), blob());
+                tests::arm_profile_write_failure();
+                assert_eq!(set_form("rc_f"), 5, "set-form, partition unavailable");
+                assert!(before == (stored("rc_f"), blob()), "nothing written");
+
+                // The migrations, on a vault whose marker Alice's password
+                // opens.
+                let password = "migration-pw";
+                let salt = [5u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    password,
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[6u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let serve = |files: &[(&str, &str)]| {
+                    let files = std::sync::Arc::new(std::sync::Mutex::new(
+                        files
+                            .iter()
+                            .map(|(path, body)| (path.to_string(), body.as_bytes().to_vec()))
+                            .collect::<std::collections::HashMap<_, _>>(),
+                    ));
+                    TEST_CONNECTED_PROVIDER.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(MarkerFilesProvider {
+                            files: files.clone(),
+                        }))
+                    });
+                    files
+                };
+                for (label, arm) in arms {
+                    reset();
+                    // Headed to headerless: the marker becomes local metadata.
+                    let files = serve(&[("/.aerocrypt.tsv", marker.as_str())]);
+                    arm(1);
+                    let code = rt.block_on(cmd_crypt_to_headerless(
+                        "",
+                        "/",
+                        password,
+                        None,
+                        &cli_for("enc_m"),
+                        OutputFormat::Text,
+                    ));
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(code, 0, "to-headerless ({label})");
+                    assert!(files.lock().unwrap().is_empty(), "the marker is gone");
+                    assert_eq!(
+                        stored("enc_m").unwrap(),
+                        alices_with(1, &[("withHeader", false.into())]),
+                        "to-headerless ({label})"
+                    );
+
+                    // Headerless to headed: the marker is published again.
+                    let files = serve(&[]);
+                    arm(1);
+                    let code = rt.block_on(cmd_crypt_to_headed(
+                        "",
+                        "/",
+                        password,
+                        None,
+                        &cli_for("enc_m"),
+                        OutputFormat::Text,
+                    ));
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(code, 0, "to-headed ({label})");
+                    assert!(
+                        files.lock().unwrap().contains_key("/.aerocrypt.tsv"),
+                        "the marker is back"
+                    );
+                    assert_eq!(
+                        stored("enc_m").unwrap(),
+                        alices_with(1, &[("withHeader", true.into())]),
+                        "to-headed ({label})"
+                    );
+                }
+
+                // A migration of a profile bound to rclone-crypt is refused
+                // before it connects: the provider is never taken.
+                reset();
+                let files = serve(&[("/.aerocrypt.tsv", marker.as_str())]);
+                let code = rt.block_on(cmd_crypt_to_headerless(
+                    "",
+                    "/",
+                    password,
+                    None,
+                    &cli_for("rc_m"),
+                    OutputFormat::Text,
+                ));
+                assert_eq!(code, 5, "to-headerless of an rclone-crypt binding");
+                assert!(
+                    TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take().is_some()),
+                    "no connection was made"
+                );
+                assert_eq!(files.lock().unwrap().len(), 1, "the marker is untouched");
+                assert_eq!(
+                    stored("rc_m").unwrap(),
+                    alices[2],
+                    "its binding is untouched"
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_binding_update_changes_only_its_fields_of_the_partition_binding",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
