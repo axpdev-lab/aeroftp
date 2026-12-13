@@ -12248,8 +12248,21 @@ pub fn cli_update_server_profiles_for_user_while(
     let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
     init_or_migrate_cli(store).map_err(unavailable)?;
     let mut conn = open_cli_for(store).map_err(unavailable)?;
-    let _lock = ProfileListLock::acquire(&conn)?;
-    let _publish = CredentialPublishLock::acquire_exclusive()?;
+    // The check is only a check while both locks really exclude the other
+    // writers: on a filesystem without file locks each acquisition succeeds
+    // without holding anything, so the change is refused before `check` runs.
+    // An in-memory database has no lock, and a publish lock this thread
+    // already holds exclusively comes back as `None`: both are accepted.
+    let lock = ProfileListLock::acquire(&conn)?;
+    if lock.as_ref().is_some_and(|lock| !lock.is_exclusive()) {
+        return Err(NO_FILE_LOCKS.to_string());
+    }
+    let _lock = lock;
+    let publish = CredentialPublishLock::acquire_exclusive()?;
+    if publish.as_ref().is_some_and(|publish| !publish.exclusive) {
+        return Err(NO_FILE_LOCKS.to_string());
+    }
+    let _publish = publish;
     check()?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = update_server_profiles_held(&mut conn, &root_key, user_id, apply, |commit| {
@@ -19544,6 +19557,70 @@ mod tests {
             None,
             "the rowless owner reads the crashed publish's value as absent"
         );
+    }
+
+    /// Review on #1712 (round 13): the checked profile write must not run its
+    /// check or commit when the profile list lock and the credential publish
+    /// lock exclude nobody (a filesystem without file locks); where locks work
+    /// it runs the check and writes.
+    #[test]
+    fn the_checked_profile_write_refuses_without_file_locks_and_writes_with_them() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::the_checked_profile_write_refuses_without_file_locks_and_writes_with_them",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let owner = active_user_id(&open_or_init_cli().unwrap())
+            .unwrap()
+            .unwrap();
+        let profile = json!({"id": "p", "name": "before", "protocol": "ftp", "host": "h.test",
+                             "port": 21, "username": "u"});
+        cli_update_server_profiles_for_user(&store, owner, |list| {
+            list.push(profile.clone());
+            true
+        })
+        .unwrap();
+        let name_of = |store: &CredentialStore| {
+            let (list, _) = cli_update_server_profiles_for_user(store, owner, |_| false).unwrap();
+            list[0]["name"].as_str().unwrap().to_string()
+        };
+        let rename = |list: &mut Vec<Value>| {
+            list[0]["name"] = json!("after");
+            true
+        };
+
+        // No file locks: refused, `check` never runs, nothing is written.
+        let checked = std::cell::Cell::new(false);
+        NO_FILE_LOCKS_IN_TEST.set(true);
+        let refused = cli_update_server_profiles_for_user_while(
+            &store,
+            owner,
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            rename,
+        );
+        NO_FILE_LOCKS_IN_TEST.set(false);
+        assert_eq!(refused.unwrap_err(), NO_FILE_LOCKS);
+        assert!(!checked.get(), "check ran without an exclusive lock");
+        assert_eq!(name_of(&store), "before");
+
+        // Control: with working locks the check runs and the change lands.
+        let written = cli_update_server_profiles_for_user_while(
+            &store,
+            owner,
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            rename,
+        );
+        written.unwrap();
+        assert!(checked.get());
+        assert_eq!(name_of(&store), "after");
     }
 
     /// Without file locks the publish goes on unlocked, and the fallback read

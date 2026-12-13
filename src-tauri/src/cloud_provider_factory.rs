@@ -60,15 +60,23 @@ pub(crate) fn parse_server_field(server: &str) -> (String, Option<u16>) {
 /// WebDAV and S3 build a URL from the host, so a bracketed IPv6 literal
 /// keeps its brackets and a path after it stays: without them the URL names
 /// no host (`http://::1:9000`) or another collection (round 12 on #1712).
+/// WebDAV's builder reads the field again, so its text keeps a port the
+/// split would leave readable ([`crate::util::endpoint::split_server_field`]);
+/// S3's does not, so it takes the once-split host
+/// ([`crate::util::endpoint::read_server_field`]).
 /// Every other provider takes [`parse_server_field`].
 pub(crate) fn parse_server_field_for(
     provider_type: ProviderType,
     server: &str,
 ) -> (String, Option<u16>) {
     match provider_type {
-        ProviderType::WebDav | ProviderType::S3 => {
-            crate::util::endpoint::split_server_field(server)
-        }
+        // The WebDAV builder reads the field again, so the retained text
+        // keeps its port (`split_server_field`). The S3 builder never does:
+        // it takes the host once-split, as the field was read before this
+        // PR, or `/dav:80:123` would reach the gateway as path `/dav:80:123`
+        // instead of `/dav:80` (review on #1712, thread 4905319356).
+        ProviderType::WebDav => crate::util::endpoint::split_server_field(server),
+        ProviderType::S3 => crate::util::endpoint::read_server_field(server),
         _ => parse_server_field(server),
     }
 }
@@ -242,6 +250,30 @@ fn resolved_target_identity(
     })))
 }
 
+/// The endpoint a WebDAV config opens now, when it is not the one the same
+/// config opened before a port written inside the server field was honored
+/// (`WebDavConfig::opened_url_before_written_port`); `None` when both reach
+/// the same endpoint (compared as normalized URLs, so `https://h:443/x` and
+/// `https://h/x` agree), for every other provider, and for a config the
+/// builder refuses. A `None` leaves the target key as every earlier build
+/// computed it, so a profile that opens the same collection keeps its sync
+/// history; a `Some` is hashed into the key, so a history made in another
+/// collection is no baseline (review on #1712, round 13).
+fn webdav_endpoint_binding(config: &ProviderConfig) -> Option<String> {
+    if config.provider_type != ProviderType::WebDav {
+        return None;
+    }
+    let opened = crate::providers::types::WebDavConfig::opened_url(config).ok()?;
+    let normalized = |url: &str| url::Url::parse(url).ok().map(|url| url.to_string());
+    let before = crate::providers::types::WebDavConfig::opened_url_before_written_port(config)
+        .ok()
+        .and_then(|before| normalized(&before));
+    match (before, normalized(&opened)) {
+        (Some(before), Some(now)) if before == now => None,
+        _ => Some(opened),
+    }
+}
+
 /// The target a GUI connection addresses, as the digest a page-saved sync
 /// index records (`SyncIndex::target_identity`): the same selectors as
 /// [`resolved_target_identity`], the account the provider reports, and what
@@ -263,12 +295,19 @@ pub(crate) fn gui_target_identity(
     let value = match config {
         Some(config) => {
             let (principal, options) = target_selectors(config);
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "surface": "gui-v1", "protocol": config.provider_type.to_string(), "host": config.host,
                 "port": config.port.unwrap_or(config.provider_type.default_port()),
                 "principal": principal, "account": account, "root": config.initial_path,
                 "options": options, "overlay": overlay,
-            })
+            });
+            // A WebDAV profile that now opens another endpoint than before a
+            // port written in its server field was honored is another target:
+            // the history of the old collection is no baseline for it.
+            if let Some(endpoint) = webdav_endpoint_binding(config) {
+                value["endpoint"] = serde_json::Value::String(endpoint);
+            }
+            value
         }
         // The OAuth app is part of the target: an app limited to its own
         // folder (Dropbox, Yandex "app folder") sees another root of the
@@ -2347,6 +2386,83 @@ mod tests {
         assert!(read < recheck && recheck < create);
     }
 
+    /// Review on #1712 (round 13): a saved WebDAV profile `host:80/team` with
+    /// the separate port 443 opened `https://host:80/team` before a written
+    /// port was honored and opens `http://host/team` now. Its target key must
+    /// not be the one the old collection's history was saved under; a profile
+    /// that opens the same collection in both builds keeps its key.
+    #[test]
+    fn a_webdav_target_follows_the_endpoint_the_server_field_now_opens() {
+        let webdav = |host: &str, port: u16| ProviderConfig {
+            name: "saved profile".into(),
+            provider_type: ProviderType::WebDav,
+            host: host.into(),
+            port: Some(port),
+            username: Some("alice".into()),
+            password: Some("synthetic-password".into()),
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        let none = serde_json::Value::Null;
+        let now = |config: &ProviderConfig| {
+            gui_target_identity(
+                Some(config),
+                config.provider_type,
+                Some("acct"),
+                None,
+                &none,
+            )
+            .unwrap()
+        };
+        // The key every earlier build gave the same config: host and port as
+        // saved, no endpoint.
+        let earlier = |config: &ProviderConfig| {
+            let (principal, options) = target_selectors(config);
+            format!(
+                "target-v1:{}",
+                identity_digest(serde_json::json!({
+                    "surface": "gui-v1", "protocol": config.provider_type.to_string(),
+                    "host": config.host,
+                    "port": config.port.unwrap_or(config.provider_type.default_port()),
+                    "principal": principal, "account": "acct", "root": config.initial_path,
+                    "options": options, "overlay": serde_json::Value::Null,
+                }))
+            )
+        };
+
+        // Regression: another collection after the upgrade, so another key.
+        let moved = webdav("dav.example.test:80/team", 443);
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url_before_written_port(&moved).unwrap(),
+            "https://dav.example.test:80/team"
+        );
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved).unwrap(),
+            "http://dav.example.test/team"
+        );
+        assert_ne!(now(&moved), earlier(&moved));
+        // The new key is stable, and follows the endpoint, not the display name.
+        let mut renamed = moved.clone();
+        renamed.name = "renamed".into();
+        assert_eq!(now(&renamed), now(&moved));
+        assert_ne!(now(&webdav("dav.example.test:8080/team", 443)), now(&moved));
+
+        // Control: the same collection in both builds keeps the earlier key,
+        // and so keeps its history. No written port; a written port equal to
+        // the separate one (`https://h:443/team` is `https://h/team`).
+        for same in [
+            webdav("dav.example.test/team", 443),
+            webdav("dav.example.test:443/team", 443),
+            webdav("dav.example.test", 443),
+        ] {
+            assert_eq!(now(&same), earlier(&same), "{}", same.host);
+        }
+        // Control: another provider is untouched.
+        let mut other = webdav("dav.example.test:80/team", 443);
+        other.provider_type = ProviderType::Ftp;
+        assert_eq!(now(&other), earlier(&other));
+    }
+
     /// The target a GUI sync index records changes with every selector of the
     /// addressed namespace, the account and the overlay, and with nothing
     /// else: a renamed profile or a rotated password is the same target.
@@ -3443,6 +3559,65 @@ mod tests {
         ] {
             assert_eq!(parse_server_field(server), (server.to_string(), None));
         }
+    }
+
+    /// Review on #1712 (thread 4905319356): the S3 builder reads its host
+    /// once, so an S3 field is split once (`/dav:80:123` is the path
+    /// `/dav:80` on port 123, as before this round) while the WebDAV builder,
+    /// which reads the text again, keeps its nested suffix (`h:80/dav:123`).
+    #[test]
+    fn an_s3_server_field_is_split_once_and_a_webdav_one_keeps_its_nested_suffix() {
+        for (server, host, port) in [
+            (
+                "gateway.example.test/dav:80:123",
+                "gateway.example.test/dav:80",
+                Some(123),
+            ),
+            (
+                "gateway.example.test:80/dav:123",
+                "gateway.example.test/dav:123",
+                Some(80),
+            ),
+            (
+                "gateway.example.test:9000",
+                "gateway.example.test",
+                Some(9000),
+            ),
+        ] {
+            assert_eq!(
+                parse_server_field_for(ProviderType::S3, server),
+                (host.to_string(), port),
+                "{server}"
+            );
+        }
+        // The path the S3 requests use is the once-split one.
+        let (host, port) =
+            parse_server_field_for(ProviderType::S3, "gateway.example.test/dav:80:123");
+        let config = crate::providers::ProviderConfig {
+            name: "s3".to_string(),
+            provider_type: ProviderType::S3,
+            host,
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: std::collections::HashMap::new(),
+        };
+        assert_eq!(
+            crate::providers::types::s3_endpoint_and_path_style(&config)
+                .0
+                .as_deref(),
+            Some("https://gateway.example.test:123/dav:80")
+        );
+        // Control: the WebDAV nested-suffix case stays intact.
+        assert_eq!(
+            parse_server_field_for(ProviderType::WebDav, "h.test:80/dav:123"),
+            ("h.test:80/dav:123".to_string(), Some(80))
+        );
+        assert_eq!(
+            parse_server_field_for(ProviderType::WebDav, "h.test/dav:80:123"),
+            ("h.test/dav:80:123".to_string(), Some(123))
+        );
     }
 
     #[test]

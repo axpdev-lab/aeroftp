@@ -613,6 +613,24 @@ impl WebDavConfig {
     /// binds an apply to it (`ai_core::credential_provider::connection_destination`),
     /// so the two can never name different collections.
     pub(crate) fn opened_url(config: &ProviderConfig) -> Result<String, ProviderError> {
+        Self::opened_url_reading(config, true)
+    }
+
+    /// [`Self::opened_url`] as it was before a port written inside a
+    /// schemeless server field was honored: the field kept whole and the
+    /// separate port field deciding the port. Only for the GUI sync target
+    /// (`cloud_provider_factory::gui_target_identity`), which must tell a
+    /// profile that now opens another endpoint from one that opens the same.
+    pub(crate) fn opened_url_before_written_port(
+        config: &ProviderConfig,
+    ) -> Result<String, ProviderError> {
+        Self::opened_url_reading(config, false)
+    }
+
+    fn opened_url_reading(
+        config: &ProviderConfig,
+        honor_written_port: bool,
+    ) -> Result<String, ProviderError> {
         // Build WebDAV URL from host. Three knobs decide the scheme, in order:
         //   1. Explicit scheme prefix on `host` (`http://...` / `https://...`)
         //      always wins.
@@ -643,11 +661,12 @@ impl WebDavConfig {
                 "An IPv6 address in the WebDAV server field must be written in brackets, such as [2001:db8::1]".to_string(),
             ));
         }
-        let (schemeless_host, embedded_port) = if trimmed_host.contains("://") {
-            (trimmed_host.to_string(), None)
-        } else {
-            crate::util::endpoint::read_server_field(trimmed_host)
-        };
+        let (schemeless_host, embedded_port) =
+            if !honor_written_port || trimmed_host.contains("://") {
+                (trimmed_host.to_string(), None)
+            } else {
+                crate::util::endpoint::read_server_field(trimmed_host)
+            };
         let port = match embedded_port {
             Some(0) => config.default_port(),
             Some(port) => port,
@@ -1785,11 +1804,16 @@ pub(crate) fn s3_endpoint_and_path_style(config: &ProviderConfig) -> (Option<Str
             None
         }
     });
+    // Only whether each field is set: a server field or an explicit endpoint
+    // can carry a connection-string parameter, which must stay out of the log.
     tracing::debug!(
-        "S3Config: host={:?}, port={:?}, extra_endpoint={:?}",
-        config.host,
+        "S3Config: host_set={}, port={:?}, explicit_endpoint_set={}",
+        !config.host.trim().is_empty(),
         config.port,
-        config.extra.get("endpoint")
+        config
+            .extra
+            .get("endpoint")
+            .is_some_and(|value| !value.trim().is_empty())
     );
     let endpoint = endpoint_raw.map(|host| normalize_s3_endpoint(&host, config.port));
     let path_style = config
@@ -4147,6 +4171,58 @@ mod s3_config_assume_role_tests {
 #[cfg(test)]
 mod s3_endpoint_port_tests {
     use super::normalize_s3_endpoint;
+
+    /// Resolving the S3 endpoint logs which fields are set, never their text:
+    /// a query parameter in the server field or in the explicit endpoint
+    /// stays out of the debug log.
+    #[test]
+    fn s3_endpoint_resolution_logs_no_server_or_endpoint_text() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'writer self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut extra = std::collections::HashMap::new();
+        extra.insert(
+            "endpoint".to_string(),
+            "https://gw.example.test/?sig=endpoint-query-marker".to_string(),
+        );
+        let config = super::ProviderConfig {
+            name: "test".to_string(),
+            provider_type: super::ProviderType::S3,
+            host: "gw.example.test/?token=server-query-marker".to_string(),
+            port: None,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra,
+        };
+        let (endpoint, _) = super::s3_endpoint_and_path_style(&config);
+        assert!(endpoint.is_some());
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("explicit_endpoint_set=true"), "{logged}");
+        assert!(!logged.contains("server-query-marker"), "{logged}");
+        assert!(!logged.contains("endpoint-query-marker"), "{logged}");
+        assert!(!logged.contains("gw.example.test"), "{logged}");
+    }
 
     #[test]
     fn schemeless_s3_endpoint_with_a_path_gets_the_port_in_the_authority() {

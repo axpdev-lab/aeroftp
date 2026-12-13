@@ -3323,6 +3323,12 @@ async fn install_connected_provider_with_owner(
             owner.as_ref().and_then(|owner| owner.user()),
         )
     });
+    // The read above blocks the worker: a connect cancelled during it must
+    // leave the live connection's storage reads running, as one cancelled
+    // before it does. A connect still active goes on to cancel them.
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return refuse_cancelled_install(provider).await;
+    }
     state.cancel_storage_reads();
     let connection_change = match state.transfer_owner_write(wait).await {
         Ok(guard) => guard,
@@ -4307,6 +4313,9 @@ struct ProbeIdentity<'a> {
     tls_mode: Option<&'a str>,
     /// An anonymous WebDAV tree may differ even at the same profile and URL.
     anonymous: bool,
+    /// The WebDAV preset the tab's connect used: it decides the port a
+    /// written 0 or an unset port opens (`ProviderConfig::default_port`).
+    provider_id: Option<&'a str>,
 }
 
 /// An endpoint as a tab or a config writes it: `[scheme://]host[:port][/path]`.
@@ -4435,8 +4444,14 @@ fn webdav_connect_target(
     username: Option<&str>,
     base_path: Option<&str>,
     tls_mode: Option<&str>,
+    provider_id: Option<&str>,
 ) -> Option<url::Url> {
     let mut extra = HashMap::new();
+    // The preset decides the default port (`ProviderConfig::default_port`):
+    // a connect of `filen-desktop-webdav` with a written port 0 opens 1900.
+    if let Some(provider_id) = provider_id.filter(|id| !id.is_empty()) {
+        extra.insert("provider_id".to_string(), provider_id.to_string());
+    }
     if let Some(base_path) = base_path {
         extra.insert("base_path".to_string(), base_path.to_string());
     }
@@ -4688,6 +4703,7 @@ fn slot_matches_identity(
             expected.username,
             expected.base_path,
             expected.tls_mode,
+            expected.provider_id,
         );
         let actual_target = webdav_connect_target(
             act_host.unwrap_or(NO_HOST),
@@ -4695,6 +4711,7 @@ fn slot_matches_identity(
             config.username.as_deref(),
             slot_base_path,
             config.extra.get("tls_mode").map(String::as_str),
+            config.extra.get("provider_id").map(String::as_str),
         );
         match (expected_target, actual_target) {
             (Some(exp), Some(act)) => {
@@ -4796,6 +4813,7 @@ pub async fn provider_probe_alive(
     base_path: Option<String>,
     tls_mode: Option<String>,
     anonymous: Option<bool>,
+    provider_id: Option<String>,
 ) -> Result<bool, String> {
     let expected = ProbeIdentity {
         protocol: protocol.as_deref(),
@@ -4809,6 +4827,7 @@ pub async fn provider_probe_alive(
         base_path: base_path.as_deref(),
         tls_mode: tls_mode.as_deref(),
         anonymous: anonymous.unwrap_or(false),
+        provider_id: provider_id.as_deref(),
     };
     Ok(probe_alive_inner(&state, &expected, PROBE_ALIVE_TIMEOUT).await)
 }
@@ -24603,10 +24622,41 @@ mod tests {
             base_path: None,
             tls_mode: None,
             anonymous: false,
+            provider_id: None,
             bucket: None,
             endpoint: None,
             region: None,
         }
+    }
+
+    // Review on #1712 (thread 4905319350): a Filen Desktop slot opened from
+    // `local.webdav.filen.io:0/dav` reaches port 1900 (the preset's default
+    // for a written 0), so a tab whose edited profile asks for port 443 is
+    // not that slot, while the tab of the same preset is.
+    #[test]
+    fn a_written_zero_port_is_the_presets_default_in_the_probe_target() {
+        let mut slot = probe_config("local.webdav.filen.io:0/dav", 8443, "alice");
+        slot.provider_type = ProviderType::WebDav;
+        slot.extra.insert(
+            "provider_id".to_string(),
+            "filen-desktop-webdav".to_string(),
+        );
+        let edited = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io/dav"),
+            port: Some(443),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(!slot_matches_identity(&slot, None, &edited));
+        // Control: the tab of the same preset is the slot.
+        let same = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io:0/dav"),
+            port: None,
+            provider_id: Some("filen-desktop-webdav"),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(slot_matches_identity(&slot, None, &same));
     }
 
     // Row 163 live check: two FTP profiles with the same user on two ports of
@@ -25845,7 +25895,8 @@ mod tests {
         let connect =
             crate::providers::types::WebDavConfig::from_provider_config(&slot_cfg).unwrap();
         let probe =
-            webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/"), None).unwrap();
+            webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/"), None, None)
+                .unwrap();
         assert_eq!(probe, url::Url::parse(&connect.url).unwrap());
         assert_eq!(probe.path().trim_end_matches('/'), "/dav/bob");
     }
@@ -30655,6 +30706,7 @@ mod restored_transfer_owner_tests {
                 base_path: Some("/files/"),
                 tls_mode: Some("https"),
                 anonymous: false,
+                provider_id: None,
             };
             assert!(
                 slot_matches_identity(&slot, None, &tab(server)),
@@ -30708,6 +30760,7 @@ mod restored_transfer_owner_tests {
             base_path: None,
             tls_mode: None,
             anonymous: false,
+            provider_id: None,
         }
     }
 
@@ -32420,6 +32473,39 @@ mod connect_install_cancel_tests {
         );
         assert!(body.contains("Some(config),"), "{body}");
         assert!(!body.contains("state.config.lock()"), "{body}");
+    }
+
+    /// Review on #1712 (round 13): the saved-folder binding is read with a
+    /// blocking call between the first cancel check and the cancel of the
+    /// live connection's storage reads. A connect cancelled during that read
+    /// must be refused before it cancels them: the previous tab's used-space
+    /// scan would otherwise return cancelled and truncated for nothing.
+    #[test]
+    fn the_install_rechecks_its_cancel_after_the_binding_read_and_before_the_reads_are_cancelled() {
+        let code = &production(include_str!("provider_commands.rs"));
+        let start = code
+            .find("async fn install_connected_provider_with_owner(")
+            .unwrap();
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let read = body.find("let dav_folder =").expect("the binding read");
+        let cancel_reads = body
+            .find("state.cancel_storage_reads();")
+            .expect("the cancel of the storage reads");
+        assert!(read < cancel_reads, "the binding is read first");
+        let between = &body[read..cancel_reads];
+        assert!(
+            between.contains("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                && between.contains("return refuse_cancelled_install(provider).await;"),
+            "a connect cancelled during the binding read must be refused before the live reads are cancelled"
+        );
+        // Control: the early check (before the read), the one under the
+        // provider lock and the last one before the store stay, so four
+        // checks in all.
+        assert_eq!(
+            body.matches("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                .count(),
+            4
+        );
     }
 
     /// Greptile on #1574: the install cancelled the live connection's storage
