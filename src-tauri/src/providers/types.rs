@@ -350,6 +350,74 @@ impl ProviderConfig {
     }
 }
 
+/// Version tag of [`destination_digest`]. A digest recorded under another
+/// version equals nothing the current code computes, so whatever was bound to
+/// it (a bisync history, an opened base) is read as bound to nothing.
+pub const DESTINATION_DIGEST_VERSION: &str = "d1";
+
+/// One opaque, versioned digest of `parts`: the value two connections, or a
+/// connection and a stored history, are compared by. It carries no secret and
+/// no URL in the clear (review on #1712, CR13 round 2, #21 and #22).
+pub fn destination_digest(parts: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{DESTINATION_DIGEST_VERSION}:{:x}",
+        Sha256::digest(parts.to_string().as_bytes())
+    )
+}
+
+/// The options of a connection in one canonical order, the secret ones left
+/// out ([`crate::ai_tools::is_secret_approval_key`]): what a destination
+/// digest reads of `extra`.
+pub fn non_secret_destination_options(
+    options: &std::collections::HashMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    options
+        .iter()
+        .filter(|(key, _)| !crate::ai_tools::is_secret_approval_key(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+impl ProviderConfig {
+    /// Where a connection built from this configuration lands, as the parts
+    /// of a [`destination_digest`]: the provider, the login, the endpoint and
+    /// the non-secret options (bucket, container, region, preset, ...). For
+    /// WebDAV the endpoint is the URL the provider really opens
+    /// ([`WebDavConfig::opened_url`], the function the provider is built
+    /// with: the preset's port, the scheme it resolves, a `base_path` spliced
+    /// only when the host has no path of its own), its trailing slashes
+    /// trimmed as every request trims them; for every other provider it is the
+    /// host and the effective port. The start folder is not part of it: the
+    /// caller adds the base it settled on. `None` when a WebDAV URL cannot be
+    /// built: such a configuration opens nothing, and two of them are never
+    /// the same destination.
+    pub fn destination_parts(&self) -> Option<serde_json::Value> {
+        let mut options = non_secret_destination_options(&self.extra);
+        let endpoint = if self.provider_type == ProviderType::WebDav {
+            options.remove("base_path");
+            options.remove("basePath");
+            let url = WebDavConfig::opened_url(self).ok()?;
+            let cut = url.find(['?', '#']).unwrap_or(url.len());
+            let (path, tail) = url.split_at(cut);
+            format!("{}{}", path.trim_end_matches('/'), tail)
+        } else {
+            format!(
+                "{}:{}",
+                self.host.trim().trim_end_matches('/').to_ascii_lowercase(),
+                self.effective_port()
+            )
+        };
+        Some(serde_json::json!([
+            "conn",
+            format!("{:?}", self.provider_type),
+            self.username.clone().unwrap_or_default(),
+            endpoint,
+            options,
+        ]))
+    }
+}
+
 impl ProviderConfig {
     /// A3-05: Explicitly zeroize the password field to reduce credential exposure in memory.
     /// Call this after the password has been consumed (e.g., converted to SecretString).
@@ -4240,5 +4308,125 @@ mod s3_endpoint_port_tests {
             normalize_s3_endpoint("s3.example.com", Some(443)),
             "https://s3.example.com"
         );
+    }
+}
+
+#[cfg(test)]
+mod destination_digest_tests {
+    use super::{destination_digest, ProviderConfig, ProviderType, DESTINATION_DIGEST_VERSION};
+    use std::collections::HashMap;
+
+    fn dav(host: &str, port: Option<u16>, extra: &[(&str, &str)]) -> ProviderConfig {
+        ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: host.to_string(),
+            port,
+            username: Some("alice".to_string()),
+            password: Some("pw-one".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>(),
+        }
+    }
+
+    fn digest(config: &ProviderConfig) -> Option<String> {
+        config.destination_parts().map(|p| destination_digest(&p))
+    }
+
+    /// Two collections of one host, with the same login, port and start
+    /// folder, are two destinations; a `base_path` the host's own path makes
+    /// unused changes nothing; a trailing slash changes nothing; a secret is
+    /// not part of it, and no URL or login shows in the digest.
+    #[test]
+    fn a_destination_digest_names_the_collection_and_keeps_secrets_out() {
+        let a = digest(&dav("http://h.example:8080", None, &[("base_path", "/A")])).unwrap();
+        let b = digest(&dav("http://h.example:8080", None, &[("base_path", "/B")])).unwrap();
+        assert_ne!(a, b, "two collections of one host");
+        assert_eq!(
+            a,
+            digest(&dav("http://h.example:8080", None, &[("base_path", "/A/")])).unwrap(),
+            "a trailing slash is the same collection"
+        );
+        assert_eq!(
+            digest(&dav(
+                "http://h.example:8080/dav",
+                None,
+                &[("base_path", "/A")]
+            )),
+            digest(&dav(
+                "http://h.example:8080/dav",
+                None,
+                &[("base_path", "/B")]
+            )),
+            "a base path the host's own path overrides opens nothing else"
+        );
+        let mut other_password = dav("http://h.example:8080", None, &[("base_path", "/A")]);
+        other_password.password = Some("pw-two".to_string());
+        assert_eq!(
+            Some(a.clone()),
+            digest(&other_password),
+            "a password is no destination"
+        );
+        let with_token = dav(
+            "http://h.example:8080",
+            None,
+            &[("base_path", "/A"), ("session_token", "tok-1")],
+        );
+        assert_eq!(
+            Some(a.clone()),
+            digest(&with_token),
+            "a secret option is no destination"
+        );
+        let mut other_login = dav("http://h.example:8080", None, &[("base_path", "/A")]);
+        other_login.username = Some("bob".to_string());
+        assert_ne!(Some(a.clone()), digest(&other_login), "another account");
+        assert!(
+            a.starts_with(&format!("{DESTINATION_DIGEST_VERSION}:")),
+            "{a}"
+        );
+        for leak in ["h.example", "alice", "pw-one", "/A"] {
+            assert!(!a.contains(leak), "{leak} shows in {a}");
+        }
+        // A configuration that opens nothing has no destination.
+        assert!(dav("2001:db8::1", None, &[]).destination_parts().is_none());
+    }
+
+    /// CR13 round 2, #14: the preset's port is the effective port of a
+    /// field left 0 or blank, and the scheme follows it, so on the Filen
+    /// Desktop preset 0 opens `:1900` and 443 opens the TLS port: two
+    /// destinations. 0 and 1900 are one (control), and so are two 443.
+    #[test]
+    fn a_zero_port_on_a_preset_is_the_presets_port() {
+        let filen = |port: Option<u16>| {
+            digest(&dav(
+                "local.webdav.filen.io",
+                port,
+                &[("provider_id", "filen-desktop-webdav")],
+            ))
+        };
+        assert_ne!(filen(Some(0)), filen(Some(443)), "0 is 1900 here, not 443");
+        assert_ne!(filen(None), filen(Some(443)));
+        assert_eq!(
+            filen(Some(0)),
+            filen(Some(1900)),
+            "control: 0 is the preset's 1900"
+        );
+        assert_eq!(filen(Some(443)), filen(Some(443)));
+        assert!(filen(Some(0)).is_some());
+    }
+
+    /// The other providers: a bucket or a container is part of it.
+    #[test]
+    fn a_bucket_is_part_of_the_destination() {
+        let s3 = |bucket: &str| {
+            let mut config = dav("s3.example.test", Some(443), &[("bucket", bucket)]);
+            config.provider_type = ProviderType::S3;
+            digest(&config)
+        };
+        assert_ne!(s3("one"), s3("two"));
+        assert_eq!(s3("one"), s3("one"));
     }
 }

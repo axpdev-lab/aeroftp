@@ -10033,6 +10033,13 @@ struct CliBase {
     /// or a name not there yet. A command given no path acts on it, never on
     /// the folder that holds it (`rm sftp://host/a/b -r` removed all of `/a`).
     url_target: Option<String>,
+    /// The destination digest of the configuration the connection actually
+    /// opened ([`opened_destination`]): provider, login, endpoint and
+    /// collection or bucket, overlay and the settled base, no secret and no
+    /// URL in the clear. Part of the equality, so two connections that read
+    /// the same base path but opened another collection, account or overlay
+    /// are two bases. `None` only on a connection a test seam hands out.
+    destination: Option<String>,
 }
 
 impl CliBase {
@@ -10041,7 +10048,13 @@ impl CliBase {
             path: path.into(),
             start_folder,
             url_target: None,
+            destination: None,
         }
+    }
+
+    fn with_destination(mut self, destination: Option<String>) -> Self {
+        self.destination = destination;
+        self
     }
 
     fn with_url_target(mut self, url_target: Option<String>) -> Self {
@@ -11952,23 +11965,14 @@ impl<R> WorkerJobDone<R> {
 }
 
 /// Opens one connection for a worker of [`run_on_worker_connections`], with
-/// the error text the per-file paths have always reported.
-async fn connect_transfer_worker(
-    url: &str,
-    cli: &Cli,
-    format: OutputFormat,
-) -> Result<Box<dyn StorageProvider>, String> {
-    create_and_connect(url, cli, format)
-        .await
-        .map(|(provider, _)| provider)
-        .map_err(|code| format!("connection failed with exit code {}", code))
-}
-
-/// [`connect_transfer_worker`] for a command whose paths were planned on a
-/// scan connection that opened `planned`: a connection that opens another
-/// base (a Jianguoyun `dav` folder that appeared since the scan) is closed
-/// and refused, because the planned absolute paths would resolve under its
-/// root and land in another folder (review on #1712).
+/// the error text the per-file paths have always reported. Every worker of a
+/// command whose paths were planned on a scan connection that opened
+/// `planned` dials through this one function: a connection that opens
+/// another destination (a Jianguoyun `dav` folder that appeared since the
+/// scan, another collection or bucket of the same host, another account or
+/// overlay, though the base path reads the same) is closed and refused,
+/// because the planned absolute paths would resolve there and land in
+/// another folder (reviews on #1712).
 async fn connect_transfer_worker_on_base(
     url: &str,
     cli: &Cli,
@@ -11981,11 +11985,38 @@ async fn connect_transfer_worker_on_base(
     if opened != *planned {
         let _ = provider.disconnect().await;
         return Err(format!(
-            "the remote folder changed while the command ran: this connection opened '{}' where the scan used '{}'; nothing was transferred on it",
+            "the remote destination changed while the command ran: this connection opened '{}' where the scan used '{}' (or another collection, account or overlay under the same base); nothing was transferred on it",
             opened, planned
         ));
     }
     Ok(provider)
+}
+
+/// [`create_and_connect`] for a connection of a command that planned its paths
+/// on a scan connection that opened `planned` and then opens more of its own
+/// (the windows of a segmented download, its source check, its second reading,
+/// its single-stream fallback): one that opens another destination is closed
+/// and refused with exit code 4 (CR13 round 2, decision 4), as
+/// [`connect_transfer_worker_on_base`] refuses a worker.
+async fn create_and_connect_on_base(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    planned: &CliBase,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    let (mut provider, opened) = create_and_connect(url, cli, format).await?;
+    if opened != *planned {
+        let _ = provider.disconnect().await;
+        print_error(
+            format,
+            &format!(
+                "the remote destination changed while the command ran: this connection opened '{opened}' where the scan used '{planned}' (or another collection, account or overlay under the same base); nothing was transferred on it"
+            ),
+            4,
+        );
+        return Err(4);
+    }
+    Ok((provider, opened))
 }
 
 /// Jobs one worker connection carries before it is closed and the next job
@@ -32636,6 +32667,90 @@ fn profile_login_and_password(
     (user, password)
 }
 
+/// The provider kinds a saved profile opens with no `ProviderConfig`: an MTP
+/// device, a mounted vault and a peer drive. The one predicate of both readers
+/// of a profile: [`profile_config_resolution`] refuses them (they have no
+/// configuration to build), and [`same_opened_destination`] compares them by
+/// [`profile_identity_parts`] instead of by a configuration, so a binding
+/// edited after such a connection opened is still re-read (CR13 round 2,
+/// decision 4).
+fn opens_without_provider_config(kind: ProviderType) -> bool {
+    matches!(
+        kind,
+        ProviderType::Mtp | ProviderType::AeroVaultMount | ProviderType::Peer
+    )
+}
+
+/// [`opens_without_provider_config`] for the protocol a saved profile names.
+/// The MTP connect reads the token without regard to case
+/// (`connect_with_base_path_from`), so it is read the same way here.
+fn profile_opens_without_provider_config(profile: &serde_json::Value) -> bool {
+    let protocol = profile
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    protocol == "mtp"
+        || ProviderType::from_lowercase(&protocol).is_some_and(opens_without_provider_config)
+}
+
+/// What a saved profile that opens with no `ProviderConfig` names as its
+/// destination, the crypt binding and the start folder left out (the caller
+/// adds the start folder it settled on): the protocol, preset, record id,
+/// login, server, port, the non-secret options and, for an MTP device, its
+/// fingerprint (the host field of a device is only a label, so it is not
+/// part of it). `None` for an MTP profile with no fingerprint: it opens
+/// nothing, and two of them are never the same destination.
+fn profile_identity_parts(profile: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = |key: &str| {
+        profile
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let protocol = text("protocol").to_ascii_lowercase();
+    let fingerprint = profile
+        .pointer("/deviceFingerprint/canonical")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if protocol == "mtp" && fingerprint.is_empty() {
+        return None;
+    }
+    // The binding is not identity: the block itself and the options that only
+    // record an imported rclone remote's secret form.
+    let mut unbound = profile.clone();
+    if let Some(object) = unbound.as_object_mut() {
+        object.remove("aeroCryptOverlay");
+    }
+    if let Some(options) = unbound.get_mut("options").and_then(|v| v.as_object_mut()) {
+        options.remove("rcloneCryptOverlayName");
+        options.remove("rcloneCryptRemote");
+    }
+    let mut options = std::collections::HashMap::new();
+    ftp_client_gui_lib::profile_loader::apply_profile_options(&mut options, &unbound);
+    let host = if protocol == "mtp" {
+        String::new()
+    } else {
+        text("host")
+    };
+    Some(serde_json::json!([
+        "profile",
+        protocol,
+        text("providerId"),
+        text("id"),
+        text("username"),
+        host,
+        profile.get("port").and_then(|v| v.as_u64()),
+        fingerprint,
+        ftp_client_gui_lib::providers::non_secret_destination_options(&options),
+    ]))
+}
+
 /// Build a `ProviderConfig` from an ALREADY resolved saved-profile value.
 ///
 /// Split out of `profile_to_provider_config` so callers that do not have a
@@ -32651,6 +32766,26 @@ fn profile_value_to_provider_config(
     cli: &Cli,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
+    profile_config_resolution(profile, secrets, store, cli, format, true)
+}
+
+/// [`profile_value_to_provider_config`], or with `report` false the same
+/// resolution without a word on stderr (no error text, no banner, no MEGAcmd
+/// notice): what [`same_opened_destination`] reads of two readings of a
+/// profile, so a comparison never speaks for a connection.
+fn profile_config_resolution(
+    profile: &serde_json::Value,
+    secrets: ProfileSecrets,
+    store: &CredentialStore,
+    cli: &Cli,
+    format: OutputFormat,
+    report: bool,
+) -> Result<(ProviderConfig, String), i32> {
+    let print_error = |format: OutputFormat, msg: &str, code: i32| {
+        if report {
+            print_error(format, msg, code);
+        }
+    };
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let name = profile
         .get("name")
@@ -32727,14 +32862,7 @@ fn profile_value_to_provider_config(
     let (cred_user, cred_pass) = profile_login_and_password(profile, stored_password.as_deref());
 
     let provider_type = match ProviderType::from_lowercase(protocol) {
-        Some(kind)
-            if !matches!(
-                kind,
-                ProviderType::Mtp | ProviderType::AeroVaultMount | ProviderType::Peer
-            ) =>
-        {
-            kind
-        }
+        Some(kind) if !opens_without_provider_config(kind) => kind,
         _ => {
             print_error(
                 format,
@@ -32889,7 +33017,7 @@ fn profile_value_to_provider_config(
     print_profile_banner_once(
         name,
         format!("{} -> {}{}", transport, host, preset_suffix),
-        cli.quiet,
+        cli.quiet || !report,
     );
 
     // MEGAcmd connects can stall on the first call after the daemon was
@@ -32903,6 +33031,7 @@ fn profile_value_to_provider_config(
     ) || (provider_type == ProviderType::Mega
         && extra.get("mega_mode").map(String::as_str) == Some("megacmd"));
     if is_megacmd
+        && report
         && !cli.quiet
         && !JSON_MODE.load(Ordering::Relaxed)
         && !MEGACMD_WARMUP_NOTICE_PRINTED.swap(true, Ordering::Relaxed)
@@ -33130,29 +33259,75 @@ impl CredentialIdentity {
     }
 }
 
-/// Whether two readings of a saved profile name one destination: the same
-/// endpoint and login, protocol, preset, start folder and connection
-/// options. The crypt binding is not part of it, so a binding-only edit is
-/// still the same destination (review on #1712).
-fn same_opened_destination(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let text = |p: &serde_json::Value, key: &str| {
-        p.get(key)
+/// Whether two readings of a saved profile name one destination: both
+/// resolved by the CLI's own configuration resolution
+/// ([`profile_config_resolution`]: the preset's defaults, the effective port,
+/// for WebDAV the URL the provider opens), the same provider, login, endpoint
+/// and non-secret options ([`ProviderConfig::destination_parts`]) and the
+/// same start folder as written. The crypt binding is not part of it, so a
+/// binding-only edit is still the same destination. A reading that does not
+/// resolve names no destination, so two that fail are never equal (review on
+/// #1712, CR13 round 2, #14): a port 0 on the Filen Desktop preset is 1900,
+/// not 443.
+///
+/// A profile that opens with no configuration (an MTP device, a mounted
+/// vault, a peer drive: [`opens_without_provider_config`]) is compared by
+/// [`same_configless_destination`] instead, both readings or neither: a
+/// profile saved as another kind of destination is another destination. So a
+/// binding-only edit of such a profile is read after the connection opened
+/// (review thread #14, owner decision 4), and a binding saved for another
+/// device, drive or start folder is never adopted.
+fn same_opened_destination(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    secrets: ProfileSecrets,
+    store: &CredentialStore,
+    cli: &Cli,
+) -> bool {
+    match (
+        profile_opens_without_provider_config(a),
+        profile_opens_without_provider_config(b),
+    ) {
+        (true, true) => return same_configless_destination(a, b),
+        (false, false) => {}
+        _ => return false,
+    }
+    let resolved = |profile: &serde_json::Value| {
+        profile_config_resolution(profile, secrets, store, cli, OutputFormat::Text, false)
+            .ok()
+            .and_then(|(config, _)| config.destination_parts())
+    };
+    let start = |profile: &serde_json::Value| {
+        profile
+            .get("initialPath")
             .and_then(|v| v.as_str())
             .unwrap_or("")
+            .trim_end_matches('/')
             .to_string()
     };
-    let options = |p: &serde_json::Value| {
-        let mut options = std::collections::HashMap::new();
-        ftp_client_gui_lib::profile_loader::apply_profile_options(&mut options, p);
-        options
+    match (resolved(a), resolved(b)) {
+        (Some(a_parts), Some(b_parts)) => a_parts == b_parts && start(a) == start(b),
+        _ => false,
+    }
+}
+
+/// [`same_opened_destination`] for two readings of a profile that opens with
+/// no `ProviderConfig`: the same [`profile_identity_parts`] and the same start
+/// folder as written. A reading with no identity names no destination, so it
+/// never equals anything, itself included.
+fn same_configless_destination(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let start = |profile: &serde_json::Value| {
+        profile
+            .get("initialPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string()
     };
-    ftp_client_gui_lib::jianguoyun_dav_folder::endpoint_of(a)
-        == ftp_client_gui_lib::jianguoyun_dav_folder::endpoint_of(b)
-        && text(a, "protocol") == text(b, "protocol")
-        && text(a, "providerId") == text(b, "providerId")
-        && text(a, "initialPath").trim_end_matches('/')
-            == text(b, "initialPath").trim_end_matches('/')
-        && options(a) == options(b)
+    match (profile_identity_parts(a), profile_identity_parts(b)) {
+        (Some(a_parts), Some(b_parts)) => a_parts == b_parts && start(a) == start(b),
+        _ => false,
+    }
 }
 
 /// The binding source of the profile a connection opened (review on #1712):
@@ -33163,6 +33338,7 @@ fn same_opened_destination(a: &serde_json::Value, b: &serde_json::Value) -> bool
 /// connection opened with.
 fn opened_overlay_profile(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    cli: &Cli,
     (opened, account): OpenedProfile<'_>,
 ) -> serde_json::Value {
     let id = opened.get("id").and_then(|v| v.as_str());
@@ -33177,7 +33353,15 @@ fn opened_overlay_profile(
                         // profile still names the destination this connection
                         // opened: a profile of the same id that was moved to
                         // another target is not the one that was dialled.
-                        .filter(|p| same_opened_destination(p, opened))
+                        .filter(|p| {
+                            same_opened_destination(
+                                p,
+                                opened,
+                                ProfileSecrets::of_list(Some(account)),
+                                store,
+                                cli,
+                            )
+                        })
                 })
         }
         _ => None,
@@ -33185,6 +33369,10 @@ fn opened_overlay_profile(
     reread.unwrap_or_else(|| opened.clone())
 }
 
+/// [`cli_apply_crypt_overlay_described`] for a caller that has no use for
+/// the binding it applied (the overlay tests; every command path uses the
+/// described form).
+#[cfg(test)]
 async fn cli_apply_crypt_overlay(
     provider: Box<dyn StorageProvider>,
     cli: &Cli,
@@ -33192,14 +33380,26 @@ async fn cli_apply_crypt_overlay(
     opened: Option<OpenedProfile<'_>>,
     format: OutputFormat,
 ) -> Result<Box<dyn StorageProvider>, i32> {
+    cli_apply_crypt_overlay_described(provider, cli, profile_query, opened, format)
+        .await
+        .map(|(provider, _)| provider)
+}
+
+async fn cli_apply_crypt_overlay_described(
+    provider: Box<dyn StorageProvider>,
+    cli: &Cli,
+    profile_query: Option<&str>,
+    opened: Option<OpenedProfile<'_>>,
+    format: OutputFormat,
+) -> Result<(Box<dyn StorageProvider>, Option<serde_json::Value>), i32> {
     // No profile (raw URL) -> nothing to bind. A vault/profile-load hiccup must
     // not mask a plain connection, so fall through to the raw provider until the
     // binding itself is confirmed; from that point on we are fail-closed.
     let Some(profile_name) = profile_query else {
-        return Ok(provider);
+        return Ok((provider, None));
     };
     let Ok(store) = open_vault(cli) else {
-        return Ok(provider);
+        return Ok((provider, None));
     };
     // The profile this connection opened when the caller captured it: its
     // binding, read by id under its own account. Only a connect that captured
@@ -33208,23 +33408,23 @@ async fn cli_apply_crypt_overlay(
     // the overlay cache below follow it, not the account active later.
     let (owned, secrets) = match opened {
         Some(opened) => (
-            opened_overlay_profile(&store, opened),
+            opened_overlay_profile(&store, cli, opened),
             ProfileSecrets::of_list(opened.1),
         ),
         None => {
             let Ok((profiles, account)) = load_active_user_profiles_with_account(cli, &store)
             else {
-                return Ok(provider);
+                return Ok((provider, None));
             };
             match match_profile_by_query(&profiles, profile_name) {
                 ProfileMatch::One(p) => (p.clone(), ProfileSecrets::of_list(account)),
-                _ => return Ok(provider),
+                _ => return Ok((provider, None)),
             }
         }
     };
     let profile = &owned;
     if !profile_has_crypt_overlay(profile) {
-        return Ok(provider);
+        return Ok((provider, None));
     }
 
     // GUI Crypt On/Off toggle parity: --no-crypt connects a crypt-bound profile
@@ -33237,7 +33437,7 @@ async fn cli_apply_crypt_overlay(
                 "Crypt overlay bypassed (--no-crypt): connecting raw; on-wire names and content stay encrypted"
             );
         }
-        return Ok(provider);
+        return Ok((provider, None));
     }
 
     // Confirmed bound above, so from here on fail closed.
@@ -33246,6 +33446,19 @@ async fn cli_apply_crypt_overlay(
         return Err(6);
     };
     let kind = binding.kind.clone();
+    // What this connection applies of the binding, secrets aside: part of the
+    // destination it opened, since the same remote folder maps to other names
+    // when the scope or the naming moves.
+    let overlay_descriptor = serde_json::json!({
+        "kind": binding.kind,
+        "scope": binding.remote_scope,
+        "filenames": binding.filename_encryption,
+        "directories": binding.directory_name_encryption,
+        "suffix": binding.off_suffix,
+        "header": binding.with_header,
+        "defaultSalt": binding.use_default_salt,
+        "profile": binding.profile_id,
+    });
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
     // Scope the overlay-secret read to the SAME user the profile was loaded for
@@ -33367,13 +33580,51 @@ async fn cli_apply_crypt_overlay(
                     eprintln!("Warning: {note}");
                 }
             }
-            Ok(wrapped)
+            Ok((wrapped, Some(overlay_descriptor)))
         }
         Err(e) => {
             print_error(format, &format!("Crypt overlay unlock failed: {}", e), 6);
             Err(6)
         }
     }
+}
+
+/// The destination a connection opened, from the configuration it was built
+/// with and the overlay actually applied to it: the provider, login, endpoint
+/// and collection or bucket ([`ProviderConfig::destination_parts`]), the start
+/// folder it settled on, and the overlay binding, as one versioned digest
+/// with no secret and no URL in the clear (review on #1712, CR13 round 2,
+/// #21 and #22). `None` when the configuration opens nothing.
+fn opened_destination(
+    config: &ProviderConfig,
+    overlay: Option<&serde_json::Value>,
+) -> Option<String> {
+    let parts = config.destination_parts()?;
+    let base = config
+        .initial_path
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    Some(ftp_client_gui_lib::providers::destination_digest(
+        &serde_json::json!(["opened", parts, base, overlay]),
+    ))
+}
+
+/// [`opened_destination`] for a saved profile that opened with no
+/// `ProviderConfig` (an MTP device, an OAuth account): the profile's identity,
+/// preset, login, server and non-secret options, the base the connection
+/// returned, and the overlay applied.
+fn opened_profile_destination(
+    profile: &serde_json::Value,
+    base: &str,
+    overlay: Option<&serde_json::Value>,
+) -> String {
+    ftp_client_gui_lib::providers::destination_digest(&serde_json::json!([
+        "opened-profile",
+        profile_identity_parts(profile),
+        base.trim_end_matches('/'),
+        overlay,
+    ]))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33385,6 +33636,9 @@ struct ConnectMetadata {
     /// saved credential ([`profile_login_and_password`]); `None` for a URL,
     /// a synthesized profile, an MTP device or an OAuth account.
     profile_login: Option<String>,
+    /// The destination digest of what the connect opened
+    /// ([`opened_destination`]); `None` until a connect sets it.
+    destination: Option<String>,
 }
 
 impl ConnectMetadata {
@@ -33401,6 +33655,7 @@ impl ConnectMetadata {
             port: config.effective_port(),
             username: config.username.clone().unwrap_or_default(),
             profile_login: None,
+            destination: None,
         }
     }
 
@@ -33430,6 +33685,7 @@ impl ConnectMetadata {
                 .unwrap_or_default()
                 .to_string(),
             profile_login: None,
+            destination: None,
         }
     }
 }
@@ -33441,6 +33697,11 @@ thread_local! {
     /// command (scan, planning, report) against an in-memory tree. Test builds
     /// only: a release binary has no way to reach it.
     static TEST_CONNECTED_PROVIDER: std::cell::RefCell<Option<Box<dyn StorageProvider>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The destination digest `create_and_connect` reports for the connection
+    /// of the two seams above, so a test can drive a command against what
+    /// looks like another collection, account or overlay of the same tree.
+    static TEST_CONNECT_DESTINATION: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
     /// Makes a connected provider for every `create_and_connect` on this
     /// thread once the one-shot slot above is empty, so a command that opens
@@ -33458,13 +33719,17 @@ async fn create_and_connect(
 ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
     #[cfg(test)]
     if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
-        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        let base = CliBase::for_provider("/", provider.as_mut())
+            .await
+            .with_destination(TEST_CONNECT_DESTINATION.with(|slot| slot.borrow().clone()));
         return Ok((provider, base));
     }
     #[cfg(test)]
     if let Some(make) = TEST_PROVIDER_FACTORY.with(|slot| slot.borrow().clone()) {
         let mut provider = make();
-        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        let base = CliBase::for_provider("/", provider.as_mut())
+            .await
+            .with_destination(TEST_CONNECT_DESTINATION.with(|slot| slot.borrow().clone()));
         return Ok((provider, base));
     }
     create_and_connect_detailed(url, cli, format)
@@ -33598,7 +33863,8 @@ async fn connect_verified_profile(
     .await?;
     let base = CliBase::for_provider(path, provider.as_mut())
         .await
-        .with_url_target(url_target);
+        .with_url_target(url_target)
+        .with_destination(metadata.destination.clone());
     Ok((provider, base, metadata))
 }
 
@@ -33633,7 +33899,8 @@ async fn create_and_connect_with(
     let mut provider = provider;
     let base = CliBase::for_provider(path, provider.as_mut())
         .await
-        .with_url_target(url_target);
+        .with_url_target(url_target)
+        .with_destination(metadata.destination.clone());
     Ok((provider, base, metadata))
 }
 
@@ -33778,8 +34045,8 @@ async fn connect_with_base_path_from(
                             tests::reach_step("mtp-device-open");
                             let (provider, path) =
                                 connect_mtp_device_profile(&profile, cli, format).await?;
-                            let provider = if apply_overlay {
-                                cli_apply_crypt_overlay(
+                            let (provider, overlay) = if apply_overlay {
+                                cli_apply_crypt_overlay_described(
                                     provider,
                                     cli,
                                     profile_override,
@@ -33788,7 +34055,13 @@ async fn connect_with_base_path_from(
                                 )
                                 .await?
                             } else {
-                                provider
+                                (provider, None)
+                            };
+                            let destination =
+                                opened_profile_destination(&profile, &path, overlay.as_ref());
+                            let metadata = ConnectMetadata {
+                                destination: Some(destination),
+                                ..metadata
                             };
                             return Ok((provider, path, None, metadata));
                         }
@@ -33855,8 +34128,8 @@ async fn connect_with_base_path_from(
                             // protocol-agnostic). Wrap before returning
                             // unless the caller wants the raw provider (the
                             // standalone `crypt` commands, F4).
-                            let p = if apply_overlay {
-                                cli_apply_crypt_overlay(
+                            let (p, overlay) = if apply_overlay {
+                                cli_apply_crypt_overlay_described(
                                     p,
                                     cli,
                                     profile_override,
@@ -33865,7 +34138,13 @@ async fn connect_with_base_path_from(
                                 )
                                 .await?
                             } else {
-                                p
+                                (p, None)
+                            };
+                            let destination =
+                                opened_profile_destination(&profile, &path, overlay.as_ref());
+                            let metadata = ConnectMetadata {
+                                destination: Some(destination),
+                                ..metadata
                             };
                             return Ok((p, path, None, metadata));
                         }
@@ -34134,8 +34413,8 @@ async fn connect_with_base_path_from(
     // callers fall back to whole-file paths. Fail-closed on a bound profile.
     // Skipped (raw provider) for the standalone `crypt` commands, which are the
     // crypt layer themselves and would otherwise double-encrypt (F4).
-    let mut provider = if apply_overlay {
-        cli_apply_crypt_overlay(
+    let (mut provider, overlay) = if apply_overlay {
+        cli_apply_crypt_overlay_described(
             provider,
             cli,
             profile_override,
@@ -34146,7 +34425,24 @@ async fn connect_with_base_path_from(
         )
         .await?
     } else {
-        provider
+        (provider, None)
+    };
+    // What this connection opened, from the configuration it was built with
+    // (settled start folder included) and the overlay applied to it: carried
+    // by the base, so the shared connection and every worker are compared to
+    // the scan by it before they are used.
+    let Some(destination) = opened_destination(&config, overlay.as_ref()) else {
+        print_error(
+            format,
+            "Cannot tell which destination this connection opened",
+            5,
+        );
+        let _ = provider.disconnect().await;
+        return Err(5);
+    };
+    let metadata = ConnectMetadata {
+        destination: Some(destination),
+        ..metadata
     };
 
     // The URL named something inside the folder the session entered (see
@@ -38031,6 +38327,7 @@ async fn cmd_get(
             let _ = provider.disconnect().await;
             return pget_segmented_download(
                 url,
+                &initial_path,
                 remote,
                 local_path,
                 segments,
@@ -38365,6 +38662,7 @@ fn pget_planned_segments(file_size: u64, segments: usize, cutoff: u64) -> usize 
 #[allow(clippy::too_many_arguments)]
 async fn pget_segmented_download(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     local_path: &str,
     segments: usize,
@@ -38390,6 +38688,7 @@ async fn pget_segmented_download(
         // the caller, so reconnect and stream once (honest, no overclaim).
         return pget_fallback_single(
             url,
+            planned,
             remote_path,
             local_path,
             cli,
@@ -38435,7 +38734,8 @@ async fn pget_segmented_download(
         let before = match unpinned_from {
             Some(before) => before,
             None => {
-                let mut checker = match create_and_connect(url, cli, format).await {
+                let mut checker = match create_and_connect_on_base(url, cli, format, planned).await
+                {
                     Ok((provider, _)) => provider,
                     Err(_) => {
                         report_download_fallback(
@@ -38470,7 +38770,7 @@ async fn pget_segmented_download(
 
         let mut conns: Vec<Box<dyn StorageProvider>> = Vec::with_capacity(actual_segments);
         for _ in 0..actual_segments {
-            match create_and_connect(url, cli, format).await {
+            match create_and_connect_on_base(url, cli, format, planned).await {
                 Ok((mut p, _)) => {
                     // Pin every window to the version the first reading saw, as
                     // the shared executor does: on S3 this is the `If-Match` that
@@ -38500,6 +38800,7 @@ async fn pget_segmented_download(
         Some(None) => {
             return pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38705,7 +39006,7 @@ async fn pget_segmented_download(
             // that is complete.
             let second_reading = run_until_interrupted(
                 &cancelled,
-                pget_read_again(url, remote_path, cli, format, &before),
+                pget_read_again(url, planned, remote_path, cli, format, &before),
             )
             .await;
             // Stopped before the file could be checked: nothing is published.
@@ -38739,6 +39040,7 @@ async fn pget_segmented_download(
                 );
                 return pget_fallback_single(
                     url,
+                    planned,
                     remote_path,
                     local_path,
                     cli,
@@ -38754,7 +39056,7 @@ async fn pget_segmented_download(
                 let reading = run_until_interrupted(&cancelled, async {
                     let opened =
                         ftp_client_gui_lib::providers::multi_thread::open_after_transfer(|| {
-                            create_and_connect(url, cli, format)
+                            create_and_connect_on_base(url, cli, format, planned)
                         })
                         .await;
                     let (mut reader, _) = match opened {
@@ -38805,6 +39107,7 @@ async fn pget_segmented_download(
                     );
                     return pget_fallback_single(
                         url,
+                        planned,
                         remote_path,
                         local_path,
                         cli,
@@ -38860,6 +39163,7 @@ async fn pget_segmented_download(
             report_download_fallback("pget: the server ignored Range");
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38882,7 +39186,7 @@ async fn pget_segmented_download(
             // an unchanged one is read again without the pin.
             let Some(changed) = run_until_interrupted(
                 &cancelled,
-                pget_read_again(url, remote_path, cli, format, &before),
+                pget_read_again(url, planned, remote_path, cli, format, &before),
             )
             .await
             else {
@@ -38899,6 +39203,7 @@ async fn pget_segmented_download(
                 }
                 return Box::pin(pget_segmented_download(
                     url,
+                    planned,
                     remote_path,
                     local_path,
                     segments,
@@ -38914,6 +39219,7 @@ async fn pget_segmented_download(
             report_download_fallback(&format!("pget: {}", verdict.notice()));
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38935,6 +39241,7 @@ async fn pget_segmented_download(
             });
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38955,6 +39262,7 @@ async fn pget_segmented_download(
 /// reading once before it discards a finished download.
 async fn pget_read_again(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     cli: &Cli,
     format: OutputFormat,
@@ -38963,7 +39271,7 @@ async fn pget_read_again(
     use ftp_client_gui_lib::providers::multi_thread::{
         open_after_transfer, range_source_changed_through,
     };
-    match open_after_transfer(|| create_and_connect(url, cli, format)).await {
+    match open_after_transfer(|| create_and_connect_on_base(url, cli, format, planned)).await {
         Ok((mut session, _)) => {
             let changed = range_source_changed_through(session.as_mut(), remote_path, before).await;
             let _ = session.disconnect().await;
@@ -38994,6 +39302,7 @@ fn pget_fallback_time<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn pget_fallback_single(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     local_path: &str,
     cli: &Cli,
@@ -39008,12 +39317,16 @@ async fn pget_fallback_single(
     }
 
     const NOT_FINISHED: &str = "the download did not finish";
-    let (mut provider, _) =
-        match run_until_interrupted(cancelled, create_and_connect(url, cli, format)).await {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return code,
-            None => return interrupted_exit(None, format, NOT_FINISHED).await,
-        };
+    let (mut provider, _) = match run_until_interrupted(
+        cancelled,
+        create_and_connect_on_base(url, cli, format, planned),
+    )
+    .await
+    {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return code,
+        None => return interrupted_exit(None, format, NOT_FINISHED).await,
+    };
 
     let filename = remote_path.rsplit('/').next().unwrap_or("download");
     // After a refusal the stream may read another object than the listing saw:
@@ -39818,7 +40131,7 @@ async fn cmd_get_recursive(
                     files,
                     &cancelled,
                     resolve_max_transfer(cli),
-                    || connect_transfer_worker(url, cli, format),
+                    || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                     |conn, (remote_path, local_path, size)| {
                         let cancelled = cancelled.clone();
                         let aggregate = aggregate.clone();
@@ -40126,7 +40439,7 @@ async fn cmd_get_glob(
                 files,
                 &cancelled,
                 resolve_max_transfer(cli),
-                || connect_transfer_worker(url, cli, format),
+                || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                 |conn, (remote_path, local_path, _size)| {
                     let cancelled = cancelled.clone();
                     let aggregate = aggregate.clone();
@@ -41068,7 +41381,7 @@ async fn cmd_put_recursive(
             files,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (local_path, remote_path, size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -57563,28 +57876,79 @@ struct BisyncSnapshot {
     synced_at: String,
     /// Map of relative_path → (size, mtime_iso_or_empty)
     files: HashMap<String, (u64, String)>,
-    /// The remote folder the run opened (the connect's settled base). A
-    /// history recorded for another folder is not history for this one;
-    /// absent in a snapshot an older CLI wrote.
+    /// The destination the run recorded this history for
+    /// ([`bisync_destination`]): the account, endpoint, collection or bucket,
+    /// overlay and settled base its connection opened, and the remote folder
+    /// its command resolved, as one versioned digest. History recorded for
+    /// another destination is not history for this one. Absent in a snapshot
+    /// an older CLI wrote, which proves no destination and is read as no
+    /// history, whatever folder it might have been recorded for.
     #[serde(default)]
-    root: Option<String>,
+    destination: Option<String>,
 }
 
 const BISYNC_SNAPSHOT_FILE: &str = ".aeroftp-bisync.json";
 
-/// [`load_bisync_snapshot`] for a run that opened the remote folder `root`:
-/// a snapshot recorded for another folder is no history here, so it can
-/// authorize no deletion (review on #1712). A snapshot with no recorded
-/// folder (written by an older CLI) is kept, except for a run that opened a
-/// `dav` folder: the Jianguoyun settlement moves a legacy profile there on
-/// its first run after the upgrade, and the older CLI recorded the account
-/// root, so that history would authorize deletions in another folder.
-fn load_bisync_snapshot_for_root(local_dir: &str, root: Option<&str>) -> Option<BisyncSnapshot> {
-    load_bisync_snapshot(local_dir).filter(|snapshot| match (snapshot.root.as_deref(), root) {
-        (Some(recorded), Some(opened)) => recorded == opened,
-        (None, Some(opened)) => opened.trim_end_matches('/') != "/dav",
-        _ => true,
-    })
+/// [`load_bisync_snapshot`] for a run whose destination is `destination`
+/// ([`bisync_destination`]): a snapshot recorded for another destination, or
+/// with no recorded destination at all (an older CLI wrote it), is no history
+/// here, so it can authorize no deletion and no local removal: the run
+/// initializes its baseline instead (review on #1712, CR13 round 2, #22).
+/// Nothing is inferred from the name of a folder. `None` on both sides
+/// matches, which only a test connection (it opens no configuration) can
+/// produce: every real connect carries a digest.
+fn load_bisync_snapshot_for_destination(
+    local_dir: &str,
+    destination: Option<&str>,
+) -> Option<BisyncSnapshot> {
+    load_bisync_snapshot(local_dir)
+        .filter(|snapshot| snapshot.destination.as_deref() == destination)
+}
+
+/// The destination a `sync` run's history belongs to: what its connection
+/// opened (`base.destination`, captured from the configuration actually
+/// opened, the settled base and the overlay included) and the remote folder the
+/// command resolved, trailing slashes folded. `None` when the connection
+/// recorded no digest. One opaque digest, no URL and no secret.
+fn bisync_destination(base: &CliBase, remote: &str) -> Option<String> {
+    let opened = base.destination.as_deref()?;
+    let remote = match remote.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    };
+    Some(ftp_client_gui_lib::providers::destination_digest(
+        &serde_json::json!(["bisync", opened, remote]),
+    ))
+}
+
+/// What a `--direction both` run tells the user when the bisync history in
+/// `local_dir` cannot be used for the destination it opened
+/// (`destination`, [`bisync_destination`]): the file exists but cannot be
+/// read, an older AeroFTP wrote it with no destination (so none can be
+/// verified), or it was recorded for another destination. The run then starts a
+/// fresh baseline: files present on one side only are copied, none is deleted,
+/// and the history it saves carries the destination, so the next run
+/// propagates a deletion again (owner decision 1). `None` when there is no
+/// history file, when the history is usable, or when `quiet` (`--quiet`).
+fn bisync_history_warning(
+    local_dir: &str,
+    destination: Option<&str>,
+    quiet: bool,
+) -> Option<String> {
+    if quiet || !Path::new(local_dir).join(BISYNC_SNAPSHOT_FILE).exists() {
+        return None;
+    }
+    let reason = match load_bisync_snapshot(local_dir) {
+        None => "could not be read",
+        Some(history) if history.destination.as_deref() == destination => return None,
+        Some(history) if history.destination.is_none() => {
+            "records no verifiable destination (an older AeroFTP wrote it)"
+        }
+        Some(_) => "was recorded for another remote destination",
+    };
+    Some(format!(
+        "the bisync history in {local_dir} {reason}. This run starts a fresh baseline: files present on one side only are copied and no deletion is inferred from the old history; deletions are propagated again from the next run on"
+    ))
 }
 
 fn load_bisync_snapshot(local_dir: &str) -> Option<BisyncSnapshot> {
@@ -57671,8 +58035,8 @@ fn bisync_outcome(
     outcome
 }
 
-/// [`save_bisync_snapshot_at_root`] for a caller with no remote folder to
-/// record (the unit tests of the merge rules).
+/// [`save_bisync_snapshot_at_destination`] for a caller with no destination
+/// to record (the unit tests of the merge rules).
 #[cfg(test)]
 fn save_bisync_snapshot(
     local_dir: &str,
@@ -57683,7 +58047,7 @@ fn save_bisync_snapshot(
     bound: &ftp_client_gui_lib::sync_core::ScanBound,
     left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
 ) {
-    save_bisync_snapshot_at_root(
+    save_bisync_snapshot_at_destination(
         local_dir,
         local_entries,
         remote_entries,
@@ -57696,7 +58060,7 @@ fn save_bisync_snapshot(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_bisync_snapshot_at_root(
+fn save_bisync_snapshot_at_destination(
     local_dir: &str,
     local_entries: &[(String, u64, Option<String>)],
     remote_entries: &[(String, u64, Option<String>)],
@@ -57704,7 +58068,7 @@ fn save_bisync_snapshot_at_root(
     listed: Option<&std::collections::HashSet<String>>,
     bound: &ftp_client_gui_lib::sync_core::ScanBound,
     left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
-    root: Option<&str>,
+    destination: Option<&str>,
 ) {
     // A `--files-from` run saw only the listed paths, and a bounded run left
     // every path its scans could not see alone, so either may rewrite only what
@@ -57736,7 +58100,7 @@ fn save_bisync_snapshot_at_root(
         .chain(remote_entries.iter())
         .map(|(path, _, _)| path.as_str())
         .collect();
-    let mut files = load_bisync_snapshot_for_root(local_dir, root)
+    let mut files = load_bisync_snapshot_for_destination(local_dir, destination)
         .map(|previous| previous.files)
         .unwrap_or_default();
     // Of the paths the run saw, one gone from both sides loses its entry; one
@@ -57752,7 +58116,7 @@ fn save_bisync_snapshot_at_root(
     let snapshot = BisyncSnapshot {
         synced_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         files,
-        root: root.map(str::to_string),
+        destination: destination.map(str::to_string),
     };
     // S1: the snapshot lives on the LOCAL side, not the remote.
     // Ensure the local dir exists before writing: download-first runs
@@ -60585,6 +60949,10 @@ async fn cmd_sync(
     }
 
     let remote = &resolve_cli_remote_path(&initial_path, remote);
+    // What this run's bisync history belongs to: the destination its
+    // connection opened and the remote folder it resolved (review on #1712,
+    // CR13 round 2, #22).
+    let destination = bisync_destination(&initial_path, remote);
     let quiet = cli.quiet || matches!(format, OutputFormat::Json);
     let error_correction_enabled = error_correction_pct.is_some();
     let mut ec_counters = CliSyncEcCounters::default();
@@ -60931,16 +61299,20 @@ async fn cmd_sync(
 
     // Load previous snapshot for bisync delta detection (--direction both only)
     let prev_snapshot = if direction == "both" && !resync {
-        // The history counts only for the folder this run opened: after a
-        // root change (a Jianguoyun `dav` folder settled since the last run)
-        // it authorizes no deletion and no local removal (review on #1712).
-        let history = load_bisync_snapshot(local);
-        let usable = load_bisync_snapshot_for_root(local, Some(initial_path.path.as_str()));
-        if history.is_some() && usable.is_none() && !quiet {
-            eprintln!(
-                "Note: the bisync history in {} was recorded for another remote folder; ignored for this run, so no deletion is inferred from it",
-                local
-            );
+        // The history counts only for the destination this run opened and
+        // the remote folder it resolved: after another collection, account,
+        // overlay or settled folder, or for a history that proves none (an
+        // older CLI's), it authorizes no deletion and no local removal, and
+        // the run initializes its baseline (review on #1712).
+        let usable = load_bisync_snapshot_for_destination(local, destination.as_deref());
+        if usable.is_none() {
+            // A warning on stderr, in JSON mode too (as a JSON line), and only
+            // `--quiet` silences it: the next run propagates deletions again,
+            // and the user should know this one did not.
+            if let Some(warning) = bisync_history_warning(local, destination.as_deref(), cli.quiet)
+            {
+                eprintln!("{}", warning_line(format, &warning));
+            }
         }
         usable
     } else {
@@ -62884,7 +63256,7 @@ async fn cmd_sync(
                 over_budget == 0 && !cancelled.load(Ordering::Relaxed),
             )
         };
-        save_bisync_snapshot_at_root(
+        save_bisync_snapshot_at_destination(
             local,
             local_entries,
             &remote_entries,
@@ -62892,7 +63264,7 @@ async fn cmd_sync(
             files_from_set.as_ref(),
             &bound,
             &reported_links,
-            Some(initial_path.path.as_str()),
+            destination.as_deref(),
         );
         if !quiet {
             eprintln!(
@@ -71855,7 +72227,7 @@ async fn cmd_put_glob(
     } else {
         let _ = probe_provider.disconnect().await;
         match create_and_connect(url, cli, format).await {
-            Ok((provider, _)) => {
+            Ok((provider, opened)) if opened == initial_path => {
                 match run_shared_provider_upload_batch(
                     provider,
                     &files,
@@ -71878,7 +72250,11 @@ async fn cmd_put_glob(
                     }
                 }
             }
-            Err(_) => true,
+            // Could not open the shared base, or it opened another
+            // destination than the scan: the per-file path sends the files,
+            // and its workers refuse a changed destination
+            // (`connect_transfer_worker_on_base`).
+            _ => true,
         }
     };
 
@@ -71891,7 +72267,7 @@ async fn cmd_put_glob(
             files,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (local_path, remote_path, _size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -73084,7 +73460,12 @@ async fn sync_doctor_report(
             &remote_entries,
             default_time_ref,
             (direction == "both" && !resync)
-                .then(|| load_bisync_snapshot(local))
+                .then(|| {
+                    load_bisync_snapshot_for_destination(
+                        local,
+                        bisync_destination(&initial_path, &remote).as_deref(),
+                    )
+                })
                 .flatten()
                 .as_ref(),
         );
@@ -96214,6 +96595,677 @@ mod tests {
         );
     }
 
+    /// A WebDAV host with no path of its own that serves each of
+    /// `collections` as `(path, child)`: the path and its trailing-slash form
+    /// answer PROPFIND at both depths, and the listing names its own child, so
+    /// a test can tell which collection a connection is rooted at.
+    async fn serve_dav_collections(
+        collections: &'static [(&'static str, &'static str)],
+    ) -> std::net::SocketAddr {
+        let mut script = std::collections::HashMap::new();
+        for (path, child) in collections {
+            for key in [path.to_string(), format!("{path}/")] {
+                let folder = format!("{}/", key.trim_end_matches('/'));
+                let doc = |with_child: bool| {
+                    let mut doc = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{folder}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                    );
+                    if with_child {
+                        doc.push_str(&format!(
+                            r#"<d:response><d:href>{folder}{child}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                        ));
+                    }
+                    doc.push_str("</d:multistatus>");
+                    doc
+                };
+                script.insert((key.clone(), "0".to_string()), doc(false));
+                script.insert((key.clone(), "1".to_string()), doc(true));
+            }
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// Review on #1712 (CR13 round 2, #21): two readings of one profile (same
+    /// id, same base `/`) that open two collections of a host with no path
+    /// of its own, by changing its `base_path`, are two destinations. A scan
+    /// that opened A is followed by a connection that opens B: the shared
+    /// connection's base and a transfer worker both refuse it, though their
+    /// base paths read the same (the connection really lists B's file). The
+    /// stable profile (control) is accepted by both.
+    #[test]
+    fn a_worker_refuses_another_collection_of_the_same_base() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_COLLECTION_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("two".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_collections(&[("/A", "a.txt"), ("/B", "b.txt")]).await;
+                    up::store_credential_for_user(&store, user, "server_srv_two", "server", "pw")
+                        .unwrap();
+                    let save = |collection: &str| {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            &[serde_json::json!({
+                                "id": "srv_two", "name": "two", "protocol": "webdav",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "options": {"base_path": collection},
+                            })],
+                        )
+                        .unwrap();
+                    };
+                    let names = |entries: Vec<RemoteEntry>| -> Vec<String> {
+                        entries.into_iter().map(|entry| entry.name).collect()
+                    };
+
+                    // The scan opens collection A.
+                    save("/A");
+                    let (mut scan, planned) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("scan connect failed: {code}"));
+                    assert_eq!(names(scan.list("/").await.unwrap()), ["a.txt"]);
+                    let _ = scan.disconnect().await;
+
+                    // The profile is saved again, as B; the base path is the same.
+                    save("/B");
+                    let (mut other, opened) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("second connect failed: {code}"));
+                    assert_eq!(names(other.list("/").await.unwrap()), ["b.txt"]);
+                    let _ = other.disconnect().await;
+                    assert_eq!(opened.path, planned.path, "the base path reads the same");
+                    assert_ne!(opened, planned, "the shared connection's base");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await;
+                    let message = refused.err().expect("a worker on another collection");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: the profile as the scan read it is accepted.
+                    save("/A");
+                    let mut worker =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await
+                            .unwrap_or_else(|e| panic!("the same collection is accepted: {e}"));
+                    assert_eq!(names(worker.list("/").await.unwrap()), ["a.txt"]);
+                    let (mut again, stable) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("third connect failed: {code}"));
+                    let _ = again.disconnect().await;
+                    assert_eq!(stable, planned, "the stable profile is one base");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_worker_refuses_another_collection_of_the_same_base",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712 (CR13 round 2, #14): a refreshed overlay binding is
+    /// read only when both readings of the profile resolve, through the CLI's
+    /// own configuration resolution, to one destination. On the Filen Desktop
+    /// preset a port left 0 is the preset's 1900, not 443: 0 against 443 are
+    /// two destinations, 0 against 1900 are one (control), a binding-only edit
+    /// is still one (control), and two readings that do not resolve are never
+    /// equal, even identical.
+    #[test]
+    fn an_overlay_rebinding_reads_the_destination_the_cli_resolves() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_REBINDING_DESTINATION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let secrets = ProfileSecrets::Captured(user);
+                let filen = |port: u64| {
+                    serde_json::json!({
+                        "id": "srv_f", "name": "Filen", "protocol": "webdav",
+                        "providerId": "filen-desktop-webdav",
+                        "host": "local.webdav.filen.io", "port": port,
+                        "username": "admin", "initialPath": "/",
+                    })
+                };
+                let same = |a: &serde_json::Value, b: &serde_json::Value| {
+                    same_opened_destination(a, b, secrets, &store, &cli)
+                };
+                assert!(!same(&filen(0), &filen(443)), "0 is 1900 here, not 443");
+                assert!(!same(&filen(443), &filen(0)), "and the other way round");
+                assert!(
+                    same(&filen(0), &filen(1900)),
+                    "control: 0 is the preset's 1900"
+                );
+                assert!(same(&filen(443), &filen(443)), "control: one port");
+                // Control: a binding-only edit is the same destination.
+                let mut bound = filen(0);
+                bound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                assert!(same(&filen(0), &bound), "a binding-only edit");
+                // Another server, another login, another start folder.
+                let mut moved = filen(0);
+                moved["host"] = serde_json::json!("other.webdav.filen.io");
+                assert!(!same(&filen(0), &moved), "another server");
+                let mut other_user = filen(0);
+                other_user["username"] = serde_json::json!("someone");
+                assert!(!same(&filen(0), &other_user), "another login");
+                let mut other_start = filen(0);
+                other_start["initialPath"] = serde_json::json!("/sub");
+                assert!(!same(&filen(0), &other_start), "another start folder");
+                // An MTP device resolves to no configuration, so it is
+                // compared by its identity (decision 4): the same device with
+                // a binding added is the same destination (control); another
+                // fingerprint or start folder, and a device with no
+                // fingerprint at all, are not; nor is a device against a
+                // configured profile.
+                let device = |fingerprint: &str, start: &str| {
+                    serde_json::json!({
+                        "id": "srv_m", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                        "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+                    })
+                };
+                assert!(same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:1:2:S", "/DCIM")
+                ));
+                let mut rebound = device("usb:1:2:S", "/DCIM");
+                rebound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                assert!(
+                    same(&device("usb:1:2:S", "/DCIM"), &rebound),
+                    "a binding-only edit"
+                );
+                assert!(!same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:9:9:T", "/DCIM")
+                ));
+                assert!(!same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:1:2:S", "/Music")
+                ));
+                let nameless = serde_json::json!({
+                    "id": "srv_m", "name": "Phone", "protocol": "mtp", "host": "", "initialPath": "/",
+                });
+                assert!(!same(&nameless, &nameless), "a device with no fingerprint");
+                assert!(
+                    !same(&device("usb:1:2:S", "/DCIM"), &filen(0)),
+                    "another kind"
+                );
+                let unknown = serde_json::json!({
+                    "id": "srv_u", "name": "U", "protocol": "no-such-protocol", "host": "h",
+                });
+                assert!(!same(&unknown, &unknown), "an unknown protocol");
+                assert!(!same(&unknown, &filen(0)), "one failure is no match either");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::an_overlay_rebinding_reads_the_destination_the_cli_resolves",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Owner decision 4 (review thread #14): a profile that opens with no
+    /// configuration is compared by its identity. A binding-only edit is the
+    /// same destination for an MTP device and for a peer drive; another device,
+    /// drive, record, start folder, kind or a missing identity is not, and no
+    /// profile equals another kind of destination.
+    #[test]
+    fn a_device_or_peer_profile_is_compared_by_its_identity() {
+        let device = |fingerprint: &str, start: &str, host: &str| {
+            serde_json::json!({
+                "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": host,
+                "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+            })
+        };
+        let peer = |ticket: &str, id: &str| {
+            serde_json::json!({
+                "id": id, "name": "Drive", "protocol": "peer", "host": "", "initialPath": "/",
+                "options": {"peerTicket": ticket},
+            })
+        };
+        let binding = serde_json::json!({
+            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+        });
+        assert!(profile_opens_without_provider_config(&device("f", "/", "")));
+        assert!(profile_opens_without_provider_config(
+            &serde_json::json!({"protocol": "MTP"})
+        ));
+        assert!(profile_opens_without_provider_config(&peer("t", "a")));
+        assert!(!profile_opens_without_provider_config(
+            &serde_json::json!({"protocol": "webdav"})
+        ));
+        assert!(!profile_opens_without_provider_config(&serde_json::json!(
+            {}
+        )));
+
+        // Positive controls.
+        let same = same_configless_destination;
+        assert!(same(
+            &device("f", "/DCIM", "Pixel"),
+            &device("f", "/DCIM/", "Pixel")
+        ));
+        assert!(
+            same(
+                &device("f", "/DCIM", "Pixel"),
+                &device("f", "/DCIM", "Pixel 8")
+            ),
+            "a label"
+        );
+        let mut bound = device("f", "/DCIM", "Pixel");
+        bound["aeroCryptOverlay"] = binding.clone();
+        assert!(
+            same(&device("f", "/DCIM", "Pixel"), &bound),
+            "device, binding-only edit"
+        );
+        assert!(
+            same(&bound, &device("f", "/DCIM", "Pixel")),
+            "device, binding removed"
+        );
+        let mut bound_peer = peer("t1", "a");
+        bound_peer["aeroCryptOverlay"] = binding.clone();
+        bound_peer["options"]["rcloneCryptRemote"] = serde_json::json!("crypt:");
+        assert!(
+            same(&peer("t1", "a"), &bound_peer),
+            "peer, binding-only edit"
+        );
+
+        // Negative: another destination is never adopted.
+        assert!(
+            !same(&device("f", "/DCIM", ""), &device("g", "/DCIM", "")),
+            "another device"
+        );
+        assert!(
+            !same(&device("f", "/DCIM", ""), &device("f", "/Music", "")),
+            "another folder"
+        );
+        assert!(!same(&peer("t1", "a"), &peer("t2", "a")), "another drive");
+        assert!(!same(&peer("t1", "a"), &peer("t1", "b")), "another record");
+        assert!(
+            !same(&device("f", "/", ""), &peer("f", "srv_dev")),
+            "another kind"
+        );
+        let nameless = device("  ", "/", "");
+        assert!(
+            !same(&nameless, &nameless),
+            "no fingerprint, no destination"
+        );
+    }
+
+    /// Owner decision 4 through the real re-read: after a connection to an MTP
+    /// device or a peer drive opened, the saved profile of the same id is read
+    /// again, and its binding is current when the destination is the same
+    /// (positive) and ignored, the opened profile kept, when it names another
+    /// device, folder, drive or kind (negative).
+    #[test]
+    fn a_device_or_peer_profile_rereads_its_binding_on_the_same_destination_only() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DEVICE_REBINDING_READ_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let binding = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                let device = |fingerprint: &str, start: &str, bound: bool| {
+                    let mut p = serde_json::json!({
+                        "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                        "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+                    });
+                    if bound {
+                        p["aeroCryptOverlay"] = binding.clone();
+                    }
+                    p
+                };
+                let peer = |ticket: &str, bound: bool| {
+                    let mut p = serde_json::json!({
+                        "id": "srv_dev", "name": "Drive", "protocol": "peer", "host": "",
+                        "initialPath": "/", "options": {"peerTicket": ticket},
+                    });
+                    if bound {
+                        p["aeroCryptOverlay"] = binding.clone();
+                    }
+                    p
+                };
+                let reread = |opened: &serde_json::Value, saved: serde_json::Value| {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&saved),
+                    )
+                    .unwrap();
+                    opened_overlay_profile(&store, &cli, (opened, Some(user)))
+                };
+                let scope = |p: &serde_json::Value| {
+                    p.pointer("/aeroCryptOverlay/remoteScope")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                };
+
+                let opened = device("usb:1:2:S", "/DCIM", false);
+                let got = reread(&opened, device("usb:1:2:S", "/DCIM", true));
+                assert_eq!(
+                    scope(&got),
+                    Some("/enc".to_string()),
+                    "device, binding-only edit"
+                );
+                for (case, saved) in [
+                    ("another device", device("usb:9:9:T", "/DCIM", true)),
+                    ("another start folder", device("usb:1:2:S", "/Music", true)),
+                    ("a peer drive under the same id", peer("t1", true)),
+                ] {
+                    let got = reread(&opened, saved);
+                    assert_eq!(scope(&got), None, "{case}: the binding is not adopted");
+                    assert_eq!(got, opened, "{case}: the opened profile stays");
+                }
+
+                let opened = peer("t1", false);
+                let got = reread(&opened, peer("t1", true));
+                assert_eq!(
+                    scope(&got),
+                    Some("/enc".to_string()),
+                    "peer, binding-only edit"
+                );
+                for (case, saved) in [
+                    ("another drive", peer("t2", true)),
+                    ("a device under the same id", device("usb:1:2:S", "/", true)),
+                ] {
+                    let got = reread(&opened, saved);
+                    assert_eq!(scope(&got), None, "{case}: the binding is not adopted");
+                    assert_eq!(got, opened, "{case}: the opened profile stays");
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_device_or_peer_profile_rereads_its_binding_on_the_same_destination_only",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Owner decision 4, workers: a connection to a device or a peer drive is
+    /// on the scan's base only when it opens the identity the scan approved,
+    /// the binding it applies included. The same profile and base is accepted
+    /// (control); a binding edited between the scan and the worker, another
+    /// device or drive, and another base are refused, as `CliBase` equality is
+    /// what every worker and shared connection compares.
+    #[test]
+    fn a_worker_must_open_the_identity_the_scan_approved_for_a_device_or_peer() {
+        let device = |fingerprint: &str| {
+            serde_json::json!({
+                "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                "deviceFingerprint": {"canonical": fingerprint},
+            })
+        };
+        let peer = |ticket: &str| {
+            serde_json::json!({
+                "id": "srv_peer", "name": "Drive", "protocol": "peer", "host": "",
+                "options": {"peerTicket": ticket},
+            })
+        };
+        let overlay = |scope: &str| serde_json::json!({"kind": "rclone-crypt", "scope": scope});
+        let base = |profile: &serde_json::Value, path: &str, o: Option<&serde_json::Value>| {
+            CliBase::with_start_folder(path, None)
+                .with_destination(Some(opened_profile_destination(profile, path, o)))
+        };
+        for (kind, scan, other) in [
+            ("device", device("usb:1:2:S"), device("usb:9:9:T")),
+            ("peer", peer("t1"), peer("t2")),
+        ] {
+            let (approved, enc) = (overlay("/enc"), overlay("/other"));
+            let planned = base(&scan, "/DCIM", Some(&approved));
+            assert_eq!(
+                planned,
+                base(&scan, "/DCIM", Some(&approved)),
+                "{kind}: control"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/DCIM", None),
+                "{kind}: the binding removed"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/DCIM", Some(&enc)),
+                "{kind}: the binding edited"
+            );
+            assert_ne!(
+                planned,
+                base(&other, "/DCIM", Some(&approved)),
+                "{kind}: another one"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/Music", Some(&approved)),
+                "{kind}: another base"
+            );
+        }
+    }
+
+    /// Owner decision 1: a history that cannot be used for this destination
+    /// (an older CLI wrote it with no destination, another destination, or
+    /// unreadable) is announced, in words that say a fresh baseline starts and
+    /// no deletion is inferred; a usable history, no history, and `--quiet`
+    /// say nothing.
+    #[test]
+    fn a_bisync_history_that_cannot_be_used_is_announced() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let local = dir.path().to_string_lossy().into_owned();
+        let write = |text: &str| {
+            std::fs::write(dir.path().join(BISYNC_SNAPSHOT_FILE), text).expect("write")
+        };
+        let warn = |quiet| bisync_history_warning(&local, Some("d1:one"), quiet);
+        assert_eq!(warn(false), None, "no history file");
+
+        let recorded = |destination: Option<&str>| {
+            serde_json::to_string(&BisyncSnapshot {
+                synced_at: "2020-01-01T00:00:00Z".to_string(),
+                destination: destination.map(str::to_string),
+                files: HashMap::new(),
+            })
+            .expect("serialize")
+        };
+        write(&recorded(Some("d1:one")));
+        assert_eq!(warn(false), None, "a usable history says nothing");
+
+        for (case, text, reason) in [
+            (
+                "legacy, no destination",
+                r#"{"synced_at":"2020-01-01T00:00:00Z","files":{}}"#.to_string(),
+                "no verifiable destination",
+            ),
+            (
+                "legacy with a root",
+                r#"{"synced_at":"2020-01-01T00:00:00Z","files":{},"root":"/dav"}"#.to_string(),
+                "no verifiable destination",
+            ),
+            (
+                "another destination",
+                recorded(Some("d1:two")),
+                "another remote destination",
+            ),
+            ("unreadable", "{not json".to_string(), "could not be read"),
+        ] {
+            write(&text);
+            let warning = warn(false).unwrap_or_else(|| panic!("{case}: no warning"));
+            for needle in [
+                reason,
+                "fresh baseline",
+                "no deletion is inferred",
+                "the next run",
+            ] {
+                assert!(
+                    warning.contains(needle),
+                    "{case}: {needle} missing in {warning}"
+                );
+            }
+            assert_eq!(warn(true), None, "{case}: --quiet silences it");
+        }
+        // The caller prints it on stderr unless `--quiet`, in JSON mode too.
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let call = format!(
+            "{}{}",
+            "bisync_history_warning(local, destination.as_deref(), ", "cli.quiet)"
+        );
+        assert_eq!(SOURCE.matches(&call).count(), 1);
+    }
+
+    /// Owner decision 1, through the real `cmd_sync`: after a history an older
+    /// CLI wrote (in both shapes) the first run starts a fresh baseline and
+    /// saves a history that now carries the destination; a file removed
+    /// locally after that is a legitimate deletion, and the second run
+    /// propagates it (one remote delete, no download), where the first run
+    /// inferred none.
+    #[test]
+    fn the_second_sync_after_a_fresh_baseline_applies_a_legitimate_deletion() {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        for legacy in [
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}}}}"#
+            ),
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}},"root":"/root/one"}}"#
+            ),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            std::fs::write(Path::new(&local).join(BISYNC_SNAPSHOT_FILE), &legacy)
+                .expect("write the legacy snapshot");
+            // The fresh baseline: a real run, nothing deleted, history saved
+            // with the destination it was recorded for.
+            let first = bisync_at(tree(), &local, "/root/one", "d1:one", false, &cli);
+            assert_eq!(first.exit_code, 0, "{legacy}: the baseline run");
+            assert_eq!(first.deleted, 0, "{legacy}: no deletion inferred");
+            let history = load_bisync_snapshot(&local).expect("the baseline run saves");
+            // The history is bound to what the run opened and the folder it
+            // resolved, as `bisync_destination` names them.
+            let opened =
+                CliBase::with_start_folder("/", None).with_destination(Some("d1:one".to_string()));
+            assert_eq!(
+                history.destination,
+                bisync_destination(&opened, "/root/one"),
+                "{legacy}"
+            );
+            assert!(history.files.contains_key("x.txt"), "{legacy}");
+            // A legitimate deletion afterwards is propagated.
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let second = bisync_at(tree(), &local, "/root/one", "d1:one", true, &cli);
+            assert_eq!(second.exit_code, 0, "{legacy}: the second run");
+            assert_eq!(
+                (second.deleted, second.downloaded),
+                (1, 0),
+                "{legacy}: the deletion is applied now that history carries the destination"
+            );
+        }
+    }
+
+    /// Review on #1712 (CR13 round 2, #21): a worker of a command that
+    /// planned its paths on a scan connection dials only through
+    /// `connect_transfer_worker_on_base`. The variant that took no planned
+    /// base is gone, and the sync, `get` (recursive and glob) and `put`
+    /// (recursive and glob) workers each pass their base. A source check, as
+    /// the five commands cannot all be driven against a live server here.
+    #[test]
+    fn every_transfer_worker_dials_with_its_planned_base() {
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let unplanned_fn = format!("{}{}", "fn connect_transfer_", "worker(");
+        let unplanned_call = format!("{}{}", "|| connect_transfer_", "worker(");
+        let planned_call = format!(
+            "{}{}",
+            "connect_transfer_worker_on_base(url, cli, format, ", "&initial_path)"
+        );
+        assert!(
+            !SOURCE.contains(&unplanned_fn),
+            "the unplanned dial is back"
+        );
+        assert!(
+            !SOURCE.contains(&unplanned_call),
+            "a worker dials unplanned"
+        );
+        assert!(
+            SOURCE.matches(&planned_call).count() >= 7,
+            "sync (3), get recursive, get glob, put recursive, put glob"
+        );
+    }
+
     /// N1 (review on #1712): `profile duplicate` saves a copy that keeps the
     /// source's Jianguoyun `dav` answer under a new id, read back from the
     /// account list it was written to.
@@ -97757,7 +98809,7 @@ mod tests {
         assert!(current(Some(T0), Some("Sep 24 19:41"), w, None));
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([("a.txt".to_string(), (12, T0_PLUS_60.to_string()))]),
         };
         assert!(
@@ -97818,7 +98870,7 @@ mod tests {
             HashMap::from([("a.txt".to_string(), (5120, Some(T0_PLUS_60.to_string())))]);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([("a.txt".to_string(), (5120, T0.to_string()))]),
         };
         let estimate = |snapshot| {
@@ -99168,6 +100220,7 @@ mod tests {
                 port: 2200,
                 username: "nasuser".to_string(),
                 profile_login: None,
+                destination: None,
             }
         );
     }
@@ -99247,6 +100300,7 @@ mod tests {
                 port: 22022,
                 username: "alice".to_string(),
                 profile_login: None,
+                destination: None,
             }
         );
     }
@@ -104185,6 +105239,7 @@ mod tests {
                 captured
                     .scope(pget_segmented_download(
                         "memory://",
+                        &planned_root(),
                         "/f.bin",
                         &target,
                         4,
@@ -104671,6 +105726,7 @@ mod tests {
                     .expect("test runtime")
                     .block_on(warnings.scope(pget_segmented_download(
                         "s3://test-bucket",
+                        &planned_root(),
                         "/file.bin",
                         &target,
                         4,
@@ -104687,6 +105743,153 @@ mod tests {
         tokio::task::spawn_blocking(move || run.join().expect("pget thread"))
             .await
             .expect("join the pget thread")
+    }
+
+    /// The base a scan connection of the test seam opens: the root, and no
+    /// destination digest.
+    fn planned_root() -> CliBase {
+        CliBase::with_start_folder("/", None)
+    }
+
+    /// [`pget_against`] with the scan having opened `planned` and every
+    /// connection the pget dials, numbered from 0, reporting the destination
+    /// `destination_of(n)`.
+    async fn pget_against_planned(
+        provider: ftp_client_gui_lib::providers::s3::S3Provider,
+        size: u64,
+        target: String,
+        planned: CliBase,
+        destination_of: fn(usize) -> Option<String>,
+    ) -> i32 {
+        let run = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                TEST_PROVIDER_FACTORY.with(|slot| {
+                    let dialled = std::cell::Cell::new(0usize);
+                    *slot.borrow_mut() = Some(std::rc::Rc::new(move || {
+                        let n = dialled.get();
+                        dialled.set(n + 1);
+                        TEST_CONNECT_DESTINATION
+                            .with(|slot| *slot.borrow_mut() = destination_of(n));
+                        Box::new(provider.clone()) as Box<dyn StorageProvider>
+                    }));
+                });
+                let cli = quiet_cli();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(pget_segmented_download(
+                        "s3://test-bucket",
+                        &planned,
+                        "/file.bin",
+                        &target,
+                        4,
+                        size,
+                        &cli,
+                        OutputFormat::Text,
+                        Arc::new(AtomicBool::new(false)),
+                        None,
+                        Some(LISTED_TIME),
+                    ))
+            })
+            .expect("spawn the pget thread");
+        tokio::task::spawn_blocking(move || run.join().expect("pget thread"))
+            .await
+            .expect("join the pget thread")
+    }
+
+    /// Owner decision 4: every connection a segmented download opens is on the
+    /// destination the scan approved. Control: connections that open it
+    /// download the file. Against a destination that is another one from the
+    /// first connection (the source check, then every window), nothing is read
+    /// and nothing is published. When the scan's destination holds for the
+    /// source check and the four windows and changes for the connections that
+    /// come after (the second reading, the single-stream fallback), the
+    /// windows' file is not published either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pget_opens_every_connection_on_the_planned_destination() {
+        let size = 8 * 1024 * 1024 + 31;
+        let planned = || planned_root().with_destination(Some("d1:planned".to_string()));
+        // Control: every connection opens the planned destination.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |_| Some("d1:planned".to_string()),
+        )
+        .await;
+        assert_eq!(code, 0, "the planned destination downloads");
+        assert_eq!(std::fs::read(&out).unwrap(), fixture.body);
+
+        // Another destination from the first connection on.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |_| Some("d1:other".to_string()),
+        )
+        .await;
+        assert_eq!(
+            code, 4,
+            "refused, not downloaded from the other destination"
+        );
+        assert!(!out.exists(), "nothing is published");
+        assert_eq!(fixture.heads.load(Ordering::SeqCst), 0, "nothing was read");
+        assert_eq!(fixture.whole_gets.load(Ordering::SeqCst), 0);
+
+        // The destination changes after the check and the four windows.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |n| Some(if n < 5 { "d1:planned" } else { "d1:other" }.to_string()),
+        )
+        .await;
+        assert_ne!(code, 0, "the later connections are refused");
+        assert!(
+            !out.exists(),
+            "a file read for the other destination is not published"
+        );
+    }
+
+    /// The class, by source: no connection of a segmented download dials
+    /// without the base the scan opened.
+    #[test]
+    fn no_pget_connection_dials_without_the_planned_base() {
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let start = SOURCE
+            .find("async fn pget_segmented_download(")
+            .expect("pget_segmented_download");
+        let single = start
+            + SOURCE[start..]
+                .find("async fn pget_fallback_single(")
+                .expect("pget_fallback_single");
+        let end = single
+            + SOURCE[single..]
+                .find("\n}\n")
+                .expect("the end of the fallback");
+        let pget = &SOURCE[start..end];
+        let bare = format!("{}{}", "create_and_connect(", "url, cli, format)");
+        assert!(!pget.contains(&bare), "a pget connection dials unplanned");
+        assert_eq!(
+            pget.matches("create_and_connect_on_base(url, cli, format, planned)")
+                .count(),
+            5,
+            "source check, windows, content check, second reading, single stream"
+        );
     }
 
     /// pget against a server that refuses If-Match on an object that did not
@@ -105250,6 +106453,7 @@ mod tests {
         let code = interrupted_after_a_moment(|cancelled| async move {
             pget_fallback_single(
                 "memory://",
+                &planned_root(),
                 "/f.bin",
                 local.as_str(),
                 &cli,
@@ -105392,6 +106596,7 @@ mod tests {
                 let never = AtomicBool::new(false);
                 pget_fallback_single(
                     "memory://",
+                    &planned_root(),
                     "/f.bin",
                     local.as_str(),
                     &cli,
@@ -115602,7 +116807,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         fixture.local_file("b.txt", 1);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115770,13 +116975,14 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
-    /// Review on #1712: the bisync history is scoped to the remote folder the
-    /// run opened. History recorded at the account root is not history for
-    /// the settled `dav` folder, and a run at the new folder does not carry
-    /// the old folder's entries; the same folder keeps its history (control)
-    /// and a snapshot an older CLI wrote (no folder) is kept.
+    /// Review on #1712 (CR13 round 2, #22): bisync history belongs to the
+    /// destination that recorded it. History recorded for another destination
+    /// is no history here, and neither is a snapshot with no recorded
+    /// destination (an older CLI wrote it, `dav` folder or not): no name of a
+    /// folder is read. The same destination keeps its history (control), and
+    /// a run at another one does not carry the old entries into its snapshot.
     #[test]
-    fn bisync_history_of_another_remote_root_is_not_history() {
+    fn bisync_history_of_another_destination_is_not_history() {
         let fixture = FilesFromFixture::new();
         let local = fixture.local();
         let x = vec![(
@@ -115784,7 +116990,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             3,
             Some("2021-06-01T12:00:00".to_string()),
         )];
-        save_bisync_snapshot_at_root(
+        save_bisync_snapshot_at_destination(
             &local,
             &x,
             &x,
@@ -115792,25 +116998,23 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             None,
             &ftp_client_gui_lib::sync_core::ScanBound::default(),
             &[],
-            Some("/"),
+            Some("d1:one"),
         );
-        // Control: the same folder keeps its history.
-        let same = load_bisync_snapshot_for_root(&local, Some("/")).expect("same root");
+        // Control: the same destination keeps its history.
+        let same = load_bisync_snapshot_for_destination(&local, Some("d1:one")).expect("same");
         assert!(same.files.contains_key("x.txt"));
-        // The settled folder is another root: no history.
-        assert!(
-            load_bisync_snapshot_for_root(&local, Some("/dav/")).is_none(),
-            "history of the account root must not drive deletions in /dav/"
-        );
-        // A run at the new folder, listing only y.txt, does not keep x.txt
-        // (an unlisted entry of the old folder).
+        // Another destination, and a run that recorded none: no history.
+        assert!(load_bisync_snapshot_for_destination(&local, Some("d1:two")).is_none());
+        assert!(load_bisync_snapshot_for_destination(&local, None).is_none());
+        // A run at the other destination, listing only y.txt, does not keep
+        // x.txt (an unlisted entry of the first destination).
         let y = vec![(
             "y.txt".to_string(),
             4,
             Some("2021-06-02T12:00:00".to_string()),
         )];
         let listed = std::collections::HashSet::from(["y.txt".to_string()]);
-        save_bisync_snapshot_at_root(
+        save_bisync_snapshot_at_destination(
             &local,
             &y,
             &y,
@@ -115818,29 +117022,262 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
             Some(&listed),
             &ftp_client_gui_lib::sync_core::ScanBound::default(),
             &[],
-            Some("/dav/"),
+            Some("d1:two"),
         );
         let saved = load_bisync_snapshot(&local).expect("the snapshot is saved");
-        assert_eq!(saved.root.as_deref(), Some("/dav/"));
-        assert!(!saved.files.contains_key("x.txt"), "the old folder's entry");
+        assert_eq!(saved.destination.as_deref(), Some("d1:two"));
+        assert!(
+            !saved.files.contains_key("x.txt"),
+            "the old destination's entry"
+        );
         assert!(saved.files.contains_key("y.txt"));
-        // A snapshot with no recorded folder (older CLI) is kept, but not
-        // for a run that opened the `dav` folder a legacy Jianguoyun profile
-        // settles in after the upgrade: the older CLI recorded another root.
-        let legacy = BisyncSnapshot {
-            synced_at: "2020-01-01T00:00:00Z".to_string(),
-            files: HashMap::from([("z.txt".to_string(), (1, "".to_string()))]),
-            root: None,
+        // A snapshot with no recorded destination, in either shape an older
+        // CLI wrote (with and without its folder), is history for none, a
+        // `dav` folder or not.
+        let path = Path::new(&local).join(BISYNC_SNAPSHOT_FILE);
+        for legacy in [
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]}}"#,
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]},"root":"/dav/"}"#,
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]},"root":"/"}"#,
+        ] {
+            std::fs::write(&path, legacy).expect("write the snapshot");
+            for destination in ["d1:one", "d1:two"] {
+                assert!(
+                    load_bisync_snapshot_for_destination(&local, Some(destination)).is_none(),
+                    "{legacy} read as history for {destination}"
+                );
+            }
+        }
+        // The merge of a save validates it too: the legacy entry z.txt is not
+        // carried into the snapshot of a run at any destination.
+        let listed = std::collections::HashSet::from(["y.txt".to_string()]);
+        save_bisync_snapshot_at_destination(
+            &local,
+            &y,
+            &y,
+            &settled_all(&y),
+            Some(&listed),
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("d1:one"),
+        );
+        let saved = load_bisync_snapshot(&local).expect("the snapshot is saved");
+        assert!(!saved.files.contains_key("z.txt"));
+    }
+
+    /// The destination of a run is the opened one and the resolved remote
+    /// folder: another remote folder, another opened destination and a
+    /// connection with no digest are told apart, and a trailing slash is not
+    /// a folder. The digest carries neither the folder nor the opened value.
+    #[test]
+    fn bisync_destination_names_the_opened_destination_and_the_resolved_remote() {
+        let opened = |digest: &str| {
+            CliBase::with_start_folder("/", None).with_destination(Some(digest.to_string()))
         };
-        std::fs::write(
-            Path::new(&local).join(BISYNC_SNAPSHOT_FILE),
-            serde_json::to_string(&legacy).expect("serialize the snapshot"),
-        )
-        .expect("write the snapshot");
-        assert!(load_bisync_snapshot_for_root(&local, Some("/")).is_some());
-        assert!(load_bisync_snapshot_for_root(&local, Some("/photos")).is_some());
-        assert!(load_bisync_snapshot_for_root(&local, Some("/dav/")).is_none());
-        assert!(load_bisync_snapshot_for_root(&local, Some("/dav")).is_none());
+        let at = |digest: &str, remote: &str| bisync_destination(&opened(digest), remote);
+        let one = at("d1:a", "/srv/one").expect("a digest");
+        assert!(one.starts_with("d1:"), "{one}");
+        assert!(!one.contains("srv") && !one.contains("d1:a"), "{one}");
+        assert_eq!(Some(one.clone()), at("d1:a", "/srv/one/"));
+        assert_ne!(Some(one.clone()), at("d1:a", "/srv/two"));
+        assert_ne!(Some(one.clone()), at("d1:b", "/srv/one"));
+        assert_eq!(at("d1:a", "/"), at("d1:a", ""));
+        assert_eq!(
+            bisync_destination(&CliBase::with_start_folder("/", None), "/srv/one"),
+            None
+        );
+    }
+
+    /// What a connection opened is part of its base: two with the same path
+    /// and another destination are two bases (CR13 round 2, #21).
+    #[test]
+    fn a_cli_base_with_another_destination_is_another_base() {
+        let base = |digest: Option<&str>| {
+            CliBase::with_start_folder("/", None).with_destination(digest.map(str::to_string))
+        };
+        assert_eq!(base(Some("d1:a")), base(Some("d1:a")));
+        assert_ne!(base(Some("d1:a")), base(Some("d1:b")));
+        assert_ne!(base(Some("d1:a")), base(None));
+        assert_eq!(base(None), base(None));
+    }
+
+    /// The destination a connection opened is its configuration, the settled
+    /// base and the overlay applied: another collection of one host, another
+    /// base, another overlay each change it; a password, a trailing slash and
+    /// a secret option do not; nothing of the configuration shows in it.
+    #[test]
+    fn an_opened_destination_names_collection_base_and_overlay() {
+        let config = |collection: &str, base: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: "http://127.0.0.1".to_string(),
+            port: Some(8080),
+            username: Some("alice".to_string()),
+            password: Some("pw-one".to_string()),
+            initial_path: Some(base.to_string()),
+            extra: HashMap::from([("base_path".to_string(), collection.to_string())]),
+        };
+        let overlay = |scope: &str| serde_json::json!({"kind": "rclone-crypt", "scope": scope});
+        let of = |c: &ProviderConfig, o: Option<&serde_json::Value>| opened_destination(c, o);
+        let first = of(&config("/A", "/"), None).expect("a digest");
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/B", "/"), None),
+            "collection"
+        );
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/A", "/dav/"), None),
+            "base"
+        );
+        assert_eq!(
+            of(&config("/A", "/dav"), None),
+            of(&config("/A", "/dav/"), None),
+            "a trailing slash of the base"
+        );
+        let (one, two) = (overlay("/enc"), overlay("/other"));
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/A", "/"), Some(&one)),
+            "overlay"
+        );
+        assert_ne!(
+            of(&config("/A", "/"), Some(&one)),
+            of(&config("/A", "/"), Some(&two)),
+            "overlay scope"
+        );
+        let mut other_password = config("/A", "/");
+        other_password.password = Some("pw-two".to_string());
+        assert_eq!(Some(first.clone()), of(&other_password, None), "a password");
+        for leak in ["127.0.0.1", "alice", "pw-one", "/A"] {
+            assert!(!first.contains(leak), "{leak} shows in {first}");
+        }
+        // A configuration that opens nothing names no destination.
+        let mut none = config("/A", "/");
+        none.host = "2001:db8::1".to_string();
+        assert_eq!(of(&none, None), None);
+    }
+
+    /// `sync --direction both --delete` against `remote` (a tree under
+    /// `/root`), on a connection the test seam reports as opening
+    /// `destination`, for the remote folder `remote_path`.
+    fn bisync_at(
+        remote: MemTreeProvider,
+        local: &str,
+        remote_path: &'static str,
+        destination: &'static str,
+        dry_run: bool,
+        cli: &Cli,
+    ) -> SyncCycleStats {
+        run_against_remote(remote, move || {
+            TEST_CONNECT_DESTINATION
+                .with(|slot| *slot.borrow_mut() = Some(destination.to_string()));
+            cmd_sync(
+                "memory://",
+                local,
+                remote_path,
+                "both",
+                dry_run,
+                true,
+                &[],
+                None,
+                0,
+                false,
+                Some("1000"),
+                None,
+                "",
+                false,
+                None,
+                None,
+                None,
+                NEWER_WINS,
+                false,
+                cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+        })
+    }
+
+    /// Review on #1712 (CR13 round 2, #22), through the real `cmd_sync`: a
+    /// first run records x.txt as synced, x.txt is removed locally, and a
+    /// second run with `--delete` finds it only on the remote. On the same
+    /// destination and remote folder the removal is propagated (control: one
+    /// remote delete); on another destination of the same base, another
+    /// remote folder of the same destination, or after a history an older CLI
+    /// wrote, the run initializes its baseline and recovers the file (one
+    /// download, no delete).
+    #[test]
+    fn bisync_deletes_only_on_the_destination_that_recorded_the_history() {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3), ("two/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        // (case, second run's destination, second run's remote folder,
+        // whether the history is the one the first run recorded)
+        let cases: [(&str, &'static str, &'static str, bool); 3] = [
+            ("same destination and folder", "d1:one", "/root/one", true),
+            (
+                "another collection, same base",
+                "d1:two",
+                "/root/one",
+                false,
+            ),
+            (
+                "another folder, same destination",
+                "d1:one",
+                "/root/two",
+                false,
+            ),
+        ];
+        for (case, destination, folder, deletes) in cases {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            let first = bisync_at(tree(), &local, "/root/one", "d1:one", false, &cli);
+            assert_eq!(first.exit_code, 0, "{case}: the first run");
+            let history = load_bisync_snapshot(&local).expect("the first run saves");
+            assert!(history.files.contains_key("x.txt"), "{case}");
+            assert!(history.destination.is_some(), "{case}");
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let second = bisync_at(tree(), &local, folder, destination, true, &cli);
+            assert_eq!(second.exit_code, 0, "{case}: the second run");
+            let expected = if deletes { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (second.deleted, second.downloaded),
+                expected,
+                "{case}: (deleted, downloaded)"
+            );
+        }
+        // A history an older CLI wrote, in the two shapes it wrote: the same
+        // destination as far as anyone can tell, and still no proof of one.
+        for legacy in [
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}}}}"#
+            ),
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}},"root":"/root/one"}}"#
+            ),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            std::fs::write(Path::new(&local).join(BISYNC_SNAPSHOT_FILE), &legacy)
+                .expect("write the snapshot");
+            let stats = bisync_at(tree(), &local, "/root/one", "d1:one", true, &cli);
+            assert_eq!(stats.exit_code, 0, "{legacy}");
+            assert_eq!(
+                (stats.deleted, stats.downloaded),
+                (0, 1),
+                "{legacy}: the legacy history is recovered, not read as a deletion"
+            );
+        }
     }
 
     /// A `--files-from` run of `--direction both` saw only the listed paths,
@@ -115853,7 +117290,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = fixture.local();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (2, FIXTURE_MTIME.to_string())),
@@ -115917,7 +117354,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -115977,7 +117414,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -116085,7 +117522,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("gone.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("old.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -116137,7 +117574,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([("open.txt".to_string(), (1, FIXTURE_MTIME.to_string()))]),
         };
         let scanned = vec![("open.txt".to_string(), 2, Some(FIXTURE_MTIME.to_string()))];
@@ -117918,7 +119355,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let fixture = fixture_with_a_real_link_dir();
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
-            root: None,
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
