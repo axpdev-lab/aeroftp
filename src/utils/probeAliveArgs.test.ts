@@ -274,6 +274,20 @@ describe('sameQuickConnectTarget', () => {
         expect(reusesOpenTab({ ...absent, savedServerId: 'P' }, { ...absent, savedServerId: 'P' }, 'webdav')).toBe(true);
     });
 
+    // CR13 thread 4905319350: the preset decides the port a written or unset
+    // 0 opens (Filen Desktop 1900), so a WebDAV tab sends its preset id and
+    // the backend rebuilds the target with it; a tab with no preset sends
+    // null, and only WebDAV carries the field.
+    it('sends the WebDAV preset id the backend rebuilds a zero port with', () => {
+        const filen = (providerId?: string): ConnectionParams => ({
+            protocol: 'webdav', providerId, server: 'local.webdav.filen.io:0/dav', port: 8443, username: 'u', password: '',
+        });
+        expect(probeAliveArgs(filen('filen-desktop-webdav'), 'webdav').providerId).toBe('filen-desktop-webdav');
+        expect(probeAliveArgs(filen(), 'webdav').providerId).toBeNull();
+        expect(probeAliveArgs(filen(''), 'webdav').providerId).toBeNull();
+        expect('providerId' in probeAliveArgs({ protocol: 'sftp', providerId: 'x', server: 'h', username: 'u', password: '' }, 'sftp')).toBe(false);
+    });
+
     it('sends the S3 bucket, endpoint and region to the probe', () => {
         const args = probeAliveArgs({ server: '', username: 'k', password: '', options: { bucket: 'photos', endpoint: 'https://minio.example:9000', region: 'eu-west-1' } }, 's3');
         expect([args.bucket, args.endpoint, args.region]).toEqual(['photos', 'https://minio.example:9000', 'eu-west-1']);

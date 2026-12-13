@@ -370,9 +370,8 @@ describe('App used-storage scan lifecycle', () => {
       f.session.scanCapture = tab2;
       await f.runtime.scan();
       expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
-      // A switch to tab 1 that the backend refused (busy) leaves tab 2 shown.
-      await f.runtime.scan();
-      expect(f.scanArgs[f.scanArgs.length - 1]).toEqual({ path: '/other' });
+      // A refused switch runs through the real switchSession in the
+      // describe below (CR13 #6); here the render only changes tab.
       // Back on tab 1: its own folder, whatever the saved answer says now.
       f.session.scanCapture = tab1;
       await f.runtime.scan();
