@@ -33383,9 +33383,54 @@ async fn create_and_connect_raw(
         let base = CliBase::for_provider("/", provider.as_mut()).await;
         return Ok((provider, base));
     }
+    #[cfg(test)]
+    tests::reach_step("crypt-raw-connect");
     create_and_connect_with(url, cli, cli.profile.as_deref(), format, false, None)
         .await
         .map(|(provider, path, _metadata)| (provider, path))
+}
+
+/// [`create_and_connect_raw`] to the saved profile a `crypt` command matched
+/// once (`profile`, from the list read under `account`), never to a second
+/// match of `--profile` against the list as it is now: an index, a name or
+/// a substring can name another profile once the list was reordered or
+/// edited, and the command would act on one server while it reads and
+/// writes the metadata and the binding of another (review on #1712, R9
+/// finding 3). Everything else is the saved-profile connect: its secrets,
+/// OAuth token and Jianguoyun settle under `account`, MTP, the start folder.
+async fn create_and_connect_raw_verified(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    #[cfg(test)]
+    if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base));
+    }
+    #[cfg(test)]
+    tests::reach_step("crypt-raw-connect");
+    let label = cli
+        .profile
+        .as_deref()
+        .or_else(|| profile.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let (mut provider, path, url_target, _metadata) = connect_with_base_path_from(
+        url,
+        cli,
+        Some(label),
+        format,
+        false,
+        None,
+        Some((profile, account)),
+    )
+    .await?;
+    let base = CliBase::for_provider(path, provider.as_mut())
+        .await
+        .with_url_target(url_target);
+    Ok((provider, base))
 }
 
 /// Like `create_and_connect` but with an explicit profile-name override instead
@@ -33465,6 +33510,40 @@ async fn connect_with_base_path(
     ),
     i32,
 > {
+    connect_with_base_path_from(
+        url,
+        cli,
+        profile_override,
+        format,
+        apply_overlay,
+        synth_profile,
+        None,
+    )
+    .await
+}
+
+/// [`connect_with_base_path`], or, with `verified`, the connect of a saved
+/// profile already matched in the list read under its account
+/// ([`create_and_connect_raw_verified`]): the list is not read and
+/// `profile_override` is not matched again, and a vault that cannot be
+/// opened is refused rather than falling back to another lookup.
+async fn connect_with_base_path_from(
+    url: &str,
+    cli: &Cli,
+    profile_override: Option<&str>,
+    format: OutputFormat,
+    apply_overlay: bool,
+    synth_profile: Option<&serde_json::Value>,
+    verified: Option<(&serde_json::Value, i64)>,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        Option<String>,
+        ConnectMetadata,
+    ),
+    i32,
+> {
     // The saved profile this connect resolved, kept for the Jianguoyun
     // `dav` probe before the provider is built (`settle_before_connect`
     // below), with the account its list was read under: the answer is
@@ -33474,19 +33553,32 @@ async fn connect_with_base_path(
     let mut saved_profile_for_settle: Option<serde_json::Value> = None;
     let mut settle_account: Option<i64> = None;
 
+    let verified_vault = match verified {
+        Some(_) => Some(open_vault(cli).map_err(|e| {
+            print_error(format, &e, 5);
+            5
+        })?),
+        None => None,
+    };
     // Check if the selected profile points to an OAuth provider - handle separately
     // Uses the same strict matching as profile_to_provider_config (exact → ID → disambiguated substring)
     if let Some(profile_name) = profile_override {
-        if let Ok(store) = open_vault(cli) {
-            if let Ok((profiles, account)) = load_active_user_profiles_with_account(cli, &store) {
+        if let Some(store) = verified_vault.or_else(|| open_vault(cli).ok()) {
+            let listed = match verified {
+                Some((_, account)) => Ok((Vec::new(), Some(account))),
+                None => load_active_user_profiles_with_account(cli, &store),
+            };
+            if let Ok((profiles, account)) = listed {
                 {
                     // The same matcher every other `--profile` reader uses:
                     // 1-based index (0 is no profile), exact name, exact id,
                     // then a unique substring. No match or an ambiguous one
                     // falls through to `resolve_url_or_profile_with`, which
-                    // reports it.
+                    // reports it. A verified profile is not matched again.
                     let matched = if let Some(synth) = synth_profile {
                         Some(synth.clone())
+                    } else if let Some((profile, _)) = verified {
+                        Some(profile.clone())
                     } else {
                         match match_profile_by_query(&profiles, profile_name) {
                             ProfileMatch::One(p) => Some(p.clone()),
@@ -66328,6 +66420,35 @@ fn resolve_profile_for_query(
     profile_query: &str,
     format: OutputFormat,
 ) -> Result<(serde_json::Value, String, i64), i32> {
+    let (profile, list_account) = match_verified_profile(cli, store, profile_query, format)?;
+    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        print_profile_without_id(profile_query, format);
+        return Err(5);
+    }
+    let id = id.to_string();
+    Ok((profile, id, list_account))
+}
+
+fn print_profile_without_id(profile_query: &str, format: OutputFormat) {
+    print_error(
+        format,
+        &format!(
+            "Profile '{}' has no id. Headerless crypt init needs a saved profile id; use --with-header for URL mode.",
+            profile_query
+        ),
+        5,
+    );
+}
+
+/// The profile `profile_query` names in the list read for its secrets, with
+/// the account that list was read under; the profile may have no id.
+fn match_verified_profile(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    profile_query: &str,
+    format: OutputFormat,
+) -> Result<(serde_json::Value, i64), i32> {
     // The id with the account its list was read under: every crypt step
     // reads and writes the profile's overlay secrets under that account. A
     // list the legacy fallback served is refused (review on #1712).
@@ -66372,109 +66493,41 @@ fn resolve_profile_for_query(
             return Err(5);
         }
     };
-    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    if id.is_empty() {
-        print_error(
-            format,
-            &format!(
-                "Profile '{}' has no id. Headerless crypt init needs a saved profile id; use --with-header for URL mode.",
-                profile_query
-            ),
-            5,
-        );
-        return Err(5);
+    Ok((profile.clone(), list_account))
+}
+
+/// The saved profile a standalone `crypt` command acts on, matched once in
+/// its verified list: the raw connect opens this profile
+/// ([`create_and_connect_raw_verified`]) and the command reads and writes its
+/// local metadata and its binding under its id and account, never under a
+/// second match of `--profile` (review on #1712, R9 finding 3).
+struct CryptTarget {
+    store: ftp_client_gui_lib::credential_store::CredentialStore,
+    profile: serde_json::Value,
+    id: String,
+    account: i64,
+}
+
+impl CryptTarget {
+    async fn connect_raw(
+        &self,
+        url: &str,
+        cli: &Cli,
+        format: OutputFormat,
+    ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+        create_and_connect_raw_verified(url, cli, format, &self.profile, self.account).await
     }
-    Ok((profile.clone(), id.to_string(), list_account))
 }
 
-fn resolve_headerless_init_target(
+/// The profile `--profile` names, for a `crypt` command that needs it to
+/// have an id (`missing` is the refusal without `--profile`).
+fn resolve_crypt_target(
     cli: &Cli,
     format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        Option<i64>,
-        String,
-    ),
-    i32,
-> {
-    ensure_headerless_init_profile_selector(cli.profile.as_deref(), false).map_err(|msg| {
-        print_error(format, msg, 5);
-        5
-    })?;
-    let profile_query = cli.profile.as_deref().expect("checked above");
-    let store = match open_vault(cli) {
-        Ok(s) => s,
-        Err(e) => {
-            print_error(format, &e, 5);
-            return Err(5);
-        }
-    };
-    let (profile_id, account) = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    Ok((store, Some(account), profile_id))
-}
-
-fn resolve_crypt_migration_target(
-    cli: &Cli,
-    format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        Option<i64>,
-        String,
-    ),
-    i32,
-> {
-    let (store, _, profile_id, account) = resolve_crypt_migration_profile(cli, format)?;
-    Ok((store, Some(account), profile_id))
-}
-
-/// [`resolve_crypt_migration_target`] for `crypt to-headed` and
-/// `to-headerless`, which end by recording the vault's headed intent on the
-/// profile's binding ([`set_profile_crypt_with_header`]): that intent is
-/// checked on the verified profile here, before any remote effect, so a
-/// binding of another overlay kind refuses the migration with the server
-/// untouched (review on #1712). Returns the account the profile was read
-/// under.
-fn resolve_crypt_header_migration_target(
-    cli: &Cli,
-    format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        i64,
-        String,
-    ),
-    i32,
-> {
-    let (store, profile, profile_id, account) = resolve_crypt_migration_profile(cli, format)?;
-    if let Err(e) = binding_with_header_intent(profile.get("aeroCryptOverlay"), true) {
-        print_error(format, &e, 5);
-        return Err(5);
-    }
-    Ok((store, account, profile_id))
-}
-
-/// The `--profile` of a crypt migration, as its verified list holds it, with
-/// its id and the account the list was read under.
-fn resolve_crypt_migration_profile(
-    cli: &Cli,
-    format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        serde_json::Value,
-        String,
-        i64,
-    ),
-    i32,
-> {
+    missing: &str,
+) -> Result<CryptTarget, i32> {
     let Some(profile_query) = cli.profile.as_deref() else {
-        print_error(
-            format,
-            "AeroCrypt metadata migration requires a saved profile id. Pass --profile <name-or-index>.",
-            5,
-        );
+        print_error(format, missing, 5);
         return Err(5);
     };
     let store = match open_vault(cli) {
@@ -66484,12 +66537,66 @@ fn resolve_crypt_migration_profile(
             return Err(5);
         }
     };
-    let (profile, profile_id, account) =
-        resolve_profile_for_query(cli, &store, profile_query, format)?;
-    Ok((store, profile, profile_id, account))
+    let (profile, id, account) = resolve_profile_for_query(cli, &store, profile_query, format)?;
+    Ok(CryptTarget {
+        store,
+        profile,
+        id,
+        account,
+    })
 }
 
-fn read_cli_headerless_config(cli: &Cli, format: OutputFormat) -> Result<Option<String>, i32> {
+fn resolve_headerless_init_target(cli: &Cli, format: OutputFormat) -> Result<CryptTarget, i32> {
+    ensure_headerless_init_profile_selector(cli.profile.as_deref(), false).map_err(|msg| {
+        print_error(format, msg, 5);
+        5
+    })?;
+    resolve_crypt_target(cli, format, headerless_init_missing_profile_message())
+}
+
+fn resolve_crypt_migration_target(cli: &Cli, format: OutputFormat) -> Result<CryptTarget, i32> {
+    resolve_crypt_target(
+        cli,
+        format,
+        "AeroCrypt metadata migration requires a saved profile id. Pass --profile <name-or-index>.",
+    )
+}
+
+/// [`resolve_crypt_migration_target`] for `crypt to-headed` and
+/// `to-headerless`, which end by recording the vault's headed intent on the
+/// profile's binding ([`set_profile_crypt_with_header`]): that intent is
+/// checked on the verified profile here, before any remote effect, so a
+/// binding of another overlay kind refuses the migration with the server
+/// untouched (review on #1712). The connect and every local step of the
+/// migration act on the returned profile.
+fn resolve_crypt_header_migration_target(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<CryptTarget, i32> {
+    let target = resolve_crypt_migration_target(cli, format)?;
+    if let Err(e) = binding_with_header_intent(target.profile.get("aeroCryptOverlay"), true) {
+        print_error(format, &e, 5);
+        return Err(5);
+    }
+    Ok(target)
+}
+
+/// The saved profile of a standalone `crypt` command that may read the
+/// profile's local headerless metadata once it is connected (ls, put, get,
+/// migrate-v4 and the slot commands), matched once in its verified list;
+/// `None` in URL mode. Unlike [`CryptTarget`] the profile may have no id: it
+/// still connects, and only a read of its headerless metadata refuses it.
+struct CryptCommandProfile {
+    store: ftp_client_gui_lib::credential_store::CredentialStore,
+    profile: serde_json::Value,
+    query: String,
+    account: i64,
+}
+
+fn resolve_crypt_command_profile(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<Option<CryptCommandProfile>, i32> {
     let Some(profile_query) = cli.profile.as_deref() else {
         return Ok(None);
     };
@@ -66500,8 +66607,56 @@ fn read_cli_headerless_config(cli: &Cli, format: OutputFormat) -> Result<Option<
             return Err(5);
         }
     };
-    let (profile_id, account) = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    match read_headerless_config_from_store(&store, Some(account), &profile_id) {
+    let (profile, account) = match_verified_profile(cli, &store, profile_query, format)?;
+    Ok(Some(CryptCommandProfile {
+        store,
+        profile,
+        query: profile_query.to_string(),
+        account,
+    }))
+}
+
+/// The raw connect of such a command: to the profile it matched, whose
+/// headerless metadata [`load_or_reopen_crypt_config`] then reads.
+async fn connect_crypt_command_raw(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        CliBase,
+        Option<CryptCommandProfile>,
+    ),
+    i32,
+> {
+    let profile = resolve_crypt_command_profile(cli, format)?;
+    let (provider, base) = match &profile {
+        Some(p) => create_and_connect_raw_verified(url, cli, format, &p.profile, p.account).await?,
+        None => create_and_connect_raw(url, cli, format).await?,
+    };
+    Ok((provider, base, profile))
+}
+
+/// The local headerless metadata of the profile a crypt command connected
+/// to; `None` in URL mode.
+fn read_crypt_command_headerless_config(
+    profile: Option<&CryptCommandProfile>,
+    format: OutputFormat,
+) -> Result<Option<String>, i32> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let id = profile
+        .profile
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if id.is_empty() {
+        print_profile_without_id(&profile.query, format);
+        return Err(5);
+    }
+    match read_headerless_config_from_store(&profile.store, Some(profile.account), id) {
         Ok(config) => Ok(config),
         Err(e) => {
             print_error(format, &e, 5);
@@ -66590,15 +66745,26 @@ async fn read_remote_crypt_marker(
 async fn load_crypt_config_json(
     provider: &mut dyn StorageProvider,
     base_path: &str,
+    profile: Option<&CryptCommandProfile>,
     cli: &Cli,
     format: OutputFormat,
     missing_message: &str,
 ) -> Result<String, i32> {
-    load_or_reopen_crypt_config(provider, base_path, cli, format, missing_message, None).await
+    load_or_reopen_crypt_config(
+        provider,
+        base_path,
+        profile,
+        cli,
+        format,
+        missing_message,
+        None,
+    )
+    .await
 }
 
 /// The overlay config a standalone `crypt` command unlocks with: the remote
-/// marker, else the profile's keystore copy, else, when `reopen` carries the
+/// marker, else the keystore copy of the profile it connected to
+/// (`profile`, never another match of `--profile`), else, when `reopen` carries the
 /// factors of a default-salt vault (`--use-default-salt`), its config rebuilt
 /// from them and checked against the names it encrypted
 /// ([`ftp_client_gui_lib::crypt_overlay_provider::reopen_default_salt_vault`]).
@@ -66607,6 +66773,7 @@ async fn load_crypt_config_json(
 async fn load_or_reopen_crypt_config(
     provider: &mut dyn StorageProvider,
     base_path: &str,
+    profile: Option<&CryptCommandProfile>,
     cli: &Cli,
     format: OutputFormat,
     missing_message: &str,
@@ -66628,7 +66795,7 @@ async fn load_or_reopen_crypt_config(
             return Err(code);
         }
     }
-    if let Some(config_json) = read_cli_headerless_config(cli, format)? {
+    if let Some(config_json) = read_crypt_command_headerless_config(profile, format)? {
         return Ok(config_json);
     }
     let Some((password, keyfile_digest)) = reopen else {
@@ -67129,15 +67296,21 @@ async fn cmd_crypt_to_headerless(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (store, account, profile_id) = match resolve_crypt_header_migration_target(cli, format) {
+    let target = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let uid = Some(account);
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
     };
+    let CryptTarget {
+        store,
+        id: profile_id,
+        account,
+        ..
+    } = target;
+    let uid = Some(account);
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
     let marker_exists = match provider.exists(&config_path).await {
@@ -67291,15 +67464,21 @@ async fn cmd_crypt_to_headed(
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::overlay;
 
-    let (store, account, profile_id) = match resolve_crypt_header_migration_target(cli, format) {
+    let target = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let uid = Some(account);
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
     };
+    let CryptTarget {
+        store,
+        id: profile_id,
+        account,
+        ..
+    } = target;
+    let uid = Some(account);
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
     match provider.exists(&config_path).await {
@@ -68383,26 +68562,28 @@ async fn cmd_crypt_kit_verify(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let target = match resolve_crypt_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let active_config = match read_headerless_config_from_store(&store, uid, &profile_id) {
-        Ok(Some(cfg)) => cfg,
-        Ok(None) => {
-            print_error(
+    let profile_id = target.id.as_str();
+    let active_config =
+        match read_headerless_config_from_store(&target.store, Some(target.account), profile_id) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                print_error(
                 format,
                 "No recovery kit cached for this profile yet. Connect to its vault once so its \
                  public configuration is stored locally, then re-run kit-verify.",
                 2,
             );
-            return 2;
-        }
-        Err(e) => {
-            print_error(format, &e, 5);
-            return 5;
-        }
-    };
+                return 2;
+            }
+            Err(e) => {
+                print_error(format, &e, 5);
+                return 5;
+            }
+        };
 
     let (candidate, candidate_source) = if let Some(text) = kit_text {
         (text.to_string(), "kit-text-arg".to_string())
@@ -68415,8 +68596,9 @@ async fn cmd_crypt_kit_verify(
             }
         }
     } else {
-        // No local kit: probe the remote headed marker (optional network path).
-        let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+        // No local kit: probe the remote headed marker (optional network
+        // path) of the profile whose cached config it is compared with.
+        let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
             Ok(provider) => provider,
             Err(code) => return code,
         };
@@ -68838,16 +69020,29 @@ async fn cmd_crypt_init(
         }
     };
 
-    let headerless_target = if with_header {
-        None
-    } else {
+    // The saved profile this init writes for, matched once before any
+    // remote effect: a headerless init stores its config under it, a headed
+    // init binds it, and the raw connect opens it (review on #1712, R9
+    // finding 3). A headed init in URL mode or with --no-bind has none.
+    let init_target = if !with_header {
         match resolve_headerless_init_target(cli, format) {
             Ok(target) => Some(target),
             Err(code) => return code,
         }
+    } else if !no_bind && cli.profile.is_some() {
+        match resolve_crypt_target(cli, format, "") {
+            Ok(target) => Some(target),
+            Err(code) => return code,
+        }
+    } else {
+        None
     };
 
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    let connected = match &init_target {
+        Some(target) => target.connect_raw(url, cli, format).await,
+        None => create_and_connect_raw(url, cli, format).await,
+    };
+    let (mut provider, initial_path) = match connected {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -68856,7 +69051,13 @@ async fn cmd_crypt_init(
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
 
     if !with_header {
-        let (store, uid, profile_id) = headerless_target.expect("resolved above");
+        let CryptTarget {
+            store,
+            id: profile_id,
+            account,
+            ..
+        } = init_target.expect("resolved above");
+        let uid = Some(account);
         let config_key = format!("aerocrypt_overlay_config_{}", profile_id);
         if !force && read_server_cred(&store, uid, &config_key).is_some_and(|s| !s.is_empty()) {
             print_error(
@@ -69118,35 +69319,20 @@ async fn cmd_crypt_init(
             // transparently on connect (--no-bind opts out; URL mode has no
             // profile to bind). Non-fatal: the headed marker already exists.
             let mut bound = false;
-            if !no_bind {
-                if let Some(profile_q) = cli.profile.as_deref() {
-                    match open_vault(cli) {
-                        Ok(store) => {
-                            match resolve_profile_id_for_query(cli, &store, profile_q, format) {
-                                Ok((pid, account)) => {
-                                    let uid = Some(account);
-                                    bind_after_init(
-                                        cli,
-                                        format,
-                                        &store,
-                                        uid,
-                                        &pid,
-                                        base_path.trim_end_matches('/'),
-                                        password,
-                                        keyfile_path,
-                                        true, // headed init (--with-header)
-                                        use_default_salt,
-                                    );
-                                    bound = true;
-                                }
-                                Err(_) => { /* error already printed; leave unbound */ }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: cannot open vault to bind profile: {e}");
-                        }
-                    }
-                }
+            if let Some(target) = init_target.as_ref() {
+                bind_after_init(
+                    cli,
+                    format,
+                    &target.store,
+                    Some(target.account),
+                    &target.id,
+                    base_path.trim_end_matches('/'),
+                    password,
+                    keyfile_path,
+                    true, // headed init (--with-header)
+                    use_default_salt,
+                );
+                bound = true;
             }
 
             if matches!(format, OutputFormat::Json) {
@@ -69284,14 +69470,16 @@ async fn cmd_crypt_migrate_v4(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -69365,14 +69553,16 @@ async fn cmd_crypt_list_slots(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -69439,14 +69629,16 @@ async fn cmd_crypt_add_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -69545,14 +69737,16 @@ async fn cmd_crypt_remove_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -69645,14 +69839,16 @@ async fn cmd_crypt_rotate_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -69758,16 +69954,18 @@ async fn cmd_crypt_ls(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::names;
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -69970,16 +70168,18 @@ async fn cmd_crypt_put(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::{names, overlay};
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, remote_path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -70327,16 +70527,18 @@ async fn cmd_crypt_get(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::{names, overlay};
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -91586,7 +91788,7 @@ mod tests {
                     );
                     let crypt = on("dav_x");
                     assert_eq!(
-                        read_cli_headerless_config(&crypt, OutputFormat::Text).err(),
+                        resolve_crypt_command_profile(&crypt, OutputFormat::Text).err(),
                         Some(5),
                         "headerless config read"
                     );
@@ -92687,6 +92889,505 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_binding_update_changes_only_its_fields_of_the_partition_binding",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A local folder served with the routes of `serve webdav`, recording
+    /// the method and path of every request it receives.
+    async fn serve_recorded_dav_folder(
+        folder: &std::path::Path,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let (config, base_path) =
+            url_to_provider_config(folder.to_str().unwrap(), &test_cli()).unwrap();
+        let mut local = ProviderFactory::create(&config).unwrap();
+        local.connect().await.unwrap();
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(local)),
+            provider_label: "local".to_string(),
+            base_path,
+            auth_token: None,
+            warnings: ServedWarnings::stderr(OutputFormat::Text),
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+        };
+        let app = webdav_app(state).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                requests.lock().unwrap().push(format!(
+                    "{} {}",
+                    request.method(),
+                    request.uri().path()
+                ));
+                next.run(request)
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    const TWO_SERVERS_PASSWORD: &str = "pw-crypt-two-servers";
+
+    /// A v3 AeroCrypt marker of `password`, with salt and vault id `seed`.
+    fn seeded_crypt_marker(password: &str, seed: u8) -> String {
+        use ftp_client_gui_lib::aerocrypt::overlay;
+        let salt = [seed; 32];
+        let master =
+            overlay::derive_master_key(&overlay::OverlayConfig::v3_bootstrap(salt), password)
+                .unwrap();
+        overlay::init_config_v3_with_vault_id(
+            &salt,
+            &master,
+            &[seed; overlay::VAULT_ID_SIZE],
+            overlay::SaltMode::PerVault,
+        )
+        .unwrap()
+    }
+
+    /// Alice's saved WebDAV profiles A (`crypt_a`, first in her list) and B
+    /// (`crypt_b`), each a local folder served over WebDAV that records its
+    /// requests, both bound to an AeroCrypt overlay at their root, and a
+    /// marker of [`TWO_SERVERS_PASSWORD`] for each.
+    struct TwoCryptServers {
+        rt: tokio::runtime::Runtime,
+        store: CredentialStore,
+        alice: i64,
+        folders: [tempfile::TempDir; 2],
+        requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2],
+        profiles: [serde_json::Value; 2],
+        markers: [String; 2],
+    }
+
+    impl TwoCryptServers {
+        const IDS: [&'static str; 2] = ["crypt_a", "crypt_b"];
+        const SEEDS: [u8; 2] = [21, 22];
+
+        fn new() -> Self {
+            let store = open_vault(&test_cli()).expect("open CLI test vault");
+            let alice = ftp_client_gui_lib::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .expect("the migration makes an account")
+                .id;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2] = Default::default();
+            let addrs = [0, 1].map(|i| {
+                rt.block_on(serve_recorded_dav_folder(
+                    folders[i].path(),
+                    requests[i].clone(),
+                ))
+            });
+            let profiles = [0, 1].map(|i| {
+                serde_json::json!({
+                    "id": Self::IDS[i], "name": Self::IDS[i], "protocol": "webdav",
+                    "host": format!("http://{}/", addrs[i]), "port": addrs[i].port(),
+                    "username": "u", "initialPath": "/",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt",
+                        "remoteScope": "/", "withHeader": true
+                    },
+                })
+            });
+            let markers = Self::SEEDS.map(|seed| seeded_crypt_marker(TWO_SERVERS_PASSWORD, seed));
+            Self {
+                rt,
+                store,
+                alice,
+                folders,
+                requests,
+                profiles,
+                markers,
+            }
+        }
+
+        /// `--profile 1`: A, as long as A is first in the list.
+        fn cli(&self) -> Cli {
+            let mut cli = test_cli();
+            cli.profile = Some("1".to_string());
+            cli.quiet = true;
+            cli
+        }
+
+        /// Each folder holds `files` alone, Alice's list is A then B as
+        /// saved, no local metadata is stored and no request is recorded.
+        fn reset(&self, files: [&[(&str, &str)]; 2]) {
+            for (folder, files) in self.folders.iter().zip(files) {
+                for entry in std::fs::read_dir(folder.path()).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(&path).unwrap();
+                    } else {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+                for (name, body) in files {
+                    std::fs::write(folder.path().join(name), body).unwrap();
+                }
+            }
+            ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                &self.store,
+                self.alice,
+                &self.profiles,
+            )
+            .unwrap();
+            for id in Self::IDS {
+                for key in ["config", "salt"] {
+                    let key = format!("aerocrypt_overlay_{key}_{id}");
+                    if read_server_cred(&self.store, Some(self.alice), &key).is_some() {
+                        dual_delete_server_cred(&self.store, Some(self.alice), &key).unwrap();
+                    }
+                }
+            }
+            for requests in &self.requests {
+                requests.lock().unwrap().clear();
+            }
+        }
+
+        /// The local headerless metadata of profile `index`: the marker of
+        /// `password` with that profile's seed.
+        fn store_local_config(&self, index: usize, password: &str) {
+            let seed = Self::SEEDS[index];
+            let config = if password == TWO_SERVERS_PASSWORD {
+                self.markers[index].clone()
+            } else {
+                seeded_crypt_marker(password, seed)
+            };
+            let salt = base64::engine::general_purpose::STANDARD.encode([seed; 32]);
+            store_headerless_init_config(
+                &self.store,
+                Some(self.alice),
+                Self::IDS[index],
+                &config,
+                &salt,
+            )
+            .unwrap();
+        }
+
+        /// Another process puts B first in Alice's list when the command
+        /// reaches its raw connect.
+        fn reorder_before_connect(&self) {
+            let alice = self.alice;
+            let reordered = vec![self.profiles[1].clone(), self.profiles[0].clone()];
+            tests::on_step(move |step| {
+                if step == "crypt-raw-connect" {
+                    let store = open_vault(&test_cli()).unwrap();
+                    ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                        &store, alice, &reordered,
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
+        fn stored(&self, index: usize) -> serde_json::Value {
+            ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(
+                &self.store,
+                self.alice,
+            )
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == Self::IDS[index])
+            .expect("the profile is in the list")
+        }
+
+        fn local_config(&self, index: usize) -> Option<String> {
+            read_headerless_config_from_store(&self.store, Some(self.alice), Self::IDS[index])
+                .unwrap()
+        }
+
+        /// Every file under folder `index`, by its path there, with its bytes.
+        fn files(&self, index: usize) -> Vec<(String, Vec<u8>)> {
+            let root = self.folders[index].path();
+            let mut files = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let name = path.strip_prefix(root).unwrap().to_string_lossy().into();
+                        files.push((name, std::fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+
+        fn requests(&self, index: usize) -> Vec<String> {
+            self.requests[index].lock().unwrap().clone()
+        }
+
+        /// B received no request and its profile is as saved.
+        fn assert_b_untouched(&self, what: &str) {
+            assert_eq!(
+                self.requests(1),
+                Vec::<String>::new(),
+                "requests on B: {what}"
+            );
+            assert_eq!(self.stored(1), self.profiles[1], "B's profile: {what}");
+            assert!(
+                !self.requests(0).is_empty(),
+                "the command talked to A: {what}"
+            );
+        }
+    }
+
+    /// `crypt to-headerless` and `to-headed` connect to the profile they
+    /// verified (review on #1712, R9 finding 3). A and B are two local WebDAV
+    /// servers whose markers the same password opens; `--profile 1` selects
+    /// A, and another process puts B first in the list just before the raw
+    /// connect. To-headerless stores A's marker as A's metadata and removes
+    /// it from A; to-headed, with B holding no marker, publishes A's marker
+    /// on A. B receives no request (no PUT, MOVE or DELETE), keeps its files,
+    /// gets no metadata, and only A's binding changes. The same runs without
+    /// the reorder are the positive control.
+    #[test]
+    fn a_crypt_migration_connects_to_the_profile_it_verified() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_MIGRATION_VERIFIED_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let marker = ".aerocrypt.tsv";
+                for reorder in [true, false] {
+                    let case = if reorder {
+                        "B put first before the connect"
+                    } else {
+                        "no reorder"
+                    };
+
+                    // Headed to headerless.
+                    world.reset([
+                        &[(marker, world.markers[0].as_str())],
+                        &[(marker, world.markers[1].as_str()), ("keep.txt", "b")],
+                    ]);
+                    let b_files = world.files(1);
+                    if reorder {
+                        world.reorder_before_connect();
+                    }
+                    let code = world.rt.block_on(cmd_crypt_to_headerless(
+                        "",
+                        "/",
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        &world.cli(),
+                        OutputFormat::Text,
+                    ));
+                    tests::clear_step_hook();
+                    assert_eq!(code, 0, "to-headerless ({case})");
+                    world.assert_b_untouched(&format!("to-headerless ({case})"));
+                    assert_eq!(world.files(1), b_files, "B keeps its marker ({case})");
+                    assert!(world.files(0).is_empty(), "A's marker is gone ({case})");
+                    assert_eq!(
+                        world.local_config(0).as_deref(),
+                        Some(world.markers[0].as_str()),
+                        "A's metadata is A's marker ({case})"
+                    );
+                    assert_eq!(world.local_config(1), None, "B has no metadata ({case})");
+                    assert_eq!(
+                        world.stored(0)["aeroCryptOverlay"]["withHeader"],
+                        false,
+                        "A's binding ({case})"
+                    );
+
+                    // Headerless to headed, with no marker on B.
+                    world.reset([&[], &[("keep.txt", "b")]]);
+                    world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                    let b_files = world.files(1);
+                    if reorder {
+                        world.reorder_before_connect();
+                    }
+                    let code = world.rt.block_on(cmd_crypt_to_headed(
+                        "",
+                        "/",
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        &world.cli(),
+                        OutputFormat::Text,
+                    ));
+                    tests::clear_step_hook();
+                    assert_eq!(code, 0, "to-headed ({case})");
+                    world.assert_b_untouched(&format!("to-headed ({case})"));
+                    assert_eq!(world.files(1), b_files, "no marker on B ({case})");
+                    let a_files = world.files(0);
+                    assert_eq!(a_files.len(), 1, "A holds its marker alone ({case})");
+                    assert_eq!(a_files[0].0, marker, "A's marker ({case})");
+                    assert_eq!(world.local_config(1), None, "B has no metadata ({case})");
+                    assert_eq!(
+                        world.stored(0)["aeroCryptOverlay"]["withHeader"],
+                        true,
+                        "A's binding ({case})"
+                    );
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_migration_connects_to_the_profile_it_verified",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The other standalone `crypt` commands that match `--profile` and
+    /// connect act on one profile too (review on #1712, R9 finding 3). With
+    /// `--profile 1` (A) and B put first in the list just before the raw
+    /// connect: `kit-verify` compares A's cached config with A's marker, a
+    /// headerless `init` creates its folder on A and stores its config under
+    /// A, a headed `init` publishes its marker on A and binds A, and `put`
+    /// encrypts with A's local metadata (never B's, which the password does
+    /// not open) and uploads to A. B receives no request and its profile is
+    /// untouched; every run succeeds.
+    #[test]
+    fn the_crypt_commands_connect_to_the_profile_they_matched() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_COMMANDS_MATCHED_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let marker = ".aerocrypt.tsv";
+                let local = tempfile::tempdir().unwrap();
+                let kit = |name: &str| {
+                    emergency_kit_destination(
+                        Some(local.path().join(name).to_str().unwrap()),
+                        None,
+                        OutputFormat::Text,
+                    )
+                    .unwrap()
+                };
+
+                // kit-verify with no kit given: A's remote marker.
+                world.reset([
+                    &[(marker, world.markers[0].as_str())],
+                    &[(marker, world.markers[1].as_str())],
+                ]);
+                world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_kit_verify(
+                    "",
+                    "/",
+                    None,
+                    None,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "kit-verify matches A's marker");
+                world.assert_b_untouched("kit-verify");
+
+                // Headerless init.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_init(
+                    "",
+                    "/hl",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    None,
+                    false,
+                    false,
+                    kit("hl-kit.txt"),
+                    false,
+                    None,
+                    false,
+                    "128",
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "headerless init");
+                world.assert_b_untouched("headerless init");
+                assert!(
+                    world.folders[0].path().join("hl").is_dir(),
+                    "its folder is on A"
+                );
+                assert!(world.local_config(0).is_some(), "its config is A's");
+                assert_eq!(world.local_config(1), None, "B has no config");
+                assert_eq!(
+                    world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                    "/hl",
+                    "A is bound"
+                );
+
+                // Headed init with its binding.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_init(
+                    "",
+                    "/hd",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    None,
+                    true,
+                    false,
+                    kit("hd-kit.txt"),
+                    false,
+                    None,
+                    false,
+                    "128",
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "headed init");
+                world.assert_b_untouched("headed init");
+                assert!(
+                    world.folders[0].path().join("hd").join(marker).is_file(),
+                    "its marker is on A"
+                );
+                assert_eq!(
+                    world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                    "/hd",
+                    "A is bound"
+                );
+
+                // put on a headerless vault: A's local metadata.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                world.store_local_config(1, "not-the-password");
+                let plain = local.path().join("plain.txt");
+                std::fs::write(&plain, b"plain text").unwrap();
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_put(
+                    "",
+                    plain.to_str().unwrap(),
+                    "/",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    false,
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "put with A's metadata");
+                world.assert_b_untouched("put");
+                assert_eq!(world.files(0).len(), 1, "the encrypted file is on A");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_crypt_commands_connect_to_the_profile_they_matched",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
