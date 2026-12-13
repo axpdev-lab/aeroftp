@@ -4565,13 +4565,22 @@ fn slot_matches_identity(
             return false;
         }
     }
-    if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
-        let same_login = if login_is_case_sensitive(config.provider_type) {
-            expected == actual
-        } else {
-            expected.eq_ignore_ascii_case(actual)
-        };
-        if !expected.is_empty() && !same_login {
+    // The login. Where the server checks it as sent
+    // ([`login_is_case_sensitive`]: FTP, FTPS, SFTP, SCP, S3, WebDAV) the
+    // two compare exactly, a missing one as the empty login: a tab that does
+    // not know the login its connect logged in with (a saved profile whose
+    // structured credential `server_<id>` names it, read in Rust only) cannot
+    // be shown to be the slot's, which may hold another login of that
+    // profile, so it reconnects; two empty logins (an anonymous FTP or
+    // WebDAV session, the MEGAcmd bridge) are one (review R11 on #1712).
+    // Elsewhere (an e-mail login, an OAuth or 4shared display name) a login
+    // is compared, without case, only where both sides name one.
+    if login_is_case_sensitive(config.provider_type) {
+        if expected.username.unwrap_or("") != config.username.as_deref().unwrap_or("") {
+            return false;
+        }
+    } else if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
+        if !expected.is_empty() && !expected.eq_ignore_ascii_case(actual) {
             return false;
         }
     }
@@ -24975,6 +24984,108 @@ mod tests {
         let body = &src[start..start + 40_000];
         assert!(body.contains("let host = if let Some(host) = fixed_api_host(provider_type) {"));
         assert!(!body.contains(&format!("\"{}\".to_string()", "mega.nz")));
+    }
+
+    // Review R11 on #1712 (F3): a saved profile whose JSON has no user name
+    // logs in with the login of its structured credential `server_<id>`,
+    // read in Rust (`to_provider_config_reading`). The tab knows no login
+    // (the GUI sends null for an empty one): on a protocol whose server
+    // checks the login as sent, it cannot be shown to be the slot's login,
+    // which may be bob while the tab opened as alice. A missing login on one
+    // side is not a wildcard there.
+    #[test]
+    fn a_tab_without_its_login_is_not_the_slot_of_a_login_the_vault_resolved() {
+        let structured = |key: &str| {
+            assert_eq!(key, "server_srv_p");
+            Ok(Some(
+                r#"{"username":"bob","password":"secret"}"#.to_string(),
+            ))
+        };
+        let raw_password = |_: &str| Ok(Some("secret".to_string()));
+        for protocol in ["ftp", "ftps", "sftp", "scp", "s3", "webdav"] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": protocol, "server": "box.example.test", "port": 2222,
+                "username": "", "password": "", "bucket": "b", "region": "us-east-1",
+                "profileId": "srv_p", "useSavedCredential": true,
+            }))
+            .unwrap();
+            let slot = params
+                .to_provider_config_reading(None, &structured)
+                .unwrap();
+            assert_eq!(slot.username.as_deref(), Some("bob"), "{protocol}");
+            let tab = |username: Option<&'static str>| ProbeIdentity {
+                protocol: Some(protocol),
+                username,
+                port: Some(2222),
+                bucket: Some("b"),
+                region: Some("us-east-1"),
+                ..probe_for("box.example.test", 0, "", Some("srv_p"))
+            };
+            for unknown in [None, Some("")] {
+                assert!(
+                    !slot_matches_identity(&slot, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: a tab without a login passed for bob's slot ({unknown:?})"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(unknown)
+                        }
+                    ),
+                    "{protocol} without a profile ({unknown:?})"
+                );
+            }
+            // Positive controls: the login the slot holds, and a profile
+            // with no login on either side (its credential a bare password).
+            assert!(
+                slot_matches_identity(&slot, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+            let no_login = params
+                .to_provider_config_reading(None, &raw_password)
+                .unwrap();
+            assert_eq!(no_login.username.as_deref(), Some(""), "{protocol}");
+            for unknown in [None, Some("")] {
+                assert!(
+                    slot_matches_identity(&no_login, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: two empty logins ({unknown:?})"
+                );
+            }
+            // A slot that knows no login is not the slot of a tab that has one.
+            assert!(
+                !slot_matches_identity(&no_login, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+        }
+        // The MEGAcmd bridge: an anonymous WebDAV session with no login on
+        // either side.
+        let mut megacmd = probe_config("http://127.0.0.1:4443/abc", 4443, "");
+        megacmd.provider_type = ProviderType::WebDav;
+        megacmd
+            .extra
+            .insert("anonymous".to_string(), "true".to_string());
+        let bridge = ProbeIdentity {
+            protocol: Some("webdav"),
+            username: None,
+            port: Some(4443),
+            anonymous: true,
+            ..probe_for("http://127.0.0.1:4443/abc", 0, "", None)
+        };
+        assert!(slot_matches_identity(&megacmd, None, &bridge));
+        // An OAuth or display-name provider keeps the missing name a wildcard.
+        let mut drive = probe_config("", 443, "Alice Example");
+        drive.provider_type = ProviderType::GoogleDrive;
+        drive.host = String::new();
+        let oauth = ProbeIdentity {
+            protocol: Some("googledrive"),
+            username: None,
+            host: None,
+            ..probe_for("", 0, "", Some("srv_drive"))
+        };
+        assert!(slot_matches_identity(&drive, Some("srv_drive"), &oauth));
     }
 
     // #1514 round 2 (CodeRabbit): an S3 tab without a bucket, or on another

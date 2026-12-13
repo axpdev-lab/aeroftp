@@ -2256,6 +2256,23 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             expect(run.store.get('Q')).toEqual(qProfile);
         });
 
+    // Review R11 on #1712 (F3): a tab of P whose JSON has no user name logged
+    // in with the login of P's structured credential, which stays in Rust.
+    // The switch probes the slot with no login, and the backend refuses a
+    // slot whose login it cannot match
+    // (a_tab_without_its_login_is_not_the_slot_of_a_login_the_vault_resolved):
+    // the switch then reconnects with the saved credential.
+    it('probes a saved tab that does not know its login with no login, and reconnects when the slot is not its', async () => {
+        const params = { protocol: 'webdav', server: 'https://dav.example.test', port: 443, username: '', password: '',
+            options: {}, savedServerId: 'P', useSavedCredential: true } as unknown as ConnectionParams;
+        const run = await switchThenScan({ liveSlot: false, saved: true, tab: { params, opened: null }, settled: async () => undefined });
+        const probes = run.invoke.mock.calls.filter(([command]) => command === 'provider_probe_alive');
+        expect(probes).toHaveLength(1);
+        expect(probes[0][1]).toMatchObject({ protocol: 'webdav', username: null, profileId: 'P' });
+        expect(run.providerConnects).toHaveLength(1);
+        expect(run.providerConnects[0][1]).toMatchObject({ profile_id: 'P', username: '', use_saved_credential: true });
+    });
+
     // Review R10 on #1712 (item 2B, 2C): the switch probes the backend slot
     // directly, so its probe carries what the tab's connect sent: the WebDAV
     // scheme override, and the S3 endpoint and signing region a preset left
