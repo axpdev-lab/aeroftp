@@ -708,6 +708,38 @@ mod win {
             Err(e) => e.raw_os_error() != Some(ERROR_ACCESS_DENIED.0 as i32),
         }
     }
+
+    #[cfg(test)]
+    mod sid_buffer_tests {
+        use super::*;
+
+        /// Alignment the allocator must honour for a buffer: its element
+        /// type's, which a pointer that happens to be aligned cannot prove.
+        fn element_align<T>(_: &[T]) -> usize {
+            core::mem::align_of::<T>()
+        }
+
+        #[test]
+        fn the_token_user_buffer_element_is_aligned_for_token_user() {
+            let sid = TokenUserSid::query().expect("query the current token's user");
+            assert!(
+                element_align(&sid.buffer) >= core::mem::align_of::<TOKEN_USER>(),
+                "TokenUserSid is read as a TOKEN_USER, so its storage must carry that alignment"
+            );
+            assert!(!sid.psid().0.is_null());
+        }
+
+        #[test]
+        fn the_well_known_sid_buffer_element_is_at_least_dword_aligned() {
+            for kind in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+                let sid = WellKnownSid::new(kind).expect("create a well-known SID");
+                assert!(
+                    element_align(&sid.buffer) >= core::mem::align_of::<u32>(),
+                    "a SID needs DWORD alignment, so its storage must carry it"
+                );
+            }
+        }
+    }
 }
 
 /// Check if a filename is reserved on Windows (CON, PRN, AUX, NUL, COM1-9, LPT1-9).

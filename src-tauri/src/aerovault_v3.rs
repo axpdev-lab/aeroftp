@@ -137,14 +137,11 @@ fn lock_path_for(vault_path: &Path) -> Result<PathBuf, String> {
 /// live writer's lock is never mistaken for stale and reclaimed (audit M9).
 #[cfg(unix)]
 pub(crate) fn process_is_alive(pid: u32) -> bool {
-    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+    let Some(raw_pid) = crate::util::pid::single_process_pid(pid) else {
         return false;
     };
-    if raw_pid <= 0 {
-        return false;
-    }
     // kill(raw_pid, 0): 0 -> alive; EPERM -> exists but not ours (alive); ESRCH -> dead.
-    // SAFETY: signal 0 is valid and only probes existence; raw_pid is verified in 1..=pid_t::MAX
+    // SAFETY: signal 0 is valid and only probes existence; single_process_pid keeps raw_pid in 1..=pid_t::MAX
     // (never 0 or negative, so it cannot target a process group or every user process), and kill takes no pointers.
     let r = unsafe { libc::kill(raw_pid, 0) };
     if r == 0 {
@@ -215,10 +212,16 @@ fn lock_recorded_pid(lock_path: &Path) -> RecordedLockPid {
     else {
         return RecordedLockPid::Unreadable;
     };
-    // Only a numeric overflow proves an impossible PID. Every other parse error
-    // (empty, non-digit) may be a live writer's partially written line: the
-    // `writeln!` in `acquire_vault_write_lock` can land `pid=` before the digits,
-    // so treating it as Invalid would reclaim a live lock (review MAY-01).
+    // A writer only ever puts ASCII digits after `pid=`. An empty or non-digit
+    // value may be a live writer's partially written line (the `writeln!` in
+    // `acquire_vault_write_lock` can land `pid=` before the digits), so it stays
+    // on the age bound (review MAY-01). The syntax check comes first because
+    // `parse` reports an overflow-first value such as `9999999999x` as
+    // PosOverflow before it reaches the `x`.
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return RecordedLockPid::Unreadable;
+    }
+    // All digits: only a value above u32::MAX fails to parse, and no process can hold it.
     let pid = match raw.parse::<u32>() {
         Ok(pid) => pid,
         Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => {
@@ -3439,7 +3442,13 @@ mod tests {
 
     #[test]
     fn malformed_pid_is_unreadable_not_stale_while_fresh() {
-        for content in ["pid=abc created_at=x\n", "pid=-1\n", "pid=12x\n", "pid=+\n"] {
+        for content in [
+            "pid=abc created_at=x\n",
+            "pid=-1\n",
+            "pid=12x\n",
+            "pid=+\n",
+            "pid=+5\n",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let lock_path = plant_lock(dir.path(), content, None);
             assert!(
@@ -3497,5 +3506,37 @@ mod tests {
         );
         drop(lock);
         assert!(!lock_path.exists());
+    }
+
+    /// CodeRabbit r4914841065: `parse` reports `9999999999x` as PosOverflow
+    /// before it reaches the `x`, so the token's digit syntax is checked first.
+    /// A malformed record stays on the 600s age bound instead of being reclaimed
+    /// at once like the pure overflow above.
+    #[test]
+    fn overflow_first_malformed_pid_stays_on_the_age_bound() {
+        assert_eq!(
+            "9999999999x".parse::<u32>().unwrap_err().kind(),
+            &std::num::IntErrorKind::PosOverflow,
+            "precondition: std classifies this malformed token as an overflow"
+        );
+        let content = "pid=9999999999x created_at=2026-12-14T00:00:00Z\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = plant_lock(dir.path(), content, None);
+        assert!(matches!(
+            lock_recorded_pid(&fresh),
+            RecordedLockPid::Unreadable
+        ));
+        assert!(
+            !lock_is_stale(&fresh),
+            "a fresh malformed lock is never reclaimed"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let old = plant_lock(dir.path(), content, Some(Duration::from_secs(601)));
+        assert!(
+            lock_is_stale(&old),
+            "past 600s the malformed lock is reclaimed"
+        );
     }
 }
