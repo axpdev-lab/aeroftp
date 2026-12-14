@@ -70,6 +70,7 @@ describe('saveLaunchUrlProfile', () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: Array<{ id: string }> }) => args.profiles);
         const first = await saveLaunchUrlProfile(baseRequest, '', 'hunter2');
+        readForWrite.mockResolvedValue({ profiles: [first], userId: 1, revision: 'r2' });
         const second = await saveLaunchUrlProfile(baseRequest, 'Renamed', 'hunter2');
         expect(second.id).toBe(first.id);
         const storedList = atomicCall().profiles as Array<{ id: string }>;
@@ -317,14 +318,14 @@ describe('R1 launch save regressions', () => {
         expect(list.find((p) => p.id === initial.id)).toEqual(edited);
     });
 
-    it('updates a compatible suffixed slot when the base slot is absent', async () => {
+    it('updates a compatible existing slot when an earlier slot is absent', async () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
         const initial = await saveLaunchUrlProfile(baseRequest, 'Base', 'saved-secret');
         const retargeted = { ...initial, host: 'different.example.com' } as ServerProfile;
         readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
         const alternate = await saveLaunchUrlProfile(baseRequest, 'Alternate', undefined);
-        expect(alternate.id).toBe(`${initial.id}_2`);
+        expect(alternate.id).not.toBe(initial.id);
 
         const editedAlternate = { ...alternate, name: 'Edited alternate' };
         readForWrite.mockResolvedValue({ profiles: [editedAlternate], userId: 1, revision: 'r3' });
@@ -368,5 +369,50 @@ describe('R2 effective target identity', () => {
         const list = atomicCall().profiles as ServerProfile[];
         expect(list).toHaveLength(2);
         expect(list.find((p) => p.id === initial.id)).toEqual(existing);
+    });
+});
+
+describe('CodeRabbit review regressions', () => {
+    it.each(['base', 'suffix'] as const)('never reuses a deleted %s id whose vault credential can remain', async (deletedSlot) => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Original', 'residual-secret');
+        let deletedId = initial.id;
+        let remaining: ServerProfile[] = [];
+        if (deletedSlot === 'suffix') {
+            const retargeted = { ...initial, host: 'different.example.com' } as ServerProfile;
+            readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+            const suffix = await saveLaunchUrlProfile(baseRequest, 'Suffix', 'residual-secret');
+            deletedId = suffix.id;
+            remaining = [retargeted];
+        }
+
+        readForWrite.mockResolvedValue({ profiles: remaining, userId: 1, revision: 'r3' });
+        const saved = await saveLaunchUrlProfile(baseRequest, 'Fresh target', undefined);
+
+        expect(saved.id).not.toBe(deletedId);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(atomicCall().credentialAccount).toBeNull();
+    });
+
+    it('merges a local automatic WebDAV profile with an explicit HTTP launch on a nonstandard port', async () => {
+        const existing = {
+            id: 'srv_local_auto', name: 'Local DAV', protocol: 'webdav', host: 'localhost', port: 1900,
+            username: 'alice', hasStoredCredential: true, options: { webdavScheme: 'auto' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 'webdav', server: 'localhost', port: 1900, username: 'alice',
+            options: { webdavScheme: 'http' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile(request, '', undefined);
+
+        expect(saved.id).toBe(existing.id);
+        expect(saved.hasStoredCredential).toBe(true);
+        expect(saved.options?.webdavScheme).toBe('http');
+        expect(atomicCall().credentialAccount).toBeNull();
     });
 });

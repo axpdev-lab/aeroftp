@@ -232,6 +232,21 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     });
     expect(savedProfileMatchesLaunch(ftpesProfile, plainFtpLink)).toBe(false);
   });
+
+  it('uses the backend automatic HTTP rule for local WebDAV hosts on nonstandard ports', () => {
+    const local = {
+      id: 'dav-local', name: 'Local DAV', protocol: 'webdav', host: 'localhost', port: 1900,
+      username: 'alice', options: { webdavScheme: 'auto' },
+    } as ServerProfile;
+    const link = req({
+      protocol: 'webdav', server: 'localhost', port: 1900, username: 'alice', options: { webdavScheme: 'http' },
+    });
+
+    expect(savedProfileMatchesLaunch(local, link)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...local, options: undefined }, link)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...local, options: { webdavScheme: 'https' } }, link)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...local, port: 443 }, { ...link, port: 443 })).toBe(false);
+  });
 });
 
 describe('an AWS S3 profile with an empty host field matches a launch URL by its region host (#1534)', () => {

@@ -26,26 +26,6 @@ import { connectionProtocol } from '../providers/connectionManifest';
 import { effectiveUsername, launchDowngradesProfileTransport, normalizedEndpoint } from './launchUrlProfile';
 import { readSavedServerProfilesForWrite } from './serverProfileStore';
 
-/** A stable id for the connection a launch URL names: saving the same URL
- *  twice lands on the same profile instead of appending a duplicate, so a
- *  retry after a failed save is idempotent. FNV-1a over the target fields. */
-const profileIdForRequest = (request: OpenRequest, protocol: ProviderType): string => {
-    const target = [
-        protocol,
-        request.server ?? '',
-        request.port ?? '',
-        request.username ?? '',
-        request.options?.bucket ?? '',
-        request.options?.endpoint ?? '',
-    ].join('|');
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < target.length; i++) {
-        hash ^= target.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    return `srv_${hash.toString(16).padStart(8, '0')}`;
-};
-
 const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =>
     Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
 
@@ -77,26 +57,23 @@ const profileMatchesSaveTarget = (
     return true;
 };
 
+/** Reuse only a live profile with the same effective target. A fresh random id
+ *  for a new record cannot inherit vault secrets or pending purges left by a
+ *  deleted profile. Matching all existing records keeps retries idempotent even
+ *  after earlier slots were deleted. */
 const resolveSaveSlot = (
     profiles: ServerProfile[],
-    baseId: string,
     request: OpenRequest,
     protocol: ProviderType,
     resolvedPort: number,
 ): { id: string; existing: ServerProfile | undefined } => {
-    const family = profiles.filter((p) => {
-        if (p.id === baseId) return true;
-        if (!p.id.startsWith(`${baseId}_`)) return false;
-        return /^[1-9][0-9]*$/.test(p.id.slice(baseId.length + 1));
-    });
-    const compatible = family.find((p) => profileMatchesSaveTarget(p, request, protocol, resolvedPort));
-    if (compatible) return { id: compatible.id, existing: compatible };
-    for (let suffix = 1; ; suffix++) {
-        const candidateId = suffix === 1 ? baseId : `${baseId}_${suffix}`;
-        if (!profiles.some((p) => p.id === candidateId)) {
-            return { id: candidateId, existing: undefined };
-        }
-    }
+    const existing = profiles.find((p) => profileMatchesSaveTarget(p, request, protocol, resolvedPort));
+    if (existing) return { id: existing.id, existing };
+    let id: string;
+    do {
+        id = `srv_${crypto.randomUUID()}`;
+    } while (profiles.some((p) => p.id === id));
+    return { id, existing: undefined };
 };
 
 export async function saveLaunchUrlProfile(
@@ -108,10 +85,9 @@ export async function saveLaunchUrlProfile(
     // partition cannot be reached, so nothing at all is written.
     const read = await readSavedServerProfilesForWrite();
     const protocol = (request.protocol ?? 'ftp') as ProviderType;
-    const baseId = profileIdForRequest(request, protocol);
     // Never port 0: a URL without a port saves the protocol's default.
     const resolvedPort = request.port || connectionProtocol(protocol)?.defaultPort || 21;
-    const { id, existing } = resolveSaveSlot(read.profiles, baseId, request, protocol, resolvedPort);
+    const { id, existing } = resolveSaveSlot(read.profiles, request, protocol, resolvedPort);
     // The masked field wins over an inline URL password only when the URL has
     // none: the backend already refused both. A launch handle (the parsed
     // URL's secret kept in Rust) is preferred over any cleartext here, so the

@@ -3,6 +3,7 @@
 
 import { connectionProtocol } from '../providers/connectionManifest';
 import { resolveUsernameTemplate } from './cryptScope';
+import { isLocalOrFilenHost } from './legacyStartFolder';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
 
 /** A bare `host:port` from the connect form. A URL, a path, and an
@@ -241,8 +242,9 @@ const firstOptionString = (
   return undefined;
 };
 
-/** Whether a saved WebDAV profile connects over HTTPS (explicit `https`,
- *  `https://` host prefix, or `auto`/absent on any port other than 80). */
+/** Whether a saved WebDAV profile connects over HTTPS. Explicit settings win;
+ *  `auto`/absent follows the backend: HTTPS on 443, HTTP on 80, and HTTP on
+ *  nonstandard ports only for local or Filen hosts. */
 const profileUsesHttpsWebdav = (profile: ServerProfile, effectivePort: number): boolean => {
   const host = (profile.host || '').trim();
   if (/^http:\/\//i.test(host)) return false;
@@ -250,7 +252,9 @@ const profileUsesHttpsWebdav = (profile: ServerProfile, effectivePort: number): 
   const scheme = firstOptionString(profile.options, ['webdavScheme', 'tls_mode', 'tlsMode', 'ftpsMode']);
   if (scheme === 'http') return false;
   if (scheme === 'https') return true;
-  return effectivePort !== 80;
+  if (effectivePort === 443) return true;
+  if (effectivePort === 80) return false;
+  return !isLocalOrFilenHost(host);
 };
 
 /** Whether a launch URL would downgrade a saved profile's transport security
