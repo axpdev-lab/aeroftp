@@ -16199,10 +16199,14 @@ const App: React.FC = () => {
             if (
               syncStatus.is_local_repo &&
               syncStatus.repo_matches &&
-              syncStatus.push_matches_upload_branch !== false &&
+              syncStatus.push_matches_upload_branch === true &&
+              syncStatus.push_branch &&
+              syncStatus.push_branch === syncStatus.branch &&
+              syncStatus.expected_repo &&
+              syncStatus.expected_source_oid &&
               (syncStatus.unpushed_count || 0) > 0
             ) {
-              const confirmedBranch = syncStatus.push_branch || syncStatus.branch || 'main';
+              const confirmedBranch = syncStatus.push_branch;
               const action = await new Promise<'push' | 'continue' | 'cancel'>((resolve) => {
                 setGitHubSyncWarning({
                   unpushedCount: syncStatus.unpushed_count!,
@@ -16216,9 +16220,9 @@ const App: React.FC = () => {
                 try {
                   await invoke('github_push_local', {
                     localPath: panel.currentPath,
-                    expectedRepo: syncStatus.expected_repo ?? null,
+                    expectedRepo: syncStatus.expected_repo,
                     expectedBranch: confirmedBranch,
-                    expectedSourceOid: syncStatus.expected_source_oid ?? null,
+                    expectedSourceOid: syncStatus.expected_source_oid,
                   });
                   notify.success('Local commits pushed to GitHub');
                 } catch (e) {

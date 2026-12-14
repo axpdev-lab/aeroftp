@@ -619,6 +619,27 @@ describe('a folder whose files failed fails its queue row', () => {
     expect(f.notify.error).not.toHaveBeenCalled();
   });
 
+  it('binds Push First to the confirmed GitHub repository, branch and commit', async () => {
+    const file = local('up.txt');
+    const githubSync = {
+      is_local_repo: true, repo_matches: true, unpushed_count: 2,
+      branch: 'release/v1', push_branch: 'release/v1', push_matches_upload_branch: true,
+      expected_repo: 'example/project', expected_source_oid: 'a'.repeat(40),
+    };
+    const options: Options = { protocol: 'github', folders: { [LOCAL]: [file] }, githubSync };
+    const f = fixture(options);
+    await f.drop([file], false, INBOX, 'local');
+    expect(f.invoke).toHaveBeenCalledWith('github_push_local', {
+      localPath: LOCAL, expectedRepo: githubSync.expected_repo,
+      expectedBranch: githubSync.branch, expectedSourceOid: githubSync.expected_source_oid,
+    });
+    for (const change of [{ push_branch: 'other' }, { expected_source_oid: null }, { expected_repo: '' }]) {
+      const other = fixture({ ...options, githubSync: { ...githubSync, ...change } });
+      await other.drop([file], false, INBOX, 'local');
+      expect(other.invoke.mock.calls.some(([cmd]) => cmd === 'github_push_local')).toBe(false);
+    }
+  });
+
   // After a GitHub commit the folders go one by one, without a retry.
   it.each([
     ['whose upload is refused', { fail: (command: string) => (command === 'provider_upload_folder' ? 'Not connected' : undefined) }, 'Not connected'],

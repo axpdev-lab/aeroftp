@@ -1557,36 +1557,21 @@ fn reject_disabled_filters_for_stage_with_global_config(
         ));
     }
 
-    let mut unset_driver_configured: Option<bool> = None;
-    let mut unspecified_driver_configured: Option<bool> = None;
-    let mut ambiguous_paths: Vec<Vec<u8>> = Vec::new();
+    let mut drivers = BTreeMap::new();
+    let mut ambiguous_paths = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
-    let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
-    for chunk in fields.chunks_exact(3) {
-        let path_bytes = chunk[0];
-        let attr_bytes = chunk[1];
-        let value_bytes = chunk[2];
-        if path_bytes.is_empty() || attr_bytes != b"filter" {
-            continue;
-        }
-        if value_bytes == b"unspecified" {
-            let has_driver = *unspecified_driver_configured.get_or_insert_with(|| {
-                has_configured_filter_driver(workspace_root, "unspecified", global_config_override)
+    for (path_bytes, value_bytes) in checked_filter_values(&attr_out.stdout, candidates.iter())? {
+        if matches!(value_bytes, b"unset" | b"unspecified") {
+            let driver = if value_bytes == b"unset" {
+                "unset"
+            } else {
+                "unspecified"
+            };
+            let configured = drivers.entry(driver).or_insert_with(|| {
+                has_configured_filter_driver(workspace_root, driver, global_config_override)
             });
-            if has_driver {
-                ambiguous_paths.push(path_bytes.to_vec());
-            }
-            continue;
-        }
-        if value_bytes == b"unset" {
-            // `git check-attr` reports literal `unset` for both `-filter`
-            // (explicit exemption) and `filter=unset` (selecting a driver named
-            // `unset`). Disambiguate via native Git when `[filter "unset"]` exists.
-            let has_driver = *unset_driver_configured.get_or_insert_with(|| {
-                has_configured_filter_driver(workspace_root, "unset", global_config_override)
-            });
-            if has_driver {
-                ambiguous_paths.push(path_bytes.to_vec());
+            if *configured.as_ref().map_err(Clone::clone)? {
+                ambiguous_paths.push((path_bytes, value_bytes));
             }
             continue;
         }
@@ -1897,16 +1882,17 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
     }
 
     let mut small_blobs = String::new();
-    for line in String::from_utf8_lossy(&check_out.stdout).lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(oid), Some(kind), Some(size_str)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        if kind == "blob" && size_str.parse::<usize>().is_ok_and(|sz| sz <= 1024) {
+    let metadata = std::str::from_utf8(&check_out.stdout).map_err(|_| INVALID_BLOB_BATCH)?;
+    let mut lines = metadata.lines();
+    for oid in &outgoing_oids {
+        let header = lines.next().ok_or(INVALID_BLOB_BATCH)?;
+        if checked_blob_size(header, oid)? <= 1024 {
             small_blobs.push_str(oid);
             small_blobs.push('\n');
         }
+    }
+    if lines.next().is_some() {
+        return Err(INVALID_BLOB_BATCH.into());
     }
 
     if small_blobs.is_empty() {
@@ -1927,26 +1913,9 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         ));
     }
 
-    let raw = &batch_out.stdout;
-    let mut cursor = 0usize;
-    while cursor < raw.len() {
-        let Some(nl_rel) = raw[cursor..].iter().position(|&b| b == b'\n') else {
-            break;
-        };
-        let header = String::from_utf8_lossy(&raw[cursor..cursor + nl_rel]);
-        cursor += nl_rel + 1;
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() < 3 || parts[1] != "blob" {
-            continue;
-        }
-        let Ok(size) = parts[2].parse::<usize>() else {
-            break;
-        };
-        if cursor + size > raw.len() {
-            break;
-        }
-        let content = &raw[cursor..cursor + size];
-        cursor = (cursor + size + 1).min(raw.len());
+    let mut raw = batch_out.stdout.as_slice();
+    for oid in small_blobs.lines() {
+        let content = take_batch_blob(&mut raw, oid)?;
         if is_git_lfs_pointer_bytes(content) {
             return Err(
                 "Refusing git push: outgoing commit(s) contain Git LFS pointer blob(s), which require the git-lfs pre-push hook to upload objects. Push manually from your terminal so Git LFS can upload its objects."
@@ -1955,7 +1924,44 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         }
     }
 
+    if !raw.is_empty() {
+        return Err(INVALID_BLOB_BATCH.into());
+    }
     Ok(())
+}
+
+// cat-file can report missing objects on stdout and still exit successfully.
+const INVALID_BLOB_BATCH: &str =
+    "Refusing git push: incomplete or inconsistent Git LFS blob inspection";
+
+fn checked_blob_size(header: &str, expected: &str) -> Result<usize, String> {
+    let mut fields = header.split_whitespace();
+    if fields.next() != Some(expected) || fields.next() != Some("blob") {
+        return Err(INVALID_BLOB_BATCH.into());
+    }
+    let size = fields
+        .next()
+        .and_then(|s| s.parse().ok())
+        .ok_or(INVALID_BLOB_BATCH)?;
+    if fields.next().is_some() {
+        return Err(INVALID_BLOB_BATCH.into());
+    }
+    Ok(size)
+}
+
+fn take_batch_blob<'a>(input: &mut &'a [u8], expected: &str) -> Result<&'a [u8], String> {
+    let nl = input
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or(INVALID_BLOB_BATCH)?;
+    let header = std::str::from_utf8(&input[..nl]).map_err(|_| INVALID_BLOB_BATCH)?;
+    let size = checked_blob_size(header, expected)?;
+    let body = &input[nl + 1..];
+    if body.get(size) != Some(&b'\n') {
+        return Err(INVALID_BLOB_BATCH.into());
+    }
+    *input = &body[size + 1..];
+    Ok(&body[..size])
 }
 
 const SENTINEL_UNSET_FILTER: &str = "__aero_sentinel_unset__";
@@ -2019,12 +2025,16 @@ fn write_scratch_rel_file(
     let mut dest = scratch_root.to_path_buf();
     let mut segments = 0usize;
     for seg in rel_bytes.split(|&b| b == b'/') {
-        if seg.is_empty() || seg == b"." || seg == b".." || seg == b".git" {
+        if seg.is_empty() || seg == b"." || seg == b".." || seg.eq_ignore_ascii_case(b".git") {
             return Err("Refusing unsafe .gitattributes path segment".to_string());
         }
         #[cfg(windows)]
         {
-            if seg.contains(&b'\\') || seg.contains(&b':') {
+            if seg.contains(&b'\\')
+                || seg.contains(&b':')
+                || seg.ends_with(b".")
+                || seg.ends_with(b" ")
+            {
                 return Err("Refusing unsafe Windows .gitattributes path segment".to_string());
             }
         }
@@ -2040,6 +2050,29 @@ fn write_scratch_rel_file(
     }
     std::fs::write(&dest, content)
         .map_err(|e| format!("Failed to write isolated .gitattributes file: {e}"))
+}
+
+/// Git emits one NUL-delimited (path, attribute, value) triple per input.
+type FilterValue<'a> = (&'a [u8], &'a [u8]);
+
+fn checked_filter_values<P: AsRef<[u8]>>(
+    output: &[u8],
+    paths: impl IntoIterator<Item = P>,
+) -> Result<Vec<FilterValue<'_>>, String> {
+    let invalid = "Refusing incomplete or inconsistent git check-attr output";
+    let mut fields = output.split(|b| *b == 0);
+    let mut result = Vec::new();
+    for expected in paths {
+        let path = fields.next().ok_or(invalid)?;
+        if path != expected.as_ref() || fields.next() != Some(b"filter".as_slice()) {
+            return Err(invalid.into());
+        }
+        result.push((path, fields.next().ok_or(invalid)?));
+    }
+    if fields.next() != Some(&[][..]) || fields.next().is_some() {
+        return Err(invalid.into());
+    }
+    Ok(result)
 }
 
 fn run_scratch_check_attr(
@@ -2148,14 +2181,14 @@ fn committed_tree_paths_match_lfs_filter(
         }
         let meta = String::from_utf8_lossy(&entry[..tab_pos]);
         let mut parts = meta.split_whitespace();
-        let _mode = parts.next();
+        let mode = parts.next();
         let Some(kind) = parts.next() else {
             continue;
         };
         let Some(oid) = parts.next() else {
             continue;
         };
-        if kind == "blob" && !oid.is_empty() {
+        if matches!(mode, Some("100644" | "100755")) && kind == "blob" && !oid.is_empty() {
             attr_entries.push((path_bytes.to_vec(), oid.to_string()));
         }
     }
@@ -2185,39 +2218,13 @@ fn committed_tree_paths_match_lfs_filter(
     }
 
     let (scratch, ignore_case) = init_scratch_attr_repo(root)?;
-    let raw = &batch_out.stdout;
-    let mut cursor = 0usize;
-    for (rel_path_bytes, _) in &attr_entries {
-        let Some(nl_rel) = raw[cursor..].iter().position(|&b| b == b'\n') else {
-            return Err(
-                "Refusing git push: truncated git cat-file output while reading committed .gitattributes"
-                    .to_string(),
-            );
-        };
-        let header = String::from_utf8_lossy(&raw[cursor..cursor + nl_rel]);
-        cursor += nl_rel + 1;
-        let parts: Vec<&str> = header.split_whitespace().collect();
-        if parts.len() < 3 || parts[1] != "blob" {
-            return Err(
-                "Refusing git push: unexpected object type while reading committed .gitattributes"
-                    .to_string(),
-            );
-        }
-        let Ok(size) = parts[2].parse::<usize>() else {
-            return Err(
-                "Refusing git push: malformed blob size while reading committed .gitattributes"
-                    .to_string(),
-            );
-        };
-        if cursor + size > raw.len() {
-            return Err(
-                "Refusing git push: truncated blob body while reading committed .gitattributes"
-                    .to_string(),
-            );
-        }
-        let content = &raw[cursor..cursor + size];
-        cursor = (cursor + size + 1).min(raw.len());
+    let mut raw = batch_out.stdout.as_slice();
+    for (rel_path_bytes, oid) in &attr_entries {
+        let content = take_batch_blob(&mut raw, oid)?;
         write_scratch_rel_file(scratch.path(), rel_path_bytes, content)?;
+    }
+    if !raw.is_empty() {
+        return Err(INVALID_BLOB_BATCH.into());
     }
 
     let mut attr_stdin = Vec::new();
@@ -2237,13 +2244,9 @@ fn committed_tree_paths_match_lfs_filter(
         ));
     }
 
-    let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
-    for chunk in fields.chunks_exact(3) {
-        if !chunk[0].is_empty() && chunk[1] == b"filter" && chunk[2] == b"lfs" {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(checked_filter_values(&attr_out.stdout, paths)?
+        .iter()
+        .any(|(_, value)| *value == b"lfs"))
 }
 
 /// Rewrite literal `filter=unset` and `filter=unspecified` tokens in an
@@ -2337,7 +2340,7 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
 /// `core.ignoreCase`. Fails closed on any unreadable or indeterminate source.
 fn disambiguate_ambiguous_filter_attrs_native(
     workspace_root: &Path,
-    ambiguous_paths: &[Vec<u8>],
+    ambiguous_paths: &[(&[u8], &[u8])],
     global_attr_file: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let (scratch, ignore_case) = init_scratch_attr_repo(workspace_root)?;
@@ -2360,7 +2363,9 @@ fn disambiguate_ambiguous_filter_attrs_native(
             })?;
             Some(dst)
         } else {
-            None
+            return Err(
+                "Refusing coding_git_stage: ambiguous non-regular global attributes file".into(),
+            );
         }
     } else {
         None
@@ -2393,11 +2398,14 @@ fn disambiguate_ambiguous_filter_attrs_native(
         for seg in rel_bytes.split(|&b| b == b'/') {
             wt_path.push(os_bytes_to_pathbuf(seg)?);
         }
-        let content_opt = match std::fs::symlink_metadata(&wt_path) {
-            Ok(meta) if meta.file_type().is_file() => {
-                Some(std::fs::read(&wt_path).map_err(|e| {
-                    format!("Refusing coding_git_stage: cannot read .gitattributes: {e}")
-                })?)
+        let content = match std::fs::symlink_metadata(&wt_path) {
+            Ok(meta) if meta.file_type().is_file() => std::fs::read(&wt_path).map_err(|e| {
+                format!("Refusing coding_git_stage: cannot read .gitattributes: {e}")
+            })?,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!(
+                    "Refusing coding_git_stage: cannot inspect .gitattributes: {e}"
+                ));
             }
             Ok(_) | Err(_) => {
                 // Git does not follow symlinks for `.gitattributes` and falls back
@@ -2409,17 +2417,14 @@ fn disambiguate_ambiguous_filter_attrs_native(
                     workspace_root,
                     &[OsString::from("cat-file"), OsString::from("blob"), spec],
                 )?;
-                if cat_out.status.success() {
-                    Some(cat_out.stdout)
-                } else {
-                    None
+                if !cat_out.status.success() {
+                    return Err("Refusing coding_git_stage: cannot verify index attributes".into());
                 }
+                cat_out.stdout
             }
         };
-        if let Some(content) = content_opt {
-            let rewritten = rewrite_ambiguous_filter_tokens(&content);
-            write_scratch_rel_file(scratch.path(), rel_bytes, &rewritten)?;
-        }
+        let rewritten = rewrite_ambiguous_filter_tokens(&content);
+        write_scratch_rel_file(scratch.path(), rel_bytes, &rewritten)?;
     }
 
     // 3. Common-dir `info/attributes` (supports normal repos and linked worktrees).
@@ -2449,7 +2454,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
                 format!("Refusing coding_git_stage: failed to write scratch info/attributes: {e}")
             })?;
         }
-        Ok(_) => {}
+        Ok(_) => return Err("Refusing coding_git_stage: non-regular info/attributes".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             return Err(format!(
@@ -2459,7 +2464,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
     }
 
     let mut stdin_buf = Vec::new();
-    for p in ambiguous_paths {
+    for (p, _) in ambiguous_paths {
         stdin_buf.extend_from_slice(p);
         stdin_buf.push(0);
     }
@@ -2480,17 +2485,14 @@ fn disambiguate_ambiguous_filter_attrs_native(
     }
 
     let mut blocked = Vec::new();
-    let mut evaluated = 0usize;
-    let fields: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
-    for chunk in fields.chunks_exact(3) {
-        let path_bytes = chunk[0];
-        let attr_bytes = chunk[1];
-        let value_bytes = chunk[2];
-        if path_bytes.is_empty() || attr_bytes != b"filter" {
-            continue;
-        }
-        evaluated += 1;
-        if value_bytes == b"unset" || value_bytes == b"unspecified" {
+    let values = checked_filter_values(&out.stdout, ambiguous_paths.iter().map(|(p, _)| p))?;
+    for ((path_bytes, value_bytes), (_, original)) in values.into_iter().zip(ambiguous_paths) {
+        if matches!(value_bytes, b"unset" | b"unspecified") {
+            if value_bytes != *original {
+                return Err(
+                    "Refusing coding_git_stage: inconsistent filter attribute state".into(),
+                );
+            }
             continue;
         }
         let path_str = String::from_utf8_lossy(path_bytes);
@@ -2502,12 +2504,6 @@ fn disambiguate_ambiguous_filter_attrs_native(
             let filter_str = String::from_utf8_lossy(value_bytes);
             blocked.push(format!("{path_str} (filter={filter_str})"));
         }
-    }
-    if evaluated != ambiguous_paths.len() {
-        return Err(
-            "Refusing coding_git_stage: incomplete filter attribute disambiguation result"
-                .to_string(),
-        );
     }
     Ok(blocked)
 }
@@ -2558,16 +2554,16 @@ fn has_configured_filter_driver(
     root: &Path,
     driver: &str,
     global_config_override: Option<&Path>,
-) -> bool {
+) -> Result<bool, String> {
     for suffix in ["clean", "smudge", "process", "required"] {
         let key = format!("filter.{driver}.{suffix}");
-        if read_git_config_value(root, &key, false, None).is_some()
-            || read_git_config_value(root, &key, true, global_config_override).is_some()
+        if read_git_config_raw_bytes(root, &key, None, false, None)?.is_some()
+            || read_git_config_raw_bytes(root, &key, None, true, global_config_override)?.is_some()
         {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Typed canonical repository destination used to compare whether fetch and
@@ -4539,6 +4535,55 @@ UU conflict.txt
         })
         .expect_err("real parent traversal must be rejected");
         assert!(traversal_err.contains(".."), "{traversal_err}");
+    }
+
+    #[test]
+    fn lfs_blob_batch_rejects_missing_mismatched_and_truncated_objects() {
+        for mut data in [
+            b"abc missing\n".as_slice(),
+            b"def blob 1\nx\n",
+            b"abc blob 2\nx\n",
+            b"abc blob 1\nx",
+        ] {
+            assert!(take_batch_blob(&mut data, "abc").is_err());
+        }
+        let mut batch = b"abc blob 2\nx\0\ndef blob 0\n\n".as_slice();
+        assert_eq!(take_batch_blob(&mut batch, "abc").unwrap(), b"x\0");
+        assert!(take_batch_blob(&mut batch, "def").unwrap().is_empty());
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn filter_output_must_match_every_requested_path() {
+        let paths = [b"a", b"b"];
+        let valid = b"a\0filter\0unset\0b\0filter\0unspecified\0";
+        assert_eq!(checked_filter_values(valid, paths).unwrap().len(), 2);
+        assert!(checked_filter_values(&valid[..valid.len() - 1], paths).is_err());
+        assert!(checked_filter_values(valid, [b"b", b"a"]).is_err());
+        assert!(checked_filter_values(valid, [b"a"]).is_err());
+        assert!(checked_filter_values(valid, [b"a", b"b", b"c"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_stage_refuses_ambiguous_symlinked_global_attributes() {
+        let repo = init_repo();
+        let config = repo.path().join("global.config");
+        fs::write(
+            &config,
+            "[core]\n attributesFile = linked.attrs\n[filter \"unset\"]\n clean = cat\n",
+        )
+        .unwrap();
+        fs::write(repo.path().join("attrs"), "*.dat filter=unset\n").unwrap();
+        std::os::unix::fs::symlink("attrs", repo.path().join("linked.attrs")).unwrap();
+        fs::write(repo.path().join("item.dat"), "data").unwrap();
+        let err = reject_disabled_filters_for_stage_with_global_config(
+            repo.path(),
+            &["item.dat".into()],
+            Some(&config),
+        )
+        .unwrap_err();
+        assert!(err.contains("non-regular global"), "{err}");
     }
 
     #[test]

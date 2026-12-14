@@ -16169,22 +16169,15 @@ pub async fn github_batch_delete(
 /// Check if a git remote line matches a specific owner/repo exactly.
 /// Prevents partial matches like `repo-old` matching `repo`.
 fn remote_matches_repo(line: &str, owner: &str, repo: &str) -> bool {
-    let lower = line.to_lowercase();
-    let ssh = format!("github.com:{}/{}", owner, repo).to_lowercase();
-    let https = format!("github.com/{}/{}", owner, repo).to_lowercase();
-
-    for pattern in [&ssh, &https] {
-        if let Some(idx) = lower.find(pattern) {
-            let after = idx + pattern.len();
-            // Must be followed by `.git`, whitespace, or end of string
-            let rest = &lower[after..];
-            if rest.is_empty() || rest.starts_with(".git") || rest.starts_with(char::is_whitespace)
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let Some((_, entry)) = line.split_once('\t') else {
+        return false;
+    };
+    // Git may append metadata (e.g. partial-clone filters) after the marker.
+    let Some((url, marker)) = entry.split_once(' ') else {
+        return false;
+    };
+    matches!(marker.split_whitespace().next(), Some("(fetch)" | "(push)"))
+        && push_url_matches_github_repo(url, owner, repo)
 }
 
 /// Strictly validate that a resolved git push URL uses an allowed GitHub
@@ -16192,7 +16185,7 @@ fn remote_matches_repo(line: &str, owner: &str, repo: &str) -> bool {
 /// exact `owner/repo` with no arbitrary protocol (`ext::`), alternate host, or
 /// extra path suffix.
 fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
-    let trimmed = url.trim();
+    let trimmed = url;
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
@@ -16210,6 +16203,7 @@ fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
         let host = match authority.rsplit_once('@') {
             Some((userinfo, host)) => {
                 if userinfo.is_empty()
+                    || userinfo.contains('@')
                     || userinfo.contains('/')
                     || userinfo.contains('?')
                     || userinfo.contains('#')
@@ -16231,6 +16225,7 @@ fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
         let host_port = match authority.rsplit_once('@') {
             Some((userinfo, hp)) => {
                 if userinfo.is_empty()
+                    || userinfo.contains('@')
                     || userinfo.contains('/')
                     || userinfo.contains('?')
                     || userinfo.contains('#')
@@ -16465,30 +16460,29 @@ fn verify_confirmed_push_binding(
     expected_source_oid: Option<&str>,
 ) -> Result<(), String> {
     validate_push_target_matches_upload_branch(target, active_branch)?;
-    if let Some(confirmed_repo) = expected_repo.filter(|s| !s.is_empty()) {
-        let current_repo = format!("{owner}/{repo}");
-        if !confirmed_repo.eq_ignore_ascii_case(&current_repo) {
-            return Err(format!(
-                "Refusing git push: connected GitHub repository changed from '{}' to '{}' since confirmation.",
-                confirmed_repo, current_repo
-            ));
-        }
+    let (Some(confirmed_repo), Some(confirmed_branch), Some(confirmed_oid)) =
+        (expected_repo, expected_branch, expected_source_oid)
+    else {
+        return Err(
+            "Refusing git push: missing confirmation. Review the destination again.".into(),
+        );
+    };
+    let current_repo = format!("{owner}/{repo}");
+    if !confirmed_repo.eq_ignore_ascii_case(&current_repo) {
+        return Err(format!(
+            "Refusing git push: connected GitHub repository changed from '{confirmed_repo}' to '{current_repo}' since confirmation."
+        ));
     }
-    if let Some(confirmed_branch) = expected_branch.filter(|s| !s.is_empty()) {
-        if confirmed_branch != target.remote_branch || confirmed_branch != active_branch {
-            return Err(format!(
-                "Refusing git push: destination branch changed from '{}' to '{}' since confirmation.",
-                confirmed_branch, target.remote_branch
-            ));
-        }
+    if confirmed_branch != active_branch {
+        return Err(format!(
+            "Refusing git push: destination branch changed from '{confirmed_branch}' to '{active_branch}' since confirmation."
+        ));
     }
-    if let Some(confirmed_oid) = expected_source_oid.filter(|s| !s.is_empty()) {
-        if confirmed_oid != target.source_oid {
-            return Err(
-                "Refusing git push: local branch moved since confirmation. Review the new commits and confirm again."
-                    .to_string(),
-            );
-        }
+    if confirmed_oid != target.source_oid {
+        return Err(
+            "Refusing git push: local branch moved since confirmation. Review the new commits and confirm again."
+                .to_string(),
+        );
     }
     Ok(())
 }
@@ -16529,10 +16523,10 @@ async fn resolve_effective_github_push_urls(
     if !push_urls_out.status.success() {
         return Err("Failed to resolve effective git push destinations".to_string());
     }
-    let urls: Vec<String> = String::from_utf8_lossy(&push_urls_out.stdout)
-        .lines()
-        .map(|line| line.trim().to_string())
-        .filter(|line| !line.is_empty())
+    let urls: Vec<String> = std::str::from_utf8(&push_urls_out.stdout)
+        .map_err(|_| "Invalid git push destination encoding")?
+        .split_terminator('\n')
+        .map(str::to_owned)
         .collect();
     if urls.is_empty() {
         return Err("No effective git push destinations resolved".to_string());
@@ -16897,7 +16891,7 @@ pub async fn github_push_local(
     // the GUI confirmation binding, and query the confirmed branch tip directly
     // at the GitHub push destination so LFS preflight never relies on stale
     // fetch-side tracking refs.
-    let (owner, repo, active_branch, confirmed_remote_tip) = {
+    let (owner, repo, confirmed_remote_tip) = {
         let mut provider_guard = state.provider.lock().await;
         let provider = provider_guard
             .as_mut()
@@ -16937,14 +16931,16 @@ pub async fn github_push_local(
                     .and_then(|s| s.as_str())
                     .map(|s| s.trim().to_string())
             })
-            .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()));
-        (owner, repo, active_branch, confirmed_tip)
+            .filter(|sha| {
+                sha.len() == push_target.source_oid.len()
+                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
+            });
+        (owner, repo, confirmed_tip)
     };
-    let _ = active_branch;
 
     let push_remote = push_target.remote;
     let push_refspec = push_target.refspec;
-    let _validated_urls =
+    let validated_urls =
         validate_github_push_urls(&canonical, &push_remote, &owner, &repo, None, None).await?;
 
     let lfs_check_dir = canonical.clone();
@@ -16966,6 +16962,19 @@ pub async fn github_push_local(
     })
     .await
     .map_err(|e| format!("Git LFS check task failed: {}", e))??;
+
+    // The LFS scan can be long. Reject config drift before dispatching the pinned refspec.
+    let config_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_unsafe_repo_push_config(&config_dir)
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {e}"))??;
+    if validate_github_push_urls(&canonical, &push_remote, &owner, &repo, None, None).await?
+        != validated_urls
+    {
+        return Err("Refusing git push: destinations changed during preflight.".into());
+    }
 
     let output = git_command(
         &[
@@ -28299,6 +28308,18 @@ mod tests {
 
     #[test]
     fn test_remote_rejects_prefix_collision() {
+        for url in [
+            "https://notgithub.com/axpdev-lab/aeroftp.git",
+            "https://example.org/github.com/axpdev-lab/aeroftp.git",
+            "https://github.com/axpdev-lab/aeroftp.git.backup",
+            "https://github.com/axpdev-lab/aeroftp.git/subpath",
+        ] {
+            assert!(!remote_matches_repo(
+                &format!("origin\t{url} (fetch)"),
+                "axpdev-lab",
+                "aeroftp"
+            ));
+        }
         // "aeroftp" should NOT match "aeroftp-old"
         assert!(!remote_matches_repo(
             "origin\tgit@github.com:axpdev-lab/aeroftp-old.git (fetch)",
@@ -28811,6 +28832,16 @@ mod tests {
             "[remote \"origin\"]\n\tpushurl = https://github.com/evil-org/mirror.git\n",
         )
         .expect("write multi global");
+        run_git(&[
+            "config",
+            "remote.origin.pushurl",
+            "https://github.com/axpdev-lab/aeroftp.git",
+        ]);
+        let multi =
+            resolve_effective_github_push_urls(dir.path(), "origin", Some(&multi_global), None)
+                .await
+                .unwrap();
+        assert_eq!(multi.len(), 2);
         let multi_err = validate_github_push_urls(
             dir.path(),
             "origin",
@@ -28822,6 +28853,8 @@ mod tests {
         .await
         .expect_err("global remote.origin.pushurl targeting another repo must be refused");
         assert!(multi_err.contains("axpdev-lab/aeroftp"), "{multi_err}");
+
+        run_git(&["config", "--unset", "remote.origin.pushurl"]);
 
         // 3. System-level `remote.origin.pushurl` targeting another repo MUST be refused,
         // and resolved URLs must match Git's own `remote get-url --push --all` output 1:1.
@@ -28929,6 +28962,32 @@ mod tests {
         run_git(&["config", "push.default", "current"]);
         let feature_target = resolve_github_push_target(dir.path()).await.unwrap();
         assert_eq!(feature_target.remote_branch, "feature");
+
+        for (repo, branch, oid) in [
+            (
+                None,
+                Some("feature"),
+                Some(feature_target.source_oid.as_str()),
+            ),
+            (
+                Some("axpdev-lab/aeroftp"),
+                None,
+                Some(feature_target.source_oid.as_str()),
+            ),
+            (Some("axpdev-lab/aeroftp"), Some("feature"), None),
+            (Some("axpdev-lab/aeroftp"), Some("feature"), Some("")),
+        ] {
+            assert!(verify_confirmed_push_binding(
+                &feature_target,
+                "axpdev-lab",
+                "aeroftp",
+                "feature",
+                repo,
+                branch,
+                oid
+            )
+            .is_err());
+        }
 
         // Same-branch + unchanged confirmation binding -> allowed.
         verify_confirmed_push_binding(
