@@ -232,9 +232,9 @@ export const s3EffectiveRegionsMatch = (
     const hostRegion = awsRegionFromHost(host);
     const hasEndpoint = typeof side.options?.endpoint === 'string' && side.options.endpoint.trim().length > 0;
     if (!hasEndpoint && hostRegion) {
-      return (regionOption(side) || '').trim().toLowerCase() || hostRegion;
+      return (regionOption(side) || '').trim() || hostRegion;
     }
-    return resolveProfileS3Location(side.providerId, side.options, side.host).signingRegion.toLowerCase();
+    return resolveProfileS3Location(side.providerId, side.options, side.host).signingRegion;
   };
   return effectiveRegion(left) === effectiveRegion(right);
 };
@@ -314,14 +314,18 @@ export const launchDowngradesProfileTransport = (
 };
 
 /** Whether a launch folder addresses the saved profile's start folder. An
- *  absent link folder imposes no constraint. Otherwise trailing slashes are
- *  equivalent and case stays significant. Only the saved path expands its
- *  `{username}` template; the URL path stays literal, as in launchStartFolder. */
+ *  absent link folder imposes no constraint. A named folder requires a saved
+ *  start folder: an absent one means the login folder, not explicit root.
+ *  Trailing slashes are equivalent and case stays significant. Raw equality
+ *  keeps literal URL saves idempotent; otherwise only the saved path expands
+ *  its `{username}` template, leaving the URL path literal. */
 export const launchFolderMatchesProfile = (profile: ServerProfile, req: OpenRequest): boolean => {
   if (!req.initialPath) return true;
+  if (!profile.initialPath) return false;
   const normalize = (path: string | null | undefined) => (path || '/').replace(/\/+$/, '') || '/';
-  return normalize(resolveUsernameTemplate(profile.initialPath, profile.username))
-    === normalize(req.initialPath);
+  const target = normalize(req.initialPath);
+  return normalize(profile.initialPath) === target
+    || normalize(resolveUsernameTemplate(profile.initialPath, profile.username)) === target;
 };
 
 /** Whether a saved profile supplies the secret for a launch URL that carries

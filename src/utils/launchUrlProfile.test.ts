@@ -264,7 +264,7 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(savedProfileMatchesLaunch({ ...saved, initialPath: undefined }, other)).toBe(true);
     expect(savedProfileMatchesLaunch({ ...saved, initialPath: '/' }, { ...other, initialPath: '/reports' })).toBe(true);
     const literalTemplate = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/home/{username}', options: { webdavScheme: 'https' } });
-    expect(launchFolderMatchesProfile(saved, literalTemplate)).toBe(false);
+    expect(launchFolderMatchesProfile(saved, literalTemplate)).toBe(true);
   });
 });
 

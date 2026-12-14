@@ -488,6 +488,67 @@ describe('CodeRabbit review regressions', () => {
         expect(saved.id).toBe(existing.id);
         expect(saved.hasStoredCredential).toBe(true);
     });
+
+    it('keeps case-distinct S3 signing regions separate and reuses an exact match', async () => {
+        const existing = {
+            id: 'srv_region_case', name: 'Lowercase region', protocol: 's3',
+            host: 's3.example.com', port: 443, username: 'AK', hasStoredCredential: true,
+            options: { bucket: 'b1', region: 'us-east-1' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', server: 's3.example.com', port: 443, username: 'AK',
+            options: { bucket: 'b1', region: 'US-EAST-1' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const different = await saveLaunchUrlProfile(request, 'Uppercase region', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.hasStoredCredential).toBe(false);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { bucket: 'b1', region: 'us-east-1' } }, 'Exact region', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.hasStoredCredential).toBe(true);
+    });
+
+    it.each(['github', 'gitlab'])('uses githubBranch as %s save identity without changing launch matching', async (protocol) => {
+        const existing = {
+            id: `srv_${protocol}_main`, name: 'Main', protocol, host: 'owner/repo', port: 443,
+            username: 'alice', hasStoredCredential: true, options: { githubBranch: 'main' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol, server: 'owner/repo', port: 443, username: 'alice', options: { githubBranch: 'dev' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const different = await saveLaunchUrlProfile(request, 'Development', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.options?.githubBranch).toBe('dev');
+        expect(different.hasStoredCredential).toBe(false);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { githubBranch: 'main' } }, 'Same branch', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.options?.githubBranch).toBe('main');
+        expect(equal.hasStoredCredential).toBe(true);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r3' });
+        const unspecified = await saveLaunchUrlProfile({ ...request, options: {} }, '', undefined);
+        expect(unspecified.id).toBe(existing.id);
+        expect(unspecified.options?.githubBranch).toBe('main');
+
+        const defaultBranch = { ...existing, id: `srv_${protocol}_default`, options: {} } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [defaultBranch], userId: 1, revision: 'r4' });
+        const explicit = await saveLaunchUrlProfile(request, 'Explicit branch', undefined);
+        expect(explicit.id).not.toBe(defaultBranch.id);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(defaultBranch);
+    });
 });
 
 describe('start folder identity', () => {
@@ -507,6 +568,30 @@ describe('start folder identity', () => {
         const noFolder = await saveLaunchUrlProfile({ ...baseRequest, initialPath: undefined }, '', undefined);
         expect(noFolder.id).toBe(existing.id);
         expect(noFolder.initialPath).toBe('/home/{username}/');
+    });
+
+    it('keeps repeated literal template URLs idempotent without losing hand-made template matching', async () => {
+        const request = { ...baseRequest, initialPath: '/home/{username}/' } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const first = await saveLaunchUrlProfile(request, 'Literal template', 'hunter2');
+        expect(first.initialPath).toBe('/home/{username}/');
+
+        readForWrite.mockResolvedValue({ profiles: [first], userId: 1, revision: 'r2' });
+        const retry = await saveLaunchUrlProfile(request, '', undefined);
+        expect(retry.id).toBe(first.id);
+        expect(retry.initialPath).toBe('/home/{username}/');
+        expect(atomicCall().profiles as ServerProfile[]).toHaveLength(1);
+
+        const handMade = { ...first, id: 'srv_handmade_template' } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [handMade], userId: 1, revision: 'r3' });
+        const expanded = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/home/bob' }, '', undefined);
+        expect(expanded.id).toBe(handMade.id);
+
+        readForWrite.mockResolvedValue({ profiles: [handMade], userId: 1, revision: 'r4' });
+        const otherUser = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/home/alice' }, '', undefined);
+        expect(otherUser.id).not.toBe(handMade.id);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(handMade);
     });
 
     it('updates the second of two live profiles on different folders, leaving the first untouched', async () => {
@@ -550,19 +635,21 @@ describe('start folder identity', () => {
         expect(list[0]).toEqual(existing);
     });
 
-    it('matches an explicit root link without replacing an absent saved initialPath', async () => {
+    it('creates a separate root profile next to one without a start folder', async () => {
         const existing = {
-            id: 'srv_root', name: 'Root', protocol: 'sftp', host: 'example.com', port: 22,
+            id: 'srv_login_folder', name: 'Login folder', protocol: 'sftp', host: 'example.com', port: 22,
             username: 'bob', initialPath: undefined, hasStoredCredential: true,
         } as ServerProfile;
         readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
 
-        const saved = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/' }, '', undefined);
+        const saved = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/' }, 'Root', undefined);
 
-        expect(saved.id).toBe(existing.id);
-        expect(saved.initialPath).toBeUndefined();
-        expect(saved.hasStoredCredential).toBe(true);
-        expect(atomicCall().profiles as ServerProfile[]).toHaveLength(1);
+        expect(saved.id).not.toBe(existing.id);
+        expect(saved.initialPath).toBe('/');
+        expect(saved.hasStoredCredential).toBe(false);
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(existing);
     });
 });

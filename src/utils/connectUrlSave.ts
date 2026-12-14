@@ -52,6 +52,7 @@ const profileMatchesSaveTarget = (
         return false;
     }
     if (!launchFolderMatchesProfile(existing, request)) return false;
+    if (request.options?.githubBranch && existing.options?.githubBranch !== request.options.githubBranch) return false;
     if (!s3EffectiveRegionsMatch(
         protocol,
         { host: existing.host, providerId: existing.providerId, options: existing.options },
