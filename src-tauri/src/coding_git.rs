@@ -1973,7 +1973,8 @@ pub(crate) fn parse_git_bool(value: &str) -> Option<bool> {
     else {
         return None;
     };
-    let value = if negative { -magnitude } else { magnitude } * factor;
+    // A product past any range Git accepts is refused, as Git refuses it.
+    let value = (if negative { -magnitude } else { magnitude }).checked_mul(factor)?;
     (i128::from(i32::MIN)..=i128::from(i32::MAX))
         .contains(&value)
         .then_some(value != 0)
@@ -2429,19 +2430,16 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit_with_options(
     let target_branch = match remote_branch {
         Some(name) if !name.is_empty() => Some(name.to_string()),
         _ => {
-            let branch_out = run_isolated_git_output(
-                root,
-                &str_git_args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
-            )?;
+            // The full ref: a short name can be disambiguated (`heads/main`)
+            // when a tag or another branch shares it.
+            let branch_out =
+                run_isolated_git_output(root, &str_git_args(["symbolic-ref", "--quiet", "HEAD"]))?;
             if branch_out.status.success() {
-                let name = String::from_utf8_lossy(&branch_out.stdout)
-                    .trim()
-                    .to_string();
-                if name.is_empty() {
-                    None
-                } else {
-                    Some(name)
-                }
+                String::from_utf8_lossy(&branch_out.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .strip_prefix("refs/heads/")
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
             } else {
                 None
             }
@@ -2635,7 +2633,8 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit_with_options(
         }
     }
 
-    // 2. Check small outgoing blobs (<= 1024 bytes) for Git LFS pointer headers.
+    // 2. Check the outgoing blobs Git LFS can read as pointers (under its
+    // `blobSizeCutoff`) for Git LFS pointer headers.
     let mut oid_stdin = String::new();
     for oid in &outgoing_oids {
         oid_stdin.push_str(oid);
@@ -2663,7 +2662,7 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit_with_options(
     let mut lines = metadata.lines();
     for oid in &outgoing_oids {
         let header = lines.next().ok_or(INVALID_BLOB_BATCH)?;
-        if checked_blob_size(header, oid)? <= 1024 {
+        if checked_blob_size(header, oid)? < GIT_LFS_BLOB_SIZE_CUTOFF {
             small_blobs.push_str(oid);
             small_blobs.push('\n');
         }
@@ -2741,8 +2740,11 @@ fn take_batch_blob<'a>(input: &mut &'a [u8], expected: &str) -> Result<&'a [u8],
     Ok(&body[..size])
 }
 
+const SENTINEL_FILTER_PREFIX: &str = "__aero_sentinel_";
 const SENTINEL_UNSET_FILTER: &str = "__aero_sentinel_unset__";
 const SENTINEL_UNSPECIFIED_FILTER: &str = "__aero_sentinel_unspecified__";
+/// Git ignores an attributes line of this many bytes or more (`attr.c`).
+const ATTR_MAX_LINE_LENGTH: usize = 2048;
 
 fn os_bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, String> {
     #[cfg(unix)]
@@ -2758,35 +2760,105 @@ fn os_bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, String> {
     }
 }
 
-fn init_scratch_attr_repo(
-    source_repo: &Path,
-) -> Result<(tempfile::TempDir, Option<String>), String> {
-    let scratch = tempfile::tempdir()
-        .map_err(|e| format!("Failed to create temporary git attributes workspace: {e}"))?;
-    let mut init_cmd = crate::hidden_command("git");
-    init_cmd.current_dir(scratch.path());
+/// A `git` command in the scratch repository `dir`: no system or global
+/// config, nothing from the caller's environment that redirects Git.
+fn scratch_git_command(dir: &Path) -> Command {
+    let mut cmd = crate::hidden_command("git");
+    cmd.current_dir(dir);
     for var in STRIPPED_GIT_ENV_VARS {
-        init_cmd.env_remove(var);
+        cmd.env_remove(var);
     }
-    init_cmd
-        .env("LC_ALL", "C")
+    cmd.env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_PROTOCOL_FROM_USER", "0")
-        .args(["init", "-q", "--template="]);
-    let init_out = init_cmd.output().map_err(map_git_spawn_error)?;
+        .env("GIT_PROTOCOL_FROM_USER", "0");
+    cmd
+}
+
+/// The push URLs `git push <remote>` sends to, as Git computes them
+/// (`remote.<name>.pushurl`, else `remote.<name>.url`, rewritten by
+/// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf`), for a remote
+/// configured in any scope. `git remote get-url` answers only for a remote
+/// configured in the repository, while `git push` also uses one from the
+/// system or global config: the effective `remote.*` and `url.*` entries,
+/// read in the repository (its conditional includes evaluated there), are
+/// written in Git's order to a scratch repository's own config, where Git
+/// resolves them. A bare entry among them refuses, as Git dies on it.
+pub(crate) fn effective_push_url_output(
+    root: &Path,
+    remote: &str,
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+) -> Result<std::process::Output, String> {
+    let list = read_effective_config_list(
+        root,
+        SourceOverrides {
+            global_config: global_config_override,
+            system_config: system_config_override,
+            system_attributes: None,
+        },
+    )?;
+    let scratch = init_scratch_repo()?;
+    let config_file = scratch.path().join(".git").join("config");
+    for (key, value) in &list {
+        let lower = key.to_ascii_lowercase();
+        let in_scope = (lower.starts_with("remote.") || lower.starts_with("url."))
+            && lower.matches('.').count() >= 2;
+        if !in_scope {
+            continue;
+        }
+        let Some(value) = value else {
+            return Err("Refusing git push: a remote or URL rewrite key has no value.".to_string());
+        };
+        let mut add = scratch_git_command(scratch.path());
+        add.arg("config")
+            .arg("--file")
+            .arg(&config_file)
+            .arg("--add")
+            .arg(key)
+            .arg(os_bytes_to_pathbuf(value)?.into_os_string());
+        let out = add.output().map_err(map_git_spawn_error)?;
+        if !out.status.success() {
+            return Err(format!(
+                "Refusing git push: failed to read the remote configuration ({}).",
+                exit_code(&out.status)
+            ));
+        }
+    }
+    let mut get_url = scratch_git_command(scratch.path());
+    get_url
+        .args(["remote", "get-url", "--push", "--all", "--"])
+        .arg(remote);
+    get_url.output().map_err(map_git_spawn_error)
+}
+
+/// An empty scratch repository, deleted when the returned directory drops.
+fn init_scratch_repo() -> Result<tempfile::TempDir, String> {
+    let scratch = tempfile::tempdir()
+        .map_err(|e| format!("Failed to create a temporary git workspace: {e}"))?;
+    let init_out = scratch_git_command(scratch.path())
+        .args(["init", "-q", "--template="])
+        .output()
+        .map_err(map_git_spawn_error)?;
     if !init_out.status.success() {
         let stderr = String::from_utf8_lossy(&init_out.stderr);
         return Err(format!(
-            "Failed to initialize isolated git attributes workspace ({}): {}",
+            "Failed to initialize an isolated git workspace ({}): {}",
             exit_code(&init_out.status),
             sanitize_git_stderr(&stderr)
         ));
     }
+    Ok(scratch)
+}
+
+fn init_scratch_attr_repo(
+    source_repo: &Path,
+) -> Result<(tempfile::TempDir, Option<String>), String> {
+    let scratch = init_scratch_repo()?;
     let ignore_case = read_git_config_value(source_repo, "core.ignoreCase", false, None);
     Ok((scratch, ignore_case))
 }
@@ -3147,8 +3219,40 @@ fn committed_tree_paths_match_lfs_filter(
 /// attributes file into unambiguous sentinel driver names while leaving
 /// `-filter`, `!filter`, patterns, quotes, and macro definitions intact so
 /// native `git check-attr` can distinguish driver selection from exemptions.
-fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
+///
+/// The sentinels are longer than the tokens they replace, and Git ignores an
+/// attributes line of `ATTR_MAX_LINE_LENGTH` bytes or more. A rewritten line
+/// that would reach the limit is split into one line per state, each with the
+/// same pattern: Git reads matching lines last to first and the states of a
+/// line last to first, so the split lines are read exactly as the line was.
+/// A macro definition (`[attr]name`, which a second line would redefine) or a
+/// pattern too long to repeat with a sentinel refuses, as does a source that
+/// already names a sentinel driver (its answer could not be told apart).
+fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw
+        .windows(SENTINEL_FILTER_PREFIX.len())
+        .any(|window| window == SENTINEL_FILTER_PREFIX.as_bytes())
+    {
+        return Err(format!(
+            "Refusing coding_git_stage: an attributes file names a filter starting with '{SENTINEL_FILTER_PREFIX}', reserved for this check. Stage from your terminal."
+        ));
+    }
+    let too_long = || {
+        Err(
+            "Refusing coding_git_stage: an attributes line naming filter=unset or filter=unspecified is too long to check. Stage from your terminal."
+                .to_string(),
+        )
+    };
     let mut out = Vec::with_capacity(raw.len() + 64);
+    // Git skips a UTF-8 byte order mark at the start of the file; it is not
+    // part of the first line's pattern or length.
+    let raw = match raw.strip_prefix(b"\xEF\xBB\xBF".as_slice()) {
+        Some(rest) => {
+            out.extend_from_slice(b"\xEF\xBB\xBF");
+            rest
+        }
+        None => raw,
+    };
     for line in raw.split_inclusive(|&b| b == b'\n') {
         let (body, line_end) = if let Some(stripped) = line.strip_suffix(b"\r\n") {
             (stripped, &b"\r\n"[..])
@@ -3193,7 +3297,10 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
             }
         }
 
-        out.extend_from_slice(&body[..i]);
+        let pattern = &body[..i];
+        let mut joined = pattern.to_vec();
+        let mut states: Vec<Vec<u8>> = Vec::new();
+        let mut rewritten = false;
         let mut rest = &body[i..];
         while !rest.is_empty() {
             if rest[0].is_ascii_whitespace() {
@@ -3201,7 +3308,7 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
                     .iter()
                     .position(|&b| !b.is_ascii_whitespace())
                     .unwrap_or(rest.len());
-                out.extend_from_slice(&rest[..ws_end]);
+                joined.extend_from_slice(&rest[..ws_end]);
                 rest = &rest[ws_end..];
             } else {
                 let tok_end = rest
@@ -3209,21 +3316,46 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
                     .position(|&b| b.is_ascii_whitespace())
                     .unwrap_or(rest.len());
                 let tok = &rest[..tok_end];
-                if tok == b"filter=unset" {
-                    out.extend_from_slice(b"filter=");
-                    out.extend_from_slice(SENTINEL_UNSET_FILTER.as_bytes());
+                let state = if tok == b"filter=unset" {
+                    rewritten = true;
+                    format!("filter={SENTINEL_UNSET_FILTER}").into_bytes()
                 } else if tok == b"filter=unspecified" {
-                    out.extend_from_slice(b"filter=");
-                    out.extend_from_slice(SENTINEL_UNSPECIFIED_FILTER.as_bytes());
+                    rewritten = true;
+                    format!("filter={SENTINEL_UNSPECIFIED_FILTER}").into_bytes()
                 } else {
-                    out.extend_from_slice(tok);
-                }
+                    tok.to_vec()
+                };
+                joined.extend_from_slice(&state);
+                states.push(state);
                 rest = &rest[tok_end..];
             }
         }
-        out.extend_from_slice(line_end);
+
+        // Git measures the line without its `\n` or `\r\n` end.
+        if !rewritten || joined.len() < ATTR_MAX_LINE_LENGTH {
+            out.extend_from_slice(&joined);
+            out.extend_from_slice(line_end);
+            continue;
+        }
+        if body[first_non_ws..].starts_with(b"[attr]") {
+            return too_long();
+        }
+        let split_end = if line_end.is_empty() {
+            &b"\n"[..]
+        } else {
+            line_end
+        };
+        for state in &states {
+            if pattern.len() + 1 + state.len() >= ATTR_MAX_LINE_LENGTH {
+                return too_long();
+            }
+            out.extend_from_slice(pattern);
+            out.push(b' ');
+            out.extend_from_slice(state);
+            out.extend_from_slice(split_end);
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Disambiguate `filter=unset` vs `-filter` and `filter=unspecified` vs
@@ -3253,7 +3385,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
                     "Refusing coding_git_stage: cannot read the outside attributes snapshot: {e}"
                 )
             })?;
-            let rewritten = rewrite_ambiguous_filter_tokens(&content);
+            let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
             let dst = scratch.path().join(".git").join("aero-global-attributes");
             std::fs::write(&dst, rewritten).map_err(|e| {
                 format!(
@@ -3323,7 +3455,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
                 cat_out.stdout
             }
         };
-        let rewritten = rewrite_ambiguous_filter_tokens(&content);
+        let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
         write_scratch_rel_file(scratch.path(), rel_bytes, &rewritten)?;
     }
 
@@ -3345,7 +3477,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
             let content = std::fs::read(&info_attr_path).map_err(|e| {
                 format!("Refusing coding_git_stage: cannot read info/attributes: {e}")
             })?;
-            let rewritten = rewrite_ambiguous_filter_tokens(&content);
+            let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
             let dst_info_dir = scratch.path().join(".git").join("info");
             std::fs::create_dir_all(&dst_info_dir).map_err(|e| {
                 format!("Refusing coding_git_stage: failed to prepare scratch info dir: {e}")
@@ -3817,17 +3949,21 @@ const GIT_LFS_POINTER_VERSIONS: [&[u8]; 3] = [
 ];
 
 /// Whether Git LFS decodes `content` as a pointer, following `DecodePointer`
-/// in `lfs/pointer.go`: at most 1024 bytes (`blobSizeCutoff`); the text names
+/// in `lfs/pointer.go` (v3.7.1): under 1024 bytes (`blobSizeCutoff`: its
+/// scanner and `DecodePointerFromFile` skip larger blobs); the text names
 /// a Git LFS spec; after surrounding white space is trimmed (`TrimSpace`,
 /// Unicode white space included), its non-empty lines (a trailing `\r`
 /// dropped) are `key value` pairs, first `version`, then `oid`, then `size`,
 /// nothing after them, with `ext-<digit>-<word>` extension lines allowed in
 /// between; the version is one of `v1Aliases`; each oid, the extensions'
-/// included, is `sha256:` and then 64 letters or digits (a prefix match, so
-/// more may follow); no two extensions share a priority; the size parses as
+/// included, is `sha256:` and then exactly 64 lowercase hexadecimal digits
+/// (`oidRE`, `\A[0-9a-f]{64}\z`); no two extensions share a priority; the size parses as
 /// a non-negative decimal (`strconv.ParseInt`, so a sign is allowed).
+/// Git LFS reads a blob as a possible pointer only under this size.
+const GIT_LFS_BLOB_SIZE_CUTOFF: usize = 1024;
+
 fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
-    if content.len() > 1024 {
+    if content.len() >= GIT_LFS_BLOB_SIZE_CUTOFF {
         return false;
     }
     let data = trim_unicode_space(content);
@@ -3890,7 +4026,10 @@ fn is_git_lfs_oid(value: &[u8]) -> bool {
     value
         .strip_prefix(b"sha256:".as_slice())
         .is_some_and(|digest| {
-            digest.len() >= 64 && digest[..64].iter().all(u8::is_ascii_alphanumeric)
+            digest.len() == 64
+                && digest
+                    .iter()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
         })
 }
 
@@ -5538,7 +5677,6 @@ UU conflict.txt
             run(repo.path(), &["commit", "-qm", "plain notes"]);
             reject_outgoing_lfs_push(repo.path(), "origin", None).expect("plain text must pass");
 
-            // Legacy LFS pointer, no .gitattributes: must be refused.
             let eol = if header.ends_with("\r\n") {
                 "\r\n"
             } else {
@@ -5547,6 +5685,31 @@ UU conflict.txt
             let legacy_pointer = format!(
                 "{header}oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393{eol}size 12345{eol}"
             );
+            // Text that starts with the exact header but has no digest or
+            // size is not a pointer, and neither is a pointer padded to Git
+            // LFS's 1024-byte cutoff: Git LFS skips both, so they pass.
+            fs::write(
+                repo.path().join("header.txt"),
+                format!("{header}oid sha256:{eol}"),
+            )
+            .expect("write header text");
+            fs::write(
+                repo.path().join("padded.dat"),
+                format!(
+                    "{legacy_pointer}{}",
+                    " ".repeat(1024 - legacy_pointer.len())
+                ),
+            )
+            .expect("write padded pointer");
+            run(repo.path(), &["add", "header.txt", "padded.dat"]);
+            run(
+                repo.path(),
+                &["commit", "-qm", "header text and padded pointer"],
+            );
+            reject_outgoing_lfs_push(repo.path(), "origin", None)
+                .expect("exact-header text and a 1024-byte blob must pass");
+
+            // Legacy LFS pointer, no .gitattributes: must be refused.
             fs::write(repo.path().join("legacy.dat"), legacy_pointer)
                 .expect("write legacy pointer");
             run(repo.path(), &["add", "legacy.dat"]);
@@ -5558,12 +5721,60 @@ UU conflict.txt
         }
     }
 
+    /// The outgoing scan takes its base from the current branch's full ref:
+    /// with a tag and a branch named like it, the short name is `heads/main`,
+    /// and a tracking ref under that name must not hide an outgoing pointer.
+    #[test]
+    fn outgoing_lfs_scan_reads_the_current_branch_from_its_full_ref() {
+        let out = |dir: &Path, args: &[&str]| {
+            let output = test_git_cmd(dir).args(args).output().expect("git");
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let bare = tempfile::tempdir().expect("bare remote");
+        run(bare.path(), &["init", "--bare", "-q"]);
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+        let branch = out(repo.path(), &["symbolic-ref", "--short", "HEAD"]);
+        let branch = branch.as_str();
+        fs::write(
+            repo.path().join("asset.bin"),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 12345\n",
+        )
+        .expect("write pointer");
+        run(repo.path(), &["add", "asset.bin"]);
+        run(repo.path(), &["commit", "-qm", "pointer"]);
+        let tip = out(repo.path(), &["rev-parse", "HEAD"]);
+        run(repo.path(), &["branch", &format!("heads/{branch}")]);
+        run(repo.path(), &["tag", branch]);
+        run(
+            repo.path(),
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/heads/{branch}"),
+                &tip,
+            ],
+        );
+        assert_eq!(
+            out(repo.path(), &["symbolic-ref", "--short", "HEAD"]),
+            format!("heads/{branch}")
+        );
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect_err("the outgoing pointer is still seen");
+        assert!(err.contains("Git LFS"), "{err}");
+    }
+
     /// The pointer check follows Git LFS's decoder: forms Git LFS accepts
     /// (surrounding white space, Unicode spaces included, CRLF, extension
-    /// lines, any 64 letters or digits with more after them, a signed size)
+    /// lines, a signed size, one byte under the size cutoff)
     /// are pointers; a header alone, an incomplete oid, a missing or negative
     /// size, keys out of order, an extra line, an extension with a bad oid or
-    /// a repeated priority, and anything over 1024 bytes are not.
+    /// a repeated priority, an oid that is not exactly 64 lowercase hex
+    /// digits, and anything of 1024 bytes or more are not.
     #[test]
     fn git_lfs_pointer_bytes_follow_the_git_lfs_decoder() {
         let hex = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393";
@@ -5572,14 +5783,16 @@ UU conflict.txt
             format!("{v1}\noid sha256:{hex}\nsize 12\n"),
             format!("\n  {v1}\r\noid sha256:{hex}\r\nsize 12\r\n\n"),
             format!("{v1}\next-0-foo sha256:{hex}\noid sha256:{hex}\nsize 12\n"),
-            format!("{v1}\noid sha256:{}\nsize 12\n", hex.to_uppercase()),
-            format!("{v1}\noid sha256:{hex}extra\nsize 12\n"),
             format!("{v1}\noid sha256:{hex}\nsize +12\n"),
             format!("version http://git-media.io/v/2\noid sha256:{hex}\nsize 0"),
             format!("\u{a0}{v1}\noid sha256:{hex}\nsize 12\u{3000}"),
             format!("{v1}\next-0-a sha256:{hex}\next-1-b sha256:{hex}\noid sha256:{hex}\nsize 1"),
             // A repeated key keeps its last value, as in Git LFS's map.
             format!("{v1}\next-0-a md5:x\next-0-a sha256:{hex}\noid sha256:{hex}\nsize 1"),
+            {
+                let base = format!("{v1}\noid sha256:{hex}\nsize 12\n");
+                format!("{base}{}", " ".repeat(1023 - base.len()))
+            },
         ] {
             assert!(is_git_lfs_pointer_bytes(pointer.as_bytes()), "{pointer:?}");
         }
@@ -5604,6 +5817,20 @@ UU conflict.txt
             format!("{v1}\noid sha256:{hex}\nsize 12\n{}", " ".repeat(1024)),
             format!("{v1}\next-0-foo md5:{hex}\noid sha256:{hex}\nsize 12\n"),
             format!("{v1}\next-0-a sha256:{hex}\next-0-b sha256:{hex}\noid sha256:{hex}\nsize 1"),
+            // `oidRE` is `\A[0-9a-f]{64}\z`: no capitals, no other letter, no
+            // suffix, for the pointer's oid and an extension's alike.
+            format!("{v1}\noid sha256:{}\nsize 12\n", hex.to_uppercase()),
+            format!("{v1}\noid sha256:{}\nsize 12\n", "g".repeat(64)),
+            format!("{v1}\noid sha256:{hex}extra\nsize 12\n"),
+            format!(
+                "{v1}\next-0-foo sha256:{}\noid sha256:{hex}\nsize 12\n",
+                hex.to_uppercase()
+            ),
+            // Git LFS skips a blob of 1024 bytes or more.
+            {
+                let base = format!("{v1}\noid sha256:{hex}\nsize 12\n");
+                format!("{base}{}", " ".repeat(1024 - base.len()))
+            },
         ] {
             assert!(
                 !is_git_lfs_pointer_bytes(not_pointer.as_bytes()),
@@ -6333,15 +6560,149 @@ UU conflict.txt
             OutsidePurpose::Stage,
         )
         .expect("production sources");
+        // The resolver honors the user's `GIT_ATTR_NOSYSTEM` as Git does: the
+        // expectation follows the same environment instead of changing it.
+        let disabled = system_attributes_disabled(std::env::var_os("GIT_ATTR_NOSYSTEM"))
+            .expect("GIT_ATTR_NOSYSTEM of the test run");
         assert_eq!(
             production.system_attributes_location,
-            Some(reported.clone())
+            (!disabled).then(|| reported.clone())
         );
         // A Git too old for `git var GIT_ATTR_SYSTEM` is asked where its
         // system config is; the attributes file is beside it.
         assert_eq!(
             system_attributes_beside_system_config(repo.path()).expect("fallback"),
             Some(reported)
+        );
+    }
+
+    /// The filter disambiguation rewrites `filter=unspecified` into a longer
+    /// sentinel: a line it would push to Git's attributes line limit (which Git
+    /// would then ignore) is still read, so a rule a plain `git add` applies is
+    /// never lost and unfiltered bytes never reach the index. A file the rule
+    /// does not name (its filter truly unspecified) stages, a short line
+    /// refuses on its driver as before, and a source naming the sentinel
+    /// itself refuses.
+    #[test]
+    fn filter_disambiguation_never_loses_a_rule_git_reads() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join("a.txt"), "abc\n").expect("write a");
+        fs::write(repo.path().join("plain.txt"), "abc\n").expect("write plain");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "").expect("global");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(
+            &system_cfg,
+            "[filter \"unspecified\"]\n\tclean = tr a-z A-Z\n",
+        )
+        .expect("system");
+        let system_attrs = cfg_dir.path().join("gitattributes");
+        let stage = |path: &str| {
+            git_stage_with_sources(
+                CodingGitStageRequest {
+                    workspace_root: path_to_string(repo.path()),
+                    paths: vec![path.to_string()],
+                    dry_run: false,
+                },
+                sources(&global_cfg, &system_cfg, Some(&system_attrs)),
+            )
+        };
+
+        // 2040 bytes: Git reads it and a plain `git add` would clean `a.txt`.
+        let long = format!("a.txt {}filter=unspecified\n", "text ".repeat(403));
+        assert!(long.trim_end().len() < ATTR_MAX_LINE_LENGTH);
+        fs::write(&system_attrs, &long).expect("long rule");
+        let err = stage("a.txt").expect_err("the long rule is read and its driver refuses");
+        assert!(err.contains("filter=unspecified"), "{err}");
+        assert!(index_lacks(repo.path(), "a.txt"));
+        stage("plain.txt").expect("a file the long rule does not name stages");
+        assert!(!index_lacks(repo.path(), "plain.txt"));
+
+        // The same rule on a short line refuses on its driver, as before.
+        fs::write(&system_attrs, "a.txt filter=unspecified\n").expect("short rule");
+        let err = stage("a.txt").expect_err("a configured driver refuses");
+        assert!(err.contains("filter=unspecified"), "{err}");
+        assert!(index_lacks(repo.path(), "a.txt"));
+
+        // A source naming the sentinel cannot be disambiguated.
+        fs::write(
+            &system_attrs,
+            format!("a.txt filter=unspecified\nb.txt filter={SENTINEL_UNSET_FILTER}\n"),
+        )
+        .expect("sentinel rule");
+        let err = stage("a.txt").expect_err("a sentinel name refuses");
+        assert!(err.contains(SENTINEL_FILTER_PREFIX), "{err}");
+        assert!(index_lacks(repo.path(), "a.txt"));
+    }
+
+    /// The rewrite keeps every line under Git's limit, measured as Git does
+    /// (without the `\n` or `\r\n` end, and without a leading byte order
+    /// mark): one byte under it the line is rewritten in place; at it the line
+    /// is split into one line per state with the same pattern, and Git reads
+    /// the split exactly as the original line. A macro definition, or a
+    /// pattern too long to carry a sentinel, refuses.
+    #[test]
+    fn filter_token_rewrite_keeps_lines_under_git_s_limit() {
+        let sentinel = format!("filter={SENTINEL_UNSPECIFIED_FILTER}");
+        let line = |len: usize, end: &str, bom: bool| {
+            let pad = len - "x text ".len() - sentinel.len();
+            let mut bytes = if bom {
+                b"\xEF\xBB\xBF".to_vec()
+            } else {
+                Vec::new()
+            };
+            bytes.extend(format!("x text{} filter=unspecified{end}", " ".repeat(pad)).into_bytes());
+            bytes
+        };
+        let measured_lines = |bytes: &[u8]| -> Vec<usize> {
+            let bytes = bytes
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .unwrap_or(bytes);
+            bytes
+                .split(|&b| b == b'\n')
+                .map(|l| l.strip_suffix(b"\r").unwrap_or(l).len())
+                .filter(|&len| len > 0)
+                .collect()
+        };
+        for (end, bom) in [("\n", false), ("\r\n", false), ("\n", true), ("", false)] {
+            let under = rewrite_ambiguous_filter_tokens(&line(ATTR_MAX_LINE_LENGTH - 1, end, bom))
+                .expect("one byte under the limit");
+            assert_eq!(
+                measured_lines(&under),
+                vec![ATTR_MAX_LINE_LENGTH - 1],
+                "{end:?} {bom}"
+            );
+            let split = rewrite_ambiguous_filter_tokens(&line(ATTR_MAX_LINE_LENGTH, end, bom))
+                .expect("the limit splits");
+            assert_eq!(
+                String::from_utf8_lossy(
+                    split
+                        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                        .unwrap_or(&split)
+                )
+                .replace('\r', ""),
+                format!("x text\nx {sentinel}\n"),
+                "{end:?} {bom}"
+            );
+            assert_eq!(split.starts_with(b"\xEF\xBB\xBF"), bom);
+        }
+        let macro_line = format!(
+            "[attr]m text{} filter=unspecified\n",
+            " ".repeat(ATTR_MAX_LINE_LENGTH)
+        );
+        assert!(rewrite_ambiguous_filter_tokens(macro_line.as_bytes())
+            .expect_err("a macro is not split")
+            .contains("too long"));
+        let long_pattern = format!("{} filter=unspecified\n", "p".repeat(2025));
+        assert!(rewrite_ambiguous_filter_tokens(long_pattern.as_bytes())
+            .expect_err("a pattern too long for the sentinel")
+            .contains("too long"));
+        let untouched = format!("x{} text\n", " ".repeat(ATTR_MAX_LINE_LENGTH));
+        assert_eq!(
+            rewrite_ambiguous_filter_tokens(untouched.as_bytes()).expect("untouched"),
+            untouched.as_bytes()
         );
     }
 
@@ -6770,8 +7131,36 @@ UU conflict.txt
             status.untracked.iter().any(|f| f.path == ".env"),
             "{status:?}"
         );
-        // An `:(optional)` file that does not exist is unset for Git: the
-        // default excludes file stays in force, nothing is turned off.
+        // An `:(optional)` file that does not exist is unset for a Git that
+        // knows the prefix (2.52 and later): the default excludes file stays
+        // in force, nothing is turned off. An older Git reads the value as a
+        // literal path, and so does the child: the expectation follows the
+        // installed Git, asked directly.
+        let optional_known = !Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .args([
+                "config",
+                "--file",
+                NULL_DEVICE,
+                "--type",
+                "path",
+                "--default",
+            ])
+            .arg(":(optional)/nonexistent/aeroftp-ignore")
+            .args(["--null", "--get", "aeroftp.path-probe"])
+            .output()
+            .expect("probe")
+            .status
+            .success();
+        let passed = |read: &OutsideSources| {
+            read.command_config()
+                .into_iter()
+                .find(|(key, _)| *key == "core.excludesFile")
+                .map(|(_, value)| value)
+        };
+        let expected_optional =
+            (!optional_known).then(|| OsString::from(":(optional)/nonexistent/aeroftp-ignore"));
         fs::write(
             &global_cfg,
             "[core]\n\texcludesFile = :(optional)/nonexistent/aeroftp-ignore\n",
@@ -6779,11 +7168,9 @@ UU conflict.txt
         .expect("optional");
         let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
             .expect("optional sources");
-        assert!(
-            !read
-                .command_config()
-                .iter()
-                .any(|(key, _)| *key == "core.excludesFile"),
+        assert_eq!(
+            passed(&read),
+            expected_optional,
             "a missing optional excludes file must not turn the default off"
         );
         // The same when an earlier scope sets a file: the last value decides
@@ -6819,11 +7206,9 @@ UU conflict.txt
         );
         let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
             .expect("layered optional sources");
-        assert!(
-            !read
-                .command_config()
-                .iter()
-                .any(|(key, _)| *key == "core.excludesFile"),
+        assert_eq!(
+            passed(&read),
+            expected_optional,
             "the last optional value leaves the key unset"
         );
         run(
@@ -6912,12 +7297,46 @@ UU conflict.txt
     #[test]
     fn git_bool_text_follows_git_parse_maybe_bool() {
         for valid in [
-            "", "true", "Yes", "OFF", "0", "1", "-1", "+2", " 1", "1k", "2M", "1g", "0x10", "010",
-            "0", "0k", "0G",
+            "",
+            "true",
+            "Yes",
+            "OFF",
+            "0",
+            "1",
+            "-1",
+            "+2",
+            " 1",
+            "1k",
+            "2M",
+            "1g",
+            "0x10",
+            "010",
+            "0",
+            "0k",
+            "0G",
+            "2147483647",
+            "-2147483648",
+            "2097151k",
         ] {
             assert!(is_git_bool_text(valid), "{valid:?}");
         }
-        for invalid in ["maybe", "1x", "08", "0x", "3000000000", "4g", "1 ", "--1"] {
+        for invalid in [
+            "maybe",
+            "1x",
+            "08",
+            "0x",
+            "3000000000",
+            "4g",
+            "1 ",
+            "--1",
+            // A number that fits Git's parser only until the unit multiplies
+            // it: refused without overflowing.
+            "332306998946228968225951765070086144k",
+            "-332306998946228968225951765070086144g",
+            "0x7fffffffffffffffffffffffffffffffk",
+            "2147483648",
+            "2097152k",
+        ] {
             assert!(!is_git_bool_text(invalid), "{invalid:?}");
         }
     }
