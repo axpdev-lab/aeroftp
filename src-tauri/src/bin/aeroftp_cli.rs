@@ -21963,6 +21963,7 @@ fn build_profile_views(
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
             total: profile_effective_total(p),
+            options: p.get("options"),
         })
         .collect()
 }
@@ -22382,6 +22383,7 @@ fn render_profiles_text(
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
             total: profile_effective_total(p),
+            options: p.get("options"),
         })
         .collect();
     let summary = ftp_client_gui_lib::storage_dedup::aggregate(&views);

@@ -258,10 +258,12 @@ fn host_is_plain_http(host: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
 }
 
-fn webdav_scheme_is_https(options: &serde_json::Map<String, Value>) -> bool {
-    let Some(rule) = rule(WEBDAV_SCHEME_KEY) else {
-        return false;
-    };
+/// The WebDAV scheme a profile saves, under every spelling the loader reads:
+/// the value of the last spelling in key order, when it is a string, as the
+/// GUI's `loadedWebdavScheme` reads it before it hands the connect its
+/// `tls_mode`.
+pub fn loaded_webdav_scheme(options: &serde_json::Map<String, Value>) -> Option<&str> {
+    let rule = rule(WEBDAV_SCHEME_KEY)?;
     let mut values: Vec<_> = options
         .iter()
         .filter(|(key, value)| {
@@ -269,10 +271,11 @@ fn webdav_scheme_is_https(options: &serde_json::Map<String, Value>) -> bool {
         })
         .collect();
     values.sort_by_key(|(key, _)| *key);
-    values
-        .last()
-        .and_then(|(_, value)| value.as_str())
-        .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
+    values.last().and_then(|(_, value)| value.as_str())
+}
+
+fn webdav_scheme_is_https(options: &serde_json::Map<String, Value>) -> bool {
+    loaded_webdav_scheme(options).is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
 }
 
 /// One relaxing option the user chose to keep on an import: the profile's

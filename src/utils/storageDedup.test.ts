@@ -29,6 +29,7 @@ interface MakeProfileOpts {
     username?: string;
     used?: number;
     total?: number;
+    options?: ServerProfile['options'];
 }
 
 const make = (opts: MakeProfileOpts): ServerProfile => ({
@@ -39,6 +40,7 @@ const make = (opts: MakeProfileOpts): ServerProfile => ({
     username: opts.username ?? '',
     protocol: opts.protocol,
     providerId: opts.providerId,
+    ...(opts.options ? { options: opts.options } : {}),
     lastQuota:
         typeof opts.used === 'number' && typeof opts.total === 'number'
             ? { used: opts.used, total: opts.total, fetched_at: '2026-05-03T00:00:00Z' }
@@ -513,6 +515,172 @@ describe('storageDedup', () => {
         { "host": "foo://localhost", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" }
     ];
     /* dedup-generic-webdav-cases:end */
+
+    // The scheme each surface hands the connect moves the port where the URL
+    // reads none (a `://` in a path or a query, an unknown scheme): the GUI
+    // sends the saved `webdavScheme`, AeroCloud and MCP/CLI add a preset's
+    // default when the preset owns the address. One table for both twins: the
+    // Rust test reads the JSON between the markers
+    // (`the_webdav_scheme_moves_the_port_as_each_surface_reads_it`).
+    /* dedup-webdav-scheme-cases:begin */
+    const DEDUP_WEBDAV_SCHEME_CASES: Array<{
+        host: string; port: number; providerId?: string; options: Record<string, unknown>; key: string;
+    }> = [
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"webdavScheme":"http"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":80,"options":{},"key":"webdav-host:nas.home:443~80~80~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":80,"options":{"webdavScheme":"https"},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"webdavScheme":"HTTP"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"tls_mode":"http"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"tlsMode":"http"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"webdavScheme":"auto"},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"tls_mode":"http","webdavScheme":"https"},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":8443,"options":{"webdavScheme":"http"},"key":"webdav-host:nas.home:8443:alice"},
+        {"host":"foo://nas.home","port":8443,"options":{"webdavScheme":"http"},"key":"webdav-host:foo:80:alice"},
+        {"host":"127.0.0.1/dav?next=https://x","port":8443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:127.0.0.1:alice"},
+        {"host":"remote.example/dav?next=https://x","port":8443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:remote.example:alice"},
+        {"host":"127.0.0.1/dav?next=https://x","port":8443,"providerId":"megacmd-webdav","options":{"endpoint":"https://remote.example"},"key":"webdav-host:127.0.0.1:alice"},
+        {"host":"127.0.0.1/dav?next=https://x","port":8443,"providerId":"megacmd-webdav","options":{"webdavScheme":"https"},"key":"webdav-host:127.0.0.1:alice"},
+        {"host":"local.webdav.filen.io/dav?next=https://x","port":8443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host:local.webdav.filen.io:alice"},
+        {"host":"foo://0x7f.1","port":8443,"options":{},"key":"webdav-host:foo:alice"},
+        {"host":"foo://167772161","port":8443,"options":{},"key":"webdav-host:foo:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"foo://remote.example","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"endpoint":"https://remote.example"},"key":"webdav-host:foo:80~443~443~443:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"webdavScheme":"auto"},"key":"webdav-host:foo:80~443~443~443:alice"},
+        {"host":"foo://local.webdav.filen.io","port":443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"foo://127.0.0.1","port":443,"options":{},"key":"webdav-host:foo:alice"},
+        {"host":"127.0.0.1","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:127.0.0.1:4443:alice"},
+        {"host":"","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host::4443:alice"},
+        {"host":"","port":0,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host::1900:alice"},
+        {"host":"h.test/dav:123 ","port":443,"providerId":"quotaless-webdav","options":{},"key":"webdav-host:h.test:8080~443~443~443:alice"},
+        {"host":"h.test/dav:123 ","port":0,"providerId":"quotaless-webdav","options":{},"key":"webdav-host:h.test:8080:alice"},
+        {"host":"","port":0,"providerId":"tabdigital-webdav","options":{},"key":"webdav:tabdigital::alice"},
+        {"host":"","port":0,"providerId":"koofr","options":{},"key":"family:koofr:alice"},
+        {"host":"nas.home","port":0,"options":{},"key":"webdav-host:nas.home:alice"},
+        {"host":"","port":8443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host::1900~-~-~8443:alice"},
+        {"host":":4443","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host::4443:4443:alice"},
+        {"host":"h.test/dav:123 ","port":443,"providerId":"filen-desktop-s3","options":{},"key":"webdav-host:h.test:alice"},
+        {"host":"foo://localhost","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"}
+    ];
+    /* dedup-webdav-scheme-cases:end */
+
+    // Text the keys read as Rust reads it: `trim` strips U+0085 and keeps
+    // U+FEFF, lowercasing is ASCII only (`É` stays `É`), and a WebDAV key keeps
+    // a leading `www.` while every other protocol drops it. One table for both
+    // twins (`the_keys_read_text_as_rust_reads_it`).
+    /* dedup-text-normalization-cases:begin */
+    const DEDUP_TEXT_NORMALIZATION_CASES: Array<{
+        protocol: string; host: string; port: number; username: string;
+        providerId?: string; options?: Record<string, unknown>; key: string;
+    }> = [
+        {"protocol":"webdav","host":"www.example.com","port":443,"username":"alice","key":"webdav-host:www.example.com:alice"},
+        {"protocol":"webdav","host":"example.com","port":443,"username":"alice","key":"webdav-host:example.com:alice"},
+        {"protocol":"webdav","host":"https://{username}.example.com","port":443,"username":"www","key":"webdav-host:www.example.com:www"},
+        {"protocol":"webdav","host":"https://www.example.com","port":443,"username":"www","key":"webdav-host:www.example.com:www"},
+        {"protocol":"webdav","host":"https://WWW.Example.com:8443/dav","port":443,"username":"alice","key":"webdav-host:www.example.com:8443:alice"},
+        {"protocol":"webdav","host":"www.cloud.example","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:nextcloud:www.cloud.example:alice"},
+        {"protocol":"webdav","host":"cloud.example","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:nextcloud:cloud.example:alice"},
+        {"protocol":"webdav","host":"https://www.murena.io/remote.php/dav/files/alice","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:murena:alice"},
+        {"protocol":"webdav","host":"https://murena.io/remote.php/dav/files/alice","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:murena:alice"},
+        {"protocol":"sftp","host":"www.example.com","port":22,"username":"alice","key":"host:sftp:example.com:22:alice"},
+        {"protocol":"sftp","host":"example.com","port":22,"username":"alice","key":"host:sftp:example.com:22:alice"},
+        {"protocol":"webdav","host":"\u0085nas.home\u0085","port":8443,"username":"\u0085alice\u0085","key":"webdav-host:nas.home:8443:alice"},
+        {"protocol":"webdav","host":"\ufeffnas.home\ufeff","port":8443,"username":"\ufeffalice\ufeff","key":"webdav-host:\ufeffnas.home\ufeff:8443:\ufeffalice\ufeff"},
+        {"protocol":"sftp","host":"\u0085nas.home\u0085","port":22,"username":"\u0085alice\u0085","key":"host:sftp:nas.home:22:alice"},
+        {"protocol":"sftp","host":"\ufeffnas.home\ufeff","port":22,"username":"\ufeffalice\ufeff","key":"host:sftp:\ufeffnas.home\ufeff:22:\ufeffalice\ufeff"},
+        {"protocol":"webdav","host":"nas.home","port":443,"username":"\u00c9:alice","key":"webdav-host:nas.home:\u00c9%3Aalice"},
+        {"protocol":"webdav","host":"nas.home","port":443,"username":"\u00e9:alice","key":"webdav-host:nas.home:\u00e9%3Aalice"},
+        {"protocol":"sftp","host":"nas.home","port":22,"username":"\u00c9lise","key":"host:sftp:nas.home:22:\u00c9lise"},
+        {"protocol":"sftp","host":"nas.home","port":22,"username":"\u00e9lise","key":"host:sftp:nas.home:22:\u00e9lise"},
+        {"protocol":"webdav","host":"https://nas.home","port":443,"username":"alice","options":{"webdavScheme":"HTTP\u0085"},"key":"webdav-host:nas.home:alice"},
+        {"protocol":"webdav","host":"\u0085nas.home/dav?next=https://x\u0085","port":8443,"username":"alice","key":"webdav-host:nas.home:alice"}
+    ];
+    /* dedup-text-normalization-cases:end */
+
+    // A hosted Nextcloud preset is recognised on the host the template names,
+    // so a template keys as its literal host (`a_hosted_template_keys_as_its_literal_host`).
+    /* dedup-hosted-template-cases:begin */
+    const DEDUP_HOSTED_TEMPLATE_CASES: Array<{
+        protocol: string; host: string; port: number; username: string; providerId?: string; key: string;
+    }> = [
+        {"protocol":"webdav","host":"https://{username}.murena.io","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:murena:alice"},
+        {"protocol":"webdav","host":"https://alice.murena.io","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:murena:alice"},
+        {"protocol":"webdav","host":"https://{username}.felicloud.com/remote.php/dav/files/alice/","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:felicloud:alice"},
+        {"protocol":"webdav","host":"https://alice.felicloud.com/remote.php/dav/files/alice/","port":443,"username":"alice","providerId":"nextcloud","key":"webdav:felicloud:alice"},
+        {"protocol":"webdav","host":"https://{username}.tab.digital","port":443,"username":"fie","providerId":"nextcloud","key":"webdav:tabdigital:fie.tab.digital:fie"},
+        {"protocol":"webdav","host":"https://fie.tab.digital","port":443,"username":"fie","providerId":"nextcloud","key":"webdav:tabdigital:fie.tab.digital:fie"},
+        {"protocol":"webdav","host":"https://{username}.tab.digital","port":443,"username":"a..b","providerId":"nextcloud","key":"webdav:tabdigital:{username}.tab.digital:a..b"},
+        {"protocol":"webdav","host":"https://{username}/remote.php/dav/files/x/","port":443,"username":"murena.io","providerId":"nextcloud","key":"webdav:murena:murena.io"},
+        {"protocol":"webdav","host":"https://murena.io/remote.php/dav/files/x/","port":443,"username":"murena.io","providerId":"nextcloud","key":"webdav:murena:murena.io"},
+        {"protocol":"webdav","host":"https://cloud.{username}","port":443,"username":"felicloud.com","providerId":"nextcloud","key":"webdav:felicloud:felicloud.com"},
+        {"protocol":"webdav","host":"https://cloud.felicloud.com","port":443,"username":"felicloud.com","providerId":"nextcloud","key":"webdav:felicloud:felicloud.com"},
+        {"protocol":"webdav","host":"https://fie.{username}","port":443,"username":"tab.digital","providerId":"nextcloud","key":"webdav:tabdigital:fie.tab.digital:tab.digital"},
+        {"protocol":"webdav","host":"https://fie.tab.digital","port":443,"username":"tab.digital","providerId":"nextcloud","key":"webdav:tabdigital:fie.tab.digital:tab.digital"}
+    ];
+    /* dedup-hosted-template-cases:end */
+
+    const textKey = (c: { protocol: string; host: string; port: number; username: string; providerId?: string; options?: Record<string, unknown> }) =>
+        getStorageDedupKey(make({
+            id: 't', protocol: c.protocol as ServerProfile['protocol'], host: c.host, port: c.port, username: c.username,
+            providerId: c.providerId, options: c.options as ServerProfile['options'],
+        }));
+
+    it('the keys read text as Rust reads it', () => {
+        for (const c of DEDUP_TEXT_NORMALIZATION_CASES) {
+            expect(textKey(c), JSON.stringify(c)).toBe(c.key);
+        }
+        const [www, apex, wwwTemplate, wwwLiteral] = DEDUP_TEXT_NORMALIZATION_CASES.map(textKey);
+        expect(www).not.toBe(apex);
+        expect(wwwTemplate).toBe(wwwLiteral);
+        const rows = DEDUP_TEXT_NORMALIZATION_CASES.map(textKey);
+        expect(rows[5]).not.toBe(rows[6]);
+        expect(rows[7]).toBe(rows[8]);
+        expect(rows[9]).toBe(rows[10]);
+        expect(rows[15]).not.toBe(rows[16]);
+        expect(rows[17]).not.toBe(rows[18]);
+    });
+
+    it('a hosted template keys as its literal host', () => {
+        const keys = DEDUP_HOSTED_TEMPLATE_CASES.map((c) => {
+            const key = textKey(c);
+            expect(key, JSON.stringify(c)).toBe(c.key);
+            return key;
+        });
+        expect(keys[0]).toBe(keys[1]);
+        expect(keys[2]).toBe(keys[3]);
+        expect(keys[4]).toBe(keys[5]);
+        expect(keys[0].startsWith('webdav:murena:')).toBe(true);
+        expect(keys[2].startsWith('webdav:felicloud:')).toBe(true);
+        expect(keys[4].startsWith('webdav:tabdigital:')).toBe(true);
+        // The preset's domain written by the user name itself.
+        expect(keys[7]).toBe(keys[8]);
+        expect(keys[9]).toBe(keys[10]);
+        expect(keys[11]).toBe(keys[12]);
+        expect(keys[7].startsWith('webdav:murena:')).toBe(true);
+        expect(keys[9].startsWith('webdav:felicloud:')).toBe(true);
+        expect(keys[11].startsWith('webdav:tabdigital:')).toBe(true);
+    });
+
+    it('the WebDAV scheme moves the port as each surface reads it', () => {
+        for (const c of DEDUP_WEBDAV_SCHEME_CASES) {
+            const key = getStorageDedupKey(make({
+                id: 's', protocol: 'webdav', host: c.host, port: c.port, username: 'alice',
+                providerId: c.providerId, options: c.options as ServerProfile['options'],
+            }));
+            expect(key, `${c.host} port ${c.port} ${JSON.stringify(c.options)}`).toBe(c.key);
+        }
+        const key = (port: number, options: Record<string, unknown>) => getStorageDedupKey(make({
+            id: 's', protocol: 'webdav', host: 'nas.home/dav?next=https://other.example', port, username: 'alice',
+            options: options as ServerProfile['options'],
+        }));
+        // `http` on 8443 opens 80, `auto` on 443 opens 443: two servers.
+        expect(key(8443, { webdavScheme: 'http' })).not.toBe(key(443, {}));
+        // On `http` the URL opens 80 whatever the port field: one server.
+        // (`auto` on 80 is not it: AeroCloud reads the field's `:` as a port
+        // of its own and leaves the port field out, so it opens 443.)
+        expect(key(8443, { webdavScheme: 'http' })).toBe(key(443, { webdavScheme: 'http' }));
+    });
 
     // A `{username}` placeholder is filled on every connect, so a template
     // keys as what it opens for the profile's user name; a name the connect

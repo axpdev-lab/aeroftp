@@ -14783,6 +14783,7 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                         username: "alice",
                         used: None,
                         total: None,
+                        options: None,
                     })
                 };
                 assert_eq!(
@@ -14866,6 +14867,7 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                     username: "alice",
                     used: Some(3_000_000_000),
                     total: Some(1_000_000_000_000),
+                    options: None,
                 },
                 ProfileView {
                     id: "imported",
@@ -14876,6 +14878,7 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                     username: &imported.username,
                     used: Some(3_000_000_000),
                     total: Some(1_000_000_000_000),
+                    options: None,
                 },
             ];
             let summary = aggregate(&profiles);

@@ -24,7 +24,8 @@ import {
     ProtocolClass,
     getProfileProtocolClass,
 } from '../types';
-import { canonicalPresetId } from '../providers/connectionManifest';
+import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
+import { connectTlsMode, isRelaxedValue, loadedWebdavScheme, presetOwnsProfileAddress } from './profileSecurity';
 import { splitInlineHostPort } from './launchUrlProfile';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
@@ -105,9 +106,30 @@ const S3_PRESET_IDS = new Set<string>([
 ]);
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */
-export const normalizeHost = (raw: string | undefined): string => {
+/**
+ * What Rust's `str::trim` strips: the Unicode `White_Space` characters at
+ * either end (U+0085 included, U+FEFF not), where JS `trim` strips U+FEFF and
+ * keeps U+0085. Used wherever this module mirrors a Rust `trim`.
+ */
+const RUST_WHITE_SPACE = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
+const RUST_TRIM = new RegExp(`^[${RUST_WHITE_SPACE}]+|[${RUST_WHITE_SPACE}]+$`, 'g');
+export const rustTrim = (text: string): string => text.replace(RUST_TRIM, '');
+
+/**
+ * What Rust's `to_ascii_lowercase` does: `A` to `Z` lowercased, every other
+ * character kept (`É` stays `É`), where JS `toLowerCase` folds all of Unicode.
+ */
+export const asciiLower = (text: string): string => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
+
+/**
+ * The server's authority as every key reads it: no scheme, path, query,
+ * fragment or userinfo, lowercased (ASCII). Unlike `normalizeHost` it keeps a
+ * leading `www.`: a WebDAV key reads it so (`webDavKeyHost`). Mirrors the Rust
+ * `host_authority`.
+ */
+const hostAuthority = (raw: string | undefined): string => {
     if (!raw) return '';
-    let s = raw.trim().toLowerCase();
+    let s = asciiLower(rustTrim(raw));
     for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
@@ -129,10 +151,12 @@ export const normalizeHost = (raw: string | undefined): string => {
     if (at !== -1) {
         s = s.slice(at + 1);
     }
-    if (s.startsWith('www.')) {
-        s = s.slice(4);
-    }
     return s;
+};
+
+export const normalizeHost = (raw: string | undefined): string => {
+    const s = hostAuthority(raw);
+    return s.startsWith('www.') ? s.slice(4) : s;
 };
 
 const looksLikeOpaqueToken = (s: string): boolean => {
@@ -149,10 +173,10 @@ const looksLikeOpaqueToken = (s: string): boolean => {
  */
 export const normalizeUser = (raw: string | undefined): string | undefined => {
     if (!raw) return undefined;
-    const trimmed = raw.trim();
+    const trimmed = rustTrim(raw);
     if (!trimmed) return undefined;
     if (looksLikeOpaqueToken(trimmed)) return undefined;
-    return trimmed.toLowerCase();
+    return asciiLower(trimmed);
 };
 
 /**
@@ -220,7 +244,7 @@ const fastHashHex = (input: string): string => {
 };
 
 const accessKeyHash = (accessKey: string): string => {
-    return fastHashHex((accessKey || '').trim()).slice(0, 16);
+    return fastHashHex(rustTrim(accessKey || '')).slice(0, 16);
 };
 
 /**
@@ -249,10 +273,10 @@ const isWebDavPreset = (providerId: string | undefined): boolean =>
  * `webdav_scheme_port`.
  */
 const webDavSchemePort = (rawHost: string | undefined): number | undefined => {
-    const trimmed = (rawHost || '').trim();
+    const trimmed = rustTrim(rawHost || '');
     const sep = trimmed.indexOf('://');
     if (sep < 0) return undefined;
-    const scheme = trimmed.slice(0, sep).toLowerCase();
+    const scheme = asciiLower(trimmed.slice(0, sep));
     if (scheme === 'http' || scheme === 'webdav' || scheme === 'dav') return 80;
     if (scheme === 'https' || scheme === 'webdavs' || scheme === 'davs') return 443;
     return undefined;
@@ -275,7 +299,7 @@ const defaultWebDavPort = (rawHost: string | undefined): number => webDavSchemeP
  */
 const puterAccount = (rawHost: string | undefined): string => {
     if (!rawHost) return '';
-    let s = rawHost.trim().toLowerCase();
+    let s = asciiLower(rustTrim(rawHost));
     for (const scheme of ['https://', 'http://', 'webdavs://', 'webdav://', 'davs://', 'dav://']) {
         if (s.startsWith(scheme)) {
             s = s.slice(scheme.length);
@@ -395,7 +419,7 @@ const isHostLabel = (username: string): boolean =>
  */
 const expandUsernameInWebDavUrl = (url: string, username: string): string | undefined => {
     if (!url.includes(USERNAME_TEMPLATE)) return url;
-    const trimmed = username.trim();
+    const trimmed = rustTrim(username);
     if (!trimmed || username.includes(USERNAME_TEMPLATE)) return undefined;
     const control = [...username].some((c) => {
         const code = c.codePointAt(0) ?? 0;
@@ -422,11 +446,11 @@ const expandUsernameInWebDavUrl = (url: string, username: string): string | unde
  * `WebDavConfig::is_local_or_filen_host`.
  */
 const isLocalOrFilenHost = (rawHost: string): boolean => {
-    const trimmed = rawHost.trim();
+    const trimmed = rustTrim(rawHost);
     if (!trimmed) return false;
     let name: string;
     try {
-        name = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname.toLowerCase();
+        name = asciiLower(new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname);
     } catch {
         return false;
     }
@@ -448,10 +472,15 @@ const isLocalOrFilenHost = (rawHost: string): boolean => {
  * the default of the scheme the builder then picks. `undefined` when it builds
  * no URL a parser takes. Mirrors the Rust `webdav_url_port`.
  */
-const webDavUrlPort = (rawHost: string, port: number, username: string): number | undefined => {
-    const host = rawHost.trim();
-    const effective = port || 443;
-    const scheme = effective === 443 ? 'https' : effective === 80 ? 'http' : isLocalOrFilenHost(rawHost) ? 'http' : 'https';
+const webDavUrlPort = (rawHost: string, port: number, username: string, extra: SurfaceExtra = {}): number | undefined => {
+    const host = rustTrim(rawHost);
+    const effective = port || presetWebDavPort(extra.providerId);
+    const mode = extra.tlsMode === undefined ? undefined : asciiLower(extra.tlsMode);
+    const scheme = mode === 'http' ? 'http'
+        : mode === 'https' ? 'https'
+        : effective === 443 ? 'https'
+        : effective === 80 ? 'http'
+        : isLocalOrFilenHost(rawHost) ? 'http' : 'https';
     const suffix = (scheme === 'https' && effective === 443) || (scheme === 'http' && effective === 80) ? '' : `:${effective}`;
     // The first `://` ends the scheme, as the Rust `split_once("://")` reads it.
     const schemeEnd = host.indexOf('://');
@@ -491,10 +520,12 @@ const webDavUrlPort = (rawHost: string, port: number, username: string): number 
  * `h.test/dav:99999` read no port and open 443, and `https://nas.home:8443`
  * opens 443. Mirrors the Rust `aerocloud_webdav_port`.
  */
-const aeroCloudWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined => {
+const aeroCloudWebDavPort = (
+    rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
+): number | undefined => {
     const server = fieldPort && rawHost && !rawHost.includes(':') ? `${rawHost}:${fieldPort}` : rawHost;
     const { host, port } = parseServerField(server);
-    return webDavUrlPort(host, port ?? 0, username);
+    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? 0, username, extra);
 };
 
 /**
@@ -516,8 +547,10 @@ const withoutPortSuffix = (host: string): string => {
  * 443 opens 443 there, and `https://nas.home:8443` opens 443. #1712 stops the
  * cut for WebDAV (`connect_host`). Mirrors the Rust `gui_saved_webdav_port`.
  */
-const guiSavedWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined =>
-    fieldPort > 65535 ? undefined : webDavUrlPort(withoutPortSuffix(rawHost), fieldPort, username);
+const guiSavedWebDavPort = (
+    rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
+): number | undefined =>
+    fieldPort > 65535 ? undefined : webDavUrlPort(withoutPortSuffix(rawHost), fieldPort, username, extra);
 
 /**
  * The port the GUI opens for a WebDAV profile from the connect form (Quick
@@ -526,11 +559,13 @@ const guiSavedWebDavPort = (rawHost: string, fieldPort: number, username: string
  * connect reads it as from My Servers. So `nas.home:8443` on the port field
  * 443 opens 8443 here. Mirrors the Rust `gui_form_webdav_port`.
  */
-const guiFormWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined => {
+const guiFormWebDavPort = (
+    rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
+): number | undefined => {
     const inline = splitInlineHostPort(rawHost);
     return inline
-        ? guiSavedWebDavPort(inline.host, inline.port, username)
-        : guiSavedWebDavPort(rawHost, fieldPort, username);
+        ? guiSavedWebDavPort(inline.host, inline.port, username, extra)
+        : guiSavedWebDavPort(rawHost, fieldPort, username, extra);
 };
 
 /**
@@ -538,8 +573,74 @@ const guiFormWebDavPort = (rawHost: string, fieldPort: number, username: string)
  * whole and the port field to `WebDavConfig`. Mirrors the Rust
  * `cli_webdav_port`.
  */
-const cliWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined =>
-    webDavUrlPort(rawHost, fieldPort % 65536, username);
+const cliWebDavPort = (
+    rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
+): number | undefined =>
+    webDavUrlPort(presetWebDavServer(extra.providerId, rawHost) ?? rawHost, fieldPort % 65536, username, extra);
+
+/** What a WebDAV connect reads from the `extra` a surface hands it. */
+interface SurfaceExtra {
+    /** `tls_mode`: `http`, `https`, anything else the auto rule. */
+    tlsMode?: string;
+    /** `provider_id`: the preset whose port a missing port falls back to. */
+    providerId?: string;
+}
+
+/** The WebDAV preset a provider id names, as `connection_manifest::preset` finds it. */
+const webDavPreset = (providerId: string | undefined) => {
+    const preset = providerId ? getConnectionPreset(providerId) : undefined;
+    return preset?.protocol === 'webdav' ? preset : undefined;
+};
+
+/**
+ * The port a WebDAV connect opens when it gets none (`effective_port`): the
+ * preset's (4443 for MEGAcmd, 1900 for Filen Desktop), else WebDAV's 443.
+ * Mirrors the Rust `ProviderConfig::default_port`.
+ */
+const presetWebDavPort = (providerId: string | undefined): number => {
+    const port = (webDavPreset(providerId)?.defaults as Record<string, unknown> | undefined)?.port;
+    return typeof port === 'number' && Number.isInteger(port) && port >= 0 && port <= 65535 ? port : 443;
+};
+
+/**
+ * The server a preset puts in an empty host (`apply_webdav_profile_defaults`,
+ * which `profile_connection_extra` runs for AeroCloud, MCP and the CLI), or
+ * undefined when the host is not empty or the preset has none.
+ */
+const presetWebDavServer = (providerId: string | undefined, host: string): string | undefined => {
+    if (rustTrim(host)) return undefined;
+    const preset = webDavPreset(providerId);
+    if (!preset || preset.generic) return undefined;
+    const server = (preset.defaults as Record<string, unknown>).server;
+    return typeof server === 'string' && rustTrim(server) ? rustTrim(server) : undefined;
+};
+
+/**
+ * The `extra` each surface hands the WebDAV connect. The GUI sends the preset
+ * id and the saved scheme alone (`connectTlsMode`); AeroCloud, MCP and the
+ * CLI build theirs in `profile_loader::profile_connection_extra`, which also
+ * lends a preset's default (`webdavScheme: http` for MEGAcmd and Filen
+ * Desktop) to a profile that saves none, a relaxed default only when the
+ * preset owns the profile's address (`presetOwnsProfileAddress`). The scheme
+ * moves the port only where the URL reads none (a `://` in a path or a
+ * query): `nas.home/dav?next=https://x` on 8443 is 80 on `http` and 443 on
+ * `auto`; the preset id gives a missing port the preset's (4443 for
+ * MEGAcmd). Mirrors the Rust `webdav_surface_extras`.
+ */
+const webDavSurfaceExtras = (server: ServerProfile): { gui: SurfaceExtra; loader: SurfaceExtra } => {
+    const providerId = server.providerId === undefined ? undefined : rustTrim(server.providerId) || undefined;
+    const gui = { tlsMode: connectTlsMode('webdav', server.options), providerId };
+    const saved = loadedWebdavScheme(server.options);
+    if (saved !== undefined) return { gui, loader: { tlsMode: saved, providerId } };
+    const presetId = canonicalPresetId(server.providerId);
+    const preset = presetId ? getConnectionPreset(presetId) : undefined;
+    const fallback = preset?.protocol === 'webdav'
+        ? (preset.defaults as Record<string, unknown>).webdavScheme
+        : undefined;
+    const lent = typeof fallback === 'string'
+        && (!isRelaxedValue('webdavScheme', fallback) || presetOwnsProfileAddress({ ...server, protocol: 'webdav' }));
+    return { gui, loader: { tlsMode: lent ? fallback : undefined, providerId } };
+};
 
 /**
  * The server field the key reads its host from: `{username}` filled as the
@@ -585,7 +686,9 @@ const webDavKeyAccount = (userNorm: string | undefined, id: string): string =>
 const effectiveWebDavEndpoint = (
     server: ServerProfile,
 ): { host: string; ports: Array<number | undefined> } => {
-    const normalized = normalizeHost(keyHostSource(server.host ?? '', server.username ?? ''));
+    // A WebDAV key keeps `www.`: `www.example.com` and `example.com` can be
+    // two servers (`hostAuthority`, not `normalizeHost`).
+    const normalized = hostAuthority(keyHostSource(server.host ?? '', server.username ?? ''));
     // The last `:` splits off the port when what follows is digits only
     // (none: `foo:` is `foo` with no port) and a host stands before it, as
     // the Rust `rsplit_once(':')` does.
@@ -595,11 +698,12 @@ const effectiveWebDavEndpoint = (
     const raw = server.host ?? '';
     const field = server.port || 0;
     const username = server.username ?? '';
+    const { gui, loader } = webDavSurfaceExtras(server);
     const surfaces = [
-        aeroCloudWebDavPort(raw, field, username),
-        guiSavedWebDavPort(raw, field, username),
-        guiFormWebDavPort(raw, field, username),
-        cliWebDavPort(raw, field, username),
+        aeroCloudWebDavPort(raw, field, username, loader),
+        guiSavedWebDavPort(raw, field, username, gui),
+        guiFormWebDavPort(raw, field, username, gui),
+        cliWebDavPort(raw, field, username, loader),
     ];
     const opened = new Set(surfaces.filter((port): port is number => port !== undefined));
     if (opened.size === 0) return { host, ports: [written ?? webDavSchemePort(raw) ?? (field || defaultWebDavPort(raw))] };
@@ -630,7 +734,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     // saved before the preset existed and the one an rclone import names after
     // the host count one account twice.
     const hostedPreset = canonical === 'nextcloud' && proto === 'webdav'
-        ? hostedNextcloudPresetForHost(server.host)
+        ? hostedNextcloudPresetForHost(keyHostSource(server.host ?? '', server.username ?? ''))
         : undefined;
     const providerId = hostedPreset
         ? (canonicalPresetId(hostedPreset) ?? hostedPreset)
@@ -663,7 +767,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             return `webdav:puter-webdav:${userOrId}`;
         }
         if (isUserHostedWebDavPreset(providerId)) {
-            const { host, ports } = effectiveWebDavEndpoint(server);
+            const { host, ports } = effectiveWebDavEndpoint({ ...server, providerId });
             const label = webDavPortLabel(ports);
             const portPart = label === undefined ? '' : `:${label}`;
             return `webdav:${providerId}:${host}${portPart}:${webDavKeyAccount(userNorm, server.id)}`;
@@ -677,7 +781,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         // too: one username on two of them is two accounts. Mirrors the Rust
         // `dedup_key`.
         if (providerId && HOSTED_NEXTCLOUD_PRESET_DOMAINS.some(([, id]) => id === providerId)) {
-            const { host, ports } = effectiveWebDavEndpoint(server);
+            const { host, ports } = effectiveWebDavEndpoint({ ...server, providerId });
             const serverPart = hostedPresetHasRegionalServers(providerId) ? `${host}:` : '';
             const label = webDavPortLabel(ports);
             return label === undefined
@@ -691,7 +795,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         // opens (`webDavPortLabel`), 443 left out as for the user-hosted
         // presets: the same host on another port is another server and
         // another quota.
-        const { host, ports } = effectiveWebDavEndpoint(server);
+        const { host, ports } = effectiveWebDavEndpoint({ ...server, providerId });
         const label = webDavPortLabel(ports);
         const portPart = label === undefined ? '' : `:${label}`;
         return `webdav-host:${host}${portPart}:${webDavKeyAccount(userNorm, server.id)}`;

@@ -1184,6 +1184,7 @@ fn profile_dedup_key(
         username,
         used: quota_u64(profile, "used"),
         total: quota_u64(profile, "total"),
+        options: profile.get("options"),
     };
     user_crypto::metadata_tag(root_key, b"dedup-key", &dedup_key(&view))
 }
@@ -24190,6 +24191,7 @@ mod tests {
                 username: "alice",
                 used: None,
                 total: None,
+                options: None,
             })
         };
         // The facts the test stands on, read from the key itself.
@@ -24391,6 +24393,7 @@ mod tests {
                 username: "alice",
                 used: None,
                 total: None,
+                options: None,
             })
         };
         assert_ne!(key_of("h.test/dav:123"), key_of("h.test/dav:123 "));
