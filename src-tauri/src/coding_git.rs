@@ -2744,14 +2744,16 @@ fn resolve_effective_attributes_file(
 /// Whether a filter driver named `driver` is configured in the effective
 /// config (system, global and repository scopes in Git's order, last value
 /// wins), so a driver literally named `unset` or `unspecified` defined only in
-/// the system config is still told apart from an unset attribute.
+/// the system config is still told apart from an unset attribute. A command
+/// key counts when it is non-empty; `required` is read as Git reads it, a
+/// boolean, so a bare `required` key (no `=`) counts as `true`.
 fn has_configured_filter_driver(
     root: &Path,
     driver: &str,
     global_config_override: Option<&Path>,
     system_config_override: Option<&Path>,
 ) -> Result<bool, String> {
-    for suffix in ["clean", "smudge", "process", "required"] {
+    for suffix in ["clean", "smudge", "process"] {
         let key = format!("filter.{driver}.{suffix}");
         if read_effective_git_config_entry(
             root,
@@ -2765,7 +2767,14 @@ fn has_configured_filter_driver(
             return Ok(true);
         }
     }
-    Ok(false)
+    let required = read_effective_git_config_entry(
+        root,
+        &format!("filter.{driver}.required"),
+        Some("bool"),
+        global_config_override,
+        system_config_override,
+    )?;
+    Ok(required.is_some_and(|value| value.trim_ascii() == b"true"))
 }
 
 /// Typed canonical repository destination used to compare whether fetch and
@@ -5021,6 +5030,28 @@ UU conflict.txt
 
         reject_disabled_filters_for_stage_with_config(repo.path(), &paths, Some(&global_cfg), None)
             .expect("with no driver configured anywhere `unset` is an unset attribute");
+
+        // A bare `required` key (no `=`) is boolean true for Git, which then
+        // refuses the missing clean command: the preflight must refuse too.
+        fs::write(&system_cfg, "[filter \"unset\"]\n\trequired\n").expect("write system cfg");
+        let err = reject_disabled_filters_for_stage_with_config(
+            repo.path(),
+            &paths,
+            Some(&global_cfg),
+            Some(&system_cfg),
+        )
+        .expect_err("a bare `required` key must count as a configured driver");
+        assert!(err.contains("filter=unset"), "{err}");
+
+        fs::write(&system_cfg, "[filter \"unset\"]\n\trequired = false\n")
+            .expect("write system cfg");
+        reject_disabled_filters_for_stage_with_config(
+            repo.path(),
+            &paths,
+            Some(&global_cfg),
+            Some(&system_cfg),
+        )
+        .expect("`required = false` with no command is no driver for Git either");
     }
 
     #[cfg(unix)]
