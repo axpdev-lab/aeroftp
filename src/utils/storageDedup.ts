@@ -377,6 +377,11 @@ const parseServerField = (server: string): { host: string; port?: number } => {
     return port === undefined ? { host: server } : { host: server.slice(0, colon), port };
 };
 
+/** Whether a user name can stand in a host name, as `expand_username_in_url` checks it. */
+const isHostLabel = (username: string): boolean =>
+    !username.startsWith('.') && !username.endsWith('.') && !username.includes('..')
+    && /^[A-Za-z0-9.-]+$/.test(username);
+
 /**
  * A WebDAV URL with its `{username}` placeholder filled, as
  * `connection_manifest::expand_username_in_url` fills it inside
@@ -403,11 +408,36 @@ const expandUsernameInWebDavUrl = (url: string, username: string): string | unde
     const at = url.slice(restAt, authorityEnd).lastIndexOf('@');
     const hostAt = at === -1 ? restAt : restAt + at + 1;
     const host = url.slice(hostAt, authorityEnd);
-    const label = !username.startsWith('.') && !username.endsWith('.') && !username.includes('..')
-        && /^[A-Za-z0-9.-]+$/.test(username);
-    if (host.includes(USERNAME_TEMPLATE) && !label) return undefined;
+    if (host.includes(USERNAME_TEMPLATE) && !isHostLabel(username)) return undefined;
     // A host label is the same encoded or not.
     return url.split(USERNAME_TEMPLATE).join(encodeURIComponent(username));
+};
+
+/**
+ * Whether `WebDavConfig` reads a host as local and picks `http` for a port
+ * other than 443 and 80: the host the field names (`endpoint_host`: parsed as
+ * a URL, `http://` put first when it has no `://`) is `localhost`, under
+ * `.localhost` or `.local`, a Filen Desktop name, or a loopback, private or
+ * link-local IPv4 address or the IPv6 loopback. Mirrors the Rust
+ * `WebDavConfig::is_local_or_filen_host`.
+ */
+const isLocalOrFilenHost = (rawHost: string): boolean => {
+    const trimmed = rawHost.trim();
+    if (!trimmed) return false;
+    let name: string;
+    try {
+        name = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (name.startsWith('[') && name.endsWith(']')) return name === '[::1]';
+    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
+    if (v4 && v4.slice(1).every((octet) => Number(octet) <= 255 && (octet === '0' || !octet.startsWith('0')))) {
+        const [a, b] = [Number(v4[1]), Number(v4[2])];
+        return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+    }
+    return name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local')
+        || name === 'local.webdav.filen.io' || name === 'local.s3.filen.io';
 };
 
 /**
@@ -421,18 +451,23 @@ const expandUsernameInWebDavUrl = (url: string, username: string): string | unde
 const webDavUrlPort = (rawHost: string, port: number, username: string): number | undefined => {
     const host = rawHost.trim();
     const effective = port || 443;
+    const scheme = effective === 443 ? 'https' : effective === 80 ? 'http' : isLocalOrFilenHost(rawHost) ? 'http' : 'https';
+    const suffix = (scheme === 'https' && effective === 443) || (scheme === 'http' && effective === 80) ? '' : `:${effective}`;
     // The first `://` ends the scheme, as the Rust `split_once("://")` reads it.
     const schemeEnd = host.indexOf('://');
     let url: string;
     if (schemeEnd !== -1) {
         const known = webDavSchemePort(host);
-        if (known === undefined) return undefined;
-        url = `${known === 80 ? 'http' : 'https'}://${host.slice(schemeEnd + 3)}`;
+        // A scheme the builder does not know, or a `://` in a path or a
+        // query, keeps the field whole after its own scheme and the port
+        // after it all, where no authority reads it.
+        url = known === undefined
+            ? `${scheme}://${host}${suffix}`
+            : `${known === 80 ? 'http' : 'https'}://${host.slice(schemeEnd + 3)}`;
     } else {
         const cut = host.search(/[/?#]/);
         const authority = cut === -1 ? host : host.slice(0, cut);
-        const suffix = effective === 443 || effective === 80 ? '' : `:${effective}`;
-        url = `${effective === 80 ? 'http' : 'https'}://${authority}${suffix}${cut === -1 ? '' : host.slice(cut)}`;
+        url = `${scheme}://${authority}${suffix}${cut === -1 ? '' : host.slice(cut)}`;
     }
     const expanded = expandUsernameInWebDavUrl(url, username);
     if (expanded === undefined) return undefined;
@@ -482,7 +517,7 @@ const withoutPortSuffix = (host: string): string => {
  * cut for WebDAV (`connect_host`). Mirrors the Rust `gui_saved_webdav_port`.
  */
 const guiSavedWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined =>
-    webDavUrlPort(withoutPortSuffix(rawHost), fieldPort, username);
+    fieldPort > 65535 ? undefined : webDavUrlPort(withoutPortSuffix(rawHost), fieldPort, username);
 
 /**
  * The port the GUI opens for a WebDAV profile from the connect form (Quick
@@ -504,7 +539,28 @@ const guiFormWebDavPort = (rawHost: string, fieldPort: number, username: string)
  * `cli_webdav_port`.
  */
 const cliWebDavPort = (rawHost: string, fieldPort: number, username: string): number | undefined =>
-    fieldPort > 65535 ? undefined : webDavUrlPort(rawHost, fieldPort, username);
+    webDavUrlPort(rawHost, fieldPort % 65536, username);
+
+/**
+ * The server field the key reads its host from: `{username}` filled as the
+ * connect fills it (`expandUsernameInWebDavUrl`), so a template keys as the
+ * host it names; a user name it refuses (one the host cannot take) leaves the
+ * field as it is, since the connect opens nothing. Mirrors the Rust
+ * `key_host_source`.
+ */
+const keyHostSource = (host: string, username: string): string =>
+    expandUsernameInWebDavUrl(host, username) ?? host;
+
+/**
+ * The account part of a WebDAV key that carries an optional port: `:` written
+ * `%3A`, so a user name never reads as a port (`8443:alice` on 443 is not
+ * `alice` on 8443). The name is lowercased (`normalizeUser`), so an upper-case
+ * `%3A` comes from a `:` alone: `8443%3Aalice` keys as `8443%3aalice`. A
+ * profile with no user name keys by its id. Mirrors the Rust
+ * `webdav_key_account`.
+ */
+const webDavKeyAccount = (userNorm: string | undefined, id: string): string =>
+    userNorm ? userNorm.replace(/:/g, '%3A') : `id:${id}`;
 
 /**
  * The host (without its port) a WebDAV profile connects to and the ports the
@@ -529,7 +585,7 @@ const cliWebDavPort = (rawHost: string, fieldPort: number, username: string): nu
 const effectiveWebDavEndpoint = (
     server: ServerProfile,
 ): { host: string; ports: Array<number | undefined> } => {
-    const normalized = normalizeHost(server.host);
+    const normalized = normalizeHost(keyHostSource(server.host ?? '', server.username ?? ''));
     // The last `:` splits off the port when what follows is digits only
     // (none: `foo:` is `foo` with no port) and a host stands before it, as
     // the Rust `rsplit_once(':')` does.
@@ -610,7 +666,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             const { host, ports } = effectiveWebDavEndpoint(server);
             const label = webDavPortLabel(ports);
             const portPart = label === undefined ? '' : `:${label}`;
-            return `webdav:${providerId}:${host}${portPart}:${userOrId}`;
+            return `webdav:${providerId}:${host}${portPart}:${webDavKeyAccount(userNorm, server.id)}`;
         }
         // A hosted Nextcloud preset is keyed by its account, not by its host.
         // A port other than the default names another endpoint, so it stays in
@@ -625,8 +681,8 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
             const serverPart = hostedPresetHasRegionalServers(providerId) ? `${host}:` : '';
             const label = webDavPortLabel(ports);
             return label === undefined
-                ? `webdav:${providerId}:${serverPart}${userOrId}`
-                : `webdav:${providerId}:${serverPart}${label}:${userOrId}`;
+                ? `webdav:${providerId}:${serverPart}${webDavKeyAccount(userNorm, server.id)}`
+                : `webdav:${providerId}:${serverPart}${label}:${webDavKeyAccount(userNorm, server.id)}`;
         }
         if (isWebDavPreset(providerId)) {
             return `webdav:${providerId}:${userOrId}`;
@@ -638,7 +694,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         const { host, ports } = effectiveWebDavEndpoint(server);
         const label = webDavPortLabel(ports);
         const portPart = label === undefined ? '' : `:${label}`;
-        return `webdav-host:${host}${portPart}:${userOrId}`;
+        return `webdav-host:${host}${portPart}:${webDavKeyAccount(userNorm, server.id)}`;
     }
 
     if (proto === 's3') {

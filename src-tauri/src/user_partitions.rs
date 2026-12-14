@@ -1109,6 +1109,13 @@ fn value_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+/// [`value_str`] without the trim: the first of `keys` that holds a string,
+/// as written.
+fn value_raw_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+}
+
 fn value_u64(value: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| {
         value.get(*key).and_then(|v| match v {
@@ -1159,8 +1166,14 @@ fn profile_dedup_key(
 ) -> Result<String, String> {
     let protocol = value_str(profile, &["protocol"]).unwrap_or("ftp");
     let provider_id = value_str(profile, &["providerId", "provider_id"]);
-    let host = value_str(profile, &["host", "hostname", "endpoint"]).unwrap_or("");
-    let username = value_str(profile, &["username", "user", "email", "account"]).unwrap_or("");
+    // Host and user name as saved, untrimmed: `dedup_key` folds them itself,
+    // and the WebDAV key reads the server field the way each connect does,
+    // where a trailing space decides which port AeroCloud reads
+    // (`h.test/dav:123 ` is not `h.test/dav:123`). A trimmed copy would tag
+    // another identity than the key the storage summary groups by, the TS
+    // `getStorageDedupKey` on the raw profile (review on #1718, round 5).
+    let host = value_raw_str(profile, &["host", "hostname", "endpoint"]).unwrap_or("");
+    let username = value_raw_str(profile, &["username", "user", "email", "account"]).unwrap_or("");
     let port = value_u64(profile, &["port"]).unwrap_or(0);
     let view = ProfileView {
         id: uid_seed,
@@ -24141,6 +24154,82 @@ mod tests {
         assert_eq!(matches[0].user_name, DEFAULT_USER_NAME);
     }
 
+    /// The cross-user tag is the identity the storage summary groups by: the
+    /// key of the profile as saved, its server field untrimmed. A generic
+    /// WebDAV server field `h.test/dav:123 ` keys as `h.test` on 443 (the
+    /// trailing space hides the `:123` from AeroCloud), so another account's
+    /// `h.test` on 443 with the same user is found; `h.test/dav:123` without
+    /// the space is AeroCloud's port 123 and is not (control). The other
+    /// protocols fold host and user name in `dedup_key` already, so a padded
+    /// SFTP host still finds the unpadded one (control).
+    #[test]
+    fn cross_user_dedup_tags_the_server_field_as_saved() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let default = get_active_user(&conn).expect("active").expect("default");
+        let other =
+            create_passphrase_less_user(&mut conn, &root, "other", Some("O"), Some("#3b82f6"))
+                .expect("other");
+        let webdav = |id: &str, host: &str| {
+            json!({
+                "id": id, "name": id, "protocol": "webdav",
+                "host": host, "port": 443, "username": "alice",
+            })
+        };
+        let padded = webdav("padded", "h.test/dav:123 ");
+        let plain = webdav("plain", "h.test");
+        let path_port = webdav("path-port", "h.test/dav:123");
+        let key_of = |profile: &Value| {
+            dedup_key(&ProfileView {
+                id: profile["id"].as_str().unwrap(),
+                protocol: "webdav",
+                provider_id: None,
+                host: profile["host"].as_str().unwrap(),
+                port: 443,
+                username: "alice",
+                used: None,
+                total: None,
+            })
+        };
+        // The facts the test stands on, read from the key itself.
+        assert_eq!(key_of(&padded), key_of(&plain));
+        assert_ne!(key_of(&path_port), key_of(&plain));
+
+        replace_active_server_profiles(&mut conn, &root, std::slice::from_ref(&padded))
+            .expect("save on default");
+        set_active_user(&conn, other.id).expect("switch");
+        let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
+        assert_eq!(found.len(), 1, "the padded field is h.test on 443");
+        assert_eq!(found[0].user_id, default.id);
+
+        set_active_user(&conn, default.id).expect("switch back");
+        replace_active_server_profiles(&mut conn, &root, std::slice::from_ref(&path_port))
+            .expect("save on default");
+        set_active_user(&conn, other.id).expect("switch");
+        let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
+        assert!(found.is_empty(), "h.test/dav:123 is port 123 for AeroCloud");
+
+        set_active_user(&conn, default.id).expect("switch back");
+        let sftp = |id: &str, host: &str| {
+            json!({
+                "id": id, "name": id, "protocol": "sftp",
+                "host": host, "port": 22, "username": " shared ",
+            })
+        };
+        replace_active_server_profiles(
+            &mut conn,
+            &root,
+            std::slice::from_ref(&sftp("s1", "  host.example.com  ")),
+        )
+        .expect("save on default");
+        set_active_user(&conn, other.id).expect("switch");
+        let found =
+            cross_user_dedup_matches(&conn, &root, other.id, &sftp("s2", "host.example.com"))
+                .expect("query");
+        assert_eq!(found.len(), 1, "SFTP folds the padding in dedup_key");
+    }
+
     #[test]
     fn cross_user_dedup_excludes_requesting_user() {
         let _guard = test_lock();
@@ -24261,6 +24350,92 @@ mod tests {
         assert_eq!(found, vec![default.id, locked.id]);
         assert_eq!(holders(&nas(443)), Vec::<i64>::new());
         clear_user_session();
+    }
+
+    /// A tag revision 2 made reads a trimmed copy of the server field:
+    /// `h.test/dav:123 ` was tagged as `h.test/dav:123`, AeroCloud's port 123,
+    /// while the profile as saved keys as `h.test` on 443. A list recorded at
+    /// revision 2 is made again by the first lookup of this build, so another
+    /// account's `h.test` on 443 finds it, the encrypted profile is left as it
+    /// was and the list is recorded at the current revision.
+    #[test]
+    fn cross_user_dedup_makes_revision_2_tags_again_before_it_matches() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let default = get_active_user(&conn).expect("active").expect("default");
+        let other =
+            create_passphrase_less_user(&mut conn, &root, "other", Some("O"), Some("#3b82f6"))
+                .expect("other");
+        let webdav = |id: &str, host: &str| {
+            json!({
+                "id": id, "name": id, "protocol": "webdav",
+                "host": host, "port": 443, "username": "alice",
+            })
+        };
+        let padded = webdav("padded", "h.test/dav:123 ");
+        let plain = webdav("plain", "h.test");
+        replace_server_profiles_for(&mut conn, &root, default.id, std::slice::from_ref(&padded))
+            .expect("save on default");
+
+        // The list as a revision 2 build left it: the tag of the trimmed
+        // field, as `profile_dedup_key` made it before revision 3, and the
+        // revision it recorded.
+        let key_of = |host: &str| {
+            dedup_key(&ProfileView {
+                id: "padded",
+                protocol: "webdav",
+                provider_id: None,
+                host,
+                port: 443,
+                username: "alice",
+                used: None,
+                total: None,
+            })
+        };
+        assert_ne!(key_of("h.test/dav:123"), key_of("h.test/dav:123 "));
+        let revision_2_tag = user_crypto::metadata_tag(
+            &user_crypto::secret_key_from_bytes(&root),
+            b"dedup-key",
+            &key_of("h.test/dav:123"),
+        )
+        .unwrap();
+        let blob = || -> Vec<u8> {
+            conn.query_row(
+                "SELECT encrypted_blob FROM server_profiles WHERE user_id = ?1",
+                params![default.id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let saved_blob = blob();
+        conn.execute(
+            "UPDATE server_profiles SET dedup_key = ?1 WHERE user_id = ?2",
+            params![revision_2_tag, default.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO global_state(key, value, updated_at) VALUES (?1, '2', 0)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![dedup_tags_revision_key(default.id)],
+        )
+        .unwrap();
+
+        let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
+        assert_eq!(
+            found.iter().map(|m| m.user_id).collect::<Vec<_>>(),
+            vec![default.id],
+            "the first lookup makes the revision 2 tag again"
+        );
+        let revision: String = conn
+            .query_row(
+                "SELECT value FROM global_state WHERE key = ?1",
+                params![dedup_tags_revision_key(default.id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(revision, "3");
+        assert_eq!(blob(), saved_blob, "only the tag is written");
     }
 
     #[test]
