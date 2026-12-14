@@ -1096,13 +1096,15 @@ mod tests {
     const NULL_DEV: &str = "/dev/null";
 
     fn run_git(repo: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .args(args)
+        let mut cmd = Command::new("git");
+        cmd.args(args)
             .current_dir(repo)
             .env("GIT_CONFIG_GLOBAL", NULL_DEV)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("run git");
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in crate::coding_git::STRIPPED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().expect("run git");
         assert!(
             out.status.success(),
             "git {:?} failed: {}",

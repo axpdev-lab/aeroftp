@@ -751,12 +751,13 @@ pub(crate) fn validate_git_context_root(
 
 fn resolve_git_roots(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let repo_root_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--show-toplevel"]))?;
-    let repo_root = canonicalize_plain(Path::new(repo_root_raw.trim()))
-        .map_err(|e| format!("Resolve git repository root: {e}"))?;
+    let repo_root =
+        canonicalize_plain(Path::new(repo_root_raw.trim_end_matches(&['\r', '\n'][..])))
+            .map_err(|e| format!("Resolve git repository root: {e}"))?;
     validate_path(&path_to_string(&repo_root), "repo_root")?;
 
     let git_dir_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--absolute-git-dir"]))?;
-    let git_dir = canonicalize_plain(Path::new(git_dir_raw.trim()))
+    let git_dir = canonicalize_plain(Path::new(git_dir_raw.trim_end_matches(&['\r', '\n'][..])))
         .map_err(|e| format!("Resolve git directory: {e}"))?;
     validate_path(&path_to_string(&git_dir), "git_dir")?;
 
@@ -1496,6 +1497,18 @@ pub(crate) fn reject_outgoing_lfs_push(
     push_remote: &str,
     remote_branch: Option<&str>,
 ) -> Result<(), String> {
+    reject_outgoing_lfs_push_for_commit(root, push_remote, remote_branch, "HEAD")
+}
+
+/// Same as `reject_outgoing_lfs_push`, but inspects the exact resolved
+/// `source_commit` OID that will be passed to `git push` so concurrent branch
+/// updates cannot slip an uninspected LFS commit between preflight and push.
+pub(crate) fn reject_outgoing_lfs_push_for_commit(
+    root: &Path,
+    push_remote: &str,
+    remote_branch: Option<&str>,
+    source_commit: &str,
+) -> Result<(), String> {
     let target_branch = match remote_branch {
         Some(name) if !name.is_empty() => Some(name.to_string()),
         _ => {
@@ -1518,6 +1531,46 @@ pub(crate) fn reject_outgoing_lfs_push(
         }
     };
 
+    // Only subtract fetch-side tracking refs when fetch and push URLs point to
+    // the same remote repository. If `remote.<name>.pushurl` differs from
+    // `remote.<name>.url`, fetch-side tracking refs do not prove the push
+    // destination already holds that history, so scan the full reachable range.
+    let fetch_and_push_urls_match = {
+        let fetch_out = run_isolated_git_output(
+            root,
+            &[
+                OsString::from("remote"),
+                OsString::from("get-url"),
+                OsString::from("--"),
+                OsString::from(push_remote),
+            ],
+        )?;
+        let push_out = run_isolated_git_output(
+            root,
+            &[
+                OsString::from("remote"),
+                OsString::from("get-url"),
+                OsString::from("--push"),
+                OsString::from("--all"),
+                OsString::from("--"),
+                OsString::from(push_remote),
+            ],
+        )?;
+        if fetch_out.status.success() && push_out.status.success() {
+            let fetch_url = String::from_utf8_lossy(&fetch_out.stdout)
+                .trim()
+                .to_string();
+            let push_urls: Vec<String> = String::from_utf8_lossy(&push_out.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            !fetch_url.is_empty() && push_urls.len() == 1 && push_urls[0] == fetch_url
+        } else {
+            false
+        }
+    };
+
     let mut range_args: Vec<OsString> = vec![
         "log".into(),
         "--root".into(),
@@ -1533,26 +1586,30 @@ pub(crate) fn reject_outgoing_lfs_push(
     ];
 
     let mut used_tracking_ref = false;
-    if let Some(ref branch_name) = target_branch {
-        let remote_ref = format!("refs/remotes/{push_remote}/{branch_name}");
-        let verify = run_isolated_git_output(
-            root,
-            &[
-                OsString::from("rev-parse"),
-                OsString::from("--verify"),
-                OsString::from("--quiet"),
-                OsString::from(&remote_ref),
-            ],
-        )?;
-        if verify.status.success() {
-            range_args.push(OsString::from(format!("{remote_ref}..HEAD")));
-            used_tracking_ref = true;
+    if fetch_and_push_urls_match {
+        if let Some(ref branch_name) = target_branch {
+            let remote_ref = format!("refs/remotes/{push_remote}/{branch_name}");
+            let verify = run_isolated_git_output(
+                root,
+                &[
+                    OsString::from("rev-parse"),
+                    OsString::from("--verify"),
+                    OsString::from("--quiet"),
+                    OsString::from(&remote_ref),
+                ],
+            )?;
+            if verify.status.success() {
+                range_args.push(OsString::from(format!("{remote_ref}..{source_commit}")));
+                used_tracking_ref = true;
+            }
         }
     }
     if !used_tracking_ref {
-        range_args.push("HEAD".into());
-        range_args.push("--not".into());
-        range_args.push(OsString::from(format!("--remotes={push_remote}")));
+        range_args.push(OsString::from(source_commit));
+        if fetch_and_push_urls_match {
+            range_args.push("--not".into());
+            range_args.push(OsString::from(format!("--remotes={push_remote}")));
+        }
     }
 
     let log_out = run_isolated_git_output(root, &range_args)?;
@@ -2001,6 +2058,10 @@ fn read_git_config_value(
     } else {
         Some(val)
     }
+}
+
+pub(crate) fn read_global_git_config_value(workspace_root: &Path, key: &str) -> Option<String> {
+    read_git_config_value(workspace_root, key, true, None)
 }
 
 fn map_git_spawn_error(e: std::io::Error) -> String {
@@ -2973,12 +3034,12 @@ UU conflict.txt
         );
         fs::write(a_dir.join(".git"), "gitdir: ../b\n").expect("write gitfile");
 
-        let canonical_a = fs::canonicalize(&a_dir).expect("canon a");
+        let canonical_a = canonicalize_plain(&a_dir).expect("canon a");
         let err_a = validate_git_context_root(&canonical_a, true)
             .expect_err("sibling gitfile escape at dir must be rejected");
         assert!(err_a.contains("escaped outside workspace"), "{err_a}");
 
-        let canonical_sub = fs::canonicalize(&a_sub).expect("canon a/sub");
+        let canonical_sub = canonicalize_plain(&a_sub).expect("canon a/sub");
         let err_sub = validate_git_context_root(&canonical_sub, true)
             .expect_err("sibling gitfile escape from nested subdir must be rejected");
         assert!(err_sub.contains("escaped outside workspace"), "{err_sub}");

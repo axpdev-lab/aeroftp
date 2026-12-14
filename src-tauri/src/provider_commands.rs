@@ -16258,14 +16258,17 @@ fn push_url_matches_github_repo(url: &str, owner: &str, repo: &str) -> bool {
 struct GitHubPushTarget {
     remote: String,
     remote_branch: String,
+    source_oid: String,
     refspec: String,
 }
 
-/// Resolve the exact remote and explicit single-branch refspec
-/// (`refs/heads/<local>:refs/heads/<remote_branch>`) that `github_push_local`
-/// will push. Passing an explicit refspec guarantees `git push` transfers ONLY
-/// the verified `HEAD` branch even if `push.default=matching` or multi-branch
-/// `remote.<name>.push` refspecs are configured.
+/// Resolve the exact remote, immutable commit OID, and explicit single-branch
+/// refspec (`<oid>:refs/heads/<remote_branch>`) that `github_push_local` will
+/// push. Pinning the exact OID guarantees the LFS preflight and `git push`
+/// inspect and publish the exact same commit, and passing an explicit refspec
+/// guarantees `git push` transfers ONLY that branch even if
+/// `push.default=matching` or multi-branch `remote.<name>.push` refspecs are
+/// configured.
 async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushTarget, String> {
     let branch_out =
         git_command_isolated(&["symbolic-ref", "--quiet", "--short", "HEAD"], dir).await?;
@@ -16284,6 +16287,17 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
         return Err(format!("Invalid git branch name: '{}'", local_branch));
     }
 
+    let source_ref = format!("refs/heads/{local_branch}^{{commit}}");
+    let oid_out =
+        git_command_isolated(&["rev-parse", "--verify", "--quiet", &source_ref], dir).await?;
+    if !oid_out.status.success() {
+        return Err("Cannot push: current branch has no commits yet.".to_string());
+    }
+    let source_oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+    if source_oid.is_empty() || !source_oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("Cannot push: failed to resolve current branch commit ID.".to_string());
+    }
+
     let remote = resolve_github_push_remote(dir).await?;
 
     let push_default =
@@ -16298,7 +16312,18 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
                     val
                 }
             }
-            _ => "simple".to_string(),
+            _ => {
+                let global_dir = dir.to_path_buf();
+                let global_val = tokio::task::spawn_blocking(move || {
+                    crate::coding_git::read_global_git_config_value(&global_dir, "push.default")
+                })
+                .await
+                .ok()
+                .flatten()
+                .map(|v| v.trim().to_ascii_lowercase())
+                .filter(|v| !v.is_empty());
+                global_val.unwrap_or_else(|| "simple".to_string())
+            }
         };
 
     if push_default == "nothing" {
@@ -16352,10 +16377,11 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
         _ => local_branch.clone(),
     };
 
-    let refspec = format!("refs/heads/{local_branch}:refs/heads/{remote_branch}");
+    let refspec = format!("{source_oid}:refs/heads/{remote_branch}");
     Ok(GitHubPushTarget {
         remote,
         remote_branch,
+        source_oid,
         refspec,
     })
 }
@@ -16671,8 +16697,8 @@ pub async fn github_push_local(
     .await?;
     if !push_urls_out.status.success() {
         return Err(format!(
-            "Local repo push remote '{}' does not match connected GitHub repo {}/{}",
-            push_remote, owner, repo
+            "Local repo push remote does not match connected GitHub repo {}/{}",
+            owner, repo
         ));
     }
     let push_urls_raw = String::from_utf8_lossy(&push_urls_out.stdout);
@@ -16687,19 +16713,21 @@ pub async fn github_push_local(
             .all(|url| push_url_matches_github_repo(url, &owner, &repo))
     {
         return Err(format!(
-            "Local repo push remote '{}' does not match connected GitHub repo {}/{}",
-            push_remote, owner, repo
+            "Local repo push remote does not match connected GitHub repo {}/{}",
+            owner, repo
         ));
     }
 
     let lfs_check_dir = canonical.clone();
     let lfs_remote = push_remote.clone();
     let lfs_remote_branch = push_target.remote_branch;
+    let lfs_source_oid = push_target.source_oid;
     tokio::task::spawn_blocking(move || {
-        crate::coding_git::reject_outgoing_lfs_push(
+        crate::coding_git::reject_outgoing_lfs_push_for_commit(
             &lfs_check_dir,
             &lfs_remote,
             Some(&lfs_remote_branch),
+            &lfs_source_oid,
         )
     })
     .await
@@ -16710,6 +16738,7 @@ pub async fn github_push_local(
             "push",
             "--no-verify",
             "--no-signed",
+            "--no-follow-tags",
             "--recurse-submodules=no",
             "--",
             &push_remote,
@@ -28243,20 +28272,36 @@ mod tests {
         run_git(dir.path(), &["add", "plain.txt"]);
         run_git(dir.path(), &["commit", "-qm", "normal main commit"]);
 
+        let expected_oid = run_git(dir.path(), &["rev-parse", "HEAD"]);
+        run_git(dir.path(), &["config", "push.followTags", "true"]);
+        run_git(
+            dir.path(),
+            &["tag", "-a", "v0.0.1-local", "-m", "local annotated tag"],
+        );
+
         let target = resolve_github_push_target(dir.path()).await.unwrap();
         assert_eq!(target.remote, "origin");
         assert_eq!(target.remote_branch, main_branch);
+        assert_eq!(target.source_oid, expected_oid);
         assert_eq!(
             target.refspec,
-            format!("refs/heads/{main_branch}:refs/heads/{main_branch}")
+            format!("{expected_oid}:refs/heads/{main_branch}")
         );
 
-        // Passing the explicit refspec pushes ONLY `main_branch`, never `lfs-side`.
+        // Simulate a concurrent commit added after preflight resolution.
+        std::fs::write(dir.path().join("later.txt"), "after preflight\n").expect("write later");
+        run_git(dir.path(), &["add", "later.txt"]);
+        run_git(dir.path(), &["commit", "-qm", "post-preflight commit"]);
+
+        // Passing the explicit OID refspec with --no-follow-tags pushes ONLY the
+        // preflight-approved commit on `main_branch`, never `lfs-side`, never the
+        // post-preflight commit, and never the reachable local-only annotated tag.
         let push_out = std::process::Command::new("git")
             .args([
                 "push",
                 "--no-verify",
                 "--no-signed",
+                "--no-follow-tags",
                 "--recurse-submodules=no",
                 "--",
                 &target.remote,
@@ -28282,8 +28327,12 @@ mod tests {
                 bare.path(),
                 &["rev-parse", &format!("refs/heads/{main_branch}")]
             ),
-            run_git(dir.path(), &["rev-parse", "HEAD"]),
-            "inspected HEAD branch must be pushed"
+            expected_oid,
+            "only the preflight-approved commit OID must be pushed"
+        );
+        assert!(
+            run_git(bare.path(), &["tag", "-l", "v0.0.1-local"]).is_empty(),
+            "reachable local annotated tag must NOT be published under --no-follow-tags"
         );
     }
 
@@ -28330,7 +28379,7 @@ mod tests {
         assert_eq!(upstream_target.remote_branch, "main");
         assert_eq!(
             upstream_target.refspec,
-            "refs/heads/feature:refs/heads/main"
+            format!("{}:refs/heads/main", upstream_target.source_oid)
         );
 
         // Explicit `push.default=current` pushes `feature` to `feature`.
@@ -28339,7 +28388,7 @@ mod tests {
         assert_eq!(current_target.remote_branch, "feature");
         assert_eq!(
             current_target.refspec,
-            "refs/heads/feature:refs/heads/feature"
+            format!("{}:refs/heads/feature", current_target.source_oid)
         );
 
         // Explicit `push.default=nothing` refuses.

@@ -339,7 +339,7 @@ function checkGitConfigIsolation() {
     providerCmds.includes('crate::coding_git::run_isolated_git_output(') &&
       providerCmds.includes('crate::coding_git::validate_git_context_root(') &&
       providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
-      providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push(') &&
+      providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push_for_commit(') &&
       providerCmds.includes('resolve_github_push_target(') &&
       providerCmds.includes('&push_refspec') &&
       providerCmds.includes('push_url_matches_github_repo(') &&
@@ -347,6 +347,7 @@ function checkGitConfigIsolation() {
       providerCmds.includes('"protocol.ext.allow=never"') &&
       providerCmds.includes('"--no-verify"') &&
       providerCmds.includes('"--no-signed"') &&
+      providerCmds.includes('"--no-follow-tags"') &&
       providerCmds.includes('"--recurse-submodules=no"'),
     `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection and harden github_push_local`
   );
