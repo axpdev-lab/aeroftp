@@ -55,7 +55,9 @@ export async function warnIfSavedByOtherAccount(
         'PROFILE_DUPLICATE',
         `Profile "${saved.name}" is also saved in another account: ${accounts}`,
         'success',
-        `dedupKey=${getStorageDedupKey(saved)}`,
+        // The profile id, never the storage key: it can carry digits read from a
+        // query of the host, which may be a credential.
+        `profileId=${saved.id}`,
     );
     return names;
 }

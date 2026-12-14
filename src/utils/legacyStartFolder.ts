@@ -3,6 +3,7 @@ import { resolveProfileS3Location } from '../providers/registry';
 import { isFourSharedProvider, isOAuthProvider, type ProviderType, type ServerProfile } from '../types';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { loadedOptionOn, loadedWebdavScheme, webdavConnectBasePath } from './profileSecurity';
+import { rustTrim } from './rustText';
 import { serverHost } from './serverHost';
 import { expandUsernameInPath, expandUsernameInUrl } from './usernameTemplate';
 
@@ -281,9 +282,12 @@ const withoutDefaultPort = (authority: string, scheme: string): string => {
  */
 /** Whether the private IPv4 or loopback address `ip` (dotted, as WHATWG `URL` prints it) is local: loopback, RFC 1918 or link-local, as Rust `Ipv4Addr` reads it. */
 const isPrivateIpv4 = (ip: string): boolean => {
-    const parts = ip.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-    const [a, b] = parts;
+    // Rust's `Ipv4Addr` parse: four decimal octets, none above 255 and none
+    // with a leading zero. An opaque host (`foo://010.0.0.1`) reaches here
+    // as written, and `010` is no octet there.
+    const octets = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)?.slice(1);
+    if (!octets || octets.some((octet) => Number(octet) > 255 || (octet.length > 1 && octet.startsWith('0')))) return false;
+    const [a, b] = octets.map(Number);
     return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
 };
 
@@ -298,7 +302,8 @@ const isPrivateIpv4 = (ip: string): boolean => {
  * `evil.com?.local`) is not.
  */
 export const isLocalOrFilenHost = (host: string): boolean => {
-    const trimmed = host.trim();
+    // Rust's `str::trim` (`rustTrim`): U+0085 is space there, U+FEFF is not.
+    const trimmed = rustTrim(host);
     if (!trimmed) return false;
     let name: string;
     try {

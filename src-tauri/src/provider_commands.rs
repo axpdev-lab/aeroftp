@@ -4480,13 +4480,9 @@ pub(crate) fn s3_effective_endpoint(config: &ProviderConfig) -> Option<String> {
     })
 }
 
-/// The server field without a trailing `:port` ("127.0.0.1:2121" is
-/// "127.0.0.1"): users sometimes write the port there, but the port is its own
-/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
-/// builds its target from the host without it.
 /// The providers that never read `ProviderConfig::port`: their host (or
 /// base URL) is the only place a port can live.
-fn host_carries_port(provider_type: ProviderType) -> bool {
+pub(crate) fn host_carries_port(provider_type: ProviderType) -> bool {
     matches!(
         provider_type,
         ProviderType::Swift | ProviderType::GitLab | ProviderType::Immich
@@ -4514,6 +4510,10 @@ fn connect_host(provider_type: ProviderType, host: String) -> String {
     }
 }
 
+/// The server field without a trailing `:port` ("127.0.0.1:2121" is
+/// "127.0.0.1"): users sometimes write the port there, but the port is its own
+/// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
+/// builds its target from the host without it.
 fn without_port_suffix(host: &str) -> &str {
     match host.rfind(':') {
         Some(colon_idx) if host[colon_idx + 1..].parse::<u16>().is_ok() => &host[..colon_idx],

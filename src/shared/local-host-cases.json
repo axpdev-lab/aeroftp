@@ -25,6 +25,10 @@
     { "host": "evil.com#.local", "local": false },
     { "host": "http://user:pw@evil.com/x.local", "local": false },
     { "host": "[fd00::1]", "local": false },
-    { "host": "", "local": false }
+    { "host": "", "local": false },
+    { "host": "foo://10.0.0.1", "local": true },
+    { "host": "foo://010.0.0.1", "local": false },
+    { "host": "foo://10.0.0.01", "local": false },
+    { "host": "127.0.0.1\u0085", "local": true }
   ]
 }
