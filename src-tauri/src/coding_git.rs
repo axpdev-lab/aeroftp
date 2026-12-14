@@ -3290,8 +3290,16 @@ fn committed_tree_paths_match_lfs_filter(
 /// every line keeps its length and the file its size: a line or a file Git
 /// ignores in the original is ignored in the copy, and nothing it reads is
 /// lost or added. A source that already holds a sentinel name refuses (its
-/// answer could not be told apart).
+/// answer could not be told apart), and so does one with a NUL byte: Git reads
+/// such a line only up to the NUL, so a token the NUL cuts short would be
+/// read by Git and missed here.
 fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if raw.contains(&0) {
+        return Err(
+            "Refusing coding_git_stage: an attributes file contains a NUL byte, which Git reads up to the NUL. Stage from your terminal."
+                .to_string(),
+        );
+    }
     for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
         if raw
             .windows(sentinel.len())
@@ -6743,6 +6751,18 @@ UU conflict.txt
         // The same rule on a short line refuses on its driver, as before.
         fs::write(&system_attrs, "a.txt filter=unspecified\n").expect("short rule");
         refuses("a configured driver refuses");
+
+        // Git reads a line only up to a NUL: the driver before it still
+        // applies, on the first line or a later one.
+        for source in [
+            &b"a.txt filter=unspecified\0xxx\n"[..],
+            &b"b.txt text\na.txt filter=unspecified\0 !filter\nc.txt -text\n"[..],
+        ] {
+            fs::write(&system_attrs, source).expect("nul rule");
+            let err = stage("a.txt").expect_err("a NUL byte refuses");
+            assert!(err.contains("NUL"), "{err}");
+            assert!(index_lacks(repo.path(), "a.txt"));
+        }
 
         // A source naming a sentinel cannot be disambiguated.
         for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
