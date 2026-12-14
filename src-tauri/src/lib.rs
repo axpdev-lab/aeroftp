@@ -848,6 +848,7 @@ pub(crate) mod test_env {
     }
 }
 pub mod connection_manifest;
+pub mod jianguoyun_dav_folder;
 pub mod launch_url;
 pub mod portal_chooser;
 pub mod profile_auth;
@@ -19767,17 +19768,24 @@ async fn compare_directories(
     // reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = provider_state
-        .gui_target_snapshot(false)
+    // The legacy FTP session has no Jianguoyun folder binding: a history a
+    // probed run made is no baseline here (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = provider_state
+        .gui_history_snapshot(false)
         .await
         .map_err(|_| provider_commands::compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(provider_commands::compare_target_refusal());
     }
-    let index =
-        sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), &target)
-            .ok()
-            .flatten();
+    let index = sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        &target,
+        provider_commands::dav_folder_for_compare(&dav_folder)?,
+    )
+    .ok()
+    .flatten();
     let report = classify_walked_pair(
         &local_path,
         None,
@@ -20531,10 +20539,22 @@ async fn load_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The folder the connection opened, captured at its install and read
+    // under the same pin (review on #1712). A run between two local folders
+    // has none.
+    let dav_folder =
+        provider_state.gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false));
+    dav_folder.current()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
-        load_sync_index_cmd_blocking(local_path, remote_path, profile_id, &target)
+        load_sync_index_cmd_blocking(
+            local_path,
+            remote_path,
+            profile_id,
+            &target,
+            dav_folder.current()?,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("load_sync_index_cmd task failed: {err}")))
@@ -20607,16 +20627,25 @@ mod sync_remote_root_tests {
 /// pool. With `profile_id`, an index another profile wrote is not returned
 /// (see `sync::history_serves`); one another target wrote is not either, and
 /// one that records no target is returned untrusted (see
-/// `sync::bind_index_to_target`).
+/// `sync::bind_index_to_target`). One made in another Jianguoyun folder than
+/// `dav_folder` keeps only its read point and recovery fences (see
+/// `sync::load_gui_sync_index`).
 fn load_sync_index_cmd_blocking(
     local_path: String,
     remote_path: String,
     profile_id: Option<String>,
     target: &str,
+    dav_folder: Option<&sync::DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     validate_path(&local_path)?;
     validate_sync_remote_root(&remote_path)?;
-    sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), target)
+    sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        target,
+        dav_folder,
+    )
 }
 
 #[tauri::command]
@@ -20649,6 +20678,14 @@ async fn save_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The Jianguoyun folder binding of this save, read under the same pin
+    // from the native GUI connection, which captured it at its install
+    // (review on #1712): the folder the live provider opened, never a value
+    // the page sent nor a rereading of the saved profile. One that could not
+    // be read is refused, never recorded as a history with no binding.
+    let dav_folder = provider_state
+        .gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false))
+        .recorded()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
@@ -20659,6 +20696,7 @@ async fn save_sync_index_cmd(
             &intent_tokens.unwrap_or_default(),
             &retire_fence_tokens.unwrap_or_default(),
             &target,
+            dav_folder.as_deref(),
         )
     })
     .await
@@ -31545,7 +31583,11 @@ pub(crate) fn redact_imported_server(
     // outside `prepare_import`.
     let mut sanitized_options = s.options.clone();
     let _ = extract_and_strip_inline_s3_session_token(&mut sanitized_options);
-    serde_json::json!({
+    let dav_answer = s
+        .jianguoyun_dav_folder
+        .as_deref()
+        .and_then(jianguoyun_dav_folder::answer_value);
+    let mut profile = serde_json::json!({
         "id": s.id,
         "name": s.name,
         "host": s.host,
@@ -31589,7 +31631,20 @@ pub(crate) fn redact_imported_server(
         // only reads `server_modes_<id>` when this is true, and finds the
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
-    })
+        // The Jianguoyun `dav` probe answer is a fact about the server
+        // account: it round-trips like the overlay binding, and a profile
+        // without one emits no key at all, so an overwrite keeps the stored
+        // answer instead of writing a null over it. Only the two answers the
+        // probe writes pass: any other value (a backup can carry a secret in
+        // any field) is dropped as if absent, never echoed to the webview.
+        "jianguoyunDavFolder": dav_answer,
+    });
+    if dav_answer.is_none() {
+        if let Some(object) = profile.as_object_mut() {
+            object.remove("jianguoyunDavFolder");
+        }
+    }
+    profile
 }
 
 // ============ Full Keystore Export/Import =====
@@ -32470,6 +32525,112 @@ mod per_profile_vault_keys_tests {
                 "transient auth must not be duplicated"
             );
             assert!(deleted.contains(&key), "transient auth must be purged");
+        }
+    }
+
+    /// The Jianguoyun `dav` probe answer is a fact about the server account:
+    /// an imported profile carries it into the stored list unchanged.
+    #[test]
+    fn import_keeps_the_jianguoyun_dav_folder_answer() {
+        let server = crate::profile_export::ServerProfileExport {
+            id: "srv_dav".to_string(),
+            name: "Dav".to_string(),
+            host: "https://dav.jianguoyun.com/dav".to_string(),
+            port: 443,
+            username: "a@b.c".to_string(),
+            protocol: Some("webdav".to_string()),
+            jianguoyun_dav_folder: Some("present".to_string()),
+            ..Default::default()
+        };
+        let restored = super::restored_import_secrets(
+            std::slice::from_ref(&server),
+            &std::collections::HashMap::new(),
+        );
+        let profile = super::redact_imported_server(&server, &restored);
+        assert_eq!(profile["jianguoyunDavFolder"], "present");
+        let mut list = vec![serde_json::json!({"id": "other"})];
+        crate::profile_import_plan::lay_import_over(&mut list, std::slice::from_ref(&profile));
+        assert_eq!(list[1]["jianguoyunDavFolder"], "present");
+        // An overwrite of a profile that already has the answer keeps the
+        // file's value, like every other top-level field.
+        let mut existing = vec![serde_json::json!({
+            "id": "srv_dav",
+            "jianguoyunDavFolder": "absent",
+        })];
+        let mut overwritten = profile.clone();
+        overwritten["importOutcome"] = serde_json::json!("overwritten");
+        crate::profile_import_plan::lay_import_over(
+            &mut existing,
+            std::slice::from_ref(&overwritten),
+        );
+        assert_eq!(existing[0]["jianguoyunDavFolder"], "present");
+        // A profile the probe never answered emits no key at all, never a
+        // null an overwrite could write over a stored answer.
+        let silent = super::redact_imported_server(
+            &crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: None,
+                ..Default::default()
+            },
+            &restored,
+        );
+        assert!(silent.get("jianguoyunDavFolder").is_none(), "{silent}");
+    }
+
+    /// A backup can carry anything in `jianguoyunDavFolder`: only the two
+    /// answers the probe writes pass the import. A credential-shaped value
+    /// reaches neither the preview returned to the webview nor the stored
+    /// list, and an overwrite with it keeps the stored answer, as a missing
+    /// one does.
+    #[test]
+    fn import_drops_a_jianguoyun_dav_folder_value_that_is_not_an_answer() {
+        let secret = "backup-password-that-must-never-reach-the-webview";
+        let restored = super::restored_import_secrets(&[], &std::collections::HashMap::new());
+        for value in [secret, "PRESENT", "", "present "] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: Some(value.to_string()),
+                ..Default::default()
+            };
+            let preview = super::redact_imported_server(&server, &restored);
+            assert!(preview.get("jianguoyunDavFolder").is_none(), "{value:?}");
+            assert!(!preview.to_string().contains(secret));
+            // The stored profile is the same connection the backup names, so
+            // the overwrite keeps its answer as a missing one would (an
+            // overwrite that moves the target drops it: review on #1712, I4365).
+            let mut current = preview.clone();
+            current["jianguoyunDavFolder"] = serde_json::json!("present");
+            let mut stored = vec![current];
+            let mut overwritten = preview.clone();
+            overwritten["importOutcome"] = serde_json::json!("overwritten");
+            crate::profile_import_plan::lay_import_over(
+                &mut stored,
+                std::slice::from_ref(&overwritten),
+            );
+            assert_eq!(stored[0]["jianguoyunDavFolder"], "present", "{value:?}");
+            assert!(!serde_json::to_string(&stored).unwrap().contains(secret));
+        }
+        // The two real answers pass unchanged.
+        for answer in ["present", "absent"] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                jianguoyun_dav_folder: Some(answer.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::redact_imported_server(&server, &restored)["jianguoyunDavFolder"],
+                answer
+            );
         }
     }
 
@@ -34597,6 +34758,7 @@ pub fn run() {
             user_partitions::user_partitions_store_legacy_server_profiles,
             user_partitions::user_partitions_read_legacy_server_profiles,
             user_partitions::user_partitions_relocate_server_profile,
+            user_partitions::settle_saved_jianguoyun_dav_folder,
             user_partitions::user_partitions_add_user,
             user_partitions::user_partitions_copy_user,
             user_partitions::user_partitions_unlock_user,

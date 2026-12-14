@@ -99,6 +99,19 @@ pub(crate) fn compare_target_refusal() -> String {
     )
 }
 
+/// The Jianguoyun folder binding a compare reads its history against. An
+/// unknown binding (a profile moved during the connect) refuses under the
+/// same scan-completeness contract as [`compare_target_refusal`], so the GUI
+/// fails closed with a blocking refusal instead of falling back to flat
+/// panel rows over a scan of another folder.
+pub(crate) fn dav_folder_for_compare(
+    dav_folder: &crate::cloud_provider_factory::GuiDavFolder,
+) -> Result<Option<&crate::sync::DavFolderTarget>, String> {
+    dav_folder
+        .current()
+        .map_err(|reason| format!("{}: {}", crate::SCAN_INCOMPLETE_MARKER, reason))
+}
+
 /// [`ProviderState::gui_target_identity`] with no connection: both roots
 /// of the pair are local folders.
 pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
@@ -108,6 +121,66 @@ pub(crate) const LOCAL_PAIR_TARGET_IDENTITY: &str = "target-v1:local-pair";
 enum GuiOwnerSource {
     Provider,
     LegacyFtp,
+}
+
+/// Test-only rendezvous inside an install's saved-folder read (CR13 #7): the
+/// install marks it reached and blocks until the test releases it, so a test
+/// can cancel the connect while it is inside the read. Absent from release.
+#[cfg(test)]
+pub(crate) struct DavReadBarrier {
+    /// (reached, released)
+    gate: std::sync::Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl DavReadBarrier {
+    fn new() -> Self {
+        Self {
+            gate: std::sync::Mutex::new((false, false)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Called inside the read: marks it reached, then blocks until released.
+    /// Bounded, so a broken test cannot hang the suite.
+    fn pass(&self) {
+        let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
+        gate.0 = true;
+        self.changed.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !gate.1 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            gate = self
+                .changed
+                .wait_timeout(gate, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
+    fn has_reached(&self) -> bool {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    /// Wait (async, bounded) until an install is inside the read.
+    async fn reached(&self) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !self.has_reached() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the install never reached the saved-folder read");
+    }
+
+    fn release(&self) {
+        self.gate.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
+        self.changed.notify_all();
+    }
 }
 
 pub struct ProviderState {
@@ -157,6 +230,11 @@ pub struct ProviderState {
     transfer_owner_gate: RwLock<()>,
     /// Saved profile occupying the provider slot; changed only under its mutex.
     connected_profile_id: std::sync::Mutex<Option<String>>,
+    /// The Jianguoyun folder binding of the connection in the slot, captured
+    /// when it was installed and published with `connected_profile_id`
+    /// (review on #1712). A GUI history read or save uses this, never a
+    /// rereading of the saved profile.
+    gui_dav_folder: std::sync::Mutex<crate::cloud_provider_factory::GuiDavFolder>,
     /// Current provider configuration
     pub config: Arc<Mutex<Option<ProviderConfig>>>,
     /// Cancel flag for aborting folder transfers
@@ -197,6 +275,10 @@ pub struct ProviderState {
     /// connection is exposed (plaintext outside the scope, ciphertext while
     /// locked).
     pub overlay_wrapped: Arc<AtomicBool>,
+    /// Test-only barrier the next install's saved-folder read stops at (taken
+    /// by that install, so it is per install).
+    #[cfg(test)]
+    dav_read_barrier: std::sync::Mutex<Option<Arc<DavReadBarrier>>>,
 }
 
 impl ProviderState {
@@ -219,6 +301,9 @@ impl ProviderState {
             lost_folder: std::sync::Mutex::new(None),
             transfer_owner_gate: RwLock::new(()),
             connected_profile_id: std::sync::Mutex::new(None),
+            gui_dav_folder: std::sync::Mutex::new(
+                crate::cloud_provider_factory::GuiDavFolder::Unknown,
+            ),
             config: Arc::new(Mutex::new(None)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             batch_stop_flag: Arc::new(AtomicBool::new(false)),
@@ -228,6 +313,8 @@ impl ProviderState {
             in_flight_notify: Arc::new(Notify::new()),
             active_crypt_overlay: Arc::new(AtomicBool::new(false)),
             overlay_wrapped: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            dav_read_barrier: std::sync::Mutex::new(None),
         }
     }
 
@@ -237,6 +324,70 @@ impl ProviderState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// The Jianguoyun folder binding of the GUI connection a sync history
+    /// belongs to: the provider slot's, captured at install; none for the
+    /// legacy FTP session and a pair of two local folders. The caller holds
+    /// the GUI target pin, or reads it within [`Self::gui_history_snapshot`].
+    pub(crate) fn gui_dav_folder(
+        &self,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        if !is_provider {
+            return crate::cloud_provider_factory::GuiDavFolder::Unbound;
+        }
+        self.gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The folder binding a GUI index load or save (`load_sync_index_cmd`,
+    /// `save_sync_index_cmd`) uses: the connection's for a run with a GUI
+    /// target, none for a pair of two local folders. Read under the caller's
+    /// index-owner pin, which no install crosses.
+    pub(crate) fn gui_index_dav_folder(
+        &self,
+        expected_gui_target: Option<u64>,
+        is_provider: bool,
+    ) -> crate::cloud_provider_factory::GuiDavFolder {
+        match expected_gui_target {
+            Some(_) => self.gui_dav_folder(is_provider),
+            None => crate::cloud_provider_factory::GuiDavFolder::Unbound,
+        }
+    }
+
+    /// Arm the barrier the next install's saved-folder read stops at.
+    #[cfg(test)]
+    fn arm_dav_read_barrier(&self) -> Arc<DavReadBarrier> {
+        let barrier = Arc::new(DavReadBarrier::new());
+        *self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(barrier.clone());
+        barrier
+    }
+
+    /// Called inside the install's saved-folder read: stops at the armed
+    /// barrier, which this install takes (an unarmed state passes at once).
+    #[cfg(test)]
+    fn pass_dav_read_barrier(&self) {
+        let barrier = self
+            .dav_read_barrier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.pass();
+        }
+    }
+
+    fn set_gui_dav_folder(&self, binding: crate::cloud_provider_factory::GuiDavFolder) {
+        *self
+            .gui_dav_folder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = binding;
     }
 
     /// Bind an optional restored-transfer generation before any remote I/O.
@@ -687,6 +838,24 @@ impl ProviderState {
         Ok((identity, epoch))
     }
 
+    /// [`Self::gui_target_snapshot`] with the folder binding of the same
+    /// connection ([`Self::gui_dav_folder`]): an install publishes both under
+    /// the provider lock after it advanced the epoch, so a binding read
+    /// between two equal epoch reads is the one of the identity returned.
+    pub(crate) async fn gui_history_snapshot(
+        &self,
+        is_provider: bool,
+    ) -> Result<(String, u64, crate::cloud_provider_factory::GuiDavFolder), String> {
+        self.observe_target_poison();
+        let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
+        let identity = self.gui_target_identity(is_provider).await?;
+        let binding = self.gui_dav_folder(is_provider);
+        if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(ProviderError::TargetChanged.to_string());
+        }
+        Ok((identity, epoch, binding))
+    }
+
     /// The naming the live overlay of this connection applies, with its scope.
     fn cached_overlay_naming(&self) -> Option<serde_json::Value> {
         let live = self.connection_generation.load(Ordering::SeqCst);
@@ -883,6 +1052,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         self.active_crypt_overlay.store(false, Ordering::SeqCst);
         self.overlay_wrapped.store(false, Ordering::SeqCst);
         self.invalidate_overlay_key_cache();
@@ -1170,6 +1340,7 @@ impl ProviderState {
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
         if let Ok(mut config) = self.config.try_lock() {
             *config = None;
         }
@@ -1945,6 +2116,13 @@ pub struct ProviderConnectionParams {
     /// legacy singleton. Absent for unsaved / ad-hoc connects.
     #[serde(default, alias = "profileId")]
     pub profile_id: Option<String>,
+    /// The saved profile's start folder (`initialPath`, as written) in the
+    /// read that decided this connect, apart from `initial_path`, the folder
+    /// it opens (a tab restored onto a subfolder opens that subfolder).
+    /// Threaded into `ProviderConfig.extra["profile_start"]`: the GUI binding
+    /// compares the profile at install to it (review on #1712, D5).
+    #[serde(default, alias = "profileStart")]
+    pub profile_start: Option<String>,
     /// Host/URL (FTP server, WebDAV URL, or S3 endpoint)
     pub server: String,
     /// Port (optional, defaults based on protocol)
@@ -2232,6 +2410,9 @@ impl ProviderConnectionParams {
             .filter(|s| !s.is_empty())
         {
             extra.insert("profile_id".to_string(), profile_id.to_string());
+            if let Some(start) = self.profile_start.as_deref() {
+                extra.insert("profile_start".to_string(), start.to_string());
+            }
         }
 
         if let Some(ref provider_id) = self.provider_id {
@@ -2670,13 +2851,7 @@ impl ProviderConnectionParams {
             self.server.clone()
         };
 
-        // Swift, GitLab and Immich build their address from the host alone:
-        // a port written there is the only one they have, so it stays.
-        let host = if host_carries_port(provider_type) {
-            host
-        } else {
-            without_port_suffix(&host).to_string()
-        };
+        let host = connect_host(provider_type, host);
 
         let mut config = ProviderConfig {
             name: format!("{}@{}", self.username, host),
@@ -3230,6 +3405,23 @@ async fn install_connected_provider_with_owner(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return refuse_cancelled_install(provider).await;
     }
+    // The folder this connection opened, read before any lock is taken and
+    // published with it below (review on #1712).
+    let dav_folder = crate::credential_store::off_async_worker(|| {
+        #[cfg(test)]
+        state.pass_dav_read_barrier();
+        crate::cloud_provider_factory::gui_dav_folder_at_connect(
+            config.as_ref(),
+            profile_id.as_deref(),
+            owner.as_ref().and_then(|owner| owner.user()),
+        )
+    });
+    // The read above blocks the worker: a connect cancelled during it must
+    // leave the live connection's storage reads running, as one cancelled
+    // before it does. A connect still active goes on to cancel them.
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return refuse_cancelled_install(provider).await;
+    }
     state.cancel_storage_reads();
     let connection_change = match state.transfer_owner_write(wait).await {
         Ok(guard) => guard,
@@ -3259,6 +3451,7 @@ async fn install_connected_provider_with_owner(
         .connected_profile_id
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    state.set_gui_dav_folder(crate::cloud_provider_factory::GuiDavFolder::Unknown);
     *state
         .gui_owner_context
         .lock()
@@ -3307,6 +3500,7 @@ async fn install_connected_provider_with_owner(
             .connected_profile_id
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = profile_id;
+        state.set_gui_dav_folder(dav_folder);
         state.active_crypt_overlay.store(false, Ordering::SeqCst);
         state.overlay_wrapped.store(false, Ordering::SeqCst);
         // The retired slot's keys and generation were invalidated before
@@ -4206,6 +4400,15 @@ struct ProbeIdentity<'a> {
     region: Option<&'a str>,
     /// WebDAV collection base path (`options.basePath` / `extra.base_path`).
     base_path: Option<&'a str>,
+    /// The WebDAV scheme override the tab's connect sent (`tls_mode`:
+    /// `http`, `https`, `auto`), so its target is rebuilt with the connect's
+    /// scheme rule.
+    tls_mode: Option<&'a str>,
+    /// An anonymous WebDAV tree may differ even at the same profile and URL.
+    anonymous: bool,
+    /// The WebDAV preset the tab's connect used: it decides the port a
+    /// written 0 or an unset port opens (`ProviderConfig::default_port`).
+    provider_id: Option<&'a str>,
 }
 
 /// An endpoint as a tab or a config writes it: `[scheme://]host[:port][/path]`.
@@ -4250,6 +4453,33 @@ fn endpoint_of(text: &str) -> Endpoint<'_> {
     }
 }
 
+/// The endpoint an S3 connect with `config` reaches, as the provider builds
+/// it ([`crate::providers::types::s3_endpoint_and_path_style`]: the explicit
+/// endpoint, else the host, with the configured port placed in its authority
+/// and the scheme a schemeless gateway resolves to), in one spelling: scheme,
+/// host name in lower case, the port unless it is the scheme's default, the
+/// path without trailing slashes and the query. `None` for the AWS default
+/// endpoint. Two gateways on one host and two ports, or one host over http
+/// and https, are two endpoints (review R11 on #1712).
+pub(crate) fn s3_effective_endpoint(config: &ProviderConfig) -> Option<String> {
+    let endpoint = crate::providers::types::s3_endpoint_and_path_style(config).0?;
+    Some(match url::Url::parse(&endpoint) {
+        Ok(url) => format!(
+            "{}://{}{}{}{}",
+            url.scheme(),
+            url.host_str().unwrap_or_default(),
+            url.port()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default(),
+            url.path().trim_end_matches('/'),
+            url.query()
+                .map(|query| format!("?{query}"))
+                .unwrap_or_default()
+        ),
+        Err(_) => endpoint,
+    })
+}
+
 /// The server field without a trailing `:port` ("127.0.0.1:2121" is
 /// "127.0.0.1"): users sometimes write the port there, but the port is its own
 /// setting, and the connect ([`ProviderConnectionParams::to_provider_config`])
@@ -4261,6 +4491,27 @@ fn host_carries_port(provider_type: ProviderType) -> bool {
         provider_type,
         ProviderType::Swift | ProviderType::GitLab | ProviderType::Immich
     )
+}
+
+/// The host a connect of `provider_type` builds its address from. Swift,
+/// GitLab and Immich build it from the host alone: a port written there is
+/// the only one they have. WebDAV takes the server field whole: the WebDAV
+/// builder (`WebDavConfig::opened_url`) reads it by the rule every reader
+/// of a server field shares (`util::endpoint::read_server_field`, the GUI
+/// key's `endpointUrl` and the `dav` answer identity's
+/// `jianguoyun_dav_folder::endpoint_url` included): a valid port after the
+/// host or closing a path without a query (`h.test/dav:123`, the form
+/// CloudPanel saves) wins over the port field, a bracketed IPv6 literal is
+/// kept. A textual cut here made `dav.example.test:8443` with the port
+/// field 443 open 443, and the last group off a bare IPv6 address (review
+/// R11 on #1712). Every other provider has a written port taken off its
+/// host (the port field carries it).
+fn connect_host(provider_type: ProviderType, host: String) -> String {
+    if host_carries_port(provider_type) || provider_type == ProviderType::WebDav {
+        host
+    } else {
+        without_port_suffix(&host).to_string()
+    }
 }
 
 fn without_port_suffix(host: &str) -> &str {
@@ -4276,16 +4527,29 @@ fn without_port_suffix(host: &str) -> &str {
 /// any `?query` or `#fragment` as `WebDavProvider::build_url` does, and parsed,
 /// which normalizes it (`/./`, case). Parsed whole, a base path's trailing
 /// space would be trimmed; before the `/` it is part of the collection's name.
+/// `tls_mode` is the scheme override as the connect stores it (an empty one is
+/// not stored), so the scheme is the one the connect resolves: a scheme
+/// written in the host first, then the override, then the port and the host.
 /// `None` when the connect would refuse the settings.
 fn webdav_connect_target(
     host: &str,
     port: Option<u16>,
     username: Option<&str>,
     base_path: Option<&str>,
+    tls_mode: Option<&str>,
+    provider_id: Option<&str>,
 ) -> Option<url::Url> {
     let mut extra = HashMap::new();
+    // The preset decides the default port (`ProviderConfig::default_port`):
+    // a connect of `filen-desktop-webdav` with a written port 0 opens 1900.
+    if let Some(provider_id) = provider_id.filter(|id| !id.is_empty()) {
+        extra.insert("provider_id".to_string(), provider_id.to_string());
+    }
     if let Some(base_path) = base_path {
         extra.insert("base_path".to_string(), base_path.to_string());
+    }
+    if let Some(tls_mode) = tls_mode.filter(|mode| !mode.is_empty()) {
+        extra.insert("tls_mode".to_string(), tls_mode.to_string());
     }
     let config = ProviderConfig {
         name: String::new(),
@@ -4304,39 +4568,21 @@ fn webdav_connect_target(
     url::Url::parse(&format!("{}/{}", base.trim_end_matches('/'), tail)).ok()
 }
 
-/// The scheme a WebDAV host writes itself, as the connect reads it
-/// (`webdav`/`dav` are `http`, `webdavs`/`davs` are `https`). `None` when the
-/// host writes none: its scheme then also depends on a TLS choice a tab does
-/// not carry, so it cannot tell two targets apart.
-fn written_webdav_scheme(host: &str) -> Option<&'static str> {
-    match endpoint_of(host).scheme.as_deref() {
-        Some("http" | "webdav" | "dav") => Some("http"),
-        Some("https" | "webdavs" | "davs") => Some("https"),
-        _ => None,
-    }
-}
-
 /// Whether two WebDAV connect targets are the same collection: the same path
-/// and query, and, where `compare_host`, the same host and port, and the same
-/// scheme where both hosts write one (`written_schemes`). The port is each
-/// URL's own, as the request uses it: the one written in the URL, else the
-/// scheme's default (the connect writes a non-default configured port into
-/// the URL, and a host with its own scheme keeps that scheme's).
-fn same_webdav_target(
-    expected: &url::Url,
-    actual: &url::Url,
-    written_schemes: (Option<&str>, Option<&str>),
-    compare_host: bool,
-) -> bool {
+/// and query, and, where `compare_host`, the same scheme, host and port. Both
+/// targets come from [`webdav_connect_target`] with their own scheme
+/// override, so the scheme is the one each connect resolves, written in the
+/// host or not: `http` and `https` on one host and port are two transports
+/// (review R10 on #1712). The port is each URL's own, as the request uses it:
+/// the one written in the URL, else the scheme's default (the connect writes a
+/// non-default configured port into the URL, and a host with its own scheme
+/// keeps that scheme's).
+fn same_webdav_target(expected: &url::Url, actual: &url::Url, compare_host: bool) -> bool {
     let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
-    let schemes_agree = match written_schemes {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
     path(expected) == path(actual)
         && expected.query() == actual.query()
         && (!compare_host
-            || (schemes_agree
+            || (expected.scheme() == actual.scheme()
                 && expected.host_str() == actual.host_str()
                 && expected.port_or_known_default() == actual.port_or_known_default()))
 }
@@ -4382,6 +4628,26 @@ fn same_endpoint_with_path(
         && ports_agree
 }
 
+/// Whether the login of a provider is a credential its server checks as sent,
+/// so `Alice` and `alice` are two accounts: an FTP, FTPS, SFTP or SCP user
+/// (the server's account database, PAM, a virtual user file), an S3 access key
+/// (the key id the signature names), a WebDAV user (HTTP Basic and Digest
+/// carry it as written; htpasswd, Digest's realm hash and most servers compare
+/// it exactly, and a `{username}` URL fills it as written). Any other
+/// provider (mostly an e-mail login) keeps the comparison without ASCII case
+/// it had (review R10 on #1712).
+fn login_is_case_sensitive(provider_type: ProviderType) -> bool {
+    matches!(
+        provider_type,
+        ProviderType::Ftp
+            | ProviderType::Ftps
+            | ProviderType::Sftp
+            | ProviderType::Scp
+            | ProviderType::S3
+            | ProviderType::WebDav
+    )
+}
+
 /// Whether the slot holds the account `expected` names, judged from the
 /// effective config of the slot and the saved profile recorded when it
 /// connected. Protocol and user alone are not an identity: two servers with
@@ -4408,7 +4674,21 @@ fn slot_matches_identity(
             return false;
         }
     }
-    if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
+    // The login. Where the server checks it as sent
+    // ([`login_is_case_sensitive`]: FTP, FTPS, SFTP, SCP, S3, WebDAV) the
+    // two compare exactly, a missing one as the empty login: a tab that does
+    // not know the login its connect logged in with (a saved profile whose
+    // structured credential `server_<id>` names it, read in Rust only) cannot
+    // be shown to be the slot's, which may hold another login of that
+    // profile, so it reconnects; two empty logins (an anonymous FTP or
+    // WebDAV session, the MEGAcmd bridge) are one (review R11 on #1712).
+    // Elsewhere (an e-mail login, an OAuth or 4shared display name) a login
+    // is compared, without case, only where both sides name one.
+    if login_is_case_sensitive(config.provider_type) {
+        if expected.username.unwrap_or("") != config.username.as_deref().unwrap_or("") {
+            return false;
+        }
+    } else if let (Some(expected), Some(actual)) = (expected.username, config.username.as_deref()) {
         if !expected.is_empty() && !expected.eq_ignore_ascii_case(actual) {
             return false;
         }
@@ -4424,22 +4704,66 @@ fn slot_matches_identity(
         (None, Some(_)) if config.provider_type == ProviderType::S3 => return false,
         _ => {}
     }
-    // An S3 custom endpoint and region, where both sides name them.
-    if let (Some(endpoint), Some(actual)) = (
+    // A custom endpoint and a region, where both sides name them. An S3 slot
+    // is its endpoint and signing region: a tab that names an endpoint the
+    // slot has not (or the reverse), or no region beside the slot's, cannot
+    // be shown to be the slot's account, and the region compares exactly, as
+    // the provider signs with its bytes (SigV4's credential scope, review R10
+    // on #1712).
+    let is_s3 = config.provider_type == ProviderType::S3;
+    match (
         expected.endpoint.map(str::trim).filter(|e| !e.is_empty()),
-        config.extra.get("endpoint"),
+        config
+            .extra
+            .get("endpoint")
+            .map(|e| e.trim())
+            .filter(|e| !e.is_empty()),
     ) {
-        if !same_endpoint(endpoint, actual, 0, 0, true) {
+        (Some(endpoint), Some(actual))
+            if !is_s3 && !same_endpoint(endpoint, actual, 0, 0, true) =>
+        {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) if is_s3 => return false,
+        _ => {}
+    }
+    // An S3 slot is the endpoint its connect reaches: the tab's is built
+    // from what its connect sent (endpoint, host, port field) by the same
+    // builder as the slot's, so the port (a separate field or the one in the
+    // URL), the fallback host and the scheme a schemeless gateway resolves to
+    // all count. Compared as URLs, two gateways on 9000 and 9001, or one
+    // gateway over http and https, are two slots; neither side needs a host
+    // or an id (review R11 on #1712).
+    if is_s3 {
+        let mut tab = ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host: connect_host(
+                ProviderType::S3,
+                expected.host.unwrap_or_default().to_string(),
+            ),
+            port: expected.port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        if let Some(endpoint) = expected.endpoint {
+            tab.extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+        }
+        if s3_effective_endpoint(&tab) != s3_effective_endpoint(config) {
             return false;
         }
     }
-    if let (Some(region), Some(actual)) = (
+    match (
         expected.region.map(str::trim).filter(|r| !r.is_empty()),
-        config.extra.get("region"),
+        config.extra.get("region").map(|r| r.trim()),
     ) {
-        if !region.eq_ignore_ascii_case(actual.trim()) {
-            return false;
-        }
+        (Some(region), Some(actual)) if is_s3 && region != actual => return false,
+        (Some(region), Some(actual)) if !region.eq_ignore_ascii_case(actual) => return false,
+        (None, Some(_)) if is_s3 => return false,
+        _ => {}
     }
     let port = expected
         .port
@@ -4449,6 +4773,10 @@ fn slot_matches_identity(
     let actual_host = Some(config.host.trim()).filter(|h| !h.is_empty());
     let url_port_wins = config.provider_type == ProviderType::WebDav;
     let is_webdav = config.provider_type == ProviderType::WebDav;
+    if is_webdav && expected.anonymous != crate::jianguoyun_dav_folder::config_is_anonymous(config)
+    {
+        return false;
+    }
     let slot_base_path = config
         .extra
         .get("base_path")
@@ -4459,37 +4787,59 @@ fn slot_matches_identity(
     // compares its collection only.
     let webdav_matches = |exp_host: Option<&str>, act_host: Option<&str>| -> bool {
         const NO_HOST: &str = "webdav.invalid";
-        // The tab carries the server field as written; the slot's host went
-        // through the connect's preprocessing, so the tab's does here too.
-        let exp_host = exp_host.map(without_port_suffix);
+        // The tab carries the server field as written, and the slot's host
+        // is the server field its connect took whole ([`connect_host`]): the
+        // builder parses both the same way.
         let expected_target = webdav_connect_target(
             exp_host.unwrap_or(NO_HOST),
             expected.port.filter(|port| *port != 0),
             expected.username,
             expected.base_path,
+            expected.tls_mode,
+            expected.provider_id,
         );
         let actual_target = webdav_connect_target(
             act_host.unwrap_or(NO_HOST),
             config.port,
             config.username.as_deref(),
             slot_base_path,
+            config.extra.get("tls_mode").map(String::as_str),
+            config.extra.get("provider_id").map(String::as_str),
         );
         match (expected_target, actual_target) {
-            (Some(exp), Some(act)) => same_webdav_target(
-                &exp,
-                &act,
-                (
-                    exp_host.and_then(written_webdav_scheme),
-                    act_host.and_then(written_webdav_scheme),
-                ),
-                exp_host.is_some() && act_host.is_some(),
-            ),
+            (Some(exp), Some(act)) => {
+                same_webdav_target(&exp, &act, exp_host.is_some() && act_host.is_some())
+            }
             _ => false,
         }
+    };
+    // S3: the host side is the endpoint each host and port field reach, by
+    // the rule the endpoint check above uses ([`s3_effective_endpoint`]):
+    // the tab's host is taken as its connect took it ([`connect_host`] cuts
+    // a written port, the slot's host is already cut), so a tab of
+    // `gateway:9000` is the slot its own connect built, and another port or
+    // scheme is still another endpoint (round 12 on #1712, B2).
+    let s3_host_endpoint = |host: String, port: Option<u16>| {
+        s3_effective_endpoint(&ProviderConfig {
+            name: String::new(),
+            provider_type: ProviderType::S3,
+            host,
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: HashMap::new(),
+        })
     };
     let endpoint_matches = |host: &str, actual: &str| {
         if is_webdav {
             return webdav_matches(Some(host), Some(actual));
+        }
+        if is_s3 {
+            return s3_host_endpoint(
+                connect_host(ProviderType::S3, host.to_string()),
+                expected.port,
+            ) == s3_host_endpoint(actual.to_string(), config.port);
         }
         same_endpoint_with_path(
             host,
@@ -4554,6 +4904,9 @@ pub async fn provider_probe_alive(
     endpoint: Option<String>,
     region: Option<String>,
     base_path: Option<String>,
+    tls_mode: Option<String>,
+    anonymous: Option<bool>,
+    provider_id: Option<String>,
 ) -> Result<bool, String> {
     let expected = ProbeIdentity {
         protocol: protocol.as_deref(),
@@ -4565,6 +4918,9 @@ pub async fn provider_probe_alive(
         endpoint: endpoint.as_deref(),
         region: region.as_deref(),
         base_path: base_path.as_deref(),
+        tls_mode: tls_mode.as_deref(),
+        anonymous: anonymous.unwrap_or(false),
+        provider_id: provider_id.as_deref(),
     };
     Ok(probe_alive_inner(&state, &expected, PROBE_ALIVE_TIMEOUT).await)
 }
@@ -11782,18 +12138,21 @@ pub async fn provider_compare_directories(
     // the one scanned: a reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = state
-        .gui_target_snapshot(true)
+    // With the folder binding of the same connection: a history made in the
+    // other Jianguoyun folder is no baseline (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = state
+        .gui_history_snapshot(true)
         .await
         .map_err(|_| compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(compare_target_refusal());
     }
-    let index = crate::sync::load_sync_index_for_target(
+    let index = crate::sync::load_gui_sync_index(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
         &target,
+        dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
     .flatten();
@@ -20535,8 +20894,18 @@ mod tests {
                 .host,
             "https://photos.example:2283"
         );
+        // WebDAV opens the authority the server field names, its port
+        // included, whatever the port field says (review R11 on #1712).
+        let webdav = params("webdav", "files.example:2121")
+            .to_provider_config()
+            .unwrap();
+        assert_eq!(webdav.host, "files.example:2121");
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&webdav).unwrap(),
+            "https://files.example:2121"
+        );
         // Every other provider still strips a port from the server field.
-        for protocol in ["ftp", "sftp", "webdav", "azure", "koofr"] {
+        for protocol in ["ftp", "sftp", "azure", "koofr"] {
             assert_eq!(
                 params(protocol, "files.example:2121")
                     .to_provider_config()
@@ -20692,6 +21061,7 @@ mod tests {
             protocol: "s3".to_string(),
             provider_id: None,
             profile_id: None,
+            profile_start: None,
             server: "http://localhost".to_string(),
             port: Some(3900),
             username: "access".to_string(),
@@ -24343,10 +24713,43 @@ mod tests {
             host: Some(Box::leak(host.to_string().into_boxed_str())),
             port: Some(port),
             base_path: None,
+            tls_mode: None,
+            anonymous: false,
+            provider_id: None,
             bucket: None,
             endpoint: None,
             region: None,
         }
+    }
+
+    // Review on #1712 (thread 4905319350): a Filen Desktop slot opened from
+    // `local.webdav.filen.io:0/dav` reaches port 1900 (the preset's default
+    // for a written 0), so a tab whose edited profile asks for port 443 is
+    // not that slot, while the tab of the same preset is.
+    #[test]
+    fn a_written_zero_port_is_the_presets_default_in_the_probe_target() {
+        let mut slot = probe_config("local.webdav.filen.io:0/dav", 8443, "alice");
+        slot.provider_type = ProviderType::WebDav;
+        slot.extra.insert(
+            "provider_id".to_string(),
+            "filen-desktop-webdav".to_string(),
+        );
+        let edited = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io/dav"),
+            port: Some(443),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(!slot_matches_identity(&slot, None, &edited));
+        // Control: the tab of the same preset is the slot.
+        let same = ProbeIdentity {
+            protocol: Some("webdav"),
+            host: Some("local.webdav.filen.io:0/dav"),
+            port: None,
+            provider_id: Some("filen-desktop-webdav"),
+            ..probe_for("", 0, "alice", None)
+        };
+        assert!(slot_matches_identity(&slot, None, &same));
     }
 
     // Row 163 live check: two FTP profiles with the same user on two ports of
@@ -24419,6 +24822,89 @@ mod tests {
             &slot,
             Some("srv_b"),
             &probe_for("ftp.example.com", 2162, "other", Some("srv_b"))
+        ));
+    }
+
+    // Review R10 on #1712 (item 1): a profile edited from alice to bob keeps
+    // its id, so the profile alone does not tell the logins apart; on the
+    // protocols whose server checks the login as sent, `Alice` is not
+    // `alice` either.
+    #[test]
+    fn a_probe_for_another_login_of_the_same_profile_is_not_alive() {
+        for (provider_type, protocol) in [
+            (ProviderType::Sftp, "sftp"),
+            (ProviderType::Ftp, "ftp"),
+            (ProviderType::Ftps, "ftps"),
+            (ProviderType::Scp, "scp"),
+            (ProviderType::S3, "s3"),
+            (ProviderType::WebDav, "webdav"),
+        ] {
+            let mut slot = probe_config("box.example.test", 22, "alice");
+            slot.provider_type = provider_type;
+            if provider_type == ProviderType::S3 {
+                slot.extra.insert("bucket".to_string(), "b".to_string());
+            }
+            let tab = |user: &str, host: &str, port: Option<u16>| ProbeIdentity {
+                protocol: Some(protocol),
+                bucket: Some("b"),
+                port,
+                ..probe_for(host, 0, user, Some("srv_p"))
+            };
+            for other in ["bob", "Alice", "ALICE"] {
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        Some("srv_p"),
+                        &tab(other, "box.example.test", Some(22))
+                    ),
+                    "{protocol}: {other}"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(other, "box.example.test", Some(22))
+                        }
+                    ),
+                    "{protocol} without a profile: {other}"
+                );
+            }
+            // Positive control: the same login, the host in another case.
+            assert!(
+                slot_matches_identity(
+                    &slot,
+                    Some("srv_p"),
+                    &tab("alice", "BOX.Example.test", Some(22))
+                ),
+                "{protocol}"
+            );
+        }
+        // An SFTP slot on the default port: the port written or implied.
+        let mut sftp = probe_config("box.example.test", 22, "alice");
+        sftp.provider_type = ProviderType::Sftp;
+        for port in [Some(22), None] {
+            assert!(slot_matches_identity(
+                &sftp,
+                Some("srv_p"),
+                &ProbeIdentity {
+                    protocol: Some("sftp"),
+                    port,
+                    ..probe_for("box.example.test", 0, "alice", Some("srv_p"))
+                }
+            ));
+        }
+        // An e-mail login of a cloud API keeps its comparison without case.
+        let mut mega = probe_config("mega.nz", 443, "me@example.com");
+        mega.provider_type = ProviderType::Mega;
+        assert!(slot_matches_identity(
+            &mega,
+            Some("srv_mega"),
+            &ProbeIdentity {
+                protocol: Some("mega"),
+                ..probe_for("mega.nz", 443, "Me@Example.com", Some("srv_mega"))
+            }
         ));
     }
 
@@ -24668,8 +25154,112 @@ mod tests {
         assert!(!body.contains(&format!("\"{}\".to_string()", "mega.nz")));
     }
 
+    // Review R11 on #1712 (F3): a saved profile whose JSON has no user name
+    // logs in with the login of its structured credential `server_<id>`,
+    // read in Rust (`to_provider_config_reading`). The tab knows no login
+    // (the GUI sends null for an empty one): on a protocol whose server
+    // checks the login as sent, it cannot be shown to be the slot's login,
+    // which may be bob while the tab opened as alice. A missing login on one
+    // side is not a wildcard there.
+    #[test]
+    fn a_tab_without_its_login_is_not_the_slot_of_a_login_the_vault_resolved() {
+        let structured = |key: &str| {
+            assert_eq!(key, "server_srv_p");
+            Ok(Some(
+                r#"{"username":"bob","password":"secret"}"#.to_string(),
+            ))
+        };
+        let raw_password = |_: &str| Ok(Some("secret".to_string()));
+        for protocol in ["ftp", "ftps", "sftp", "scp", "s3", "webdav"] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": protocol, "server": "box.example.test", "port": 2222,
+                "username": "", "password": "", "bucket": "b", "region": "us-east-1",
+                "profileId": "srv_p", "useSavedCredential": true,
+            }))
+            .unwrap();
+            let slot = params
+                .to_provider_config_reading(None, &structured)
+                .unwrap();
+            assert_eq!(slot.username.as_deref(), Some("bob"), "{protocol}");
+            let tab = |username: Option<&'static str>| ProbeIdentity {
+                protocol: Some(protocol),
+                username,
+                port: Some(2222),
+                bucket: Some("b"),
+                region: Some("us-east-1"),
+                ..probe_for("box.example.test", 0, "", Some("srv_p"))
+            };
+            for unknown in [None, Some("")] {
+                assert!(
+                    !slot_matches_identity(&slot, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: a tab without a login passed for bob's slot ({unknown:?})"
+                );
+                assert!(
+                    !slot_matches_identity(
+                        &slot,
+                        None,
+                        &ProbeIdentity {
+                            profile_id: None,
+                            ..tab(unknown)
+                        }
+                    ),
+                    "{protocol} without a profile ({unknown:?})"
+                );
+            }
+            // Positive controls: the login the slot holds, and a profile
+            // with no login on either side (its credential a bare password).
+            assert!(
+                slot_matches_identity(&slot, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+            let no_login = params
+                .to_provider_config_reading(None, &raw_password)
+                .unwrap();
+            assert_eq!(no_login.username.as_deref(), Some(""), "{protocol}");
+            for unknown in [None, Some("")] {
+                assert!(
+                    slot_matches_identity(&no_login, Some("srv_p"), &tab(unknown)),
+                    "{protocol}: two empty logins ({unknown:?})"
+                );
+            }
+            // A slot that knows no login is not the slot of a tab that has one.
+            assert!(
+                !slot_matches_identity(&no_login, Some("srv_p"), &tab(Some("bob"))),
+                "{protocol}"
+            );
+        }
+        // The MEGAcmd bridge: an anonymous WebDAV session with no login on
+        // either side.
+        let mut megacmd = probe_config("http://127.0.0.1:4443/abc", 4443, "");
+        megacmd.provider_type = ProviderType::WebDav;
+        megacmd
+            .extra
+            .insert("anonymous".to_string(), "true".to_string());
+        let bridge = ProbeIdentity {
+            protocol: Some("webdav"),
+            username: None,
+            port: Some(4443),
+            anonymous: true,
+            ..probe_for("http://127.0.0.1:4443/abc", 0, "", None)
+        };
+        assert!(slot_matches_identity(&megacmd, None, &bridge));
+        // An OAuth or display-name provider keeps the missing name a wildcard.
+        let mut drive = probe_config("", 443, "Alice Example");
+        drive.provider_type = ProviderType::GoogleDrive;
+        drive.host = String::new();
+        let oauth = ProbeIdentity {
+            protocol: Some("googledrive"),
+            username: None,
+            host: None,
+            ..probe_for("", 0, "", Some("srv_drive"))
+        };
+        assert!(slot_matches_identity(&drive, Some("srv_drive"), &oauth));
+    }
+
     // #1514 round 2 (CodeRabbit): an S3 tab without a bucket, or on another
-    // endpoint or region, is not the slot's account.
+    // endpoint or region, is not the slot's account. The region compares
+    // exactly: the provider signs with its bytes, so `EU-WEST-1` is another
+    // credential scope than `eu-west-1` (review R10 on #1712).
     #[test]
     fn an_s3_tab_must_name_the_slots_bucket_endpoint_and_region() {
         let mut slot = probe_config("", 443, "key");
@@ -24695,28 +25285,447 @@ mod tests {
         assert!(slot_matches_identity(
             &slot,
             Some("srv_s3"),
+            &tab(Some("photos"), one, Some("eu-west-1"))
+        ));
+        assert!(!slot_matches_identity(
+            &slot,
+            Some("srv_s3"),
             &tab(Some("photos"), one, Some("EU-WEST-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(None, one, None)
+            &tab(None, one, Some("eu-west-1"))
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.two.example:9000"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.two.example:9000"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
-            &tab(Some("photos"), Some("https://minio.one.example:9001"), None)
+            &tab(
+                Some("photos"),
+                Some("https://minio.one.example:9001"),
+                Some("eu-west-1")
+            )
         ));
         assert!(!slot_matches_identity(
             &slot,
             Some("srv_s3"),
             &tab(Some("photos"), one, Some("us-east-1"))
         ));
+    }
+
+    // Review R10 on #1712 (item 2C): an S3 slot is its endpoint and the
+    // signing region its provider signs with. The region compares exactly
+    // (`Lab-1` is not `lab-1`), the endpoint's host without case; a tab that
+    // names no region, or names an endpoint the slot has not (or the reverse),
+    // cannot be shown to be the slot's account.
+    #[test]
+    fn an_s3_slot_is_its_exact_signing_region_and_its_endpoint() {
+        let mut slot = probe_config("", 443, "AKIAFIXTURE");
+        slot.provider_type = ProviderType::S3;
+        slot.host = String::new();
+        slot.extra.insert("bucket".to_string(), "b".to_string());
+        slot.extra.insert(
+            "endpoint".to_string(),
+            "https://gateway.example.test".to_string(),
+        );
+        slot.extra.insert("region".to_string(), "Lab-1".to_string());
+        let tab = |endpoint, region, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            bucket: Some("b"),
+            endpoint,
+            region,
+            ..probe_for("", 443, "AKIAFIXTURE", profile)
+        };
+        let gateway = Some("https://gateway.example.test");
+        for profile in [None, Some("srv_s3")] {
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, Some("lab-1"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(gateway, None, profile)
+            ));
+            assert!(!slot_matches_identity(
+                &slot,
+                profile,
+                &tab(None, Some("Lab-1"), profile)
+            ));
+            // Positive control: the host name in another case, the region as
+            // signed.
+            assert!(slot_matches_identity(
+                &slot,
+                profile,
+                &tab(
+                    Some("HTTPS://Gateway.Example.Test/"),
+                    Some("Lab-1"),
+                    profile
+                )
+            ));
+        }
+        // An AWS slot (no endpoint) is not a tab of a custom endpoint.
+        let mut aws = slot.clone();
+        aws.extra.remove("endpoint");
+        assert!(!slot_matches_identity(
+            &aws,
+            None,
+            &tab(gateway, Some("Lab-1"), None)
+        ));
+        assert!(slot_matches_identity(
+            &aws,
+            None,
+            &tab(None, Some("Lab-1"), None)
+        ));
+    }
+
+    // Review R11 on #1712 (F2): the S3 slot is the endpoint its connect
+    // reaches, built from the endpoint and the port field
+    // (`s3_endpoint_and_path_style`). Two gateways on one endpoint and the
+    // ports 9000 and 9001, or a schemeless gateway (resolved to http on
+    // 9000) and the same host over https, are two endpoints, with or
+    // without a profile id and with no host on either side.
+    #[test]
+    fn an_s3_tab_is_the_slot_of_the_endpoint_its_connect_reaches_port_and_scheme_included() {
+        let slot = |endpoint: &str, port: Option<u16>| {
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": "", "username": "AKIAFIXTURE", "password": "secret",
+                "bucket": "photos", "region": "lab-1", "endpoint": endpoint,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |endpoint: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: None,
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(endpoint),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        let https = "https://gateway.example.test";
+        let schemeless = "gateway.example.test";
+        for profile in [None, Some("srv_s3")] {
+            for (slot_endpoint, slot_port, tab_endpoint, tab_port, same) in [
+                // Two ports of one gateway, both directions.
+                (https, Some(9000), https, Some(9001), false),
+                (https, Some(9001), https, Some(9000), false),
+                (https, Some(9000), https, None, false),
+                // HTTP implied by a schemeless gateway on 9000, against HTTPS.
+                (schemeless, Some(9000), https, Some(9000), false),
+                (https, Some(9000), schemeless, Some(9000), false),
+                (schemeless, None, "http://gateway.example.test", None, false),
+                // Positive controls: the same port, the DNS name in another
+                // case, the default port written or implied, the port written
+                // in the endpoint or in the field.
+                (https, Some(9000), https, Some(9000), true),
+                (
+                    https,
+                    Some(9000),
+                    "https://GATEWAY.Example.test/",
+                    Some(9000),
+                    true,
+                ),
+                (https, Some(443), https, None, true),
+                (
+                    schemeless,
+                    Some(9000),
+                    "GATEWAY.example.test",
+                    Some(9000),
+                    true,
+                ),
+                (
+                    schemeless,
+                    Some(9000),
+                    "http://gateway.example.test:9000",
+                    None,
+                    true,
+                ),
+            ] {
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot(slot_endpoint, slot_port),
+                        profile,
+                        &tab(tab_endpoint, tab_port, profile)
+                    ),
+                    same,
+                    "slot {slot_endpoint} on {slot_port:?}, tab {tab_endpoint} on {tab_port:?}, profile {profile:?}"
+                );
+            }
+        }
+    }
+
+    /// The shared case table of the S3 destination key
+    /// (`src/shared/s3-endpoint-cases.json`, read by legacyStartFolder.test.ts
+    /// too): the endpoint the provider's builder reaches, in the spelling the
+    /// probe and the GUI key compare.
+    #[test]
+    fn the_s3_effective_endpoint_follows_the_shared_case_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/s3-endpoint-cases.json")).unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let endpoint = case["endpoint"].as_str().unwrap();
+            let port = case["port"].as_u64().map(|port| port as u16);
+            let mut config = probe_config("", 0, "AKIAFIXTURE");
+            config.provider_type = ProviderType::S3;
+            config.port = port;
+            config
+                .extra
+                .insert("endpoint".to_string(), endpoint.to_string());
+            assert_eq!(
+                s3_effective_endpoint(&config).as_deref(),
+                case["url"].as_str(),
+                "{endpoint} on {port:?}"
+            );
+        }
+    }
+
+    // Round 12 (B1) on #1712: an S3 server field with a bracketed IPv6
+    // literal reaches that address from every reader. The readers that split
+    // the field first (AeroCloud, AeroAgent, the AI worker) dropped the
+    // brackets, so the endpoint they built (`http://::1:9000`) named no host.
+    #[test]
+    fn an_s3_server_field_with_a_bracketed_ipv6_literal_reaches_it_from_every_reader() {
+        for (server, port, reached) in [
+            ("[::1]:9000", Some(9000), "http://[::1]:9000"),
+            ("[::1]:9000", None, "http://[::1]:9000"),
+            ("[::1]", Some(9000), "http://[::1]:9000"),
+            (
+                "[2001:db8::1]:9000",
+                Some(9000),
+                "http://[2001:db8::1]:9000",
+            ),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+            // Positive controls: a DNS name, with its port written or apart.
+            (
+                "gateway.example.test:9000",
+                None,
+                "http://gateway.example.test:9000",
+            ),
+            (
+                "gateway.example.test",
+                Some(9000),
+                "http://gateway.example.test:9000",
+            ),
+        ] {
+            let config = |host: String, port: Option<u16>| {
+                let mut config = probe_config("", 0, "AKIAFIXTURE");
+                config.provider_type = ProviderType::S3;
+                config.host = host;
+                config.port = port;
+                config
+            };
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            let gui = serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap();
+            let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+                ProviderType::S3,
+                &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+            );
+            let (split_host, split_port) =
+                crate::cloud_provider_factory::server_address(ProviderType::S3, server, port);
+            for (reader, config) in [
+                ("gui", gui),
+                ("aerocloud", config(cloud_host, cloud_port)),
+                (
+                    "aeroagent and the AI worker",
+                    config(split_host, split_port),
+                ),
+            ] {
+                assert_eq!(
+                    s3_effective_endpoint(&config).as_deref(),
+                    Some(reached),
+                    "{server} on {port:?}: {reader}"
+                );
+            }
+        }
+    }
+
+    // Round 12 (B2) on #1712: an S3 tab whose server field carries the
+    // gateway port (`gateway.example.test:9000`) is the slot its own connect
+    // built. The connect takes the port off the host (`connect_host`) and
+    // reaches the endpoint the GUI sends; the host side compared the tab's
+    // server field as written against the slot's cut host, so the port it
+    // carried had to equal the port field and the live session was never
+    // reused for that saved form. Both sides now compare the endpoint their
+    // host and port field reach, so another port or scheme is still another
+    // slot.
+    #[test]
+    fn an_s3_tab_with_its_port_in_the_server_field_is_the_slot_its_connect_built() {
+        let slot = |server: &str, port: Option<u16>| {
+            // The GUI sends an explicit server as the endpoint too
+            // (`resolveProfileS3Location`).
+            let mut params = serde_json::json!({
+                "protocol": "s3", "server": server, "username": "AKIAFIXTURE",
+                "password": "secret", "bucket": "photos", "region": "lab-1",
+                "endpoint": server,
+            });
+            if let Some(port) = port {
+                params["port"] = port.into();
+            }
+            serde_json::from_value::<ProviderConnectionParams>(params)
+                .unwrap()
+                .to_provider_config()
+                .unwrap()
+        };
+        let tab = |server: &'static str, port: Option<u16>, profile| ProbeIdentity {
+            protocol: Some("s3"),
+            host: Some(server),
+            port,
+            bucket: Some("photos"),
+            endpoint: Some(server),
+            region: Some("lab-1"),
+            ..probe_for("", 0, "AKIAFIXTURE", profile)
+        };
+        for profile in [None, Some("srv_s3")] {
+            for port in [None, Some(9000), Some(443)] {
+                for server in [
+                    "gateway.example.test:9000",
+                    "GATEWAY.example.test:9000",
+                    "[::1]:9000",
+                    "https://gateway.example.test:9000",
+                    // Positive control: the port in the field only.
+                    "gateway.example.test",
+                ] {
+                    assert!(
+                        slot_matches_identity(
+                            &slot(server, port),
+                            profile,
+                            &tab(server, port, profile)
+                        ),
+                        "{server} on {port:?}, profile {profile:?}: its own slot refused"
+                    );
+                }
+                for (slot_server, tab_server) in [
+                    ("gateway.example.test:9001", "gateway.example.test:9000"),
+                    ("gateway.example.test:9000", "gateway.example.test:9001"),
+                    (
+                        "https://gateway.example.test:9000",
+                        "gateway.example.test:9000",
+                    ),
+                    (
+                        "gateway.example.test:9000",
+                        "https://gateway.example.test:9000",
+                    ),
+                    ("other.example.test:9000", "gateway.example.test:9000"),
+                ] {
+                    assert!(
+                        !slot_matches_identity(
+                            &slot(slot_server, port),
+                            profile,
+                            &tab(tab_server, port, profile)
+                        ),
+                        "tab {tab_server}, slot {slot_server} on {port:?}, profile {profile:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Review R10 on #1712 (item 2B): the switch probes the slot directly. Both
+    // targets are built with the connect's scheme rule, the slot's `tls_mode`
+    // and the tab's included, and the resolved schemes compare even when no
+    // host writes one; a scheme written in the host still wins.
+    #[test]
+    fn a_webdav_slot_and_tab_compare_the_scheme_each_connect_resolves() {
+        let slot_with = |host: &str, tls_mode: Option<&str>| {
+            let mut slot = probe_config(host, 8443, "alice");
+            slot.provider_type = ProviderType::WebDav;
+            slot.extra
+                .insert("base_path".to_string(), "/team".to_string());
+            if let Some(mode) = tls_mode {
+                slot.extra.insert("tls_mode".to_string(), mode.to_string());
+            }
+            slot
+        };
+        let tab = |host: &'static str, tls_mode: Option<&'static str>, profile| ProbeIdentity {
+            protocol: Some("webdav"),
+            base_path: Some("/team"),
+            tls_mode,
+            ..probe_for(host, 8443, "alice", profile)
+        };
+        for profile in [None, Some("srv_dav")] {
+            // A public host on 8443: auto is https.
+            let auto = slot_with("dav.example.test", None);
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            // The slot's own override counts.
+            let http = slot_with("dav.example.test", Some("http"));
+            assert!(!slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", None, profile)
+            ));
+            assert!(slot_matches_identity(
+                &http,
+                profile,
+                &tab("dav.example.test", Some("http"), profile)
+            ));
+            // A private host on 8443: auto is http.
+            let lan = slot_with("192.168.1.5", None);
+            assert!(!slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("https"), profile)
+            ));
+            assert!(slot_matches_identity(
+                &lan,
+                profile,
+                &tab("192.168.1.5", Some("auto"), profile)
+            ));
+            // A scheme written in the host wins over the override.
+            assert!(slot_matches_identity(
+                &auto,
+                profile,
+                &tab("https://dav.example.test:8443/team", Some("http"), profile)
+            ));
+            assert!(!slot_matches_identity(
+                &auto,
+                profile,
+                &tab("http://dav.example.test:8443/team", Some("https"), profile)
+            ));
+        }
     }
 
     // #1514 round 2 (CodeRabbit): WebDAV connects to the port in its URL.
@@ -24913,8 +25922,8 @@ mod tests {
             None,
             &written_port_tab("https://dav.example.test:8443/dav")
         ));
-        // Only a written scheme tells targets apart: a scheme-less host's also
-        // depends on a TLS choice the tab does not carry.
+        // A scheme-less slot host with an `http` override is the http target a
+        // tab writing `http://` names.
         let mut https_slot = probe_config("dav.example.test/dav", 8443, "u");
         https_slot.provider_type = ProviderType::WebDav;
         https_slot
@@ -24978,9 +25987,46 @@ mod tests {
         // The probe's target is the URL the connect builds for the slot.
         let connect =
             crate::providers::types::WebDavConfig::from_provider_config(&slot_cfg).unwrap();
-        let probe = webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/")).unwrap();
+        let probe =
+            webdav_connect_target(host, Some(443), Some("u"), Some("/dav/bob/"), None, None)
+                .unwrap();
         assert_eq!(probe, url::Url::parse(&connect.url).unwrap());
         assert_eq!(probe.path().trim_end_matches('/'), "/dav/bob");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_webdav_tab_reuses_only_its_own_authentication_mode() {
+        let host = "https://dav.example.test/dav";
+        for profile in [None, Some("srv_dav")] {
+            let state = stall_state(answering());
+            *state.connected_profile_id.lock().unwrap() = profile.map(str::to_string);
+            for anonymous in [false, true] {
+                let mut config = probe_config(host, 443, "alice");
+                config.provider_type = ProviderType::WebDav;
+                config
+                    .extra
+                    .insert("anonymous".into(), anonymous.to_string());
+                *state.config.try_lock().unwrap() = Some(config);
+                let tab = ProbeIdentity {
+                    protocol: Some("webdav"),
+                    ..probe_for(host, 443, "alice", profile)
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &tab, Duration::from_secs(5)).await,
+                    !anonymous,
+                    "authenticated tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+                let guest = ProbeIdentity {
+                    anonymous: true,
+                    ..tab
+                };
+                assert_eq!(
+                    probe_alive_inner(&state, &guest, Duration::from_secs(5)).await,
+                    anonymous,
+                    "anonymous tab, profile={profile:?}, slot anonymous={anonymous}"
+                );
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -29696,6 +30742,37 @@ mod restored_transfer_owner_tests {
         );
     }
 
+    /// A WebDAV server written as a URL with its port connects to that port:
+    /// the builder takes a URL host as the address and adds no port, so the
+    /// port must stay in it. A schemeless `host:port`, and the URL forms with
+    /// a path, keep connecting where they did.
+    #[test]
+    fn a_webdav_server_url_keeps_its_port() {
+        for (server, port, opened) in [
+            ("https://h.test:8443", 8443, "https://h.test:8443"),
+            ("http://h.test:8080/", 8080, "http://h.test:8080/"),
+            ("https://h.test:8443/dav", 8443, "https://h.test:8443/dav"),
+            ("h.test:8443", 8443, "https://h.test:8443"),
+            ("https://h.test", 443, "https://h.test"),
+        ] {
+            let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+                "protocol": "webdav", "server": server, "port": port,
+                "username": "alice", "password": "secret",
+            }))
+            .unwrap();
+            let config = params.to_provider_config().unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server}");
+        }
+        // Another provider still has a written port taken off its host.
+        let ftp: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "ftp", "server": "ftp.example.test:2121", "port": 2121,
+            "username": "alice", "password": "secret",
+        }))
+        .unwrap();
+        assert_eq!(ftp.to_provider_config().unwrap().host, "ftp.example.test");
+    }
+
     #[test]
     fn a_webdav_server_written_with_its_port_probes_the_slot_its_connect_built() {
         for server in ["dav.example.test:8443", "https://dav.example.test:8443"] {
@@ -29720,6 +30797,9 @@ mod restored_transfer_owner_tests {
                 endpoint: None,
                 region: None,
                 base_path: Some("/files/"),
+                tls_mode: Some("https"),
+                anonymous: false,
+                provider_id: None,
             };
             assert!(
                 slot_matches_identity(&slot, None, &tab(server)),
@@ -29737,6 +30817,312 @@ mod restored_transfer_owner_tests {
             "https://h.test:8443/dav"
         );
         assert_eq!(without_port_suffix("h.test"), "h.test");
+    }
+
+    /// The config a WebDAV connect of `server` with the port field `port`
+    /// builds (`to_provider_config`, the My Servers and Quick Connect path).
+    fn webdav_connect_config(server: &str, port: Option<u16>) -> Result<ProviderConfig, String> {
+        let mut params = serde_json::json!({
+            "protocol": "webdav", "server": server,
+            "username": "alice", "password": "secret",
+        });
+        if let Some(port) = port {
+            params["port"] = port.into();
+        }
+        serde_json::from_value::<ProviderConnectionParams>(params)
+            .unwrap()
+            .to_provider_config()
+    }
+
+    /// The probe identity of a WebDAV tab whose connect sent `server` and
+    /// `port` as written.
+    fn webdav_tab(
+        server: &'static str,
+        port: Option<u16>,
+        profile: Option<&'static str>,
+    ) -> ProbeIdentity<'static> {
+        ProbeIdentity {
+            protocol: Some("webdav"),
+            username: Some("alice"),
+            profile_id: profile,
+            host: Some(server),
+            port,
+            bucket: None,
+            endpoint: None,
+            region: None,
+            base_path: None,
+            tls_mode: None,
+            anonymous: false,
+            provider_id: None,
+        }
+    }
+
+    // Review R11 on #1712 (F1): a saved WebDAV profile opened from My Servers
+    // sends the server field and the port field apart. The server field is
+    // the authority the WebDAV builder parses (`WebDavConfig::opened_url`): a
+    // valid port written in it wins over the field, a path or query after
+    // it is kept whole, a bracketed IPv6 literal stays. The connect cut a
+    // trailing `:digits` off the text, so `dav.example.test:8443` with the
+    // field 443 (or none) opened 443 and a bare IPv6 address lost its last
+    // group. A port closing a path (`h.test/dav:123`) is the port, as every
+    // reader takes it (round 12, `every_reader_of_a_webdav_server_field_opens_one_url`).
+    #[test]
+    fn a_webdav_server_field_opens_the_authority_it_names_whatever_the_port_field() {
+        for (server, port, opened) in [
+            (
+                "dav.example.test:8443",
+                None,
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "dav.example.test:8443/dav",
+                Some(443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test/dav",
+                Some(8443),
+                "https://dav.example.test:8443/dav",
+            ),
+            (
+                "dav.example.test",
+                Some(8443),
+                "https://dav.example.test:8443",
+            ),
+            ("dav.example.test", None, "https://dav.example.test"),
+            ("[::1]:1900", Some(443), "http://[::1]:1900"),
+            ("[::1]:1900/dav", None, "http://[::1]:1900/dav"),
+            (
+                "https://dav.example.test:8443",
+                Some(443),
+                "https://dav.example.test:8443",
+            ),
+            (
+                "https://dav.example.test:8443/dav",
+                None,
+                "https://dav.example.test:8443/dav",
+            ),
+            ("h.test/dav:123", Some(443), "https://h.test:123/dav"),
+            (
+                "h.test/dav?view=x:123",
+                Some(443),
+                "https://h.test/dav?view=x:123",
+            ),
+            ("[2001:db8::1]", Some(8443), "https://[2001:db8::1]:8443"),
+        ] {
+            let config = webdav_connect_config(server, port).unwrap();
+            let url = crate::providers::types::WebDavConfig::opened_url(&config).unwrap();
+            assert_eq!(url, opened, "{server} with the port field {port:?}");
+            // The stored `dav` answer is about the address this connect opens
+            // (`jianguoyun_dav_folder::answers_for_config`): the profile and
+            // its connect name one endpoint.
+            let mut profile = serde_json::json!({
+                "protocol": "webdav", "host": server, "username": "alice",
+            });
+            if let Some(port) = port {
+                profile["port"] = port.into();
+            }
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                "{server} with the port field {port:?}: the profile's answer is not about its connect"
+            );
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: refused before any request, never cut.
+        for server in ["2001:db8::1", "https://2001:db8::1/dav", "::1"] {
+            let refused = webdav_connect_config(server, Some(443))
+                .and_then(|config| {
+                    crate::providers::types::WebDavConfig::opened_url(&config)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap_err();
+            assert!(refused.contains("brackets"), "{server}: {refused}");
+        }
+    }
+
+    // Review R11 on #1712 (F1): the liveness probe rebuilds the tab's target
+    // from the server field as the connect does, so a tab of
+    // `dav.example.test:8443` with the port field 443 is not the slot of
+    // `dav.example.test` on 443, and is the slot on 8443.
+    #[test]
+    fn a_webdav_tab_written_with_its_port_is_the_slot_of_that_port_only() {
+        for profile in [None, Some("srv_dav")] {
+            for port in [None, Some(443), Some(8443)] {
+                let tab = webdav_tab("dav.example.test:8443", port, profile);
+                for (server, slot_port, same) in [
+                    ("dav.example.test:8443", port, true),
+                    ("dav.example.test", Some(8443), true),
+                    ("https://dav.example.test:8443", None, true),
+                    ("dav.example.test", Some(443), false),
+                    ("dav.example.test", None, false),
+                    ("https://dav.example.test", Some(8443), false),
+                ] {
+                    let slot = webdav_connect_config(server, slot_port).unwrap();
+                    assert_eq!(
+                        slot_matches_identity(&slot, profile, &tab),
+                        same,
+                        "tab port {port:?}, slot {server} on {slot_port:?}, profile {profile:?}"
+                    );
+                }
+            }
+            // A port closing a path is the port; a `:digits` in a query is
+            // part of the collection.
+            for (tab_server, slot_server, same) in [
+                ("h.test/dav:123", "h.test/dav:123", true),
+                ("h.test/dav:123", "h.test:123/dav", true),
+                ("h.test/dav:123", "h.test/dav", false),
+                ("h.test/dav?view=x:123", "h.test/dav?view=x", false),
+                ("[::1]:1900", "[::1]:1900", true),
+                ("[::1]:1900", "[::1]", false),
+            ] {
+                let slot = webdav_connect_config(slot_server, Some(443)).unwrap();
+                assert_eq!(
+                    slot_matches_identity(
+                        &slot,
+                        profile,
+                        &webdav_tab(tab_server, Some(443), profile)
+                    ),
+                    same,
+                    "tab {tab_server}, slot {slot_server}, profile {profile:?}"
+                );
+            }
+        }
+    }
+
+    /// The URL each reader of a saved WebDAV profile opens from its server
+    /// field and its port field: the GUI connect (`to_provider_config`), the
+    /// CLI and MCP loaders (the server field as written, the port field
+    /// apart), AeroCloud (`profile_creds` writes the port field into the
+    /// server field, the factory reads the pair back) and AeroAgent
+    /// (`ai_tools` through `server_address`, the server field read alone,
+    /// the port field the fallback). `None` when the reader refuses the
+    /// profile.
+    fn webdav_reader_urls(server: &str, port: Option<u16>) -> [(&'static str, Option<String>); 4] {
+        let open = |host: String, port: Option<u16>| {
+            let config = ProviderConfig {
+                name: String::new(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port,
+                username: Some("alice".to_string()),
+                password: None,
+                initial_path: None,
+                extra: HashMap::new(),
+            };
+            crate::providers::types::WebDavConfig::opened_url(&config).ok()
+        };
+        let gui = webdav_connect_config(server, port)
+            .ok()
+            .and_then(|config| crate::providers::types::WebDavConfig::opened_url(&config).ok());
+        let (cloud_host, cloud_port) = crate::cloud_provider_factory::parse_server_field_for(
+            ProviderType::WebDav,
+            &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
+        );
+        let (agent_host, agent_port) =
+            crate::cloud_provider_factory::server_address(ProviderType::WebDav, server, port);
+        [
+            ("gui", gui),
+            ("cli and mcp", open(server.to_string(), port)),
+            ("aerocloud", open(cloud_host, cloud_port)),
+            ("aeroagent", open(agent_host, agent_port)),
+        ]
+    }
+
+    // Round 12 (B1) on #1712: one reading of a schemeless WebDAV server
+    // field for every reader. A port written after the host
+    // (`host:port/path`) or after the path (`host/path:port`, the form
+    // CloudPanel saves, read as a port on main by `parse_server_field`) is
+    // the port, and it wins over the port field; a `:digits` inside a query
+    // is part of the query; a bracketed IPv6 literal keeps its brackets and
+    // its path; an unbracketed one is refused by every reader. The GUI
+    // connect kept `/dav:123` as a path while AeroCloud, AeroAgent and the
+    // `dav` answer identity opened port 123, and the readers that split the
+    // field first dropped the brackets and the path of an IPv6 literal.
+    #[test]
+    fn every_reader_of_a_webdav_server_field_opens_one_url() {
+        let forms = [
+            "h.test",
+            "h.test:123",
+            "h.test/dav",
+            "h.test:123/dav",
+            "h.test/dav:123",
+            "h.test/dav?view=x:123",
+            "h.test/a:b",
+            "h.test:80/dav:123",
+            "h.test/x:80/dav:123",
+            "h.test:0/dav",
+            "[2001:db8::1]",
+            "[2001:db8::1]:123",
+            "[2001:db8::1]/dav",
+            "[2001:db8::1]:123/dav",
+            "[2001:db8::1]/dav:123",
+        ];
+        for server in forms {
+            for port in [None, Some(123), Some(8443)] {
+                let urls = webdav_reader_urls(server, port);
+                let gui = urls[0].1.clone();
+                assert!(gui.is_some(), "{server} on {port:?}: the GUI refused it");
+                for (reader, url) in &urls {
+                    assert_eq!(url, &gui, "{server} on {port:?}: {reader}");
+                }
+                // The `dav` answer identity names the same URL, and a stored
+                // answer is about the GUI connect of the profile.
+                let mut profile = serde_json::json!({
+                    "protocol": "webdav", "host": server, "username": "alice",
+                });
+                if let Some(port) = port {
+                    profile["port"] = port.into();
+                }
+                assert_eq!(
+                    crate::jianguoyun_dav_folder::endpoint_of(&profile).0,
+                    gui,
+                    "{server} on {port:?}: endpoint_of"
+                );
+                let config = webdav_connect_config(server, port).unwrap();
+                assert!(
+                    crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                    "{server} on {port:?}: the profile's answer is not about its connect"
+                );
+            }
+        }
+        for (server, opened) in [
+            ("h.test/dav:123", "https://h.test:123/dav"),
+            ("h.test:123/dav", "https://h.test:123/dav"),
+            (
+                "h.test/dav?view=x:123",
+                "https://h.test:8443/dav?view=x:123",
+            ),
+            ("h.test/a:b", "https://h.test:8443/a:b"),
+            ("h.test:80/dav:123", "http://h.test/dav:123"),
+            ("h.test/x:80/dav:123", "https://h.test:123/x:80/dav"),
+            ("[2001:db8::1]/dav", "https://[2001:db8::1]:8443/dav"),
+            ("[2001:db8::1]/dav:123", "https://[2001:db8::1]:123/dav"),
+        ] {
+            assert_eq!(
+                webdav_reader_urls(server, Some(8443))[0].1.as_deref(),
+                Some(opened),
+                "{server}"
+            );
+        }
+        // An unbracketed IPv6 address cannot carry a port and its last group
+        // reads as one: every reader refuses it before any request.
+        for server in ["2001:db8::1", "fe80::1/dav", "2001:db8::1/dav:80"] {
+            for port in [None, Some(8443)] {
+                for (reader, url) in webdav_reader_urls(server, port) {
+                    assert_eq!(url, None, "{server} on {port:?}: {reader} opened it");
+                }
+            }
+        }
     }
 
     #[test]
@@ -29851,6 +31237,447 @@ mod restored_transfer_owner_tests {
 /// session. A test that needs one runs again in a child process whose
 /// portable root is a private temporary folder, so it never opens the
 /// database of the user running the suite.
+#[cfg(test)]
+mod gui_dav_folder_binding_tests {
+    use super::*;
+    use crate::cloud_provider_factory::GuiDavFolder;
+    use crate::sync::DavFolderTarget;
+
+    /// A WebDAV connection that does nothing.
+    struct Dav;
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for Dav {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::WebDav
+        }
+        fn display_name(&self) -> String {
+            "dav".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download_to_bytes(&mut self, _: &str) -> Result<Vec<u8>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn upload(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn mkdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _: &str, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, _: &str) -> Result<u64, ProviderError> {
+            Ok(0)
+        }
+        async fn exists(&mut self, _: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok(String::new())
+        }
+    }
+
+    const HOST: &str = "https://dav.jianguoyun.com/dav";
+
+    fn profile(id: &str, initial_path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": HOST, "username": "u", "initialPath": initial_path,
+            "jianguoyunDavFolder": "present",
+        })
+    }
+
+    fn config(initial_path: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider_type: ProviderType::WebDav,
+            name: "dav".into(),
+            host: HOST.into(),
+            port: Some(443),
+            username: Some("u".into()),
+            initial_path: Some(initial_path.into()),
+            password: None,
+            extra: HashMap::new(),
+        }
+    }
+
+    fn store_profiles(profiles: &[serde_json::Value]) {
+        crate::credential_store::CredentialStore::from_cache()
+            .unwrap()
+            .store(
+                "config_server_profiles",
+                &serde_json::Value::Array(profiles.to_vec()).to_string(),
+            )
+            .unwrap();
+    }
+
+    fn open_vault() {
+        use crate::credential_store::CredentialStore;
+        CredentialStore::unlock_with_master("synthetic GUI binding fixture", None).unwrap();
+    }
+
+    fn dav_bound() -> GuiDavFolder {
+        GuiDavFolder::Bound(DavFolderTarget {
+            opened: "/dav/".to_string(),
+            before_probe: "/".to_string(),
+        })
+    }
+
+    /// Review on #1712 (I4366, M02, M16): the folder binding a GUI index
+    /// save records is the one the connection captured at its install, not
+    /// a rereading of the saved profile at save time. An auto-lock that
+    /// empties the vault cache, a profile list that cannot be read and an
+    /// overwrite that changes only the start folder leave it as it was;
+    /// a connection whose binding could not be read at install refuses
+    /// both the history read and the save, and a teardown drops it.
+    #[test]
+    fn a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends() {
+        if !isolated_account_fixture::in_isolated_child(
+            "provider_commands::gui_dav_folder_binding_tests::\
+             a_gui_connection_keeps_the_dav_folder_it_opened_until_it_ends",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _guard = crate::user_partitions::test_lock();
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic GUI binding fixture").unwrap();
+        open_vault();
+        store_profiles(&[profile("p1", "/dav/")]);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = ProviderState::new();
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), dav_bound());
+                let recorded =
+                    |state: &ProviderState| state.gui_index_dav_folder(Some(0), true).recorded();
+
+                // M02: an overwrite that changes only the start folder.
+                store_profiles(&[profile("p1", "/photos")]);
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // I4366: an auto-lock empties the cache between the owner
+                // check and the save. A rereading cannot tell the folder.
+                CredentialStore::clear_cache();
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_at_connect(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        None
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+
+                // M16: a profile list that cannot be read.
+                assert_eq!(
+                    crate::cloud_provider_factory::gui_dav_folder_from(
+                        Some(&config("/dav/")),
+                        Some("p1"),
+                        || Err("synthetic list failure".to_string())
+                    ),
+                    GuiDavFolder::Unknown
+                );
+                assert_eq!(recorded(&state).unwrap().as_deref(), Some("/dav/"));
+                // A history read filters against the same folder, and a pair
+                // of two local folders has none.
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), true).current().unwrap(),
+                    Some(&DavFolderTarget {
+                        opened: "/dav/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(None, true),
+                    GuiDavFolder::Unbound
+                );
+                assert_eq!(
+                    state.gui_index_dav_folder(Some(0), false),
+                    GuiDavFolder::Unbound
+                );
+                let (_, _, snapshot) = state.gui_history_snapshot(true).await.unwrap();
+                assert_eq!(snapshot, dav_bound());
+
+                // A connection installed while the vault is closed cannot
+                // read its binding: neither its history nor its save goes on.
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/dav/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+                let refused = recorded(&state).unwrap_err();
+                assert_eq!(
+                    refused,
+                    crate::cloud_provider_factory::GUI_DAV_FOLDER_UNKNOWN
+                );
+                assert!(state.gui_index_dav_folder(Some(0), true).current().is_err());
+
+                // Reconnected with the vault open, at the account root the
+                // saved profile now opens: the new connection's binding.
+                open_vault();
+                store_profiles(&[serde_json::json!({
+                    "id": "p1", "name": "dav", "protocol": "webdav",
+                    "providerId": "jianguoyun", "host": HOST, "username": "u",
+                    "initialPath": "/dav/", "jianguoyunDavFolder": "absent",
+                })]);
+                install_connected_provider_with_config(
+                    &state,
+                    Box::new(Dav),
+                    Some("p1".to_string()),
+                    Some(config("/")),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    state.gui_dav_folder(true),
+                    GuiDavFolder::Bound(DavFolderTarget {
+                        opened: "/".to_string(),
+                        before_probe: "/".to_string(),
+                    })
+                );
+
+                // The teardown drops it.
+                let mut slot = state.provider.lock().await;
+                state.clear_slot(&mut slot).await;
+                drop(slot);
+                assert_eq!(state.gui_dav_folder(true), GuiDavFolder::Unknown);
+            });
+    }
+
+    /// Controls: only a saved old-preset Jianguoyun WebDAV profile has a
+    /// binding; any other connection is unbound, and a saved WebDAV profile
+    /// missing from the list is unknown, never unbound.
+    #[test]
+    fn only_a_saved_jianguoyun_profile_is_bound() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let listed = || Ok(vec![profile("p1", "/dav/")]);
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), listed),
+            dav_bound()
+        );
+        let mut sftp = config("/dav/");
+        sftp.provider_type = ProviderType::Sftp;
+        assert_eq!(
+            gui_dav_folder_from(Some(&sftp), Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(None, Some("p1"), || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), None, || unreachable!()),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("other"), listed),
+            GuiDavFolder::Unknown
+        );
+        let plain = serde_json::json!({
+            "id": "p1", "name": "nas", "protocol": "webdav",
+            "host": "https://nas.example/remote.php/dav", "username": "u",
+            "initialPath": "/dav/",
+        });
+        assert_eq!(
+            gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), || Ok(vec![plain])),
+            GuiDavFolder::Unbound
+        );
+        assert_eq!(GuiDavFolder::Unbound.recorded(), Ok(None));
+        assert_eq!(GuiDavFolder::Unbound.current(), Ok(None));
+    }
+
+    /// M02 (review on #1712): an overwrite that moves a Jianguoyun profile
+    /// from `/dav/` to `/photos` while the connection to `/dav/` is still
+    /// opening leaves, at install, a profile the probe rule no longer
+    /// matches. That connection's binding is unknown, so no index is saved
+    /// for it unbound (a later root connection could reuse one); a
+    /// connection that opened the folder the profile names stays unbound.
+    #[test]
+    fn a_profile_moved_during_the_connect_leaves_the_binding_unknown() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        for opened in ["/photos", "/photos/"] {
+            assert_eq!(
+                gui_dav_folder_from(Some(&config(opened)), Some("p1"), moved),
+                GuiDavFolder::Unbound,
+                "{opened}"
+            );
+        }
+    }
+
+    /// D5 (review on #1712): the start folder the connect read is told apart
+    /// from the folder it opens. A tab restored onto a subfolder of a
+    /// profile that did not change (or onto any folder it navigated to)
+    /// stays unbound, so its history is read and saved; an overwrite of the
+    /// profile during that connect still leaves the binding unknown. The
+    /// profile and the folder read are compared filled as the loader fills
+    /// them.
+    #[test]
+    fn a_restored_tab_keeps_its_history_and_a_moved_profile_does_not() {
+        use crate::cloud_provider_factory::gui_dav_folder_from;
+        let read_at_connect = |opened: &str, start: &str| {
+            let mut config = config(opened);
+            config.extra.insert("profile_id".into(), "p1".into());
+            config.extra.insert("profile_start".into(), start.into());
+            config
+        };
+        let stable = || Ok(vec![profile("p1", "/photos")]);
+        for opened in ["/photos/2026", "/photos/2026/", "/dav/", "/"] {
+            let restored = gui_dav_folder_from(
+                Some(&read_at_connect(opened, "/photos")),
+                Some("p1"),
+                stable,
+            );
+            assert_eq!(restored, GuiDavFolder::Unbound, "{opened}");
+            assert!(restored.recorded().is_ok(), "{opened}: its index is saved");
+        }
+        // The profile moved from `/dav/` to `/photos` during a restore.
+        let during = gui_dav_folder_from(
+            Some(&read_at_connect("/dav/sub", "/dav/")),
+            Some("p1"),
+            stable,
+        );
+        assert_eq!(during, GuiDavFolder::Unknown);
+        assert!(during.recorded().is_err(), "no index is saved for it");
+        // `/{username}/` of user `u` is the folder `/u` the connect read.
+        let templated = || Ok(vec![profile("p1", "/{username}/")]);
+        assert_eq!(
+            gui_dav_folder_from(
+                Some(&read_at_connect("/u/2026", "/u")),
+                Some("p1"),
+                templated
+            ),
+            GuiDavFolder::Unbound
+        );
+    }
+
+    /// D5: the GUI sends the profile's start folder apart from the folder
+    /// the connect opens, and the connect config carries it.
+    #[test]
+    fn the_connect_carries_the_profile_start_apart_from_the_opened_folder() {
+        let params: ProviderConnectionParams = serde_json::from_value(serde_json::json!({
+            "protocol": "webdav", "server": HOST, "username": "u", "password": "",
+            "profile_id": "p1", "profile_start": "/photos", "initial_path": "/photos/2026",
+        }))
+        .unwrap();
+        let config = params.to_provider_config().unwrap();
+        assert_eq!(config.initial_path.as_deref(), Some("/photos/2026"));
+        assert_eq!(
+            config.extra.get("profile_start").map(String::as_str),
+            Some("/photos")
+        );
+        let app = include_str!("../../src/App.tsx");
+        assert!(
+            app.contains("profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,"),
+            "the GUI sends it"
+        );
+    }
+
+    /// A profile moved from `/dav/` to `/photos` during the connect leaves
+    /// the binding unknown, and a compare refuses it under the
+    /// scan-completeness marker, so the GUI fails closed instead of showing
+    /// flat panel rows. A bound folder and an unbound connection read as
+    /// before.
+    #[test]
+    fn an_unknown_folder_binding_refuses_a_compare_under_the_scan_marker() {
+        use crate::cloud_provider_factory::{gui_dav_folder_from, GUI_DAV_FOLDER_UNKNOWN};
+        let moved = || Ok(vec![profile("p1", "/photos")]);
+        let during = gui_dav_folder_from(Some(&config("/dav/")), Some("p1"), moved);
+        assert_eq!(during, GuiDavFolder::Unknown);
+        let error = dav_folder_for_compare(&during).unwrap_err();
+        assert!(
+            error.starts_with(crate::SCAN_INCOMPLETE_MARKER),
+            "the refusal carries the marker: {error}"
+        );
+        assert!(error.contains(GUI_DAV_FOLDER_UNKNOWN), "{error}");
+        assert_eq!(
+            dav_folder_for_compare(&dav_bound()).unwrap(),
+            Some(&DavFolderTarget {
+                opened: "/dav/".to_string(),
+                before_probe: "/".to_string(),
+            })
+        );
+        assert_eq!(
+            dav_folder_for_compare(&GuiDavFolder::Unbound).unwrap(),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod isolated_account_fixture {
     const CHILD: &str = "AEROFTP_GUI_OWNER_FIXTURE_CHILD";
@@ -30741,6 +32568,39 @@ mod connect_install_cancel_tests {
         assert!(!body.contains("state.config.lock()"), "{body}");
     }
 
+    /// Review on #1712 (round 13): the saved-folder binding is read with a
+    /// blocking call between the first cancel check and the cancel of the
+    /// live connection's storage reads. A connect cancelled during that read
+    /// must be refused before it cancels them: the previous tab's used-space
+    /// scan would otherwise return cancelled and truncated for nothing.
+    #[test]
+    fn the_install_rechecks_its_cancel_after_the_binding_read_and_before_the_reads_are_cancelled() {
+        let code = &production(include_str!("provider_commands.rs"));
+        let start = code
+            .find("async fn install_connected_provider_with_owner(")
+            .unwrap();
+        let body = &code[start..start + code[start..].find("\n}\n").unwrap()];
+        let read = body.find("let dav_folder =").expect("the binding read");
+        let cancel_reads = body
+            .find("state.cancel_storage_reads();")
+            .expect("the cancel of the storage reads");
+        assert!(read < cancel_reads, "the binding is read first");
+        let between = &body[read..cancel_reads];
+        assert!(
+            between.contains("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                && between.contains("return refuse_cancelled_install(provider).await;"),
+            "a connect cancelled during the binding read must be refused before the live reads are cancelled"
+        );
+        // Control: the early check (before the read), the one under the
+        // provider lock and the last one before the store stay, so four
+        // checks in all.
+        assert_eq!(
+            body.matches("if cancel.is_some_and(CancellationToken::is_cancelled) {")
+                .count(),
+            4
+        );
+    }
+
     /// Greptile on #1574: the install cancelled the live connection's storage
     /// reads before it checked its own cancel. A connect cancelled before it
     /// gets there now leaves them running, and the slot as it was.
@@ -30772,6 +32632,116 @@ mod connect_install_cancel_tests {
             a_gone.load(Ordering::SeqCst),
             "the refused provider is disconnected"
         );
+    }
+
+    /// CR13 #7, behavioral. Connect A is cancelled while it is INSIDE the
+    /// saved-folder read (the barrier holds it there, after its first check).
+    /// Released, it must be refused by the second check, before it cancels
+    /// B's storage reads: B keeps the slot, its tokens are whole, A is
+    /// disconnected. Removing only that second check fails the token
+    /// assertions (the later checks still refuse A, so the slot alone would
+    /// not show it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connect_cancelled_inside_the_binding_read_leaves_the_live_connection_whole() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(!installing.is_finished(), "A is inside the read");
+        token.cancel();
+        barrier.release();
+        let refused = tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the cancelled install returned")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused, CONNECT_CANCELLED);
+        assert!(!quota_read.is_cancelled(), "B's quota read was cancelled");
+        assert!(
+            !used_scan.is_cancelled(),
+            "B's used-space scan was cancelled"
+        );
+        assert!(!folder_size.is_cancelled(), "B's folder size was cancelled");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        assert_eq!(
+            state.connected_profile_id.lock().unwrap().as_deref(),
+            Some("B")
+        );
+        assert!(!b_gone.load(Ordering::SeqCst), "B is not disconnected");
+        assert!(
+            a_gone.load(Ordering::SeqCst),
+            "the refused provider is disconnected"
+        );
+    }
+
+    /// Control for the test above: the same install, not cancelled, cancels
+    /// B's storage reads right after the read and before it waits for the
+    /// slot (a transfer holds the gate), so the assertions above can fail.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_active_connect_cancels_the_live_reads_after_the_binding_read_and_before_the_slot() {
+        let state = Arc::new(ProviderState::new());
+        let (b, b_gone) = tagged("B");
+        install_connected_provider(&state, Box::new(b), Some("B".into()), None)
+            .await
+            .unwrap();
+        let (_, quota_read) = state.quota_cancel.arm();
+        let (_, used_scan) = state.used_scan_cancel.arm();
+        let (_, folder_size) = state.folder_size_cancel.arm();
+        let barrier = state.arm_dav_read_barrier();
+        let transfer = state.transfer_owner_gate.read().await;
+        let token = CancellationToken::new();
+        let (a, a_gone) = tagged("A");
+        let installing = {
+            let state = state.clone();
+            let token = token.clone();
+            tokio::spawn(async move {
+                install_connected_provider(&state, Box::new(a), Some("A".into()), Some(&token))
+                    .await
+            })
+        };
+        barrier.reached().await;
+        assert!(
+            !quota_read.is_cancelled(),
+            "nothing cancelled while A reads"
+        );
+        barrier.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !(quota_read.is_cancelled()
+                && used_scan.is_cancelled()
+                && folder_size.is_cancelled())
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("an active connect cancels the live reads after its read");
+        assert!(!installing.is_finished(), "A still waits for the slot");
+        assert_eq!(in_slot(&state).await.as_deref(), Some("B"));
+        drop(transfer);
+        tokio::time::timeout(Duration::from_secs(10), installing)
+            .await
+            .expect("the install finished once the gate was free")
+            .unwrap()
+            .unwrap();
+        assert_eq!(in_slot(&state).await.as_deref(), Some("A"));
+        assert!(b_gone.load(Ordering::SeqCst), "B was retired");
+        assert!(!a_gone.load(Ordering::SeqCst));
     }
 
     /// The early cancels are bounded: the oldest is dropped first.

@@ -680,3 +680,13 @@ n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35
 # condition is missing; it becomes permanent because the exit condition is
 # written in a form nobody can verify.
 suppaftp = { git = "https://github.com/axpdev-lab/suppaftp", rev = "9aaa000273cac54762855424d1274e17e02f8fa6" }
+
+# Argon2id at the audited cost (128 MiB, t=4) takes seconds per derivation in
+# an unoptimized build, and the CLI tests that init and bind encrypted folders
+# derive dozens of keys: compile the KDF crates optimized in dev and test
+# builds. Release builds are unchanged.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

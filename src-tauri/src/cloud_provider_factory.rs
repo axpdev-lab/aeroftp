@@ -22,7 +22,9 @@ use secrecy::SecretString;
 use std::collections::HashMap;
 use tracing::info;
 
-/// Parse a server field that may contain an embedded port.
+/// Parse a server field that may contain an embedded port, for a provider
+/// that addresses a socket (FTP, FTPS, SFTP, SCP and the rest that are not
+/// URL builders, [`parse_server_field_for`]).
 ///
 /// Handles formats saved by CloudPanel:
 /// - `"hostname"` → `("hostname", None)`
@@ -30,57 +32,74 @@ use tracing::info;
 /// - `"hostname/webdav/path"` → `("hostname/webdav/path", None)`
 /// - `"hostname/webdav/path:80"` → `("hostname/webdav/path", Some(80))` (CloudPanel bug)
 /// - `"hostname:80/webdav/path"` → `("hostname/webdav/path", Some(80))` (correct format)
+///
+/// An HTTP URL (`http[s]://`, `[web]dav[s]://`) is returned as written: its
+/// port belongs to its authority, and the slashes after the scheme are not a
+/// path, so `https://host:8443` is not split into `https://host` and a port
+/// the WebDAV builder would then ignore for a host that carries its own
+/// scheme (review on #1712). The S3 builder reads the port of such a URL
+/// first too, so it opens the same endpoint either way.
+///
+/// The split is the one every reader of a server field makes
+/// ([`crate::util::endpoint::split_server_field`]); a bracketed IPv6 literal
+/// with nothing after it is returned without its brackets, the address a
+/// socket connect takes (A3-07).
 pub(crate) fn parse_server_field(server: &str) -> (String, Option<u16>) {
-    // A3-07: Handle IPv6 addresses in bracket notation: [::1]:22, [2001:db8::1]
-    if server.starts_with('[') {
-        if let Some(bracket_end) = server.find(']') {
-            let host = &server[1..bracket_end];
-            let rest = &server[bracket_end + 1..];
-            let port = if let Some(stripped) = rest.strip_prefix(':') {
-                stripped
-                    .split('/')
-                    .next()
-                    .and_then(|p| p.parse::<u16>().ok())
-            } else {
-                None
-            };
-            return (host.to_string(), port);
-        }
+    let (host, port) = crate::util::endpoint::split_server_field(server);
+    match host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        Some(literal) if !literal.contains(['[', ']']) => (literal.to_string(), port),
+        _ => (host, port),
     }
+}
 
-    // If server contains a path (slash), handle host:port/path vs host/path:port
-    if let Some(slash_pos) = server.find('/') {
-        let host_part = &server[..slash_pos];
-        let path_part = &server[slash_pos..];
-
-        // Check for port in host part: "hostname:80/path"
-        if let Some(colon_pos) = host_part.rfind(':') {
-            if let Ok(port) = host_part[colon_pos + 1..].parse::<u16>() {
-                let hostname = &host_part[..colon_pos];
-                return (format!("{}{}", hostname, path_part), Some(port));
-            }
-        }
-
-        // Check for port appended to end (CloudPanel bug): "hostname/path:80"
-        if let Some(colon_pos) = server.rfind(':') {
-            if colon_pos > slash_pos {
-                if let Ok(port) = server[colon_pos + 1..].parse::<u16>() {
-                    return (server[..colon_pos].to_string(), Some(port));
-                }
-            }
-        }
-
-        return (server.to_string(), None);
+/// The host and port a server field of `provider_type` opens, split the one
+/// way every reader splits it ([`crate::util::endpoint::split_server_field`]).
+/// WebDAV and S3 build a URL from the host, so a bracketed IPv6 literal
+/// keeps its brackets and a path after it stays: without them the URL names
+/// no host (`http://::1:9000`) or another collection (round 12 on #1712).
+/// WebDAV's builder reads the field again, so its text keeps a port the
+/// split would leave readable ([`crate::util::endpoint::split_server_field`]);
+/// S3's does not, so it takes the once-split host
+/// ([`crate::util::endpoint::read_server_field`]).
+/// Every other provider takes [`parse_server_field`].
+pub(crate) fn parse_server_field_for(
+    provider_type: ProviderType,
+    server: &str,
+) -> (String, Option<u16>) {
+    match provider_type {
+        // The WebDAV builder reads the field again, so the retained text
+        // keeps its port (`split_server_field`). The S3 builder never does:
+        // it takes the host once-split, as the field was read before this
+        // PR, or `/dav:80:123` would reach the gateway as path `/dav:80:123`
+        // instead of `/dav:80` (review on #1712, thread 4905319356).
+        ProviderType::WebDav => crate::util::endpoint::split_server_field(server),
+        ProviderType::S3 => crate::util::endpoint::read_server_field(server),
+        _ => parse_server_field(server),
     }
+}
 
-    // No path: just "hostname" or "hostname:port"
-    if let Some(colon_pos) = server.rfind(':') {
-        if let Ok(port) = server[colon_pos + 1..].parse::<u16>() {
-            return (server[..colon_pos].to_string(), Some(port));
-        }
-    }
+/// The host and port a reader that keeps the port field apart (AeroAgent's
+/// `ai_tools`, the AI worker) opens: the field split by
+/// [`parse_server_field_for`], a port it names winning over `field_port`.
+pub(crate) fn server_address(
+    provider_type: ProviderType,
+    server: &str,
+    field_port: Option<u16>,
+) -> (String, Option<u16>) {
+    let (host, embedded_port) = parse_server_field_for(provider_type, server);
+    (host, embedded_port.or(field_port))
+}
 
-    (server.to_string(), None)
+/// A saved server field with the profile's port field written into it
+/// ([`crate::util::endpoint::server_field_with_port`]): a port the field
+/// names itself wins, and the port field is written after the host name, so
+/// a bracketed IPv6 literal or a path with a `:` in it keeps the port field
+/// (it was dropped for any field holding a `:`).
+pub(crate) fn server_field_with_port(host: &str, port: Option<u64>) -> String {
+    crate::util::endpoint::server_field_with_port(host, port)
 }
 
 /// Create and connect a provider for AeroCloud background sync.
@@ -115,6 +134,10 @@ pub(crate) struct OpenedCloudProvider {
     /// before any folder was placed; `None` for the providers that log in
     /// through an app (OAuth), which have no starting folder to place.
     pub endpoint: Option<String>,
+    /// Where an old-preset Jianguoyun profile opens for this run
+    /// ([`dav_folder_target`]): a baseline made in the other folder is never
+    /// reused. `None` for every other connection.
+    pub dav_folder: Option<crate::sync::DavFolderTarget>,
 }
 
 impl OpenedCloudProvider {
@@ -227,6 +250,30 @@ fn resolved_target_identity(
     })))
 }
 
+/// The endpoint a WebDAV config opens now, when it is not the one the same
+/// config opened before a port written inside the server field was honored
+/// (`WebDavConfig::opened_url_before_written_port`); `None` when both reach
+/// the same endpoint (compared as normalized URLs, so `https://h:443/x` and
+/// `https://h/x` agree), for every other provider, and for a config the
+/// builder refuses. A `None` leaves the target key as every earlier build
+/// computed it, so a profile that opens the same collection keeps its sync
+/// history; a `Some` is hashed into the key, so a history made in another
+/// collection is no baseline (review on #1712, round 13).
+fn webdav_endpoint_binding(config: &ProviderConfig) -> Option<String> {
+    if config.provider_type != ProviderType::WebDav {
+        return None;
+    }
+    let opened = crate::providers::types::WebDavConfig::opened_url(config).ok()?;
+    let normalized = |url: &str| url::Url::parse(url).ok().map(|url| url.to_string());
+    let before = crate::providers::types::WebDavConfig::opened_url_before_written_port(config)
+        .ok()
+        .and_then(|before| normalized(&before));
+    match (before, normalized(&opened)) {
+        (Some(before), Some(now)) if before == now => None,
+        _ => Some(opened),
+    }
+}
+
 /// The target a GUI connection addresses, as the digest a page-saved sync
 /// index records (`SyncIndex::target_identity`): the same selectors as
 /// [`resolved_target_identity`], the account the provider reports, and what
@@ -248,12 +295,19 @@ pub(crate) fn gui_target_identity(
     let value = match config {
         Some(config) => {
             let (principal, options) = target_selectors(config);
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "surface": "gui-v1", "protocol": config.provider_type.to_string(), "host": config.host,
                 "port": config.port.unwrap_or(config.provider_type.default_port()),
                 "principal": principal, "account": account, "root": config.initial_path,
                 "options": options, "overlay": overlay,
-            })
+            });
+            // A WebDAV profile that now opens another endpoint than before a
+            // port written in its server field was honored is another target:
+            // the history of the old collection is no baseline for it.
+            if let Some(endpoint) = webdav_endpoint_binding(config) {
+                value["endpoint"] = serde_json::Value::String(endpoint);
+            }
+            value
         }
         // The OAuth app is part of the target: an app limited to its own
         // folder (Dropbox, Yandex "app folder") sees another root of the
@@ -746,7 +800,9 @@ pub(crate) fn resolve_scheduler_profile(
 /// and the overlay anchor with (`profile_loader::start_and_scope`): on a
 /// profile URL that already ends in that root, the root as written doubled
 /// it in every request. The identity keeps the folder as saved
-/// (`identity_root`), so no index of such a profile starts over.
+/// (`identity_root`), so no index of such a profile starts over, except
+/// where the Jianguoyun `dav` probe answer moves the data path between two
+/// folders: there the identity names the settled root.
 pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String> {
     // No trim: the session opens the space as part of the folder name
     // (#1523, `549820d79`; #1449), so `" /var/www "` is a different folder
@@ -754,17 +810,25 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
     // (`profile_overlay_scope`). Trimming here named a folder the connect
     // never opened.
     let folder = filled_starting_folder(profile)?;
+    Ok(placed_root(&settled_start(profile, &folder), profile))
+}
+
+/// The folder `start_and_scope` gives the profile's filled start folder,
+/// with the profile's keep-written answer (`keeps_written_start`): the root
+/// the connect opens (`profile_root`) and the one the identity names where
+/// the data path follows it (`identity_root`). The Jianguoyun `dav` probe
+/// answer moves it between `/` and `/dav/`.
+fn settled_start(profile: &serde_json::Value, folder: &str) -> String {
     let text = |key: &str| profile.get(key).and_then(|v| v.as_str()).unwrap_or("");
-    let start = crate::profile_loader::start_and_scope(
-        &folder,
+    crate::profile_loader::start_and_scope(
+        folder,
         "",
         text("providerId"),
         text("username"),
         text("host"),
-        crate::profile_loader::profile_overlay_bound(profile),
+        crate::jianguoyun_dav_folder::keeps_written_start(profile),
     )
-    .start;
-    Ok(placed_root(&start, profile))
+    .start
 }
 
 /// The root an AeroCloud identity carries where the session placed no
@@ -782,14 +846,251 @@ pub(crate) fn profile_root(profile: &serde_json::Value) -> Result<String, String
 /// against the other. Pinned by `identity_root_follows_the_data_path`.
 fn identity_root(profile: &serde_json::Value, remote_folder: &str) -> Result<String, String> {
     let folder = filled_starting_folder(profile)?;
-    Ok(
-        if remote_folder_is_root_independent(remote_folder, profile) {
-            placed_root(folder.trim(), profile)
-        } else {
-            placed_root(&folder, profile)
-        },
-    )
+    // The identity keeps the folder as saved (#1628), so an index made
+    // before the start-folder rule does not start over. The one exception is
+    // an old-preset Jianguoyun profile the `dav` probe applies to
+    // (`jianguoyun_dav_folder::needs_probe`): its answer moves the data path
+    // between `/` and `/dav/`, so the identity names the settled root
+    // (`settled_start`, as `profile_root` reads it) and a baseline made for
+    // one folder is never planned against the other.
+    let probed = crate::jianguoyun_dav_folder::needs_probe(profile);
+    let start = if probed {
+        settled_start(profile, &folder)
+    } else {
+        folder
+    };
+    let root = if remote_folder_is_root_independent(remote_folder, profile) {
+        placed_root(start.trim(), profile)
+    } else {
+        placed_root(&start, profile)
+    };
+    // Before the probe such a profile opened the account root under the
+    // identity of the written `/dav/`; with a "present" answer it opens the
+    // real `dav` folder, whose plain root would be that same `/dav/`. The
+    // mark keeps every probed identity apart from those earlier ones, so a
+    // baseline made for the account root never plans the `dav` folder.
+    Ok(if probed {
+        format!("{root}{SETTLED_DAV_IDENTITY_MARK}")
+    } else {
+        root
+    })
 }
+
+/// Where a saved profile the Jianguoyun `dav` probe applies to
+/// (`jianguoyun_dav_folder::needs_probe`) opens: the folder its settled
+/// answer opens (`settled_start`, as `profile_root` reads it), and the one it
+/// opened before the probe existed, with no answer stored. `None` for any
+/// other profile, and for one whose start folder cannot be filled (its
+/// connect is refused first).
+fn dav_folder_target(profile: &serde_json::Value) -> Option<crate::sync::DavFolderTarget> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
+    }
+    let folder = filled_starting_folder(profile).ok()?;
+    let mut unanswered = profile.clone();
+    if let Some(fields) = unanswered.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    Some(crate::sync::DavFolderTarget {
+        opened: settled_start(profile, &folder),
+        before_probe: settled_start(&unanswered, &folder),
+    })
+}
+
+/// The saved profile as the login a connection actually authenticates with
+/// may read it (review on #1712): the stored Jianguoyun `dav` answer belongs
+/// to the account the profile names, so when the effective login (the
+/// username of the structured credential, `profile_creds`) differs from the
+/// profile's `username`, the answer is dropped and every placement,
+/// identity and history rule reads the profile as if no answer had been
+/// stored (the account root a plain legacy profile opened before the probe
+/// existed). A matching login keeps the answer untouched.
+fn profile_with_answer_for_login(
+    profile: &serde_json::Value,
+    effective_login: &str,
+) -> serde_json::Value {
+    let saved = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if saved == effective_login {
+        return profile.clone();
+    }
+    let mut adjusted = profile.clone();
+    if let Some(fields) = adjusted.as_object_mut() {
+        fields.remove(crate::jianguoyun_dav_folder::FIELD);
+    }
+    adjusted
+}
+
+/// The saved profile as a connection to `config`'s endpoint may read it: a
+/// stored Jianguoyun `dav` answer is kept only when `config` opens the
+/// endpoint the profile names (`jianguoyun_dav_folder::answers_for_config`,
+/// after every override of the connection), else it is dropped like the
+/// answer of another login ([`profile_with_answer_for_login`]).
+fn profile_with_answer_for_endpoint(
+    mut profile: serde_json::Value,
+    config: &ProviderConfig,
+) -> serde_json::Value {
+    if profile.get(crate::jianguoyun_dav_folder::FIELD).is_some()
+        && !crate::jianguoyun_dav_folder::answers_for_config(&profile, config)
+    {
+        if let Some(fields) = profile.as_object_mut() {
+            fields.remove(crate::jianguoyun_dav_folder::FIELD);
+        }
+    }
+    profile
+}
+
+/// The Jianguoyun folder binding of a GUI provider connection, captured once
+/// when the connection is installed and kept with it (review on #1712). The
+/// history a GUI run reads and publishes belongs to the folder the connection
+/// opened, which no later change of the saved profile moves: an auto-lock that
+/// empties the vault cache, a profile list that cannot be read, or an overwrite
+/// that changes only the start folder all leave the open connection where it
+/// was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuiDavFolder {
+    /// Not an old-preset Jianguoyun profile (any other protocol, a quick
+    /// connect with no saved profile): its history carries no folder binding.
+    Unbound,
+    /// The folder the connection opened, and the one the profile opened
+    /// before the probe existed, as [`dav_folder_target`] spells them.
+    Bound(crate::sync::DavFolderTarget),
+    /// A saved WebDAV profile whose binding could not be read when the
+    /// connection was installed. Its history is neither read nor published.
+    Unknown,
+}
+
+/// Refusal of a GUI history read or save whose folder binding is unknown. It
+/// names no path.
+pub(crate) const GUI_DAV_FOLDER_UNKNOWN: &str =
+    "The folder this connection opened could not be confirmed. Reconnect and sync again";
+
+impl GuiDavFolder {
+    /// The binding a GUI index save records ([`crate::sync::SyncIndex::dav_folder`]).
+    pub(crate) fn recorded(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::Unbound => Ok(None),
+            Self::Bound(target) => Ok(Some(target.opened.clone())),
+            Self::Unknown => Err(GUI_DAV_FOLDER_UNKNOWN.to_string()),
+        }
+    }
+
+    /// The folder a GUI history read filters against
+    /// ([`crate::sync::bind_index_to_dav_folder`]).
+    pub(crate) fn current(&self) -> Result<Option<&crate::sync::DavFolderTarget>, String> {
+        match self {
+            Self::Unbound => Ok(None),
+            Self::Bound(target) => Ok(Some(target)),
+            Self::Unknown => Err(GUI_DAV_FOLDER_UNKNOWN.to_string()),
+        }
+    }
+}
+
+/// [`GuiDavFolder`] of a connection about to be installed with `config` for
+/// the saved profile `profile_id` of the account `user`. Reads the profile
+/// list, so it runs off the async workers.
+pub(crate) fn gui_dav_folder_at_connect(
+    config: Option<&ProviderConfig>,
+    profile_id: Option<&str>,
+    user: Option<i64>,
+) -> GuiDavFolder {
+    gui_dav_folder_from(config, profile_id, || {
+        let store = credential_store::CredentialStore::from_cache()
+            .ok_or_else(|| "vault not open".to_string())?;
+        crate::user_partitions::mcp_list_server_profiles(&store, user)
+    })
+}
+
+/// [`gui_dav_folder_at_connect`] over a profile list reader. Only a saved
+/// WebDAV profile reads it; a read that fails, or a list that does not hold
+/// the profile, leaves the binding unknown rather than unbound.
+pub(crate) fn gui_dav_folder_from(
+    config: Option<&ProviderConfig>,
+    profile_id: Option<&str>,
+    profiles: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
+) -> GuiDavFolder {
+    let Some(config) = config else {
+        return GuiDavFolder::Unbound;
+    };
+    if config.provider_type != ProviderType::WebDav {
+        return GuiDavFolder::Unbound;
+    }
+    let Some(id) = profile_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return GuiDavFolder::Unbound;
+    };
+    let Ok(profiles) = profiles() else {
+        return GuiDavFolder::Unknown;
+    };
+    let Some(profile) = profiles
+        .iter()
+        .find(|candidate| candidate.get("id").and_then(|v| v.as_str()) == Some(id))
+    else {
+        return GuiDavFolder::Unknown;
+    };
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        // A Jianguoyun profile read here after the connection opened can name
+        // another folder than the one its connect read: an overwrite that
+        // moved it from `/dav/` to `/photos` during the connect leaves a
+        // profile the probe rule no longer matches, for a connection that
+        // opened `/dav/`. Its history is unbound only when the profile still
+        // names the start folder that connect read (`profile_start`, sent
+        // apart from the folder it opens, which a restored tab sets to a
+        // subfolder); otherwise the binding is unknown, so no history is
+        // read or published under it (review on #1712, M02, D5). Both are
+        // compared as the loader fills them (a `{username}` template, a
+        // trailing slash). A connect that sent no start folder is compared
+        // by the folder it opened.
+        let username = profile
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let read_at_connect = config
+            .extra
+            .get("profile_start")
+            .map(String::as_str)
+            .or(config.initial_path.as_deref())
+            .unwrap_or("");
+        if profile.get("providerId").and_then(|v| v.as_str()) == Some("jianguoyun")
+            && crate::jianguoyun_dav_folder::start_folder(profile)
+                != crate::jianguoyun_dav_folder::filled_start_folder(read_at_connect, username)
+        {
+            return GuiDavFolder::Unknown;
+        }
+        return GuiDavFolder::Unbound;
+    }
+    match (
+        dav_folder_target(profile),
+        live_dav_folder(profile, config.initial_path.as_deref()),
+    ) {
+        (Some(target), Some(opened)) => GuiDavFolder::Bound(crate::sync::DavFolderTarget {
+            opened,
+            before_probe: target.before_probe,
+        }),
+        _ => GuiDavFolder::Unknown,
+    }
+}
+
+/// Match the spelling used by `dav_folder_target`. An unset root opens the
+/// account root. Keep an unexpected path distinct from both valid baselines.
+fn live_dav_folder(profile: &serde_json::Value, live: Option<&str>) -> Option<String> {
+    if !crate::jianguoyun_dav_folder::needs_probe(profile) {
+        return None;
+    }
+    let written = filled_starting_folder(profile).ok()?;
+    let live = live.unwrap_or("/");
+    Some(match live.trim_end_matches('/') {
+        "" => "/".to_string(),
+        path if path == written.trim_end_matches('/') => written,
+        _ => live.to_string(),
+    })
+}
+
+/// Appended to the identity root of a profile the Jianguoyun `dav` probe
+/// applies to ([`identity_root`]). Never a path: the identity root only
+/// feeds the AeroCloud identity digest.
+const SETTLED_DAV_IDENTITY_MARK: &str = "#jianguoyun-dav-settled";
 
 /// Whether `remote_folder` names a folder the root does not place, as `cd`
 /// resolves it after the root is entered: an absolute path, or on a
@@ -1017,12 +1318,9 @@ fn profile_creds(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // Embed the profile port so parse_server_field picks it up (the host field
-    // usually carries no port of its own).
-    let server = match profile.get("port").and_then(|v| v.as_u64()) {
-        Some(port) if !host.is_empty() && !host.contains(':') => format!("{}:{}", host, port),
-        _ => host,
-    };
+    // Embed the profile port so the factory's split picks it up
+    // ([`parse_server_field_for`]): a port the host field carries itself wins.
+    let server = server_field_with_port(&host, profile.get("port").and_then(|v| v.as_u64()));
     Ok(SavedCreds {
         server,
         username,
@@ -1135,10 +1433,15 @@ fn direct_provider_config(
             &mut creds.password,
         );
     }
+    // One login's saved Jianguoyun `dav` answer never places another login:
+    // every later read of this profile (root, identity, folder binding)
+    // sees the answer only when the credential actually logs in as the
+    // profile's user (review on #1712).
+    let profile = profile.map(|profile| profile_with_answer_for_login(&profile, &creds.username));
 
     // Parse host and embedded port from server field
     // CloudPanel may save "host:port" or "host/path:port" concatenated
-    let (parsed_host, embedded_port) = parse_server_field(&creds.server);
+    let (parsed_host, embedded_port) = parse_server_field_for(provider_type, &creds.server);
     let (extra, host) = connection_extra(
         profile.as_ref(),
         provider_type,
@@ -1146,30 +1449,56 @@ fn direct_provider_config(
         &config.connection_params,
     );
 
-    // Port priority: connection_params > embedded in server field > provider default
-    let port = extra
-        .get("port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .or(embedded_port);
+    // Only the job can override a WebDAV server field. The merged options
+    // can also contain a profile's options.port, even with no job params.
+    let (host, port) = if provider_type == ProviderType::WebDav {
+        let job_port = config
+            .connection_params
+            .get("port")
+            .and_then(|value| match value {
+                serde_json::Value::String(text) => text.parse::<u16>().ok(),
+                _ => value.as_u64().and_then(|n| u16::try_from(n).ok()),
+            });
+        match job_port {
+            Some(port) => (
+                crate::util::endpoint::with_job_port(&host, port),
+                Some(port),
+            ),
+            None => (host, embedded_port),
+        }
+    } else {
+        let port = extra
+            .get("port")
+            .and_then(|p| p.parse::<u16>().ok())
+            .or(embedded_port);
+        (host, port)
+    };
 
-    let provider_config = ProviderConfig {
+    let mut provider_config = ProviderConfig {
         name: config.cloud_name.clone(),
         provider_type,
         host: host.clone(),
         port,
         username: Some(creds.username.clone()),
         password: Some(creds.password.clone()),
-        // A legacy config without a saved profile keeps starting in its
-        // remote folder, as it always has.
-        initial_path: Some(
-            profile
-                .as_ref()
-                .map(profile_root)
-                .transpose()?
-                .unwrap_or_else(|| config.remote_folder.clone()),
-        ),
+        initial_path: None,
         extra,
     };
+    // The saved Jianguoyun `dav` answer is about the endpoint the profile
+    // names: a job whose overrides (port, scheme, server) open another one
+    // reads the profile as if no answer had been stored, for placement,
+    // identity and history alike (review on #1712, I4341).
+    let profile =
+        profile.map(|profile| profile_with_answer_for_endpoint(profile, &provider_config));
+    // A legacy config without a saved profile keeps starting in its
+    // remote folder, as it always has.
+    provider_config.initial_path = Some(
+        profile
+            .as_ref()
+            .map(profile_root)
+            .transpose()?
+            .unwrap_or_else(|| config.remote_folder.clone()),
+    );
     Ok((profile, provider_config))
 }
 
@@ -1295,6 +1624,7 @@ async fn create_via_factory(
             .and_then(|v| v.as_str())
             .map(str::to_string),
         endpoint: Some(endpoint),
+        dav_folder: profile.as_ref().and_then(dav_folder_target),
     })
 }
 
@@ -1400,6 +1730,7 @@ async fn open_yandex_oauth(
         account: None,
         profile_id: Some(profile_id.to_string()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     })
 }
 
@@ -1508,6 +1839,7 @@ fn opened_oauth(provider: Box<dyn StorageProvider>, app: &OAuthApp) -> OpenedClo
         account: None,
         profile_id: Some(app.profile_id.clone()).filter(|id| !id.trim().is_empty()),
         endpoint: None,
+        dav_folder: None,
     }
 }
 
@@ -1652,6 +1984,339 @@ async fn create_fourshared(
 
 #[cfg(test)]
 mod tests {
+
+    /// Review on #1712 (comment 4900143278), through the real producers: a
+    /// saved WebDAV profile `127.0.0.1:1900/dav` with no separate port field
+    /// is built by the MCP pool (`create_provider_from_vault`, the host as
+    /// written and no port) and by AeroCloud (`direct_provider_config`, the
+    /// port split out by `parse_server_field`). For `webdavScheme` unset,
+    /// `auto` and `https`, both providers open the same URL, and it is the
+    /// endpoint each producer's identity names: the profile's
+    /// (`endpoint_of`, the MCP preview identity and the `dav` answer's key)
+    /// and the AeroCloud connection config's (`answers_for_config`).
+    #[test]
+    fn the_mcp_and_aerocloud_producers_open_the_endpoint_their_identity_names() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::the_mcp_and_aerocloud_producers_open_the_endpoint_their_identity_names",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-scheme-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-scheme-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_scheme", "server", "pw")
+            .expect("store the password");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let url_of = |mut provider: Box<dyn crate::providers::StorageProvider>| {
+            provider
+                .as_any_mut()
+                .downcast_mut::<crate::providers::webdav::WebDavProvider>()
+                .expect("a WebDAV provider")
+                .configured_url()
+                .to_string()
+        };
+
+        for (scheme, url) in [
+            (None, "http://127.0.0.1:1900/dav"),
+            (Some("auto"), "http://127.0.0.1:1900/dav"),
+            (Some("https"), "https://127.0.0.1:1900/dav"),
+        ] {
+            let mut profile = serde_json::json!({
+                "id": "srv_scheme", "name": "Scheme", "protocol": "webdav",
+                "host": "127.0.0.1:1900/dav", "username": "u",
+            });
+            if let Some(scheme) = scheme {
+                profile["options"] = serde_json::json!({ "webdavScheme": scheme });
+            }
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+
+            // The MCP producer.
+            let (mcp_provider, _, _, _, mcp_profile, _, _, _) = runtime
+                .block_on(crate::mcp::pool::create_provider_from_vault(
+                    "srv_scheme",
+                    None,
+                    None,
+                ))
+                .expect("the MCP producer builds");
+            assert_eq!(url_of(mcp_provider), url, "MCP {scheme:?}");
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&mcp_profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "MCP identity {scheme:?}"
+            );
+
+            // The AeroCloud producer.
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Scheme".into(),
+                server_profile_id: Some("srv_scheme".into()),
+                ..CloudConfig::default()
+            };
+            let (cloud_profile, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("the AeroCloud producer builds");
+            let cloud_profile = cloud_profile.expect("the saved profile");
+            let cloud_provider = crate::providers::ProviderFactory::create(&provider_config)
+                .expect("the AeroCloud provider");
+            assert_eq!(url_of(cloud_provider), url, "AeroCloud {scheme:?}");
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&cloud_profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "AeroCloud identity {scheme:?}"
+            );
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config),
+                "AeroCloud config identity {scheme:?}"
+            );
+        }
+        CredentialStore::clear_cache();
+    }
+
+    /// Round 12 on #1712 (R12-1): an AeroCloud job's explicit `port` param
+    /// is the port it opens, also when the saved WebDAV server field writes a
+    /// port in its authority and its collection name ends in `:digits`
+    /// (`h.test:80/dav:123`, kept whole by the split so the builder does not
+    /// read `/dav:123` as port 123). The job's port replaces the authority's,
+    /// the path stays as written, and the stored `dav` answer, which names
+    /// the profile's own endpoint, is not used for the job's other one.
+    #[test]
+    fn an_aerocloud_job_port_replaces_the_port_its_webdav_server_field_writes() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::an_aerocloud_job_port_replaces_the_port_its_webdav_server_field_writes",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-job-port-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-job-port-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_job", "server", "pw")
+            .expect("store the password");
+
+        let mut mismatches = Vec::new();
+        for (host, option_port, job_port, url, answers) in [
+            (
+                "h.test:80/dav:123",
+                None,
+                serde_json::Value::Null,
+                "http://h.test/dav:123",
+                true,
+            ),
+            (
+                "h.test:80/dav:123",
+                None,
+                serde_json::json!(443),
+                "https://h.test/dav:123",
+                false,
+            ),
+            (
+                "h.test:80/dav:123",
+                None,
+                serde_json::json!(8443),
+                "https://h.test:8443/dav:123",
+                false,
+            ),
+            (
+                "[::1]:80/dav:123",
+                None,
+                serde_json::Value::Null,
+                "http://[::1]/dav:123",
+                true,
+            ),
+            (
+                "[::1]:80/dav:123",
+                None,
+                serde_json::json!(443),
+                "https://[::1]/dav:123",
+                false,
+            ),
+            (
+                "[::1]:80/dav:123",
+                None,
+                serde_json::json!(8443),
+                "http://[::1]:8443/dav:123",
+                false,
+            ),
+            // CloudPanel appended the port after a collection ending in :digits.
+            (
+                "h.test/dav:80:123",
+                None,
+                serde_json::Value::Null,
+                "https://h.test:123/dav:80",
+                true,
+            ),
+            (
+                "h.test/dav:80:123",
+                None,
+                serde_json::json!(443),
+                "https://h.test/dav:80",
+                false,
+            ),
+            (
+                "h.test/dav:123:80",
+                None,
+                serde_json::json!(443),
+                "https://h.test/dav:123",
+                false,
+            ),
+            // An option in the profile is not an explicit job override.
+            (
+                "h.test:443/dav:123",
+                Some(80),
+                serde_json::Value::Null,
+                "https://h.test/dav:123",
+                true,
+            ),
+            (
+                "h.test:443/dav:123",
+                Some(80),
+                serde_json::json!("8443"),
+                "https://h.test:8443/dav:123",
+                false,
+            ),
+            (
+                "h.test:443/dav",
+                Some(80),
+                serde_json::Value::Null,
+                "https://h.test/dav",
+                true,
+            ),
+            // Controls: the CloudPanel form without a job port, and a job
+            // port beside a field whose authority names none.
+            (
+                "h.test/dav:123",
+                None,
+                serde_json::Value::Null,
+                "https://h.test:123/dav",
+                true,
+            ),
+            (
+                "h.test/dav",
+                None,
+                serde_json::json!(8443),
+                "https://h.test:8443/dav",
+                false,
+            ),
+            // A full URL keeps its own authority, as before.
+            (
+                "http://h.test:80/dav:123",
+                None,
+                serde_json::json!(443),
+                "http://h.test:80/dav:123",
+                true,
+            ),
+        ] {
+            let mut profile = serde_json::json!({
+                "id": "srv_job", "name": "Job", "protocol": "webdav",
+                "host": host, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = "present".into();
+            // Each row supplies a fresh answer, even when reusing the profile id.
+            profile[crate::jianguoyun_dav_folder::STATED_FIELD] = true.into();
+            if let Some(port) = option_port {
+                profile["options"]["port"] = port.into();
+            }
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Job".into(),
+                server_profile_id: Some("srv_job".into()),
+                connection_params: if job_port.is_null() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::json!({ "port": job_port })
+                },
+                ..CloudConfig::default()
+            };
+            let saved = saved_profile(&store, &config, Some(user)).unwrap().unwrap();
+            assert_eq!(saved[crate::jianguoyun_dav_folder::FIELD], "present");
+            let (cloud_profile, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("the AeroCloud producer builds");
+            let cloud_profile = cloud_profile.expect("the saved profile");
+            let opened = crate::providers::types::WebDavConfig::opened_url(&provider_config)
+                .expect("the URL the WebDAV provider opens");
+            let matches =
+                crate::jianguoyun_dav_folder::answers_for_config(&cloud_profile, &provider_config);
+            let kept = cloud_profile
+                .get(crate::jianguoyun_dav_folder::FIELD)
+                .and_then(|v| v.as_str());
+            if opened != url || matches != answers || kept != answers.then_some("present") {
+                mismatches.push(format!("{host} job {job_port:?}: got {opened}, matches={matches}, kept={kept:?}, expected {url}, answers={answers}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        CredentialStore::clear_cache();
+    }
+
+    #[test]
+    fn a_gui_binding_follows_the_folder_the_live_connection_opened() {
+        let mut profile = serde_json::json!({
+            "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/",
+        });
+        for answer in [None, Some("absent"), Some("present")] {
+            if let Some(value) = answer {
+                profile[crate::jianguoyun_dav_folder::FIELD] = value.into();
+            }
+            for (live, expected) in [
+                (Some("/"), "/"),
+                (None, "/"),
+                (Some("/dav/"), "/dav/"),
+                (Some("/dav"), "/dav/"),
+                (Some("/other/"), "/other/"),
+                (Some("/dav "), "/dav "),
+            ] {
+                assert_eq!(
+                    live_dav_folder(&profile, live).as_deref(),
+                    Some(expected),
+                    "{answer:?} {live:?}"
+                );
+            }
+        }
+        profile["initialPath"] = "/dav/projects".into();
+        assert_eq!(live_dav_folder(&profile, Some("/dav/projects")), None);
+    }
+
     use super::*;
     use crate::providers::{ProviderError, RemoteEntry};
 
@@ -1719,6 +2384,83 @@ mod tests {
             .find("ProviderFactory::create(&provider_config)")
             .unwrap();
         assert!(read < recheck && recheck < create);
+    }
+
+    /// Review on #1712 (round 13): a saved WebDAV profile `host:80/team` with
+    /// the separate port 443 opened `https://host:80/team` before a written
+    /// port was honored and opens `http://host/team` now. Its target key must
+    /// not be the one the old collection's history was saved under; a profile
+    /// that opens the same collection in both builds keeps its key.
+    #[test]
+    fn a_webdav_target_follows_the_endpoint_the_server_field_now_opens() {
+        let webdav = |host: &str, port: u16| ProviderConfig {
+            name: "saved profile".into(),
+            provider_type: ProviderType::WebDav,
+            host: host.into(),
+            port: Some(port),
+            username: Some("alice".into()),
+            password: Some("synthetic-password".into()),
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        let none = serde_json::Value::Null;
+        let now = |config: &ProviderConfig| {
+            gui_target_identity(
+                Some(config),
+                config.provider_type,
+                Some("acct"),
+                None,
+                &none,
+            )
+            .unwrap()
+        };
+        // The key every earlier build gave the same config: host and port as
+        // saved, no endpoint.
+        let earlier = |config: &ProviderConfig| {
+            let (principal, options) = target_selectors(config);
+            format!(
+                "target-v1:{}",
+                identity_digest(serde_json::json!({
+                    "surface": "gui-v1", "protocol": config.provider_type.to_string(),
+                    "host": config.host,
+                    "port": config.port.unwrap_or(config.provider_type.default_port()),
+                    "principal": principal, "account": "acct", "root": config.initial_path,
+                    "options": options, "overlay": serde_json::Value::Null,
+                }))
+            )
+        };
+
+        // Regression: another collection after the upgrade, so another key.
+        let moved = webdav("dav.example.test:80/team", 443);
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url_before_written_port(&moved).unwrap(),
+            "https://dav.example.test:80/team"
+        );
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved).unwrap(),
+            "http://dav.example.test/team"
+        );
+        assert_ne!(now(&moved), earlier(&moved));
+        // The new key is stable, and follows the endpoint, not the display name.
+        let mut renamed = moved.clone();
+        renamed.name = "renamed".into();
+        assert_eq!(now(&renamed), now(&moved));
+        assert_ne!(now(&webdav("dav.example.test:8080/team", 443)), now(&moved));
+
+        // Control: the same collection in both builds keeps the earlier key,
+        // and so keeps its history. No written port; a written port equal to
+        // the separate one (`https://h:443/team` is `https://h/team`).
+        for same in [
+            webdav("dav.example.test/team", 443),
+            webdav("dav.example.test:443/team", 443),
+            webdav("dav.example.test", 443),
+        ] {
+            assert_eq!(now(&same), earlier(&same), "{}", same.host);
+        }
+        // Control: another provider is untouched.
+        let mut other = webdav("dav.example.test:80/team", 443);
+        other.provider_type = ProviderType::Ftp;
+        assert_eq!(now(&other), earlier(&other));
     }
 
     /// The target a GUI sync index records changes with every selector of the
@@ -2803,6 +3545,81 @@ mod tests {
         server.abort();
     }
 
+    /// A full URL keeps its port inside its authority: the WebDAV builder
+    /// ignores a separate port for a host that carries its own scheme, so a
+    /// split here would connect `https://host:8443` to port 443 (review on
+    /// #1712).
+    #[test]
+    fn test_parse_server_field_full_url_keeps_its_port() {
+        for server in [
+            "https://files.example:8443",
+            "https://files.example:8443/dav",
+            "http://[::1]:8080/dav",
+            "davs://files.example:8443/dav",
+        ] {
+            assert_eq!(parse_server_field(server), (server.to_string(), None));
+        }
+    }
+
+    /// Review on #1712 (thread 4905319356): the S3 builder reads its host
+    /// once, so an S3 field is split once (`/dav:80:123` is the path
+    /// `/dav:80` on port 123, as before this round) while the WebDAV builder,
+    /// which reads the text again, keeps its nested suffix (`h:80/dav:123`).
+    #[test]
+    fn an_s3_server_field_is_split_once_and_a_webdav_one_keeps_its_nested_suffix() {
+        for (server, host, port) in [
+            (
+                "gateway.example.test/dav:80:123",
+                "gateway.example.test/dav:80",
+                Some(123),
+            ),
+            (
+                "gateway.example.test:80/dav:123",
+                "gateway.example.test/dav:123",
+                Some(80),
+            ),
+            (
+                "gateway.example.test:9000",
+                "gateway.example.test",
+                Some(9000),
+            ),
+        ] {
+            assert_eq!(
+                parse_server_field_for(ProviderType::S3, server),
+                (host.to_string(), port),
+                "{server}"
+            );
+        }
+        // The path the S3 requests use is the once-split one.
+        let (host, port) =
+            parse_server_field_for(ProviderType::S3, "gateway.example.test/dav:80:123");
+        let config = crate::providers::ProviderConfig {
+            name: "s3".to_string(),
+            provider_type: ProviderType::S3,
+            host,
+            port,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra: std::collections::HashMap::new(),
+        };
+        assert_eq!(
+            crate::providers::types::s3_endpoint_and_path_style(&config)
+                .0
+                .as_deref(),
+            Some("https://gateway.example.test:123/dav:80")
+        );
+        // Control: the WebDAV nested-suffix case stays intact.
+        assert_eq!(
+            parse_server_field_for(ProviderType::WebDav, "h.test:80/dav:123"),
+            ("h.test:80/dav:123".to_string(), Some(80))
+        );
+        assert_eq!(
+            parse_server_field_for(ProviderType::WebDav, "h.test/dav:80:123"),
+            ("h.test/dav:80:123".to_string(), Some(123))
+        );
+    }
+
     #[test]
     fn test_parse_server_field_hostname_only() {
         let (host, port) = parse_server_field("nas.example.net");
@@ -3654,6 +4471,51 @@ mod tests {
         }
     }
 
+    /// The Jianguoyun `dav` probe answer moves the folder the connect opens
+    /// (`profile_root`): with no answer or "absent" an old-preset profile
+    /// opens the account root `/`, with "present" it opens `/dav/`. The
+    /// identity must move with the data path, or a sync baseline made for
+    /// one folder is planned against the other under the same identity.
+    #[test]
+    fn identity_root_follows_the_settled_dav_answer() {
+        let profile = |answer: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "providerId": "jianguoyun",
+                "protocol": "webdav",
+                "host": "https://dav.jianguoyun.com/dav",
+                "username": "a@b.c",
+                "initialPath": "/dav/",
+            });
+            if let Some(answer) = answer {
+                profile["jianguoyunDavFolder"] = serde_json::json!(answer);
+            }
+            profile
+        };
+        for remote in ["backup", "/cloud/", "/"] {
+            let unknown = identity_root(&profile(None), remote).unwrap();
+            let absent = identity_root(&profile(Some("absent")), remote).unwrap();
+            let present = identity_root(&profile(Some("present")), remote).unwrap();
+            assert_eq!(unknown, absent, "{remote}: no answer reads as absent");
+            assert_ne!(unknown, present, "{remote}: the answer moves the data path");
+            // Each identity names the root `profile_root` opens for that
+            // answer, marked as settled.
+            let mark = SETTLED_DAV_IDENTITY_MARK;
+            let root = |answer| profile_root(&profile(answer)).unwrap();
+            assert_eq!(unknown, format!("{}{mark}", root(None)), "{remote}");
+            assert_eq!(
+                present,
+                format!("{}{mark}", root(Some("present"))),
+                "{remote}"
+            );
+            // Before the probe the identity was the written `/dav/` while
+            // the data path was the account root: no settled identity is
+            // that one, so an account-root baseline never plans `/dav/`.
+            for settled in [&unknown, &present] {
+                assert_ne!(settled.as_str(), "/dav/", "{remote}");
+            }
+        }
+    }
+
     /// The cases of `src/shared/username-template-cases.json`, which the
     /// frontend's `resolveUsernameTemplate` and the setup wizard pass too:
     /// both sides insert the user name into the same folder name.
@@ -4143,6 +5005,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps `/dav` as the AeroCloud root too, the same reading the connect
+    /// gets; "absent" and a missing answer read the old-preset root.
+    #[test]
+    fn a_real_dav_folder_is_the_aerocloud_root() {
+        let profile = |field: Option<&str>| {
+            let mut profile = serde_json::json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = serde_json::json!(field);
+            }
+            profile
+        };
+        assert_eq!(profile_root(&profile(None)).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("absent"))).unwrap(), "/");
+        assert_eq!(profile_root(&profile(Some("present"))).unwrap(), "/dav/");
     }
 
     /// AeroCloud reads its root from the shared case table like every other

@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
     status: { isUnlocked: true, activeUserId: 1, unlockedUserId: 1 },
     load: vi.fn<() => Promise<ServerProfile[]>>(),
 }));
-vi.mock('../utils/userPartitions', () => ({ getUnlockStatus: async () => ({ ...state.status }) }));
+vi.mock('../utils/userPartitions', () => ({ getUnlockStatus: async () => ({ ...state.status }), accountChangeGeneration: () => 0 }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfilesStrict: state.load }));
 const profile = (id: string) => ({ id, name: 'Same name', host: 'test.invalid', username: 'user', protocol: 'ftp', password: 'PRIVATE_SENTINEL' } as ServerProfile);
 beforeEach(() => { state.status = { isUnlocked: true, activeUserId: 1, unlockedUserId: 1 }; state.load.mockReset().mockResolvedValue([profile('one'), profile('two')]); });

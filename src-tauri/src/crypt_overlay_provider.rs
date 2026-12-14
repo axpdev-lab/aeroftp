@@ -2469,6 +2469,52 @@ pub async fn wrap_provider_with_overlay_if_bound(
     .await
 }
 
+/// [`wrap_provider_with_overlay_if_bound`] under the account a connection
+/// captured before it read the overlay's secrets (review on #1712): the
+/// overlay metadata the unlock reads and the public config it backfills
+/// belong to that account, never to the one active when the wrapper runs.
+/// `None` is a connection that began with no account: the legacy-only scope.
+pub async fn wrap_provider_with_overlay_for_account(
+    inner: Box<dyn StorageProvider>,
+    binding: Option<&OverlayUnlockParams>,
+    password: &str,
+    salt: &str,
+    keyfile_digest: Option<&[u8; 32]>,
+    account: Option<i64>,
+) -> Result<Box<dyn StorageProvider>, String> {
+    let Some(params) = binding else {
+        return Ok(inner);
+    };
+    let store = crate::credential_store::CredentialStore::from_cache();
+    let scope = overlay_auth_scope_for_account(store.as_ref(), params, account);
+    wrap_provider_with_overlay_in_scope(
+        inner,
+        binding,
+        password,
+        salt,
+        keyfile_digest,
+        scope.as_ref(),
+    )
+    .await
+}
+
+/// The scope [`wrap_provider_with_overlay_for_account`] unlocks in: the
+/// captured account's (the legacy-only scope for `None`), none for an
+/// unsaved overlay or with no keystore.
+fn overlay_auth_scope_for_account<'a>(
+    store: Option<&'a crate::credential_store::CredentialStore>,
+    params: &OverlayUnlockParams,
+    account: Option<i64>,
+) -> Option<crate::profile_auth::AuthScope<'a>> {
+    params.profile_id.as_deref().filter(|id| !id.is_empty())?;
+    store.map(|store| {
+        crate::profile_auth::AuthScope::for_captured(
+            store,
+            account.unwrap_or(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
+        )
+    })
+}
+
 async fn wrap_provider_with_overlay_in_scope(
     mut inner: Box<dyn StorageProvider>,
     binding: Option<&OverlayUnlockParams>,
@@ -2675,10 +2721,34 @@ pub fn resolve_profile_keyfile_digest(
     )
 }
 
+/// [`resolve_profile_keyfile_digest`] for the account `user_id` (the one a
+/// connection was built under), whichever account is active now.
+pub(crate) fn resolve_profile_keyfile_digest_for(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    profile_id: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    resolve_profile_keyfile_digest_in_scope(
+        &crate::profile_auth::AuthScope { store, user_id },
+        profile_id,
+    )
+}
+
 fn resolve_profile_keyfile_digest_in_scope(
     scope: &crate::profile_auth::AuthScope<'_>,
     profile_id: &str,
 ) -> Result<Option<[u8; 32]>, String> {
+    // A legacy (`None`) scope captured no account: once an account is
+    // active, a digest read from the shared vault under that scope does not
+    // belong to the connection that captured it, so refuse with
+    // ACCOUNT_CHANGED exactly as the checked legacy secret reads do
+    // (review on #1712, comment 4893376525). A captured account id keeps
+    // reading its own partition across a switch, as its password read does.
+    if scope.user_id.is_none()
+        && crate::user_partitions::cli_get_active_user(scope.store)?.is_some()
+    {
+        return Err(crate::user_partitions::ACCOUNT_CHANGED.to_string());
+    }
     let path = scope
         .read_profile(
             profile_id,
@@ -3131,7 +3201,9 @@ pub async fn wrap_connected_provider_for_profile(
 
 /// Keep every overlay secret bound to the account captured before connection.
 /// `None` is an explicit legacy scope, never a request to rediscover the user.
-pub(crate) async fn wrap_connected_provider_for_profile_in_scope(
+/// Public for the CLI agent pre-connect, which captures its account with the
+/// profile list (review on #1712).
+pub async fn wrap_connected_provider_for_profile_in_scope(
     inner: Box<dyn StorageProvider>,
     profile: &serde_json::Value,
     scope: &crate::profile_auth::AuthScope<'_>,
@@ -4555,6 +4627,189 @@ pub fn clear_overlay_in_place(slot: &mut Option<Box<dyn StorageProvider>>) -> bo
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Review on #1712 (I4351): the wrapper of a pool connection unlocks in
+    /// the account its secrets were read from. With the second account
+    /// active, a headed vault opened for the first account backfills its
+    /// public config into the first account's partition only; the second
+    /// account's cache, which holds nothing for that id, stays as it was.
+    #[test]
+    fn an_overlay_backfill_stays_in_the_captured_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "crypt_overlay_provider::tests::an_overlay_backfill_stays_in_the_captured_account",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay scope master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay scope master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+        crate::user_partitions::cli_set_active_user(&store, second).unwrap();
+        let params = OverlayUnlockParams {
+            kind: "aerocrypt".into(),
+            remote_scope: "/".into(),
+            filename_encryption: "standard".into(),
+            directory_name_encryption: true,
+            off_suffix: None,
+            profile_id: Some("srv".into()),
+            local_config_json: None,
+            local_config_salt: None,
+            with_header: true,
+            use_default_salt: false,
+            password_form: None,
+            salt_form: None,
+        };
+        let config = overlay::init_config_v3(&[3u8; 32], &[5u8; KEY_SIZE]).unwrap();
+        let key = "aerocrypt_overlay_config_srv";
+        let scope = super::overlay_auth_scope_for_account(Some(&store), &params, Some(first))
+            .expect("a saved overlay has a scope");
+        assert_eq!(scope.user_id, Some(first));
+        super::backfill_headed_overlay_config(&params, &config, Some(&scope));
+        let read = |user: i64| {
+            crate::profile_auth::AuthScope::for_captured(&store, user)
+                .read_profile("srv", key)
+                .unwrap()
+        };
+        assert_eq!(read(first).as_deref(), Some(config.as_str()));
+        assert_eq!(
+            read(second),
+            None,
+            "the active account's cache is untouched"
+        );
+        // A connection that began with no account keeps the legacy scope.
+        let legacy = super::overlay_auth_scope_for_account(Some(&store), &params, None).unwrap();
+        assert_eq!(
+            legacy.user_id,
+            Some(crate::user_partitions::LEGACY_ONLY_ACCOUNT)
+        );
+        // An unsaved overlay has none.
+        let unsaved = OverlayUnlockParams {
+            profile_id: None,
+            ..params
+        };
+        assert!(
+            super::overlay_auth_scope_for_account(Some(&store), &unsaved, Some(first)).is_none()
+        );
+        CredentialStore::clear_cache();
+    }
+
+    /// Review on #1712 (I4351), through the wrapper the MCP pool calls
+    /// (`wrap_provider_with_overlay_for_account`, and the pool does call it
+    /// with the account its secrets were read from): with the migrated
+    /// account active, a headed unlock for a second account that writes its
+    /// marker back backfills the public config into the second account's
+    /// partition only, never the active one or the legacy store.
+    #[test]
+    fn the_pool_wrapper_backfills_into_the_captured_account() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "crypt_overlay_provider::tests::the_pool_wrapper_backfills_into_the_captured_account",
+        ) {
+            return;
+        }
+        use crate::credential_store::CredentialStore;
+        use base64::Engine as _;
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("synthetic overlay pool master").unwrap();
+        CredentialStore::unlock_with_master("synthetic overlay pool master", None).unwrap();
+        let store = CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let first = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the fixture account")
+            .id;
+        let second = crate::user_partitions::cli_create_user(&store, "Second", None, None, None)
+            .unwrap()
+            .id;
+        // The migrated fixture account is active; the connection captured
+        // the second one, whose partition has no legacy fallback.
+        crate::user_partitions::cli_set_active_user(&store, first).unwrap();
+
+        let salt = overlay::random_salt_v3();
+        let tmp = OverlayConfig::v3_bootstrap(salt);
+        let master_key = overlay::derive_master_key(&tmp, "overlay-pass").unwrap();
+        let config_json = overlay::init_config_v3(&salt, &master_key).unwrap();
+        let binding = OverlayUnlockParams {
+            kind: "aerocrypt".to_string(),
+            remote_scope: "/Vault".to_string(),
+            filename_encryption: "standard".to_string(),
+            directory_name_encryption: true,
+            off_suffix: None,
+            profile_id: Some("srv".to_string()),
+            local_config_json: Some(config_json),
+            local_config_salt: Some(base64::engine::general_purpose::STANDARD.encode(salt)),
+            with_header: true,
+            use_default_salt: false,
+            password_form: None,
+            salt_form: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut wrapped = super::wrap_provider_with_overlay_for_account(
+                Box::new(MemProvider::new()),
+                Some(&binding),
+                "overlay-pass",
+                "",
+                None,
+                Some(second),
+            )
+            .await
+            .unwrap();
+            assert!(
+                concrete_provider_mut(&mut *wrapped)
+                    .exists("/Vault/.aerocrypt.tsv")
+                    .await
+                    .unwrap(),
+                "the headed unlock wrote its marker back"
+            );
+        });
+        let key = "aerocrypt_overlay_config_srv";
+        let read = |user: i64| {
+            crate::profile_auth::AuthScope::for_captured(&store, user)
+                .read_profile("srv", key)
+                .unwrap()
+        };
+        assert!(
+            read(second).is_some(),
+            "the captured account holds the config"
+        );
+        assert_eq!(read(first), None, "the active account's cache is untouched");
+        assert_eq!(
+            read(crate::user_partitions::LEGACY_ONLY_ACCOUNT),
+            None,
+            "the legacy store is untouched"
+        );
+        // The pool wraps with that function and the captured account.
+        let pool = include_str!("mcp/pool.rs");
+        let call = pool
+            .find("crate::crypt_overlay_provider::wrap_provider_with_overlay_for_account(")
+            .expect("the pool wraps through the account-bound wrapper");
+        let args = &pool[call..call + pool[call..].find(".await").unwrap()];
+        assert!(args.contains("saved_user,"), "{args}");
+        assert!(!pool.contains("wrap_provider_with_overlay_if_bound("));
+        CredentialStore::clear_cache();
+    }
+
     /// Deep-scan 36: a link at the plaintext's temporary name is not
     /// followed: its target keeps its content.
     #[cfg(unix)]

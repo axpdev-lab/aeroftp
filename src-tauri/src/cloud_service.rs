@@ -408,6 +408,10 @@ pub struct CloudService {
     cloud_receipts: Arc<std::sync::Mutex<HashMap<String, CloudTransferReceipt>>>,
     // Outer None is allowed only for anonymous test/injected providers; a real unresolved account fails closed.
     connection_identity: Option<Option<String>>,
+    /// Where an old-preset Jianguoyun profile opened for this run
+    /// ([`crate::sync::DavFolderTarget`]): the baseline is read only when it
+    /// was made in that folder, and the one this run publishes records it.
+    dav_folder: Option<crate::sync::DavFolderTarget>,
     /// The endpoint the connection was built for
     /// ([`cloud_provider_factory::OpenedCloudProvider::endpoint`]), which a
     /// watcher plan is checked against before it runs.
@@ -554,6 +558,7 @@ impl CloudService {
             withheld_updates: Arc::default(),
             cloud_receipts: Arc::default(),
             connection_identity: None,
+            dav_folder: None,
             connection_endpoint: None,
             connection_account: None,
             revoked_receipts: Arc::default(),
@@ -844,11 +849,17 @@ impl CloudService {
     fn load_index_checked(&self, config: &CloudConfig) -> Result<Option<SyncIndex>, String> {
         let local = config.local_folder.to_string_lossy().to_string();
         let remote = config.remote_folder.clone();
-        crate::sync::load_sync_index_for_profile(
-            &local,
-            &remote,
-            config.server_profile_id.as_deref(),
-        )
+        // A baseline is reused only in the folder it was made in: the saved
+        // Jianguoyun `dav` answer moves the folder under the same paths and
+        // profile id (`history_serves_dav_folder`).
+        Ok(crate::sync::bind_index_to_dav_folder(
+            crate::sync::load_sync_index_for_profile(
+                &local,
+                &remote,
+                config.server_profile_id.as_deref(),
+            )?,
+            self.dav_folder.as_ref(),
+        ))
     }
 
     fn load_index(&self, config: &CloudConfig) -> Option<SyncIndex> {
@@ -1774,6 +1785,8 @@ impl CloudService {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            // The folder this run opened (`history_serves_dav_folder`).
+            dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
             history_only_keys: Default::default(),
             read_seq: plan.index.as_ref().and_then(|index| index.read_seq),
         };
@@ -2097,6 +2110,7 @@ impl CloudService {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         });
@@ -2279,6 +2293,7 @@ impl CloudService {
             }
         }
         idx.profile_id = profile_id.map(str::to_string);
+        idx.dav_folder = self.dav_folder.as_ref().map(|target| target.opened.clone());
         let mut conditional_retire_tokens = Self::dedup_exact_paths(conditional_retire_tokens);
         let deduped_publish = Self::dedup_exact_paths(keepboth_publish_paths);
         let tokens = if deduped_publish.is_empty() {
@@ -2356,6 +2371,8 @@ impl CloudService {
                 // fallback snapshot, and still persist unrelated
                 // UNSETTLED_BASELINE upload sentinels (7Aa1QX, 7Abf1C).
                 root_swap_fallback_idx.profile_id = profile_id.map(str::to_string);
+                root_swap_fallback_idx.dav_folder =
+                    self.dav_folder.as_ref().map(|target| target.opened.clone());
                 for key in &keepboth_restored {
                     Self::drop_exact_key(&mut root_swap_fallback_idx, key);
                 }
@@ -4690,6 +4707,7 @@ async fn sync_opened_config(
 
     let mut svc = CloudService::new();
     svc.connection_identity = Some(opened.identity);
+    svc.dav_folder = opened.dav_folder.clone();
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
@@ -4733,6 +4751,8 @@ pub(crate) struct ConnectedCloudProvider {
     /// placed the folder for its run only (nothing saved): the scheduler
     /// reads the entry under that folder's key next time.
     saved_folder: Option<String>,
+    /// [`cloud_provider_factory::OpenedCloudProvider::dav_folder`].
+    dav_folder: Option<crate::sync::DavFolderTarget>,
 }
 
 impl ConnectedCloudProvider {
@@ -5329,6 +5349,7 @@ async fn compose_aerocloud_connection(
         endpoint: opened.endpoint,
         account: Some(account),
         saved_folder,
+        dav_folder: opened.dav_folder,
     })
 }
 
@@ -5547,6 +5568,7 @@ pub async fn run_pair_full_cycle(
     let traits = ProviderScanTraits::of(&*provider);
     let mut svc = CloudService::new();
     svc.connection_identity = Some(opened.identity);
+    svc.dav_folder = opened.dav_folder.clone();
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }
@@ -5831,6 +5853,7 @@ pub(crate) mod baseline_tests {
                 pending_recovery_keys: Default::default(),
                 pending_recovery_tokens: Default::default(),
                 target_identity: None,
+                dav_folder: None,
                 history_only_keys: Default::default(),
                 read_seq: None,
             };
@@ -7210,6 +7233,7 @@ pub(crate) mod baseline_tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -10943,6 +10967,7 @@ pub(crate) mod baseline_tests {
                 pending_recovery_keys: Default::default(),
                 pending_recovery_tokens: Default::default(),
                 target_identity: None,
+                dav_folder: None,
                 history_only_keys: Default::default(),
                 read_seq: None,
             };
@@ -11944,6 +11969,7 @@ pub(crate) mod baseline_tests {
                 endpoint: None,
                 account: None,
                 saved_folder: None,
+                dav_folder: None,
             };
             sync_opened_config(config, opened, None, true)
                 .await
@@ -14331,6 +14357,88 @@ pub(crate) mod baseline_tests {
         });
     }
 
+    /// A watcher plan reads its baseline before any connection, so before
+    /// the Jianguoyun `dav` answer is known: on a connection that opened
+    /// another `dav` folder than the one the baseline was made in, the pass
+    /// is refused with the rescan answer before any provider call, and the
+    /// full scan reads that history as recovery only. A baseline made in the
+    /// folder the connection opened runs (review on #1712).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_plan_is_refused_in_another_dav_folder_than_its_baseline() {
+        with_scratch_index(async {
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            for (recorded, opened, runs) in [
+                (None, "/dav/", false),
+                (Some("/dav/"), "/", false),
+                (None, "/", true),
+                (Some("/dav/"), "/dav/", true),
+            ] {
+                let local = tempfile::tempdir().unwrap();
+                let config = aerocloud_config(local.path(), "/docs", "srv_a");
+                let mut baseline = crate::sync::SyncIndex::new(
+                    local.path().to_string_lossy().into_owned(),
+                    "/docs".to_string(),
+                );
+                baseline.profile_id = config.server_profile_id.clone();
+                baseline.dav_folder = recorded.map(str::to_string);
+                crate::sync::save_sync_index(&baseline).unwrap();
+                std::fs::write(local.path().join("new.txt"), b"a").unwrap();
+                let changes = LocalChanges {
+                    paths: vec![local.path().join("new.txt")],
+                    renames: Vec::new(),
+                };
+                let plan = match prepare_incremental(
+                    &config,
+                    &changes,
+                    IncrementalHints { compare_size: true },
+                )
+                .unwrap()
+                {
+                    IncrementalPrep::Work { plan, .. } => plan,
+                    _ => panic!("{recorded:?} -> {opened}: expected a work plan"),
+                };
+                let mut svc = CloudService::new();
+                svc.dav_folder = Some(target(opened));
+                svc.init(config.clone()).await;
+                let mut provider = MemoryProvider::default();
+                let outcome = svc
+                    .perform_incremental_sync_with_provider(&mut provider, plan, None)
+                    .await;
+                if runs {
+                    assert!(
+                        outcome.is_ok(),
+                        "{recorded:?} -> {opened}: {:?}",
+                        outcome.err()
+                    );
+                    assert!(provider.stored.contains_key("/docs/new.txt"));
+                } else {
+                    let err = outcome
+                        .err()
+                        .unwrap_or_else(|| panic!("{recorded:?} -> {opened}: the plan ran"));
+                    assert!(err.contains("another dav folder"), "{err}");
+                    assert!(err.contains("discard plan"), "{err}");
+                    assert!(provider.stat_calls.is_empty() && provider.stored.is_empty());
+                    let kept = crate::sync::load_sync_index_for_profile(
+                        &local.path().to_string_lossy(),
+                        "/docs",
+                        config.server_profile_id.as_deref(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        kept.dav_folder.as_deref(),
+                        recorded,
+                        "the history is not saved again for the other folder"
+                    );
+                }
+            }
+        });
+    }
+
     /// A hand-set absolute remote folder outside the overlay anchor is
     /// refused the same way: nothing uploads cleartext beside the vault.
     #[test]
@@ -15486,6 +15594,748 @@ pub(crate) mod baseline_tests {
     }
 
     /// Server LIST clocks (S3) must warm once, not require a HEAD per unchanged file forever.
+    /// The connection AeroCloud opens reports where an old-preset Jianguoyun
+    /// profile opens (the folder `history_serves_dav_folder` reads): the
+    /// real `dav` folder for a stored "present", the account root for
+    /// "absent" and for no answer, each against the account root it opened
+    /// before the probe; nothing for any other profile.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_aerocloud_connection_reports_the_dav_folder_it_opens() {
+        with_scratch_index(async {
+            // Every path is a folder.
+            let app = axum::Router::new().fallback(axum::routing::any(
+                |method: axum::http::Method, uri: axum::http::Uri| async move {
+                    use axum::response::IntoResponse;
+                    if method.as_str() != "PROPFIND" {
+                        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let path = uri.path();
+                    (
+                        axum::http::StatusCode::MULTI_STATUS,
+                        format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                        ),
+                    )
+                        .into_response()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let local = tempfile::tempdir().unwrap();
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            for (provider, answer, expected) in [
+                ("jianguoyun", Some("present"), Some(target("/dav/"))),
+                ("jianguoyun", Some("absent"), Some(target("/"))),
+                ("jianguoyun", None, Some(target("/"))),
+                ("", Some("present"), None),
+            ] {
+                let mut profile = serde_json::json!({
+                    "id": "srv_jg", "name": "jg", "providerId": provider,
+                    "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                    "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                });
+                if let Some(answer) = answer {
+                    profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!(answer);
+                }
+                store
+                    .store(
+                        "config_server_profiles",
+                        &serde_json::json!([profile]).to_string(),
+                    )
+                    .unwrap();
+                store.store("server_srv_jg", "pw").unwrap();
+                let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                let opened = cloud_provider_factory::create_cloud_connection(&config)
+                    .await
+                    .unwrap_or_else(|e| panic!("{provider} {answer:?}: {e}"));
+                assert_eq!(opened.dav_folder, expected, "{provider} {answer:?}");
+            }
+        });
+    }
+
+    /// Review on #1712: a saved Jianguoyun `dav` answer belongs to the
+    /// profile's login. When the structured credential authenticates as
+    /// another user, AeroCloud ignores the saved "present" and opens the
+    /// account root, as the plain legacy profile did before the probe; a
+    /// credential for the profile's own user keeps the `dav` folder.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_aerocloud_connection_ignores_the_saved_dav_answer_of_another_login() {
+        with_scratch_index(async {
+            let app = axum::Router::new().fallback(axum::routing::any(
+                |method: axum::http::Method, uri: axum::http::Uri| async move {
+                    use axum::response::IntoResponse;
+                    if method.as_str() != "PROPFIND" {
+                        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let path = uri.path();
+                    (
+                        axum::http::StatusCode::MULTI_STATUS,
+                        format!(
+                            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                        ),
+                    )
+                        .into_response()
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let local = tempfile::tempdir().unwrap();
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            for (login, expected) in [
+                ("other@b.c", Some(target("/"))),
+                ("a@b.c", Some(target("/dav/"))),
+            ] {
+                let mut profile = serde_json::json!({
+                    "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                    "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                    "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                });
+                profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+                store
+                    .store(
+                        "config_server_profiles",
+                        &serde_json::json!([profile]).to_string(),
+                    )
+                    .unwrap();
+                store
+                    .store(
+                        "server_srv_jg",
+                        &serde_json::json!({ "username": login, "password": "pw" }).to_string(),
+                    )
+                    .unwrap();
+                let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                let opened = cloud_provider_factory::create_cloud_connection(&config)
+                    .await
+                    .unwrap_or_else(|e| panic!("{login}: {e}"));
+                assert_eq!(opened.dav_folder, expected, "{login}");
+            }
+        });
+    }
+
+    /// Review on #1712 (I4341): a saved Jianguoyun `dav` answer is about
+    /// the endpoint the profile names. A scheme-less profile answered on
+    /// its own port, opened by a job whose override moves the port, reads
+    /// as unanswered and opens the account root of the override endpoint;
+    /// the same job on the profile's own port, with the same login, keeps
+    /// the `dav` folder, and an override to anonymous mode on that port
+    /// does not.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_aerocloud_override_endpoint_ignores_the_saved_dav_answer() {
+        with_scratch_index(async {
+            let serve = || async {
+                let app = axum::Router::new().fallback(axum::routing::any(
+                    |method: axum::http::Method, uri: axum::http::Uri| async move {
+                        use axum::response::IntoResponse;
+                        if method.as_str() != "PROPFIND" {
+                            return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                        }
+                        let path = uri.path();
+                        (
+                            axum::http::StatusCode::MULTI_STATUS,
+                            format!(
+                                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                            ),
+                        )
+                            .into_response()
+                    },
+                ));
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    axum::serve(listener, app).await.ok();
+                });
+                port
+            };
+            let saved_port = serve().await;
+            let job_port = serve().await;
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let local = tempfile::tempdir().unwrap();
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            let mut profile = serde_json::json!({
+                "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                "protocol": "webdav", "host": "127.0.0.1/dav", "port": saved_port,
+                "username": "a@b.c", "initialPath": "/dav/",
+                "options": { "webdavScheme": "http" },
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::json!([profile]).to_string(),
+                )
+                .unwrap();
+            store
+                .store(
+                    "server_srv_jg",
+                    &serde_json::json!({ "username": "a@b.c", "password": "pw" }).to_string(),
+                )
+                .unwrap();
+            // The third job keeps the profile's port and login but opens it
+            // anonymously: the answer recorded with the account's login is
+            // not about that session (review on #1712, I4341 and M08).
+            for (port, anonymous, expected) in [
+                (job_port, false, Some(target("/"))),
+                (saved_port, false, Some(target("/dav/"))),
+                (saved_port, true, Some(target("/"))),
+            ] {
+                let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                config.connection_params = if anonymous {
+                    serde_json::json!({ "port": port.to_string(), "anonymous": true })
+                } else {
+                    serde_json::json!({ "port": port.to_string() })
+                };
+                let opened = cloud_provider_factory::create_cloud_connection(&config)
+                    .await
+                    .unwrap_or_else(|e| panic!("port {port}: {e}"));
+                assert_eq!(
+                    opened.dav_folder, expected,
+                    "port {port} anonymous {anonymous}"
+                );
+                // The saved profile keeps its answer: only this connection
+                // reads it as unanswered.
+                let raw = store.get("config_server_profiles").unwrap();
+                let saved: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+                assert_eq!(saved[0][crate::jianguoyun_dav_folder::FIELD], "present");
+            }
+        });
+    }
+
+    /// The background incremental cycle reads the `dav` folder its own
+    /// connection opened (review on #1712): an old-preset Jianguoyun profile
+    /// whose stored answer opens the real `dav` folder refuses a watcher plan
+    /// whose baseline the account root made (it records no folder), before
+    /// any upload, and asks for a full scan; a baseline the `dav` folder made
+    /// runs, and the history the pass saves records that folder.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_incremental_cycle_binds_its_baseline_to_the_dav_folder_it_opened() {
+        with_scratch_index(async {
+            type Puts = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>;
+            let puts: Puts = Default::default();
+            let seen = puts.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let puts = seen.clone();
+                    async move {
+                        use axum::response::IntoResponse;
+                        let path = uri.path().to_string();
+                        match method.as_str() {
+                            "PUT" => {
+                                puts.lock().unwrap().insert(path, body.len());
+                                axum::http::StatusCode::CREATED.into_response()
+                            }
+                            "PROPFIND" => {
+                                let stored = puts.lock().unwrap().get(&path).copied();
+                                let props = match stored {
+                                    Some(len) => format!(
+                                        "<d:resourcetype/><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</d:getlastmodified>"
+                                    ),
+                                    None if path.trim_end_matches('/').ends_with(".txt") => {
+                                        return axum::http::StatusCode::NOT_FOUND.into_response()
+                                    }
+                                    None => "<d:resourcetype><d:collection/></d:resourcetype>".to_string(),
+                                };
+                                (
+                                    axum::http::StatusCode::MULTI_STATUS,
+                                    format!(
+                                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                            "MKCOL" => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                            _ => axum::http::StatusCode::NO_CONTENT.into_response(),
+                        }
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let mut profile = serde_json::json!({
+                "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::json!([profile]).to_string(),
+                )
+                .unwrap();
+            store.store("server_srv_jg", "pw").unwrap();
+
+            for (recorded, refused) in [(None, true), (Some("/dav/"), false)] {
+                puts.lock().unwrap().clear();
+                let local = tempfile::tempdir().unwrap();
+                let mut config = aerocloud_config(local.path(), "/docs", "srv_jg");
+                config.server_profile = "jg".to_string();
+                config.protocol_type = "webdav".to_string();
+                cloud_config::with_cloud_config_mut(|stored| {
+                    *stored = config.clone();
+                    Ok(())
+                })
+                .unwrap();
+                let mut baseline = crate::sync::SyncIndex::new(
+                    local.path().to_string_lossy().into_owned(),
+                    "/docs".to_string(),
+                );
+                baseline.profile_id = Some("srv_jg".to_string());
+                baseline.dav_folder = recorded.map(str::to_string);
+                crate::sync::save_sync_index(&baseline).unwrap();
+                std::fs::write(local.path().join("new.txt"), b"new").unwrap();
+                let changes = LocalChanges {
+                    paths: vec![local.path().join("new.txt")],
+                    renames: Vec::new(),
+                };
+                let plan = match prepare_incremental_with_store(
+                    &config,
+                    Some(&store),
+                    &changes,
+                    IncrementalHints { compare_size: true },
+                )
+                .unwrap()
+                {
+                    IncrementalPrep::Work { plan, .. } => plan,
+                    _ => panic!("{recorded:?}: expected a work plan"),
+                };
+                let outcome =
+                    run_pair_incremental_cycle(config.clone(), Some(&store), None, plan, false)
+                        .await;
+                let saved = crate::sync::load_sync_index_for_profile(
+                    &local.path().to_string_lossy(),
+                    "/docs",
+                    Some("srv_jg"),
+                )
+                .unwrap()
+                .unwrap();
+                if refused {
+                    let err = outcome.expect_err("a root baseline ran in the dav folder");
+                    assert!(
+                        err.message.contains("another dav folder"),
+                        "{}",
+                        err.message
+                    );
+                    assert!(err.needs_full_scan, "the worker answers with a full scan");
+                    assert!(puts.lock().unwrap().is_empty(), "nothing uploaded");
+                    assert_eq!(
+                        saved.dav_folder, None,
+                        "the root's history is not re-stamped"
+                    );
+                } else {
+                    let report = outcome.unwrap_or_else(|e| panic!("{}", e.message));
+                    assert!(
+                        report.result.errors.is_empty(),
+                        "{:?}",
+                        report.result.errors
+                    );
+                    assert!(
+                        puts.lock()
+                            .unwrap()
+                            .keys()
+                            .any(|path| path.ends_with("/docs/new.txt")),
+                        "{:?}",
+                        puts.lock().unwrap()
+                    );
+                    assert_eq!(saved.dav_folder.as_deref(), Some("/dav/"));
+                }
+            }
+        });
+    }
+
+    /// AeroCloud reuses a baseline only in the folder it was made in (review
+    /// on #1712): an old-preset Jianguoyun job synced the account root
+    /// before the `dav` probe existed (an index that records no folder).
+    /// While the saved answer keeps the account root, that history is the
+    /// baseline; once only the saved answer changes to the real `dav`
+    /// folder, the same paths and profile id name another folder, and its
+    /// listing is planned without the account root's history: the local file
+    /// that history knew is uploaded, never taken for one deleted remotely.
+    /// The history that run publishes records the `dav` folder and serves it
+    /// again, not the account root.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_baseline_is_reused_only_in_the_dav_folder_it_was_made_in() {
+        with_scratch_index(async {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                enabled: true,
+                local_folder: root.path().into(),
+                remote_folder: "/jg".into(),
+                ..Default::default()
+            };
+            std::fs::write(root.path().join("a.txt"), b"same").unwrap();
+            let mut provider = MemoryProvider::default();
+            provider.stored.insert(
+                "/jg/a.txt".into(),
+                (b"same".to_vec(), "2023-11-14T22:13:20Z".into()),
+            );
+            let target = |opened: &str| crate::sync::DavFolderTarget {
+                opened: opened.to_string(),
+                before_probe: "/".to_string(),
+            };
+            let service = |dav_folder: Option<crate::sync::DavFolderTarget>| {
+                let mut svc = CloudService::new();
+                svc.dav_folder = dav_folder;
+                svc
+            };
+
+            // The run before the probe existed: no folder recorded.
+            let before = service(None);
+            before.init(config.clone()).await;
+            let first = before
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(first.errors.is_empty(), "{:?}", first.errors);
+            let legacy = before
+                .load_index(&config)
+                .expect("the account root's history");
+            assert!(legacy.files.contains_key("a.txt"));
+            assert_eq!(legacy.dav_folder, None);
+
+            // Same folder (the answer keeps the account root): reused.
+            let at_root = service(Some(target("/")));
+            assert!(at_root
+                .load_index(&config)
+                .is_some_and(|index| index.files.contains_key("a.txt")));
+
+            // Only the saved answer changes: the real `dav` folder, whose
+            // listing does not hold `a.txt`.
+            provider.stored.clear();
+            provider.stored.insert(
+                "/jg/b.txt".into(),
+                (b"dav".to_vec(), "2023-11-14T22:13:20Z".into()),
+            );
+            let in_dav = service(Some(target("/dav/")));
+            in_dav.init(config.clone()).await;
+            assert!(
+                in_dav
+                    .load_index(&config)
+                    .is_some_and(|index| index.files.is_empty()),
+                "no account-root baseline entries (the read point survives)"
+            );
+            let moved = in_dav
+                .perform_full_sync_with_provider(&mut provider)
+                .await
+                .unwrap();
+            assert!(moved.errors.is_empty(), "{:?}", moved.errors);
+            assert!(
+                root.path().join("a.txt").exists(),
+                "never deleted as gone remotely"
+            );
+            assert!(
+                provider.stored.contains_key("/jg/a.txt"),
+                "the file the old history knew is uploaded to the dav folder"
+            );
+            assert!(root.path().join("b.txt").exists());
+
+            // That run's history records the `dav` folder: it serves the
+            // `dav` folder, and not the account root any more.
+            let published = in_dav
+                .load_index(&config)
+                .expect("the dav folder's history");
+            assert_eq!(published.dav_folder.as_deref(), Some("/dav/"));
+            assert!(service(Some(target("/dav/"))).load_index(&config).is_some());
+            assert!(service(Some(target("/")))
+                .load_index(&config)
+                .is_some_and(|index| index.files.is_empty()));
+            assert!(service(None)
+                .load_index(&config)
+                .is_some_and(|index| index.files.is_empty()));
+        });
+    }
+
+    /// A small WebDAV server over an in-memory tree, for full AeroCloud
+    /// cycles through the real connection: PROPFIND (depth 0 and 1), GET,
+    /// PUT, MKCOL and DELETE. Every file reports one fixed modification time.
+    /// Each method and path the server receives is logged.
+    struct DavTree {
+        files: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        addr: std::net::SocketAddr,
+    }
+
+    const DAV_TREE_MTIME: &str = "Tue, 14 Nov 2023 22:13:20 GMT";
+
+    async fn serve_dav_tree(dirs: &[&str], files: &[(&str, &[u8])]) -> DavTree {
+        use std::collections::{BTreeMap, BTreeSet};
+        let file_map: BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(path, body)| (path.to_string(), body.to_vec()))
+            .collect();
+        let dir_set: BTreeSet<String> = dirs.iter().map(|d| d.to_string()).collect();
+        let files = std::sync::Arc::new(std::sync::Mutex::new(file_map));
+        let dirs = std::sync::Arc::new(std::sync::Mutex::new(dir_set));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (f, d, l) = (files.clone(), dirs.clone(), log.clone());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap,
+                  body: axum::body::Bytes| {
+                let (files, dirs, log) = (f.clone(), d.clone(), l.clone());
+                async move {
+                    use axum::response::IntoResponse;
+                    let decoded = percent_encoding::percent_decode_str(uri.path())
+                        .decode_utf8_lossy()
+                        .to_string();
+                    let path = match decoded.trim_end_matches('/') {
+                        "" => "/".to_string(),
+                        trimmed => trimmed.to_string(),
+                    };
+                    log.lock().unwrap().push(format!("{method} {path}"));
+                    let file_props = |len: usize| {
+                        format!("<d:resourcetype/><d:getcontentlength>{len}</d:getcontentlength><d:getlastmodified>{DAV_TREE_MTIME}</d:getlastmodified>")
+                    };
+                    let dir_props = "<d:resourcetype><d:collection/></d:resourcetype>";
+                    let response = |href: &str, props: &str| {
+                        format!(r#"<d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#)
+                    };
+                    match method.as_str() {
+                        "PROPFIND" => {
+                            let files = files.lock().unwrap();
+                            let dirs = dirs.lock().unwrap();
+                            let mut doc = String::from(
+                                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">"#,
+                            );
+                            if let Some(body) = files.get(&path) {
+                                doc.push_str(&response(&path, &file_props(body.len())));
+                            } else if dirs.contains(&path) {
+                                let folder = format!("{}/", path.trim_end_matches('/'));
+                                doc.push_str(&response(&folder, dir_props));
+                                let depth = headers
+                                    .get("depth")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("1");
+                                if depth != "0" {
+                                    let child = |p: &String| {
+                                        p.strip_prefix(folder.as_str())
+                                            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+                                    };
+                                    for dir in dirs.iter().filter(|p| child(p)) {
+                                        doc.push_str(&response(&format!("{dir}/"), dir_props));
+                                    }
+                                    for (file, body) in files.iter().filter(|(p, _)| child(p)) {
+                                        doc.push_str(&response(file, &file_props(body.len())));
+                                    }
+                                }
+                            } else {
+                                return axum::http::StatusCode::NOT_FOUND.into_response();
+                            }
+                            doc.push_str("</d:multistatus>");
+                            (axum::http::StatusCode::MULTI_STATUS, doc).into_response()
+                        }
+                        "GET" => match files.lock().unwrap().get(&path) {
+                            Some(body) => (
+                                axum::http::StatusCode::OK,
+                                [("last-modified", DAV_TREE_MTIME)],
+                                body.clone(),
+                            )
+                                .into_response(),
+                            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        },
+                        "PUT" => {
+                            files.lock().unwrap().insert(path, body.to_vec());
+                            axum::http::StatusCode::CREATED.into_response()
+                        }
+                        "MKCOL" => {
+                            if dirs.lock().unwrap().insert(path) {
+                                axum::http::StatusCode::CREATED.into_response()
+                            } else {
+                                axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response()
+                            }
+                        }
+                        "DELETE" => {
+                            let removed = files.lock().unwrap().remove(&path).is_some()
+                                || dirs.lock().unwrap().remove(&path);
+                            if removed {
+                                axum::http::StatusCode::NO_CONTENT.into_response()
+                            } else {
+                                axum::http::StatusCode::NOT_FOUND.into_response()
+                            }
+                        }
+                        _ => axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        DavTree { files, log, addr }
+    }
+
+    /// The full AeroCloud cycle binds its history to the `dav` folder its
+    /// connection opened (review on #1712, 4883553070), through the real
+    /// connection (`run_pair_full_cycle`). An old-preset Jianguoyun job at
+    /// `/` whose saved answer keeps the account root makes its history there
+    /// (its first cycle uploads two files and downloads the `dav` folder's
+    /// file), and reuses it while the answer is unchanged: a file removed on
+    /// the server is removed locally too. Then only the saved answer changes
+    /// to the real `dav` folder: the same `/` names another folder, and the
+    /// next full cycle plans it without the account root's history. The
+    /// local files that history knew are uploaded into the `dav` folder, and
+    /// none is deleted locally as one gone remotely.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_full_cycle_reuses_its_history_only_in_the_dav_folder_it_opened() {
+        with_scratch_index(async {
+            // The account root is `/dav`; its real `dav` folder holds b.txt.
+            let dav =
+                serve_dav_tree(&["/", "/dav", "/dav/dav"], &[("/dav/dav/b.txt", b"dav")]).await;
+            let addr = dav.addr;
+            let (_vault_dir, store, _guard) = open_test_vault();
+            let mut profile = serde_json::json!({
+                "id": "srv_jg", "name": "jg", "providerId": "jianguoyun",
+                "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+            });
+            profile[crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("absent");
+            store
+                .store(
+                    "config_server_profiles",
+                    &serde_json::json!([profile]).to_string(),
+                )
+                .unwrap();
+            store.store("server_srv_jg", "pw").unwrap();
+            let local = tempfile::tempdir().unwrap();
+            for (name, body) in [("a.txt", b"same"), ("c.txt", b"gone")] {
+                let path = local.path().join(name);
+                std::fs::write(&path, body).unwrap();
+                filetime::set_file_mtime(
+                    &path,
+                    filetime::FileTime::from_unix_time(1_700_000_000, 0),
+                )
+                .unwrap();
+            }
+            let mut config = aerocloud_config(local.path(), "/", "srv_jg");
+            config.server_profile = "jg".to_string();
+            config.protocol_type = "webdav".to_string();
+            let stored = config.clone();
+            cloud_config::with_cloud_config_mut(move |disk| {
+                *disk = stored;
+                Ok(())
+            })
+            .unwrap();
+            let cycle = || async {
+                let report = run_pair_full_cycle(config.clone(), Some(&store), None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{} {:?}", e.message, dav.log.lock().unwrap()));
+                assert!(
+                    report.result.errors.is_empty(),
+                    "{:?}",
+                    report.result.errors
+                );
+                report.result
+            };
+            let writes = || {
+                dav.log
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|line| !line.starts_with("PROPFIND") && !line.starts_with("GET"))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            let stored_file = |path: &str| dav.files.lock().unwrap().get(path).cloned();
+
+            // History made at the account root.
+            let first = cycle().await;
+            assert_eq!(first.uploaded, 2, "{first:?}");
+            assert_eq!(stored_file("/dav/a.txt").as_deref(), Some(&b"same"[..]));
+            assert_eq!(stored_file("/dav/c.txt").as_deref(), Some(&b"gone"[..]));
+            assert!(local.path().join("dav/b.txt").exists(), "{first:?}");
+            dav.log.lock().unwrap().clear();
+
+            // The answer is unchanged: the history is reused, so a file
+            // removed on the server is one deleted remotely.
+            dav.files.lock().unwrap().remove("/dav/c.txt");
+            let reused = cycle().await;
+            assert!(
+                !local.path().join("c.txt").exists(),
+                "the account root's history serves the account root: {reused:?}"
+            );
+            assert!(local.path().join("a.txt").exists());
+            assert!(writes().is_empty(), "{:?}", writes());
+
+            // Only the saved answer changes, in the list the connection
+            // reads: the real `dav` folder, which holds neither `a.txt` nor
+            // a `dav` folder.
+            let user = crate::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .expect("the vault has an active user")
+                .id;
+            crate::user_partitions::cli_update_server_profiles_for_user(
+                &store,
+                user,
+                |profiles: &mut Vec<serde_json::Value>| {
+                    profiles[0][crate::jianguoyun_dav_folder::FIELD] = serde_json::json!("present");
+                    true
+                },
+            )
+            .unwrap();
+            dav.log.lock().unwrap().clear();
+            let moved = cycle().await;
+            for name in ["a.txt", "dav/b.txt"] {
+                assert!(
+                    local.path().join(name).exists(),
+                    "{name} is never deleted as gone remotely: {moved:?}"
+                );
+            }
+            assert_eq!(moved.deleted, 0, "{moved:?}");
+            assert_eq!(
+                stored_file("/dav/dav/a.txt").as_deref(),
+                Some(&b"same"[..]),
+                "the file the old history knew is uploaded into the dav folder: {:?}",
+                writes()
+            );
+            assert!(
+                writes().iter().all(|line| !line.starts_with("DELETE")),
+                "{:?}",
+                writes()
+            );
+            assert!(local.path().join("b.txt").exists(), "the dav folder's file");
+            assert_eq!(
+                stored_file("/dav/a.txt").as_deref(),
+                Some(&b"same"[..]),
+                "the account root is left as it was"
+            );
+        });
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn update_reuses_persisted_stat_clocks_only_for_unchanged_scoped_snapshots() {
@@ -16917,6 +17767,7 @@ pub(crate) mod baseline_tests {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: None,
             history_only_keys: Default::default(),
             read_seq: None,
         };
@@ -17365,6 +18216,7 @@ mod secval_b_tests {
                             pending_recovery_keys: Default::default(),
                             pending_recovery_tokens: Default::default(),
                             target_identity: None,
+                            dav_folder: None,
                             history_only_keys: Default::default(),
                             read_seq: None,
                         })

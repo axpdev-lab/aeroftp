@@ -12392,6 +12392,36 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_port_suffix_in_an_s3_server_field_reaches_the_gateway_split_once() {
+        // CR13 thread 4905319356: the S3 builder never reads the server field
+        // again, so the field is split once and the request path carries the
+        // gateway path as written before its last `:port`, never the whole
+        // field (`/dav:80:123` would be another path on the gateway).
+        let (host, port) = crate::cloud_provider_factory::parse_server_field_for(
+            crate::providers::ProviderType::S3,
+            "gateway.example.test/dav:80:123",
+        );
+        let config = crate::providers::ProviderConfig {
+            name: "s3".to_string(),
+            provider_type: crate::providers::ProviderType::S3,
+            host,
+            port,
+            username: Some("minioadmin".to_string()),
+            password: Some("minioadmin".to_string()),
+            initial_path: None,
+            extra: [("bucket".to_string(), "b".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let provider =
+            S3Provider::new(S3Config::from_provider_config(&config).unwrap()).expect("S3 provider");
+        assert_eq!(
+            provider.build_url("k.txt"),
+            "https://gateway.example.test:123/dav:80/b/k.txt"
+        );
+    }
+
+    #[test]
     fn test_build_url_path_style() {
         let provider = S3Provider::new(S3Config {
             endpoint: Some("http://localhost:9000".to_string()),
