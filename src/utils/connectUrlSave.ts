@@ -23,7 +23,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenRequest, ProviderType, ServerProfile } from '../types';
 import { connectionProtocol } from '../providers/connectionManifest';
-import { effectiveUsername, launchDowngradesProfileTransport, normalizedEndpoint } from './launchUrlProfile';
+import { effectiveUsername, launchDowngradesProfileTransport, launchFolderMatchesProfile, normalizedEndpoint, s3EffectiveRegionsMatch } from './launchUrlProfile';
 import { readSavedServerProfilesForWrite } from './serverProfileStore';
 
 const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =>
@@ -31,8 +31,9 @@ const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =
 
 /** Whether an existing saved profile still points at the same connection
  *  target as the incoming launch URL. Target-identifying fields agree on both
- *  sides, including when one is absent, and a launch URL cannot downgrade the
- *  saved transport: an edited profile or a hash collision never merges its
+ *  sides, including when one is absent. A link folder must name the same
+ *  normalized start folder, and a launch URL cannot downgrade the saved
+ *  transport: an edited profile or a hash collision never merges its
  *  AeroCrypt overlay or stored credential onto another target or cleartext
  *  transport. */
 const profileMatchesSaveTarget = (
@@ -50,6 +51,12 @@ const profileMatchesSaveTarget = (
     if (effectiveUsername(existingProtocol, existing.username) !== effectiveUsername(protocol, request.username)) {
         return false;
     }
+    if (!launchFolderMatchesProfile(existing, request)) return false;
+    if (!s3EffectiveRegionsMatch(
+        protocol,
+        { host: existing.host, providerId: existing.providerId, options: existing.options },
+        { host: request.server, providerId: request.providerId, options: request.options },
+    )) return false;
     if ((existing.options?.bucket || '') !== (request.options?.bucket || '')) return false;
     if (normalizedEndpoint(existing.options?.endpoint) !== normalizedEndpoint(request.options?.endpoint)) {
         return false;
@@ -120,7 +127,7 @@ export async function saveLaunchUrlProfile(
         username: request.username ?? '',
         hasStoredCredential: !!(secret || secretHandle) || Boolean(existing?.hasStoredCredential),
         protocol,
-        initialPath: request.initialPath || existing?.initialPath || undefined,
+        initialPath: existing ? existing.initialPath : (request.initialPath || undefined),
         providerId: request.providerId ?? existing?.providerId ?? undefined,
         options: (Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined) as ServerProfile['options'],
     };

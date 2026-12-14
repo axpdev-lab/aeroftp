@@ -2,6 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { connectionProtocol } from '../providers/connectionManifest';
+import { resolveProfileS3Location } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
@@ -209,6 +210,35 @@ const sideRegionConflict = (host: string, regionOption: string | undefined): boo
   return !!regional && regional[1] !== explicit;
 };
 
+type S3LocationSide = {
+  host?: string;
+  providerId?: string;
+  options?: { endpoint?: unknown; region?: unknown; accountId?: unknown; jurisdiction?: unknown };
+};
+
+/** Whether two S3 save targets have the same effective signing region. */
+export const s3EffectiveRegionsMatch = (
+  protocol: string,
+  left: S3LocationSide,
+  right: S3LocationSide,
+): boolean => {
+  if (protocol !== 's3') return true;
+  const regionOption = (side: S3LocationSide) =>
+    typeof side.options?.region === 'string' ? side.options.region : undefined;
+  if (sideRegionConflict((left.host || '').toLowerCase(), regionOption(left))
+    || sideRegionConflict((right.host || '').toLowerCase(), regionOption(right))) return false;
+  const effectiveRegion = (side: S3LocationSide) => {
+    const host = (side.host || '').toLowerCase();
+    const hostRegion = awsRegionFromHost(host);
+    const hasEndpoint = typeof side.options?.endpoint === 'string' && side.options.endpoint.trim().length > 0;
+    if (!hasEndpoint && hostRegion) {
+      return (regionOption(side) || '').trim().toLowerCase() || hostRegion;
+    }
+    return resolveProfileS3Location(side.providerId, side.options, side.host).signingRegion.toLowerCase();
+  };
+  return effectiveRegion(left) === effectiveRegion(right);
+};
+
 /** Whether an open session already is the one a launch URL names, so a
  *  second launch switches to it instead of opening a duplicate tab. Another
  *  bucket, S3 endpoint or branch on the same server is another session. */
@@ -281,6 +311,17 @@ export const launchDowngradesProfileTransport = (
     }
   }
   return false;
+};
+
+/** Whether a launch folder addresses the saved profile's start folder. An
+ *  absent link folder imposes no constraint. Otherwise trailing slashes are
+ *  equivalent and case stays significant. Only the saved path expands its
+ *  `{username}` template; the URL path stays literal, as in launchStartFolder. */
+export const launchFolderMatchesProfile = (profile: ServerProfile, req: OpenRequest): boolean => {
+  if (!req.initialPath) return true;
+  const normalize = (path: string | null | undefined) => (path || '/').replace(/\/+$/, '') || '/';
+  return normalize(resolveUsernameTemplate(profile.initialPath, profile.username))
+    === normalize(req.initialPath);
 };
 
 /** Whether a saved profile supplies the secret for a launch URL that carries

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchFolderMatchesProfile, launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -246,6 +246,25 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(savedProfileMatchesLaunch({ ...local, options: undefined }, link)).toBe(true);
     expect(savedProfileMatchesLaunch({ ...local, options: { webdavScheme: 'https' } }, link)).toBe(false);
     expect(savedProfileMatchesLaunch({ ...local, port: 443 }, { ...link, port: 443 })).toBe(false);
+  });
+
+  it('normalizes the saved start folder for save matching without blocking launch deep links', () => {
+    const saved = {
+      id: 'dav-folder', name: 'DAV folder', protocol: 'webdav', host: 'dav.example.com', port: 443,
+      username: 'alice', initialPath: '/home/{username}/', options: { webdavScheme: 'https' },
+    } as ServerProfile;
+    const same = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/home/alice/', options: { webdavScheme: 'https' } });
+    const other = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/other', options: { webdavScheme: 'https' } });
+    const absent = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: undefined, options: { webdavScheme: 'https' } });
+
+    expect(savedProfileMatchesLaunch(saved, same)).toBe(true);
+    expect(savedProfileMatchesLaunch(saved, other)).toBe(true);
+    expect(savedProfileMatchesLaunch(saved, absent)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: '/Home/alice' }, same)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: undefined }, other)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: '/' }, { ...other, initialPath: '/reports' })).toBe(true);
+    const literalTemplate = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/home/{username}', options: { webdavScheme: 'https' } });
+    expect(launchFolderMatchesProfile(saved, literalTemplate)).toBe(false);
   });
 });
 
