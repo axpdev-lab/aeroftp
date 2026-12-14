@@ -45,6 +45,61 @@ const profileIdForRequest = (request: OpenRequest, protocol: ProviderType): stri
     return `srv_${hash.toString(16).padStart(8, '0')}`;
 };
 
+const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
+
+/** Whether an existing saved profile still points at the same connection
+ *  target as the incoming launch URL. Any target-identifying field present
+ *  on the existing record must agree so an edited profile or a hash collision
+ *  never merges its AeroCrypt overlay or stored credential onto another host. */
+const profileMatchesSaveTarget = (
+    existing: ServerProfile,
+    request: OpenRequest,
+    protocol: ProviderType,
+    resolvedPort: number,
+): boolean => {
+    if (existing.protocol !== undefined && existing.protocol !== protocol) return false;
+    if (existing.host !== undefined && existing.host.toLowerCase() !== (request.server ?? '').toLowerCase()) {
+        return false;
+    }
+    if (existing.port !== undefined && existing.port > 0 && existing.port !== resolvedPort) {
+        return false;
+    }
+    if (existing.username !== undefined && existing.username !== (request.username ?? '')) {
+        return false;
+    }
+    if (
+        existing.options?.bucket !== undefined
+        && (existing.options.bucket || '') !== (request.options?.bucket || '')
+    ) {
+        return false;
+    }
+    if (
+        existing.options?.endpoint !== undefined
+        && (existing.options.endpoint || '') !== (request.options?.endpoint || '')
+    ) {
+        return false;
+    }
+    return true;
+};
+
+const resolveSaveSlot = (
+    profiles: ServerProfile[],
+    baseId: string,
+    request: OpenRequest,
+    protocol: ProviderType,
+    resolvedPort: number,
+): { id: string; existing: ServerProfile | undefined } => {
+    for (let suffix = 1; ; suffix++) {
+        const candidateId = suffix === 1 ? baseId : `${baseId}_${suffix}`;
+        const existing = profiles.find((p) => p.id === candidateId);
+        if (!existing) return { id: candidateId, existing: undefined };
+        if (profileMatchesSaveTarget(existing, request, protocol, resolvedPort)) {
+            return { id: candidateId, existing };
+        }
+    }
+};
+
 export async function saveLaunchUrlProfile(
     request: OpenRequest,
     name: string,
@@ -54,7 +109,10 @@ export async function saveLaunchUrlProfile(
     // partition cannot be reached, so nothing at all is written.
     const read = await readSavedServerProfilesForWrite();
     const protocol = (request.protocol ?? 'ftp') as ProviderType;
-    const id = profileIdForRequest(request, protocol);
+    const baseId = profileIdForRequest(request, protocol);
+    // Never port 0: a URL without a port saves the protocol's default.
+    const resolvedPort = request.port ?? connectionProtocol(protocol)?.defaultPort ?? 21;
+    const { id, existing } = resolveSaveSlot(read.profiles, baseId, request, protocol, resolvedPort);
     // The masked field wins over an inline URL password only when the URL has
     // none: the backend already refused both. A launch handle (the parsed
     // URL's secret kept in Rust) is preferred over any cleartext here, so the
@@ -65,29 +123,41 @@ export async function saveLaunchUrlProfile(
         : undefined;
     const secret = secretHandle ? '' : (maskedPassword || request.password || '');
     // The launch handle is a this-process reference, never stored: the saved
-    // profile keeps the connection's own options only.
-    const { launchSecret: _handle, ...profileOptions } = (request.options ?? {}) as Record<string, unknown>;
-    const profile: ServerProfile = {
-        id,
-        name: name.trim() || request.server || request.protocol || 'server',
-        host: request.server ?? '',
-        // Never port 0: a URL without a port saves the protocol's default.
-        port: request.port ?? connectionProtocol(protocol)?.defaultPort ?? 21,
-        username: request.username ?? '',
-        hasStoredCredential: !!(secret || secretHandle),
-        protocol,
-        initialPath: request.initialPath ?? undefined,
-        providerId: request.providerId ?? undefined,
-        options: (Object.keys(profileOptions).length > 0 ? profileOptions : undefined) as ServerProfile['options'],
+    // profile keeps the connection's own options only, merged over any
+    // previously saved options for the same target.
+    const { launchSecret: _handle, ...rawProfileOptions } = (request.options ?? {}) as Record<string, unknown>;
+    const urlOptions = definedEntries(rawProfileOptions);
+    const mergedOptions = {
+        ...((existing?.options ?? {}) as Record<string, unknown>),
+        ...urlOptions,
     };
+    delete mergedOptions.launchSecret;
+    const trimmedName = name.trim();
+    const profile: ServerProfile = {
+        ...existing,
+        id,
+        name: trimmedName || existing?.name || request.server || request.protocol || 'server',
+        host: request.server ?? existing?.host ?? '',
+        port: resolvedPort,
+        username: request.username ?? '',
+        hasStoredCredential: !!(secret || secretHandle) || Boolean(existing?.hasStoredCredential),
+        protocol,
+        initialPath: request.initialPath || existing?.initialPath || undefined,
+        providerId: request.providerId ?? existing?.providerId ?? undefined,
+        options: (Object.keys(mergedOptions).length > 0 ? mergedOptions : undefined) as ServerProfile['options'],
+    };
+    const nextProfiles = existing
+        ? read.profiles.map((p) => (p.id === id ? profile : p))
+        : [...read.profiles, profile];
     // One atomic backend step: the profile list and the vault credential land
     // together or not at all, bound to the account and revision of the read
     // above. A refused write (account switch, concurrent save, vault failure)
     // leaves a previously saved profile of this id and its previous credential
     // exactly as they were, so there is nothing to roll back here. Same id
-    // replaces, so a retry of the same URL never duplicates a profile.
+    // merges in place, so a retry of the same URL never duplicates or wipes
+    // user edits on the saved profile.
     const stored = (await invoke('save_launch_url_profile_atomic', {
-        profiles: [...read.profiles.filter((p) => p.id !== id), profile],
+        profiles: nextProfiles,
         credentialAccount: secret || secretHandle ? `server_${id}` : null,
         credentialSecret: secret || null,
         secretHandle: secretHandle ?? null,

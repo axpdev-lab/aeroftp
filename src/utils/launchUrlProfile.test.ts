@@ -148,6 +148,90 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(savedProfileMatchesLaunch(minio, req({ options: { bucket: 'b1', endpoint: 'https://MINIO.example.com/' } }))).toBe(true);
     expect(savedProfileMatchesLaunch(minio, req({ options: { bucket: 'b1', endpoint: 'https://other.example.com' } }))).toBe(false);
   });
+
+  it('refuses to match a saved HTTPS WebDAV or TLS FTP profile when the launch link downgrades to cleartext', () => {
+    const httpsDav = {
+      id: 'dav-https',
+      name: 'DAV HTTPS',
+      protocol: 'webdav',
+      host: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'https' },
+    } as ServerProfile;
+    const autoDav443 = {
+      ...httpsDav,
+      id: 'dav-auto',
+      options: { webdavScheme: 'auto' },
+    } as ServerProfile;
+    const implicitDav443 = {
+      ...httpsDav,
+      id: 'dav-default',
+      options: undefined,
+    } as ServerProfile;
+    const httpLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'http' },
+    });
+    const httpsLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'https' },
+    });
+    const bareWebdavLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: {},
+    });
+
+    expect(savedProfileMatchesLaunch(httpsDav, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(autoDav443, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(implicitDav443, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(httpsDav, httpsLink)).toBe(true);
+    expect(savedProfileMatchesLaunch(httpsDav, bareWebdavLink)).toBe(true);
+
+    // An explicitly plain HTTP profile still matches an http:// link.
+    const plainDav = {
+      ...httpsDav,
+      id: 'dav-http',
+      port: 80,
+      options: { webdavScheme: 'http' },
+    } as ServerProfile;
+    const http80Link = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 80,
+      username: 'alice',
+      options: { webdavScheme: 'http' },
+    });
+    expect(savedProfileMatchesLaunch(plainDav, http80Link)).toBe(true);
+
+    // TLS FTP profile must not match a cleartext tlsMode=none link.
+    const ftpesProfile = {
+      id: 'ftp-tls',
+      name: 'FTPES',
+      protocol: 'ftp',
+      host: 'ftp.example.com',
+      port: 21,
+      username: 'alice',
+      options: { tlsMode: 'explicit' },
+    } as ServerProfile;
+    const plainFtpLink = req({
+      protocol: 'ftp',
+      server: 'ftp.example.com',
+      port: 21,
+      username: 'alice',
+      options: { tlsMode: 'none' },
+    });
+    expect(savedProfileMatchesLaunch(ftpesProfile, plainFtpLink)).toBe(false);
+  });
 });
 
 describe('an AWS S3 profile with an empty host field matches a launch URL by its region host (#1534)', () => {

@@ -132,4 +132,108 @@ describe('saveLaunchUrlProfile', () => {
         await expect(saveLaunchUrlProfile(baseRequest, '', 'hunter2')).rejects.toThrow('STORE_NOT_READY');
         expect(invoke).not.toHaveBeenCalled();
     });
+
+    it('merges into an existing profile of the same URL instead of dropping edited fields and stored credentials', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Work SFTP', 'hunter2');
+
+        const editedExisting = {
+            ...initial,
+            initialPath: '/srv/custom',
+            localInitialPath: '/home/bob/work',
+            color: '#22aa88',
+            hasStoredCredential: true,
+            aeroCryptOverlay: {
+                enabled: true,
+                backend: 'rclone-crypt',
+                scopePath: '/vault',
+            },
+            hasStoredAeroCryptPassword: true,
+            options: {
+                allowScpFallback: false,
+                timeout: 45,
+            },
+        };
+        const otherProfile = { id: 'srv_other', name: 'Other', host: 'other.example.com', port: 22, username: 'alice', protocol: 'sftp' };
+        readForWrite.mockResolvedValue({ profiles: [otherProfile, editedExisting], userId: 1, revision: 'r2' });
+
+        // Re-save the same URL with no password and no initialPath.
+        const saved = await saveLaunchUrlProfile(
+            { ...baseRequest, initialPath: undefined, options: { region: 'eu-west-1' } as OpenRequest['options'] },
+            '',
+            undefined,
+        );
+        expect(saved.id).toBe(initial.id);
+        expect(saved.name).toBe('Work SFTP');
+        expect(saved.initialPath).toBe('/srv/custom');
+        expect(saved.localInitialPath).toBe('/home/bob/work');
+        expect(saved.color).toBe('#22aa88');
+        expect(saved.hasStoredCredential).toBe(true);
+        expect(saved.aeroCryptOverlay).toEqual(editedExisting.aeroCryptOverlay);
+        expect(saved.hasStoredAeroCryptPassword).toBe(true);
+        expect(saved.options).toEqual({
+            allowScpFallback: false,
+            timeout: 45,
+            region: 'eu-west-1',
+        });
+        const args = atomicCall();
+        expect(args.credentialAccount).toBeNull();
+        expect(args.credentialSecret).toBeNull();
+        const list = args.profiles as Array<{ id: string }>;
+        expect(list.map((p) => p.id)).toEqual(['srv_other', initial.id]);
+    });
+
+    it('lets URL-named initialPath and dialog name override the existing profile while keeping other edits', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Old Name', 'hunter2');
+
+        readForWrite.mockResolvedValue({
+            profiles: [{
+                ...initial,
+                initialPath: '/old/path',
+                aeroCryptOverlay: { enabled: true, backend: 'rclone-crypt', scopePath: '/enc' },
+                hasStoredCredential: true,
+            }],
+            userId: 1,
+            revision: 'r2',
+        });
+
+        const updated = await saveLaunchUrlProfile(
+            { ...baseRequest, initialPath: '/new/path' },
+            'New Name',
+            undefined,
+        );
+        expect(updated.id).toBe(initial.id);
+        expect(updated.name).toBe('New Name');
+        expect(updated.initialPath).toBe('/new/path');
+        expect(updated.hasStoredCredential).toBe(true);
+        expect(updated.aeroCryptOverlay).toEqual({ enabled: true, backend: 'rclone-crypt', scopePath: '/enc' });
+    });
+
+    it('never carries an overlay or stored credential onto a different host when an existing profile with the same id was retargeted', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Work SFTP', 'hunter2');
+
+        const retargeted = {
+            ...initial,
+            host: 'different-host.example.com',
+            hasStoredCredential: true,
+            aeroCryptOverlay: { enabled: true, backend: 'rclone-crypt', scopePath: '/secret' },
+            hasStoredAeroCryptPassword: true,
+        };
+        readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(baseRequest, 'Original Target', undefined);
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.host).toBe('example.com');
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        const list = atomicCall().profiles as Array<{ id: string; host: string }>;
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(retargeted);
+    });
 });

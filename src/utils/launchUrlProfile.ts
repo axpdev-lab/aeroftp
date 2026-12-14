@@ -228,9 +228,62 @@ export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequ
     && effectiveUsername(protocol, params.username) === target.username;
 };
 
+const firstOptionString = (
+  options: ServerProfile['options'] | undefined,
+  keys: readonly string[],
+): string | undefined => {
+  if (!options) return undefined;
+  const record = options as Record<string, unknown>;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+  }
+  return undefined;
+};
+
+/** Whether a saved WebDAV profile connects over HTTPS (explicit `https`,
+ *  `https://` host prefix, or `auto`/absent on any port other than 80). */
+const profileUsesHttpsWebdav = (profile: ServerProfile, effectivePort: number): boolean => {
+  const host = (profile.host || '').trim();
+  if (/^http:\/\//i.test(host)) return false;
+  if (/^https:\/\//i.test(host)) return true;
+  const scheme = firstOptionString(profile.options, ['webdavScheme', 'tls_mode', 'tlsMode', 'ftpsMode']);
+  if (scheme === 'http') return false;
+  if (scheme === 'https') return true;
+  return effectivePort !== 80;
+};
+
+/** Whether a launch URL would downgrade a saved profile's transport security
+ *  (for example an `http://` WebDAV link or a `tlsMode=none` FTP link matched
+ *  against an HTTPS/TLS profile, which would otherwise send the saved password
+ *  in cleartext). */
+const launchDowngradesProfileTransport = (
+  profile: ServerProfile,
+  req: OpenRequest,
+  protocol: string,
+  effectivePort: number,
+): boolean => {
+  if (protocol === 'webdav') {
+    const reqScheme = (req.options?.webdavScheme || '').trim().toLowerCase();
+    if (reqScheme === 'http' && profileUsesHttpsWebdav(profile, effectivePort)) {
+      return true;
+    }
+  }
+  if (protocol === 'ftp') {
+    const reqTls = (req.options?.tlsMode || '').trim().toLowerCase();
+    const savedTls = firstOptionString(profile.options, ['tlsMode', 'ftpsMode', 'tls_mode']);
+    if (reqTls === 'none' && (savedTls === 'explicit' || savedTls === 'implicit')) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /** Whether a saved profile supplies the secret for a launch URL that carries
  *  none. A URL without a bucket or an S3 endpoint takes the profile's; the
- *  branch does not change the secret, and the URL's branch is the one used. */
+ *  branch does not change the secret, and the URL's branch is the one used.
+ *  A link that downgrades the saved profile's transport to cleartext never
+ *  matches, so its secret is never sent over plain HTTP or plain FTP. */
 export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenRequest): boolean => {
   const target = launchEndpoint(req);
   const protocol = profile.protocol || 'ftp';
@@ -241,6 +294,7 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
     && side.port === targetSide.port
     && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region)
     && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
+    && !launchDowngradesProfileTransport(profile, req, protocol, side.port)
     && effectiveUsername(target.protocol, profile.username) === target.username
     && (!target.bucket || (profile.options?.bucket || '') === target.bucket)
     && (!target.endpoint || normalizedEndpoint(profile.options?.endpoint) === target.endpoint);
