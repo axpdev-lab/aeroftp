@@ -1736,7 +1736,14 @@ impl StorageProvider for KDriveProvider {
 
         if file_size > KDRIVE_CHUNK_SIZE {
             return self
-                .upload_in_chunks(local_path, parent_id, parent_path, filename, &progress)
+                .upload_in_chunks(
+                    local_path,
+                    parent_id,
+                    parent_path,
+                    filename,
+                    file_size,
+                    &progress,
+                )
                 .await;
         }
 
@@ -3331,20 +3338,19 @@ impl KDriveProvider {
         parent_id: i64,
         parent_path: &str,
         file_name: &str,
+        planned_size: u64,
         progress: &super::upload_progress::UploadProgress,
     ) -> Result<(), ProviderError> {
         use tokio::io::AsyncReadExt;
-        // Open the source BEFORE declaring the session size, and derive total
-        // length and modification time from that same open handle so a path
-        // replacement while start is pending cannot truncate or mix the upload.
-        let mut file = tokio::fs::File::open(local_path)
-            .await
-            .map_err(ProviderError::IoError)?;
-        let meta = file.metadata().await.map_err(ProviderError::IoError)?;
-        let total = meta.len();
-        let last_modified = meta
+        // Observe size, mtime, and file identity from one open handle BEFORE
+        // starting the upload session, and verify both the open handle and the
+        // path before committing (`finish_chunk_session`), per UploadSource.
+        let (source, mut file) =
+            super::upload_source::UploadSource::observe_open(local_path).await?;
+        source.ensure_size(planned_size, "kDrive chunked upload")?;
+        let total = source.size();
+        let last_modified = source
             .modified()
-            .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -3400,6 +3406,25 @@ impl KDriveProvider {
                     return Err(error);
                 }
             }
+        }
+        // Verify the source file did not change on disk (neither through the
+        // open handle nor by path replacement) BEFORE arming finish_in_flight
+        // and sending `finish_chunk_session`. On any mismatch, cancel the
+        // session and refuse commit.
+        let source_check = match source
+            .ensure_handle_unchanged(&file, "kDrive chunked upload")
+            .await
+        {
+            Ok(()) => {
+                drop(file);
+                source.ensure_unchanged("kDrive chunked upload").await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = source_check {
+            let _ = self.drop_chunk_session(&session).await;
+            guard.disarm();
+            return Err(error);
         }
         // Keep the guard armed through any request-limiter wait before finish
         // is actually sent: `finish_chunk_session` flips `finish_in_flight`
@@ -6246,6 +6271,60 @@ mod tests {
                 "POST /3/drive/987654/upload/session/tok/chunk",
                 "DELETE /2/drive/987654/upload/session/tok",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chunked_upload_refuses_to_commit_a_file_rewritten_between_chunks() {
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let total = KDRIVE_CHUNK_SIZE + 5;
+        let file = sparse_file(total);
+        let path_for_cb = file.path().to_path_buf();
+        let rewritten = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rewritten_cb = std::sync::Arc::clone(&rewritten);
+
+        // Rewrite the local file between chunk 1 and chunk 2 while keeping its
+        // exact byte size unchanged (and moving its mtime forward).
+        let on_progress: Box<dyn Fn(u64, u64) + Send + Sync> = Box::new(move |sent, _| {
+            if sent == KDRIVE_CHUNK_SIZE
+                && !rewritten_cb.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&path_for_cb)
+                    .expect("reopen local file for rewrite");
+                std::io::Write::write_all(&mut f, b"REWRITTEN").expect("rewrite bytes");
+                f.set_len(total).expect("keep exact size");
+                let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+                f.set_modified(bumped).expect("move mtime");
+            }
+        });
+
+        let err = provider
+            .upload(file.path().to_str().unwrap(), "/big.bin", Some(on_progress))
+            .await
+            .expect_err("rewriting the source file mid-upload must refuse commit");
+        assert!(
+            rewritten.load(std::sync::atomic::Ordering::SeqCst),
+            "rewrite hook must have fired after chunk 1"
+        );
+        assert!(
+            matches!(
+                &err,
+                ProviderError::TransferFailed(msg)
+                    if msg.contains(super::super::upload_source::UPLOAD_SOURCE_CHANGED_MARKER)
+            ),
+            "error must name the source change: {err:?}"
+        );
+        let reqs = requests(&log);
+        assert!(
+            !reqs.iter().any(|r| r.contains("/finish")),
+            "no finish request may reach kDrive after a source rewrite: {reqs:?}"
+        );
+        assert!(
+            reqs.iter()
+                .any(|r| r == "DELETE /2/drive/987654/upload/session/tok"),
+            "session must be cancelled when the source changes: {reqs:?}"
         );
     }
 

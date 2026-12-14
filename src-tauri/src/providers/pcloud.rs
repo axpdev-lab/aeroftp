@@ -184,6 +184,7 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
             ProviderError::PermissionDenied(format!("{m}; {note}"))
         }
         ProviderError::FileTooLarge(m) => ProviderError::FileTooLarge(format!("{m}; {note}")),
+        ProviderError::QuotaExceeded(m) => ProviderError::QuotaExceeded(format!("{m}; {note}")),
         ProviderError::AlreadyExists(m) => ProviderError::AlreadyExists(format!("{m}; {note}")),
         ProviderError::DirectoryNotEmpty(m) => {
             ProviderError::DirectoryNotEmpty(format!("{m}; {note}"))
@@ -204,7 +205,11 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
         ProviderError::IoError(e) => {
             ProviderError::IoError(std::io::Error::new(e.kind(), format!("{e}; {note}")))
         }
-        other => other,
+        other @ (ProviderError::TargetChanged
+        | ProviderError::NotConnected
+        | ProviderError::Cancelled
+        | ProviderError::Timeout
+        | ProviderError::RestrictedChar { .. }) => other,
     }
 }
 
@@ -4735,5 +4740,16 @@ mod tests {
         );
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn error_with_note_keeps_quota_exceeded_variant_and_appends_note() {
+        let note = "cleanup could not remove staging folder";
+        let annotated =
+            super::error_with_note(ProviderError::QuotaExceeded("account full".into()), note);
+        assert!(
+            matches!(&annotated, ProviderError::QuotaExceeded(m) if m.contains(note)),
+            "QuotaExceeded must keep its variant and carry the note: {annotated:?}"
+        );
     }
 }

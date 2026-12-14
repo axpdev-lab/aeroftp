@@ -621,26 +621,38 @@ fn with_partial_copy_note(error: ProviderError, note: &str) -> ProviderError {
     use ProviderError as E;
     let add = |message: String| format!("{message}. {note}");
     match error {
+        E::FtpRefused { code, during } => E::FtpRefused {
+            code,
+            during: format!("{during}. {note}"),
+        },
         E::ConnectionFailed(m) => E::ConnectionFailed(add(m)),
         E::AuthenticationFailed(m) => E::AuthenticationFailed(add(m)),
         E::HostKeyRejected(m) => E::HostKeyRejected(add(m)),
         E::NotFound(m) => E::NotFound(add(m)),
         E::PermissionDenied(m) => E::PermissionDenied(add(m)),
         E::FileTooLarge(m) => E::FileTooLarge(add(m)),
+        E::QuotaExceeded(m) => E::QuotaExceeded(add(m)),
         E::AlreadyExists(m) => E::AlreadyExists(add(m)),
         E::DirectoryNotEmpty(m) => E::DirectoryNotEmpty(add(m)),
         E::InvalidPath(m) => E::InvalidPath(add(m)),
         E::InvalidConfig(m) => E::InvalidConfig(add(m)),
         E::NotSupported(m) => E::NotSupported(add(m)),
         E::TransferFailed(m) => E::TransferFailed(add(m)),
+        E::ParallelRefused(m) => E::ParallelRefused(add(m)),
+        E::PinRefused(m) => E::PinRefused(add(m)),
         E::NetworkError(m) => E::NetworkError(add(m)),
         E::ParseError(m) => E::ParseError(add(m)),
         E::ServerError(m) => E::ServerError(add(m)),
+        E::IoError(e) => E::IoError(std::io::Error::new(e.kind(), format!("{e}. {note}"))),
         E::ConnectionLost(m) => E::ConnectionLost(add(m)),
         E::ReadOnly(m) => E::ReadOnly(add(m)),
         E::Unknown(m) => E::Unknown(add(m)),
         E::Other(m) => E::Other(add(m)),
-        other => {
+        other @ (E::TargetChanged
+        | E::NotConnected
+        | E::Cancelled
+        | E::Timeout
+        | E::RestrictedChar { .. }) => {
             tracing::warn!(target: "copy_fallback", error = %other, "{note}");
             other
         }
@@ -6070,6 +6082,19 @@ mod tests {
             metrics.ttfb_nanos_total >= std::time::Duration::from_millis(30).as_nanos() as u64,
             "two 20ms-delayed parts must total >= 30ms, got {}ns",
             metrics.ttfb_nanos_total
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_quota_exceeded_variant_and_appends_note() {
+        let note = "destination holds a partial copy";
+        let annotated = with_partial_copy_note(
+            ProviderError::QuotaExceeded("WebDAV 507 Insufficient Storage".to_string()),
+            note,
+        );
+        assert!(
+            matches!(&annotated, ProviderError::QuotaExceeded(m) if m.contains(note)),
+            "QuotaExceeded must keep its variant and carry the partial copy note: {annotated:?}"
         );
     }
 }
