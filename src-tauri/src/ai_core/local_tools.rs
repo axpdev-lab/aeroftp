@@ -121,12 +121,30 @@ const HOME_DENIED: [&str; 8] = [
 /// then never match the spelling HOME gives. `home_dir_string` falls back to
 /// USERPROFILE: on Windows HOME is usually unset. Empty without a home.
 fn home_spellings() -> Vec<String> {
-    let Some(home) = home_dir_string() else {
+    let mut homes: Vec<String> = Vec::new();
+    for home in native_home_spellings(home_dir_string().as_deref()) {
+        let home = comparable_path(&home, cfg!(windows));
+        if !homes.contains(&home) {
+            homes.push(home);
+        }
+    }
+    homes
+}
+
+/// `home` as given (trailing separators dropped) and as resolved, in native
+/// spelling: on Unix a backslash in the home's name stays a filename byte, so
+/// the protected entries built from it match the native candidates.
+fn native_home_spellings(home: Option<&str>) -> Vec<String> {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
         return Vec::new();
     };
-    let mut homes = vec![comparable_path(&home, cfg!(windows))];
-    if let Ok(real) = std::fs::canonicalize(&home) {
-        let real = comparable_path(&real.to_string_lossy(), cfg!(windows));
+    let mut given = home.to_string();
+    while given.len() > 1 && (given.ends_with('/') || (cfg!(windows) && given.ends_with('\\'))) {
+        given.pop();
+    }
+    let mut homes = vec![given];
+    if let Ok(real) = std::fs::canonicalize(home) {
+        let real = real.to_string_lossy().into_owned();
         if !homes.contains(&real) {
             homes.push(real);
         }
@@ -191,16 +209,27 @@ pub(crate) fn protected_location_creatable_within(root: &str) -> Option<String> 
 }
 
 fn protected_location_below(root: &str, existing_only: bool) -> Option<String> {
+    protected_location_below_in(&PathPolicy::current(), root, existing_only)
+}
+
+/// `protected_location_below` against `policy`. Whether a location exists is
+/// asked of its native spelling: on Unix the comparable one turns a
+/// backslash in the home's name into `/`, which names no file.
+fn protected_location_below_in(
+    policy: &PathPolicy,
+    root: &str,
+    existing_only: bool,
+) -> Option<String> {
     let real = canonical_comparable(root)?;
-    PathPolicy::current()
+    policy
         .protected
-        .into_iter()
-        .map(|protected| protected.location)
-        .find(|location| {
-            location != &real
-                && path_matches_prefix(location, &real)
-                && (!existing_only || may_exist(std::path::Path::new(location)))
+        .iter()
+        .find(|protected| {
+            protected.location != real
+                && path_matches_prefix(&protected.location, &real)
+                && (!existing_only || may_exist(std::path::Path::new(&protected.native)))
         })
+        .map(|protected| protected.location.clone())
 }
 
 /// Whether `path` exists, or could not be inspected: a folder that refuses
@@ -241,9 +270,11 @@ fn refuses_relocation(source: &str, dest: &str) -> Option<String> {
     })
 }
 
-/// One protected location, in `comparable_path` form.
+/// One protected location, in `comparable_path` form (for `check`) and in
+/// `native_comparable_path` form (for `check_native`).
 struct Protected {
     location: String,
+    native: String,
     /// A system location (refused as such); otherwise one under the home.
     system: bool,
 }
@@ -258,17 +289,37 @@ pub(crate) struct PathPolicy {
 
 impl PathPolicy {
     pub(crate) fn current() -> Self {
+        Self::for_home(home_dir_string().as_deref())
+    }
+
+    /// The policy for an explicit home (`None`: no home locations), so a test
+    /// builds one without touching the process-wide `HOME`.
+    fn for_home(home: Option<&str>) -> Self {
         let mut protected: Vec<Protected> = Vec::new();
         let mut add = |spelled: &str, system: bool, resolve: bool| {
-            let resolved = if resolve {
-                canonical_comparable(spelled)
-            } else {
-                None
-            };
-            for location in std::iter::once(comparable_path(spelled, cfg!(windows))).chain(resolved)
-            {
-                if !protected.iter().any(|known| known.location == location) {
-                    protected.push(Protected { location, system });
+            let spelled_path = std::path::Path::new(spelled);
+            let mut forms = vec![(
+                comparable_path(spelled, cfg!(windows)),
+                native_comparable_path(spelled_path),
+            )];
+            if resolve {
+                if let Some(real) = resolve_existing_prefix(spelled_path) {
+                    forms.push((
+                        comparable_path(&real.to_string_lossy(), cfg!(windows)),
+                        native_comparable_path(&real),
+                    ));
+                }
+            }
+            for (location, native) in forms {
+                if !protected
+                    .iter()
+                    .any(|known| known.location == location && known.native == native)
+                {
+                    protected.push(Protected {
+                        location,
+                        native,
+                        system,
+                    });
                 }
             }
         };
@@ -277,7 +328,7 @@ impl PathPolicy {
         for location in SYSTEM_DENIED.iter().chain(std::iter::once(&"/run/secrets")) {
             add(location, true, cfg!(unix));
         }
-        for home in home_spellings() {
+        for home in native_home_spellings(home) {
             for rel in HOME_DENIED {
                 add(&format!("{home}/{rel}"), false, true);
             }
@@ -359,11 +410,11 @@ impl PathPolicy {
         let normalized = native_comparable_path(path);
         for protected in &self.protected {
             if protected.system {
-                if path_matches_prefix(&s, &protected.location) {
+                if path_matches_prefix(&s, &protected.native) {
                     return Err(format!("{}: access to system path denied: {}", param, s));
                 }
-            } else if path_matches_prefix(&s, &protected.location)
-                || path_matches_prefix(&normalized, &protected.location)
+            } else if path_matches_prefix(&s, &protected.native)
+                || path_matches_prefix(&normalized, &protected.native)
             {
                 return Err(format!("{}: access to sensitive path denied: {}", param, s));
             }
@@ -2261,29 +2312,49 @@ mod tests {
     /// On Unix a backslash is part of a file name: `.ssh\notes.txt` in a home
     /// that is also a Git worktree sits beside `.ssh` and stays usable, while
     /// a real `.ssh` descendant and a symlink into `.ssh` are still refused.
+    /// The home's own name holds a literal backslash, so the protected entries
+    /// must keep it too; the policy is built for that home explicitly, leaving
+    /// the process-wide `HOME` alone for tests running in parallel.
     #[cfg(unix)]
     #[test]
     fn native_check_keeps_unix_backslashes_literal_beside_a_protected_folder() {
-        let home = tempfile::tempdir().expect("home");
-        let home_path = home.path().to_path_buf();
+        let root = tempfile::tempdir().expect("root");
+        let home_path = root.path().join(r"user\name");
         std::fs::create_dir_all(home_path.join(".ssh")).expect("mkdir .ssh");
         std::fs::write(home_path.join(".ssh").join("id_test"), "key\n").expect("write key");
         std::fs::write(home_path.join(r".ssh\notes.txt"), "notes\n").expect("write sibling");
         std::os::unix::fs::symlink(home_path.join(".ssh"), home_path.join("keys"))
             .expect("symlink");
+        let policy = super::PathPolicy::for_home(Some(&home_path.to_string_lossy()));
 
-        with_home(&home_path.to_string_lossy(), || {
-            super::validate_path_native(&home_path.join(r".ssh\notes.txt"), "path")
-                .expect("a literal backslash sibling of .ssh must stay usable");
-            let inside =
-                super::validate_path_native(&home_path.join(".ssh").join("id_test"), "path")
-                    .expect_err("a real .ssh descendant must be refused");
-            assert!(inside.contains("sensitive path"), "{inside}");
-            let via_link =
-                super::validate_path_native(&home_path.join("keys").join("id_test"), "path")
-                    .expect_err("a symlink into .ssh must be refused");
-            assert!(via_link.contains("sensitive path"), "{via_link}");
-        });
+        policy
+            .check_native(&home_path.join(r".ssh\notes.txt"), "path")
+            .expect("a literal backslash sibling of .ssh must stay usable");
+        let inside = policy
+            .check_native(&home_path.join(".ssh").join("id_test"), "path")
+            .expect_err("a real .ssh descendant must be refused");
+        assert!(inside.contains("sensitive path"), "{inside}");
+        let via_link = policy
+            .check_native(&home_path.join("keys").join("id_test"), "path")
+            .expect_err("a symlink into .ssh must be refused");
+        assert!(via_link.contains("sensitive path"), "{via_link}");
+
+        // The delete and move guard sees what exists below the home through
+        // the native spelling too: `~/.ssh` exists, `~/.config/aeroftp` not.
+        let home_str = home_path.to_string_lossy().into_owned();
+        let found = super::protected_location_below_in(&policy, &home_str, true)
+            .expect("an existing protected location below the home");
+        assert!(found.ends_with("/.ssh"), "{found}");
+        std::fs::remove_dir_all(home_path.join(".ssh")).expect("remove .ssh");
+        assert_eq!(
+            super::protected_location_below_in(&policy, &home_str, true),
+            None,
+            "no protected location exists below the home any more"
+        );
+        assert!(
+            super::protected_location_below_in(&policy, &home_str, false).is_some(),
+            "one could still be created"
+        );
     }
 }
 

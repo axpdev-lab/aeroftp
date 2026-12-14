@@ -163,10 +163,21 @@ pub async fn coding_apply_patch(ctx: &dyn ToolCtx, args: &Value) -> Result<Value
     to_value(result).map_err(|e| ToolError::Exec(e.to_string()))
 }
 
+/// Run a blocking Git operation (several `git` processes) off the async
+/// runtime's worker threads.
+async fn run_git_blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, ToolError> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(|e| ToolError::Exec(format!("Git task failed: {e}")))?
+        .map_err(ToolError::Exec)
+}
+
 pub async fn coding_git_status(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     let workspace_root = get_str(args, "workspace_root")?;
     let paths = optional_string_array(args, "paths", "coding_git_status")?;
-    let result = git_status(workspace_root, paths).map_err(ToolError::Exec)?;
+    let result = run_git_blocking(move || git_status(workspace_root, paths)).await?;
     to_value(result).map_err(|e| ToolError::Exec(e.to_string()))
 }
 
@@ -181,13 +192,15 @@ pub async fn coding_git_diff(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, 
         .get("max_bytes")
         .and_then(|value| value.as_u64())
         .map(|value| value as usize);
-    let result = git_diff(CodingGitDiffRequest {
-        workspace_root,
-        paths,
-        staged,
-        max_bytes,
+    let result = run_git_blocking(move || {
+        git_diff(CodingGitDiffRequest {
+            workspace_root,
+            paths,
+            staged,
+            max_bytes,
+        })
     })
-    .map_err(ToolError::Exec)?;
+    .await?;
     to_value(result).map_err(|e| ToolError::Exec(e.to_string()))
 }
 
@@ -201,12 +214,14 @@ pub async fn coding_git_stage(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value,
         .get("dry_run")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let result = git_stage(CodingGitStageRequest {
-        workspace_root,
-        paths,
-        dry_run,
+    let result = run_git_blocking(move || {
+        git_stage(CodingGitStageRequest {
+            workspace_root,
+            paths,
+            dry_run,
+        })
     })
-    .map_err(ToolError::Exec)?;
+    .await?;
     to_value(result).map_err(|e| ToolError::Exec(e.to_string()))
 }
 
@@ -217,12 +232,14 @@ pub async fn coding_git_commit(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value
         .get("dry_run")
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
-    let result = git_commit(CodingGitCommitRequest {
-        workspace_root,
-        message,
-        dry_run,
+    let result = run_git_blocking(move || {
+        git_commit(CodingGitCommitRequest {
+            workspace_root,
+            message,
+            dry_run,
+        })
     })
-    .map_err(ToolError::Exec)?;
+    .await?;
     to_value(result).map_err(|e| ToolError::Exec(e.to_string()))
 }
 

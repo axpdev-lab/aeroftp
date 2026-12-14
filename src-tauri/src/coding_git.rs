@@ -252,14 +252,38 @@ pub fn git_status(
     workspace_root: String,
     paths: Option<Vec<String>>,
 ) -> Result<CodingGitStatusResult, String> {
+    git_status_with_sources(workspace_root, paths, SourceOverrides::default())
+}
+
+/// `git_status` reading the given config and attribute sources (tests).
+fn git_status_with_sources(
+    workspace_root: String,
+    paths: Option<Vec<String>>,
+    overrides: SourceOverrides<'_>,
+) -> Result<CodingGitStatusResult, String> {
     let workspace = validate_git_workspace(&workspace_root)?;
     let pathspecs = normalize_optional_paths(&workspace.workspace_root, paths)?;
-    git_status_for_workspace(&workspace, &pathspecs)
+    let sources =
+        resolve_outside_sources(&workspace.workspace_root, overrides, OutsidePurpose::Read)?;
+    git_status_for_workspace(&workspace, &pathspecs, &sources.command_config())
 }
 
 pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String> {
+    git_diff_with_sources(req, SourceOverrides::default())
+}
+
+/// `git_diff` reading the given config and attribute sources (tests). The
+/// diff reads the working tree as a plain `git diff` does: line-ending and
+/// encoding config and the attributes outside the repository apply.
+fn git_diff_with_sources(
+    req: CodingGitDiffRequest,
+    overrides: SourceOverrides<'_>,
+) -> Result<CodingGitDiffResult, String> {
     let workspace = validate_git_workspace(&req.workspace_root)?;
     let pathspecs = normalize_optional_paths(&workspace.workspace_root, req.paths)?;
+    let sources =
+        resolve_outside_sources(&workspace.workspace_root, overrides, OutsidePurpose::Read)?;
+    let outside_config = sources.command_config();
     let max_bytes = req
         .max_bytes
         .unwrap_or(DEFAULT_DIFF_BYTES)
@@ -277,7 +301,11 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
         numstat_args.push("--cached".into());
     }
     append_pathspecs(&mut numstat_args, &pathspecs);
-    let numstat = run_git_stdout(&workspace.workspace_root, &numstat_args)?;
+    let numstat = run_git_stdout_with_extra_config(
+        &workspace.workspace_root,
+        &numstat_args,
+        &outside_config,
+    )?;
     let stats = parse_numstat(&numstat);
     let file_count = stats.len();
     let total_additions = stats.iter().map(|stat| stat.additions).sum();
@@ -295,7 +323,8 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
         diff_args.push("--cached".into());
     }
     append_pathspecs(&mut diff_args, &pathspecs);
-    let diff_full = run_git_stdout(&workspace.workspace_root, &diff_args)?;
+    let diff_full =
+        run_git_stdout_with_extra_config(&workspace.workspace_root, &diff_args, &outside_config)?;
     let (diff, truncated) = truncate_chars(&diff_full, max_bytes);
 
     Ok(CodingGitDiffResult {
@@ -313,10 +342,22 @@ pub fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String
 }
 
 pub fn git_stage(req: CodingGitStageRequest) -> Result<CodingGitStageResult, String> {
+    git_stage_with_sources(req, SourceOverrides::default())
+}
+
+/// `git_stage` reading the given config and attribute sources; the default
+/// is what production reads.
+fn git_stage_with_sources(
+    req: CodingGitStageRequest,
+    overrides: SourceOverrides<'_>,
+) -> Result<CodingGitStageResult, String> {
     let workspace = validate_git_workspace(&req.workspace_root)?;
     let paths = normalize_required_paths(&workspace.workspace_root, req.paths)?;
-    reject_disabled_filters_for_stage(&workspace.workspace_root, &paths)?;
-    let before = git_status_for_workspace(&workspace, &paths)?;
+    let sources =
+        resolve_outside_sources(&workspace.workspace_root, overrides, OutsidePurpose::Stage)?;
+    reject_disabled_filters_with_sources(&workspace.workspace_root, &paths, overrides, &sources)?;
+    let outside_config = sources.command_config();
+    let before = git_status_for_workspace(&workspace, &paths, &outside_config)?;
 
     if req.dry_run {
         return Ok(CodingGitStageResult {
@@ -332,10 +373,14 @@ pub fn git_stage(req: CodingGitStageRequest) -> Result<CodingGitStageResult, Str
         });
     }
 
+    // The add sees what a plain `git add` sees outside the repository: the
+    // attributes outside it (system file, then `core.attributesFile`), the
+    // effective conversion config and excludes file. Filters stay disabled:
+    // the preflight above refused every path a filter would touch.
     let mut add_args = literal_git_args(["add"]);
     append_pathspecs(&mut add_args, &paths);
-    run_git_stdout(&workspace.workspace_root, &add_args)?;
-    let after = git_status_for_workspace(&workspace, &paths)?;
+    run_git_stdout_with_extra_config(&workspace.workspace_root, &add_args, &outside_config)?;
+    let after = git_status_for_workspace(&workspace, &paths, &outside_config)?;
 
     Ok(CodingGitStageResult {
         success: true,
@@ -351,9 +396,22 @@ pub fn git_stage(req: CodingGitStageRequest) -> Result<CodingGitStageResult, Str
 }
 
 pub fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, String> {
+    git_commit_with_sources(req, SourceOverrides::default())
+}
+
+/// `git_commit` reading the given config and attribute sources for its
+/// before and after status (tests).
+fn git_commit_with_sources(
+    req: CodingGitCommitRequest,
+    overrides: SourceOverrides<'_>,
+) -> Result<CodingGitCommitResult, String> {
     let workspace = validate_git_workspace(&req.workspace_root)?;
     let message = validate_commit_message(&req.message)?;
-    let before = git_status_for_workspace(&workspace, &[])?;
+    // `sources` keeps the attributes snapshot alive while the config names it.
+    let sources =
+        resolve_outside_sources(&workspace.workspace_root, overrides, OutsidePurpose::Read)?;
+    let outside_config = sources.command_config();
+    let before = git_status_for_workspace(&workspace, &[], &outside_config)?;
 
     // A conflicted or staged path that is not UTF-8 counts here like any other.
     if !before.conflicted.is_empty() || before.undecodable_conflicted > 0 {
@@ -423,7 +481,7 @@ pub fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, 
 
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+        let stderr = sanitize_git_stderr(&String::from_utf8_lossy(&output.stderr));
         return Ok(CodingGitCommitResult {
             success: false,
             workspace_root: path_to_string(&workspace.workspace_root),
@@ -443,7 +501,7 @@ pub fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, 
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stderr = sanitize_git_stderr(&String::from_utf8_lossy(&output.stderr));
     let commit_hash = run_git_stdout(
         &workspace.workspace_root,
         &str_git_args(["rev-parse", "HEAD"]),
@@ -451,7 +509,7 @@ pub fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, 
     .ok()
     .map(|hash| hash.trim().to_string())
     .filter(|hash| !hash.is_empty());
-    let after = git_status_for_workspace(&workspace, &[])?;
+    let after = git_status_for_workspace(&workspace, &[], &outside_config)?;
 
     Ok(CodingGitCommitResult {
         success: true,
@@ -870,6 +928,7 @@ fn is_verified_submodule_git_dir(repo_root: &Path, git_dir: &Path) -> bool {
 fn git_status_for_workspace(
     workspace: &GitWorkspace,
     paths: &[String],
+    outside_config: &[(&str, OsString)],
 ) -> Result<CodingGitStatusResult, String> {
     // Quoting forced on: every byte outside ASCII then arrives as an octal
     // escape `unquote_git_path` reads back exactly. Off, git printed a name's
@@ -885,10 +944,11 @@ fn git_status_for_workspace(
         "--ignore-submodules=dirty",
     ]));
     append_pathspecs(&mut args, paths);
-    let status = run_git_stdout(&workspace.workspace_root, &args)?;
+    let status =
+        run_git_stdout_with_extra_config(&workspace.workspace_root, &args, outside_config)?;
     let head = run_git_stdout(
         &workspace.workspace_root,
-        &str_git_args(["rev-parse", "--short", "HEAD"]),
+        &str_git_args(["rev-parse", "--verify", "--quiet", "--short", "HEAD"]),
     )
     .ok()
     .map(|value| value.trim().to_string())
@@ -1210,7 +1270,27 @@ fn run_git_stdout(root: &Path, args: &[OsString]) -> Result<String, String> {
             "git {} failed with exit code {}: {}",
             format_args_for_error(args),
             exit_code(&output.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
+        ))
+    }
+}
+
+/// `run_git_stdout` with extra `-c` entries after the isolation overrides.
+fn run_git_stdout_with_extra_config(
+    root: &Path,
+    args: &[OsString],
+    extra_config: &[(&str, OsString)],
+) -> Result<String, String> {
+    let output = run_isolated_git_output_with_extra_config(root, args, extra_config)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!(
+            "git {} failed with exit code {}: {}",
+            format_args_for_error(args),
+            exit_code(&output.status),
+            sanitize_git_stderr(&stderr)
         ))
     }
 }
@@ -1273,6 +1353,8 @@ fn build_isolated_git_command_with_extra_config(
         cmd.arg("-c").arg(entry);
     }
     cmd.args(args);
+    #[cfg(test)]
+    tests::record_isolated_git_command(&cmd);
     Ok(cmd)
 }
 
@@ -1361,6 +1443,49 @@ pub(crate) fn read_effective_git_config_entry(
     global_config_override: Option<&Path>,
     system_config_override: Option<&Path>,
 ) -> Result<Option<Vec<u8>>, String> {
+    let mut cmd =
+        effective_config_read_command(root, global_config_override, system_config_override);
+    if let Some(ty) = value_type {
+        cmd.args(["--type", ty]);
+    }
+    cmd.args(["--null", "--get", key]);
+    parse_config_get_output(cmd.output().map_err(map_git_spawn_error)?, key)
+}
+
+/// Every value of `key` in the effective config, in Git's scope order, for a
+/// key Git reads as a list (`branch.<name>.merge`). Empty when absent.
+pub(crate) fn read_effective_git_config_all(
+    root: &Path,
+    key: &str,
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut cmd =
+        effective_config_read_command(root, global_config_override, system_config_override);
+    cmd.args(["--null", "--get-all", key]);
+    let output = cmd.output().map_err(map_git_spawn_error)?;
+    match output.status.code() {
+        Some(1) => Ok(Vec::new()),
+        // `--null` ends every value with NUL, the empty one included.
+        Some(0) => Ok(output
+            .stdout
+            .strip_suffix(&[0])
+            .map(|body| body.split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+            .unwrap_or_default()),
+        _ => Err(format!(
+            "Failed to read git config '{key}' ({}): the value is invalid or the config could not be read",
+            exit_code(&output.status)
+        )),
+    }
+}
+
+/// `git config --includes` over the effective scopes (system, global,
+/// repository), with nothing but a config parse able to run.
+fn effective_config_read_command(
+    root: &Path,
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+) -> Command {
     let mut cmd = crate::hidden_command("git");
     cmd.current_dir(root);
     for var in STRIPPED_GIT_ENV_VARS {
@@ -1380,11 +1505,7 @@ pub(crate) fn read_effective_git_config_entry(
         "config",
         "--includes",
     ]);
-    if let Some(ty) = value_type {
-        cmd.args(["--type", ty]);
-    }
-    cmd.args(["--null", "--get", key]);
-    parse_config_get_output(cmd.output().map_err(map_git_spawn_error)?, key)
+    cmd
 }
 
 /// One `git config --null --get` answer: `None` for an absent key, the value
@@ -1402,14 +1523,12 @@ fn parse_config_get_output(
                 .unwrap_or(&output.stdout)
                 .to_vec(),
         )),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!(
-                "Failed to read git config '{key}' ({}): {}",
-                exit_code(&output.status),
-                stderr.trim()
-            ))
-        }
+        // Git echoes an invalid value in its diagnostic, and a config value
+        // can be a secret: the error names the key and the exit code only.
+        _ => Err(format!(
+            "Failed to read git config '{key}' ({}): the value is invalid or the config could not be read",
+            exit_code(&output.status)
+        )),
     }
 }
 
@@ -1419,7 +1538,138 @@ fn run_isolated_git_output_with_env(
     extra_env: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
     let mut cmd = build_isolated_git_command(root, args, extra_env)?;
-    cmd.output().map_err(map_git_spawn_error)
+    let output = cmd.output().map_err(map_git_spawn_error)?;
+    Ok(redact_isolated_config_values(root, &[], output))
+}
+
+/// `run_isolated_git_output` with extra `-c` entries after the isolation
+/// overrides, stdin closed.
+fn run_isolated_git_output_with_extra_config(
+    root: &Path,
+    args: &[OsString],
+    extra_config: &[(&str, OsString)],
+) -> Result<std::process::Output, String> {
+    let mut cmd = build_isolated_git_command_with_extra_config(root, args, &[], extra_config)?;
+    let output = cmd
+        .stdin(Stdio::null())
+        .output()
+        .map_err(map_git_spawn_error)?;
+    Ok(redact_isolated_config_values(root, extra_config, output))
+}
+
+/// Config values shorter than this are left in Git's messages: a secret is
+/// longer, and short values (`true`, `main`) are words the message needs.
+const REDACT_MIN_CONFIG_VALUE_LEN: usize = 8;
+
+/// The stderr of a failed isolated child with every config value it could
+/// see redacted. Git echoes values in many diagnostics (an invalid boolean,
+/// colour, mode, a malformed enum), and a config value can be a secret: the
+/// values the child read (`git config --list` with the same isolation and
+/// `-c` entries) are replaced wherever they occur, so no message shape needs
+/// to be known. A URL without credentials is kept (`To https://...`).
+fn redact_isolated_config_values(
+    root: &Path,
+    extra_config: &[(&str, OsString)],
+    mut output: std::process::Output,
+) -> std::process::Output {
+    if output.status.success() || output.stderr.is_empty() {
+        return output;
+    }
+    let listed = build_isolated_git_command_with_extra_config(
+        root,
+        &str_git_args(["config", "--includes", "--null", "--list"]),
+        &[],
+        extra_config,
+    )
+    .ok()
+    .and_then(|mut cmd| cmd.stdin(Stdio::null()).output().ok())
+    .filter(|listed| listed.status.success());
+    if let Some(listed) = listed {
+        output.stderr = redact_config_values(&output.stderr, &listed.stdout);
+    }
+    output
+}
+
+/// `stderr` with every value in `config_list` (`git config --null --list`
+/// output) of at least `REDACT_MIN_CONFIG_VALUE_LEN` bytes replaced by
+/// `<redacted>`, longest first; URLs without credentials are kept.
+pub(crate) fn redact_config_values(stderr: &[u8], config_list: &[u8]) -> Vec<u8> {
+    let mut values: Vec<&[u8]> = config_list
+        .split(|&b| b == 0)
+        .filter_map(|entry| {
+            let at = entry.iter().position(|&b| b == b'\n')?;
+            Some((&entry[..at], &entry[at + 1..]))
+        })
+        .filter(|(key, value)| {
+            value.len() >= REDACT_MIN_CONFIG_VALUE_LEN
+                && !(is_url_config_key(key) && is_credential_free_url(value))
+        })
+        .map(|(_, value)| value)
+        .collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values.dedup();
+    let mut text = stderr.to_vec();
+    for value in values {
+        let mut out = Vec::with_capacity(text.len());
+        let mut rest = text.as_slice();
+        while let Some(at) = rest.windows(value.len()).position(|window| window == value) {
+            out.extend_from_slice(&rest[..at]);
+            out.extend_from_slice(b"<redacted>");
+            rest = &rest[at + value.len()..];
+        }
+        out.extend_from_slice(rest);
+        text = out;
+    }
+    text
+}
+
+/// Whether `key` holds a URL (`remote.<name>.url`, `url.<base>.insteadOf`,
+/// `http.proxy`, ...): only such a value is kept when it is a URL with no
+/// credential, so a `name:token` secret under another key is never taken for
+/// an scp-like URL.
+fn is_url_config_key(key: &[u8]) -> bool {
+    let name = key.rsplit(|&b| b == b'.').next().unwrap_or(key);
+    [
+        &b"url"[..],
+        b"pushurl",
+        b"insteadof",
+        b"pushinsteadof",
+        b"proxy",
+    ]
+    .iter()
+    .any(|url_name| name.eq_ignore_ascii_case(url_name))
+}
+
+/// A URL (`scheme://...`, or scp-like `user@host:path`) that carries no
+/// password, query or fragment, so nothing in it is a secret.
+fn is_credential_free_url(value: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(value) else {
+        return false;
+    };
+    if text.contains(['?', '#', ' ', '\n']) {
+        return false;
+    }
+    if let Some((scheme, rest)) = text.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+            && !authority.contains('@');
+    }
+    // scp-like: `[user@]host:path`, the user part a name, never `user:pass`.
+    match text.split_once(':') {
+        // `user:password@host[:port]` splits the same way, with `@` after
+        // the first colon: that is a credential, not a path.
+        Some((host, path)) => {
+            !path.is_empty()
+                && !host.is_empty()
+                && !host.contains('/')
+                && !path.contains('@')
+                && host.matches('@').count() <= 1
+        }
+        None => false,
+    }
 }
 
 fn run_isolated_git_output_with_stdin(
@@ -1456,6 +1706,7 @@ fn run_isolated_git_output_with_stdin_and_extra_config(
         }
         Ok(out)
     })
+    .map(|out| redact_isolated_config_values(root, extra_config, out))
 }
 
 fn base_isolated_git_command(root: &Path) -> Command {
@@ -1509,7 +1760,7 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
             return Err(format!(
                 "Refusing git operation: failed to inspect repository config ({}): {}",
                 exit_code(&output.status),
-                stderr.trim()
+                sanitize_git_stderr(&stderr)
             ));
         }
     }
@@ -1554,19 +1805,7 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
     Ok(overrides.into_iter().collect())
 }
 
-/// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
-/// selected by `paths` (including directory expansion, respecting `.gitignore`)
-/// carries an active git `filter` attribute (such as `filter=lfs`), including
-/// rules declared via the effective `core.attributesFile` or a driver
-/// literally named `unset`. Staging with filters disabled would silently write
-/// raw uncleaned bytes into the index instead of the expected filter output.
-fn reject_disabled_filters_for_stage(
-    workspace_root: &Path,
-    paths: &[String],
-) -> Result<(), String> {
-    reject_disabled_filters_for_stage_with_config(workspace_root, paths, None, None)
-}
-
+/// The stage preflight with the global config file given (tests).
 #[cfg(test)]
 fn reject_disabled_filters_for_stage_with_global_config(
     workspace_root: &Path,
@@ -1581,12 +1820,409 @@ fn reject_disabled_filters_for_stage_with_global_config(
     )
 }
 
+#[cfg(test)]
 fn reject_disabled_filters_for_stage_with_config(
     workspace_root: &Path,
     paths: &[String],
     global_config_override: Option<&Path>,
     system_config_override: Option<&Path>,
 ) -> Result<(), String> {
+    reject_disabled_filters_for_stage_with_sources(
+        workspace_root,
+        paths,
+        global_config_override,
+        system_config_override,
+        Some(tests::absent_system_attributes()),
+    )
+}
+
+/// The preflight with every attribute and config source explicit: the config
+/// overrides stand in for the global and system config files, and
+/// `system_attributes_override` for the location of the system
+/// gitattributes file (`None`: ask Git, as production does).
+#[cfg(test)]
+fn reject_disabled_filters_for_stage_with_sources(
+    workspace_root: &Path,
+    paths: &[String],
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+    system_attributes_override: Option<&Path>,
+) -> Result<(), String> {
+    let overrides = SourceOverrides {
+        global_config: global_config_override,
+        system_config: system_config_override,
+        system_attributes: system_attributes_override,
+    };
+    let sources = resolve_outside_sources(workspace_root, overrides, OutsidePurpose::Stage)?;
+    reject_disabled_filters_with_sources(workspace_root, paths, overrides, &sources)
+}
+
+/// What a plain Git command reads from outside the repository and the
+/// isolated child does not (it runs without the system and global config and
+/// without the system attributes file), resolved once per operation so the
+/// child sees the same: the attributes outside the repository, the
+/// line-ending and encoding config that changes what Git reads from the
+/// working tree, the excludes file, and (for reads) `attr.tree`.
+struct OutsideSources {
+    /// A snapshot of the system gitattributes file and the effective
+    /// `core.attributesFile`, in that order, or `None` when neither exists.
+    attributes_file: Option<PathBuf>,
+    /// Keeps the snapshot alive while the operation runs.
+    _attributes_snapshot: Option<tempfile::NamedTempFile>,
+    /// Where Git reads the system gitattributes file, whether or not it
+    /// exists; kept so tests can check the lookup production makes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    system_attributes_location: Option<PathBuf>,
+    /// Config entries the child needs besides the attributes file.
+    config: Vec<(&'static str, OsString)>,
+}
+
+/// Why the outside sources are read: a stage refuses what its preflight
+/// cannot follow (`attr.tree`), a read passes it on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutsidePurpose {
+    Stage,
+    Read,
+}
+
+/// The config scopes and system attributes file to read, for tests; the
+/// default is what production reads.
+#[derive(Clone, Copy, Default)]
+struct SourceOverrides<'a> {
+    global_config: Option<&'a Path>,
+    system_config: Option<&'a Path>,
+    /// The location of the system gitattributes file, existing or not.
+    system_attributes: Option<&'a Path>,
+}
+
+impl OutsideSources {
+    fn attributes_config(&self) -> Vec<(&'static str, OsString)> {
+        self.attributes_file
+            .iter()
+            .map(|path| ("core.attributesFile", path.as_os_str().to_os_string()))
+            .collect()
+    }
+
+    /// Everything the child needs: the attributes file and the config.
+    fn command_config(&self) -> Vec<(&'static str, OsString)> {
+        let mut config = self.attributes_config();
+        config.extend(self.config.iter().cloned());
+        config
+    }
+}
+
+/// Git skips an attributes file of this size or larger (`ATTR_MAX_FILE_SIZE`).
+const GIT_ATTR_MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
+
+/// Config keys that change the bytes Git reads from the working tree for a
+/// path without a filter: line endings and working-tree encoding.
+const CONVERSION_KEYS: [&str; 4] = [
+    "core.autocrlf",
+    "core.eol",
+    "core.safecrlf",
+    "core.checkRoundtripEncoding",
+];
+
+/// Whether `value` is one Git's boolean parser accepts
+/// (`git_parse_maybe_bool`): the words case-insensitively, the empty value,
+/// or an integer as `git_parse_int` reads it (`strtoimax` in base 0, so
+/// leading blanks, a sign, octal and hex, then an optional `k`/`m`/`g`, the
+/// result within `int`).
+fn is_git_bool_text(value: &str) -> bool {
+    parse_git_bool(value).is_some()
+}
+
+/// The value Git's boolean parser gives `value`, `None` when it refuses it
+/// (see `is_git_bool_text`).
+pub(crate) fn parse_git_bool(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => return Some(true),
+        "" | "false" | "no" | "off" => return Some(false),
+        _ => {}
+    }
+    let text = value.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    let (negative, text) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let (radix, digits) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, hex)
+        } else if text.len() > 1 && text.starts_with('0') {
+            (8, &text[1..])
+        } else {
+            (10, text)
+        };
+    let end = digits
+        .find(|c: char| !c.is_digit(radix))
+        .unwrap_or(digits.len());
+    let (number, unit) = digits.split_at(end);
+    // `0` alone, or followed by a unit, is octal with no digits after it.
+    if number.is_empty() && radix != 8 {
+        return None;
+    }
+    let factor: i128 = match unit.to_ascii_lowercase().as_str() {
+        "" => 1,
+        "k" => 1 << 10,
+        "m" => 1 << 20,
+        "g" => 1 << 30,
+        _ => return None,
+    };
+    let Ok(magnitude) = i128::from_str_radix(if number.is_empty() { "0" } else { number }, radix)
+    else {
+        return None;
+    };
+    let value = if negative { -magnitude } else { magnitude } * factor;
+    (i128::from(i32::MIN)..=i128::from(i32::MAX))
+        .contains(&value)
+        .then_some(value != 0)
+}
+
+/// Config entries in Git's order: each name and its value, `None` for a bare key.
+type ConfigList = Vec<(String, Option<Vec<u8>>)>;
+
+/// The effective config as `git config --includes --null --list` gives it,
+/// in Git's order (system, global, repository): each entry's name and its
+/// value, `None` for a bare key (`[core] autocrlf`, which Git reads as true).
+fn read_effective_config_list(
+    root: &Path,
+    overrides: SourceOverrides<'_>,
+) -> Result<ConfigList, String> {
+    let mut cmd =
+        effective_config_read_command(root, overrides.global_config, overrides.system_config);
+    cmd.args(["--null", "--list"]).stdin(Stdio::null());
+    let output = cmd.output().map_err(map_git_spawn_error)?;
+    if !output.status.success() {
+        return Err(format!(
+            "Failed to read git config ({}): the config could not be read",
+            exit_code(&output.status)
+        ));
+    }
+    Ok(output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| match entry.iter().position(|&b| b == b'\n') {
+            Some(at) => (
+                String::from_utf8_lossy(&entry[..at]).into_owned(),
+                Some(entry[at + 1..].to_vec()),
+            ),
+            None => (String::from_utf8_lossy(entry).into_owned(), None),
+        })
+        .collect())
+}
+
+/// The last (winning) entry of `key` in `list`: `None` when absent,
+/// `Some(None)` when bare.
+fn last_config_entry<'a>(list: &'a ConfigList, key: &str) -> Option<&'a Option<Vec<u8>>> {
+    list.iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))
+        .map(|(_, value)| value)
+}
+
+/// The effective conversion config, each value checked the way Git parses
+/// it so an invalid one refuses here, with no value in the message, instead
+/// of in the child's diagnostic (which would echo it). A bare boolean is
+/// true and a bare `core.eol` unset, as Git reads them; a bare
+/// `core.checkRoundtripEncoding` makes Git die, so it refuses.
+fn resolve_conversion_config(list: &ConfigList) -> Result<Vec<(&'static str, OsString)>, String> {
+    let mut config = Vec::new();
+    for key in CONVERSION_KEYS {
+        let invalid = || format!("Refusing the Git operation: invalid value for {key}.");
+        let value = match last_config_entry(list, key) {
+            None => continue,
+            Some(None) if matches!(key, "core.autocrlf" | "core.safecrlf") => "true".to_string(),
+            // A bare `core.eol` is unset for Git, as an empty value is.
+            Some(None) if key == "core.eol" => String::new(),
+            Some(None) => return Err(invalid()),
+            Some(Some(raw)) => String::from_utf8(raw.clone()).map_err(|_| invalid())?,
+        };
+        if value.contains(['\n', '\r', '\0']) {
+            return Err(invalid());
+        }
+        let valid = match key {
+            "core.autocrlf" => value.eq_ignore_ascii_case("input") || is_git_bool_text(&value),
+            "core.safecrlf" => value.eq_ignore_ascii_case("warn") || is_git_bool_text(&value),
+            // Git reads any other `core.eol` value as unset, and the encoding
+            // list as free text.
+            _ => true,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+        config.push((key, OsString::from(value)));
+    }
+    Ok(config)
+}
+
+/// The effective `core.excludesFile` for the child, `~` expanded by Git: an
+/// empty value is passed on (Git then reads no excludes file); unset, or an
+/// `:(optional)` path that does not exist, leaves the child on Git's default
+/// (`$XDG_CONFIG_HOME/git/ignore`, which it reads on its own); a bare key
+/// makes Git die, so it refuses.
+fn resolve_excludes_config(
+    root: &Path,
+    list: &ConfigList,
+) -> Result<Option<(&'static str, OsString)>, String> {
+    let key = "core.excludesFile";
+    match resolve_path_config(root, list, key)? {
+        None => Ok(None),
+        Some(path) => Ok(Some((key, os_bytes_to_pathbuf(&path)?.into_os_string()))),
+    }
+}
+
+/// The effective value of the path key `key` as Git reads it: the last value
+/// in scope order decides, `~` expanded. An `:(optional)` path that does not
+/// exist leaves the key unset even when an earlier scope set it (where
+/// `git config --type=path --get` would fall back to that earlier value).
+/// `None` is unset, an empty value turns the file off, a bare key refuses
+/// (Git dies on it).
+fn resolve_path_config(
+    root: &Path,
+    list: &ConfigList,
+    key: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    match last_config_entry(list, key) {
+        None => Ok(None),
+        Some(None) => Err(format!("Refusing the Git operation: {key} has no value.")),
+        Some(Some(raw)) if raw.is_empty() => Ok(Some(Vec::new())),
+        Some(Some(raw)) => {
+            // Git's own path interpretation of this one value: a probe key
+            // no file holds, with the value as its typed default.
+            let mut cmd = effective_config_read_command(root, None, None);
+            cmd.args(["--file", NULL_DEVICE, "--type", "path", "--default"])
+                .arg(os_bytes_to_pathbuf(raw)?.into_os_string())
+                .args(["--null", "--get", "aeroftp.path-probe"]);
+            parse_config_get_output(cmd.output().map_err(map_git_spawn_error)?, key)
+        }
+    }
+}
+
+/// One attributes source as Git reads it: absent or unreadable is skipped
+/// (Git warns and goes on), a file over Git's size limit refuses (Git would
+/// skip it, so a snapshot could not stand in for it). A symlink is followed,
+/// as Git follows it. A leading UTF-8 byte order mark is dropped: Git skips
+/// it at the start of each file, and in the snapshot it would sit mid-file.
+fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.len() >= GIT_ATTR_MAX_FILE_SIZE => Err(
+            "Refusing the Git operation: a gitattributes file is larger than Git reads."
+                .to_string(),
+        ),
+        Ok(meta) if meta.is_file() => Ok(std::fs::read(path).ok().map(|bytes| {
+            bytes
+                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .map(<[u8]>::to_vec)
+                .unwrap_or(bytes)
+        })),
+        _ => Ok(None),
+    }
+}
+
+/// Resolve what a plain Git command reads from outside the repository (see
+/// `OutsideSources`). A global or system `attr.tree` (Git 2.40+) moves where
+/// attributes are read from: a read passes it on, a stage refuses it because
+/// the preflight's scratch-repository disambiguation does not follow it.
+fn resolve_outside_sources(
+    root: &Path,
+    overrides: SourceOverrides<'_>,
+    purpose: OutsidePurpose,
+) -> Result<OutsideSources, String> {
+    let list = read_effective_config_list(root, overrides)?;
+    let mut config = resolve_conversion_config(&list)?;
+    config.extend(resolve_excludes_config(root, &list)?);
+    match (last_config_entry(&list, "attr.tree"), purpose) {
+        (None, _) => {}
+        (Some(_), OutsidePurpose::Stage) => {
+            return Err(
+                "Refusing coding_git_stage: attr.tree is set, so attributes come from a tree this check does not read. Stage from your terminal."
+                    .to_string(),
+            );
+        }
+        (Some(None), OutsidePurpose::Read) => {
+            return Err("Refusing the Git operation: attr.tree has no value.".to_string());
+        }
+        (Some(Some(tree)), OutsidePurpose::Read) => {
+            let tree = String::from_utf8(tree.clone())
+                .ok()
+                .filter(|tree| !tree.contains(['\n', '\r', '\0']))
+                .ok_or_else(|| {
+                    "Refusing the Git operation: invalid value for attr.tree.".to_string()
+                })?;
+            config.push(("attr.tree", OsString::from(tree)));
+        }
+    }
+
+    let effective = resolve_effective_attributes_file(root, &list, overrides)?;
+    let system_location = match overrides.system_attributes {
+        Some(path) => Some(path.to_path_buf()),
+        None => resolve_system_attributes_location(root)?,
+    };
+    // The child keeps `GIT_ATTR_NOSYSTEM`, so both sources go in one
+    // snapshot, system lines first: both match from the top of the worktree
+    // and later lines win, which is Git's precedence between them. A
+    // snapshot also fixes the content the preflight checks and the add
+    // reads to the same bytes.
+    let mut sources = Vec::new();
+    for path in system_location.iter().chain(effective.iter()) {
+        if let Some(bytes) = read_attributes_source(path)? {
+            sources.push(bytes);
+        }
+    }
+    let (attributes_file, snapshot) = if sources.is_empty() {
+        (None, None)
+    } else {
+        let mut bytes = Vec::new();
+        for source in sources {
+            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+            bytes.extend(source);
+        }
+        if bytes.len() as u64 >= GIT_ATTR_MAX_FILE_SIZE {
+            return Err(
+                "Refusing the Git operation: the gitattributes files are larger than Git reads."
+                    .to_string(),
+            );
+        }
+        let write_failed = |e: std::io::Error| {
+            format!("Refusing the Git operation: failed to prepare the gitattributes snapshot: {e}")
+        };
+        let mut snapshot = tempfile::Builder::new()
+            .prefix("aeroftp-gitattributes-")
+            .tempfile()
+            .map_err(write_failed)?;
+        snapshot.write_all(&bytes).map_err(write_failed)?;
+        snapshot.flush().map_err(write_failed)?;
+        (Some(snapshot.path().to_path_buf()), Some(snapshot))
+    };
+    Ok(OutsideSources {
+        attributes_file,
+        _attributes_snapshot: snapshot,
+        system_attributes_location: system_location,
+        config,
+    })
+}
+
+/// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
+/// selected by `paths` (including directory expansion, respecting the
+/// ignore rules a plain `git add` reads) carries an active git `filter`
+/// attribute (such as `filter=lfs`), from the repository's attributes or
+/// those outside it in `sources` (the system file and the effective
+/// `core.attributesFile`), including a driver literally named `unset`.
+/// Staging with filters disabled would silently write raw uncleaned bytes
+/// into the index instead of the expected filter output. `overrides` names
+/// the config scopes the driver lookup reads (`None`: production's).
+fn reject_disabled_filters_with_sources(
+    workspace_root: &Path,
+    paths: &[String],
+    overrides: SourceOverrides<'_>,
+    sources: &OutsideSources,
+) -> Result<(), String> {
+    let global_config_override = overrides.global_config;
+    let system_config_override = overrides.system_config;
     let mut ls_args = literal_git_args([
         "ls-files",
         "--cached",
@@ -1595,13 +2231,17 @@ fn reject_disabled_filters_for_stage_with_config(
         "-z",
     ]);
     append_pathspecs(&mut ls_args, paths);
-    let ls_out = run_isolated_git_output(workspace_root, &ls_args)?;
+    let ls_out = run_isolated_git_output_with_extra_config(
+        workspace_root,
+        &ls_args,
+        &sources.command_config(),
+    )?;
     if !ls_out.status.success() {
         let stderr = String::from_utf8_lossy(&ls_out.stderr);
         return Err(format!(
             "Refusing coding_git_stage: failed to expand paths for filter check ({}): {}",
             exit_code(&ls_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -1630,21 +2270,12 @@ fn reject_disabled_filters_for_stage_with_config(
         stdin_buf.push(0);
     }
 
-    // `git check-attr` is purely metadata-only and never executes filters, hooks,
-    // fsmonitor, or transports. Pass the attributes file Git itself would read
-    // (`core.attributesFile` in Git's scope order, so a repository setting wins
-    // over the global one and an empty value turns the file off; preserving
-    // spaces and resolving relative paths against the repo root) so filters it
-    // selects are still detected and refused before `git add` touches the index.
-    let attr_file = resolve_effective_attributes_file(
-        workspace_root,
-        global_config_override,
-        system_config_override,
-    )?;
-    let mut extra_cfg: Vec<(&str, OsString)> = Vec::new();
-    if let Some(ref attr_path) = attr_file {
-        extra_cfg.push(("core.attributesFile", attr_path.as_os_str().to_os_string()));
-    }
+    // `git check-attr` is purely metadata-only and never executes filters,
+    // hooks, fsmonitor, or transports. It reads the attributes Git itself
+    // would read outside the repository (`OutsideSources`), so filters they
+    // select are detected and refused before `git add` touches the index.
+    let attr_file = sources.attributes_file.clone();
+    let extra_cfg = sources.attributes_config();
 
     let attr_out = run_isolated_git_output_with_stdin_and_extra_config(
         workspace_root,
@@ -1657,7 +2288,7 @@ fn reject_disabled_filters_for_stage_with_config(
         return Err(format!(
             "Refusing coding_git_stage: failed to inspect gitattributes filters ({}): {}",
             exit_code(&attr_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -1786,7 +2417,7 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit(
     )
 }
 
-fn reject_outgoing_lfs_push_for_commit_with_options(
+pub(crate) fn reject_outgoing_lfs_push_for_commit_with_options(
     root: &Path,
     push_remote: &str,
     remote_branch: Option<&str>,
@@ -1867,7 +2498,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
                         return Err(format!(
                             "Refusing git push: failed to compare the destination tip with the local branch ({}): {}",
                             exit_code(&ancestor.status),
-                            stderr.trim()
+                            sanitize_git_stderr(&stderr)
                         ));
                     }
                 }
@@ -1930,7 +2561,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         return Err(format!(
             "Refusing git push: failed to inspect outgoing commits for Git LFS ({}): {}",
             exit_code(&log_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2023,7 +2654,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         return Err(format!(
             "Refusing git push: failed to inspect outgoing blobs for Git LFS ({}): {}",
             exit_code(&check_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2055,7 +2686,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         return Err(format!(
             "Refusing git push: failed to read outgoing blobs for Git LFS ({}): {}",
             exit_code(&batch_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2153,7 +2784,7 @@ fn init_scratch_attr_repo(
         return Err(format!(
             "Failed to initialize isolated git attributes workspace ({}): {}",
             exit_code(&init_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
     let ignore_case = read_git_config_value(source_repo, "core.ignoreCase", false, None);
@@ -2284,9 +2915,101 @@ fn run_scratch_check_attr(
     })
 }
 
-/// Paths per `ls-tree` call when listing candidate attribute files, so a push
-/// touching many directories never reaches the platform's argument limit.
+/// Paths per `ls-tree` call when listing candidate attribute files.
 const ATTR_CANDIDATES_PER_CALL: usize = 256;
+
+/// The longest command line Windows lets a process start with (characters).
+const WINDOWS_COMMAND_LINE_LIMIT: usize = 32_767;
+
+/// Room kept for what the argument list does not show: the resolved program
+/// path Windows writes first (up to `MAX_PATH` and quoting) and the
+/// terminating NUL.
+const COMMAND_LINE_PROGRAM_ALLOWANCE: usize = 1_024;
+
+/// Characters one argument takes on a Windows command line at worst: the
+/// surrounding quotes, the separating space, and a backslash before every
+/// quote or backslash it holds.
+fn windows_quoted_len(arg: &[u8]) -> usize {
+    arg.len() + arg.iter().filter(|&&b| b == b'"' || b == b'\\').count() + 3
+}
+
+/// Characters left for candidate paths once `fixed` (the program and every
+/// argument the call always carries: the isolation `-c` overrides, including
+/// the ones mirrored from repository config, and the `ls-tree` arguments) is
+/// on the command line.
+fn attr_candidate_char_budget(fixed: &Command) -> usize {
+    let used: usize = std::iter::once(fixed.get_program())
+        .chain(fixed.get_args())
+        .map(|arg| windows_quoted_len(arg.as_encoded_bytes()))
+        .sum();
+    WINDOWS_COMMAND_LINE_LIMIT.saturating_sub(COMMAND_LINE_PROGRAM_ALLOWANCE + used)
+}
+
+/// Split `candidates` into batches of at most `max_count` paths whose quoted
+/// command-line length (`windows_quoted_len`) stays within `char_budget`. A
+/// single path longer than the budget still gets a batch of its own: Git then
+/// fails to start and the caller refuses.
+fn attr_candidate_batches(
+    candidates: &[Vec<u8>],
+    max_count: usize,
+    char_budget: usize,
+) -> Vec<&[Vec<u8>]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut used = 0;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let cost = windows_quoted_len(candidate);
+        if index > start && (index - start >= max_count || used + cost > char_budget) {
+            batches.push(&candidates[start..index]);
+            start = index;
+            used = 0;
+        }
+        used += cost;
+    }
+    if start < candidates.len() {
+        batches.push(&candidates[start..]);
+    }
+    batches
+}
+
+/// The arguments every candidate `ls-tree` call carries before its paths.
+fn ls_tree_attr_fixed_args(commit_oid: &str) -> Vec<OsString> {
+    vec![
+        OsString::from("--literal-pathspecs"),
+        OsString::from("ls-tree"),
+        OsString::from("--full-tree"),
+        OsString::from("-z"),
+        OsString::from(commit_oid),
+        OsString::from("--"),
+    ]
+}
+
+/// One `ls-tree` call: the candidates it lists and its full arguments.
+type AttrLookupCall<'a> = (&'a [Vec<u8>], Vec<OsString>);
+
+/// The `ls-tree` calls that list `candidates` in `commit_oid`: each batch of
+/// candidates with its full argument list, the batches cut so every command
+/// line stays within `WINDOWS_COMMAND_LINE_LIMIT` with the arguments the
+/// isolated call always carries counted.
+fn attr_lookup_calls<'a>(
+    root: &Path,
+    commit_oid: &str,
+    candidates: &'a [Vec<u8>],
+) -> Result<Vec<AttrLookupCall<'a>>, String> {
+    let fixed_args = ls_tree_attr_fixed_args(commit_oid);
+    let char_budget =
+        attr_candidate_char_budget(&build_isolated_git_command(root, &fixed_args, &[])?);
+    attr_candidate_batches(candidates, ATTR_CANDIDATES_PER_CALL, char_budget)
+        .into_iter()
+        .map(|chunk| {
+            let mut args = fixed_args.clone();
+            for candidate in chunk {
+                args.push(os_bytes_to_pathbuf(candidate)?.into_os_string());
+            }
+            Ok((chunk, args))
+        })
+        .collect()
+}
 
 /// The committed `.gitattributes` blobs that can apply to `paths` in
 /// `commit_oid`: the root one and the one in every ancestor directory of a
@@ -2313,25 +3036,14 @@ fn committed_attribute_entries(
 
     let candidates: Vec<Vec<u8>> = candidates.into_iter().collect();
     let mut attr_entries: Vec<(Vec<u8>, String)> = Vec::new();
-    for chunk in candidates.chunks(ATTR_CANDIDATES_PER_CALL) {
-        let mut args: Vec<OsString> = vec![
-            OsString::from("--literal-pathspecs"),
-            OsString::from("ls-tree"),
-            OsString::from("--full-tree"),
-            OsString::from("-z"),
-            OsString::from(commit_oid),
-            OsString::from("--"),
-        ];
-        for candidate in chunk {
-            args.push(os_bytes_to_pathbuf(candidate)?.into_os_string());
-        }
+    for (chunk, args) in attr_lookup_calls(root, commit_oid, &candidates)? {
         let tree_out = run_isolated_git_output(root, &args)?;
         if !tree_out.status.success() {
             let stderr = String::from_utf8_lossy(&tree_out.stderr);
             return Err(format!(
                 "Refusing git push: failed to inspect committed tree for Git LFS ({}): {}",
                 exit_code(&tree_out.status),
-                stderr.trim()
+                sanitize_git_stderr(&stderr)
             ));
         }
         for entry in tree_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
@@ -2395,7 +3107,7 @@ fn committed_tree_paths_match_lfs_filter(
         return Err(format!(
             "Refusing git push: failed to read committed .gitattributes blobs ({}): {}",
             exit_code(&batch_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2422,7 +3134,7 @@ fn committed_tree_paths_match_lfs_filter(
         return Err(format!(
             "Refusing git push: failed to evaluate committed gitattributes ({}): {}",
             exit_code(&attr_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2523,18 +3235,23 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Vec<u8> {
 fn disambiguate_ambiguous_filter_attrs_native(
     workspace_root: &Path,
     ambiguous_paths: &[(&[u8], &[u8])],
-    global_attr_file: Option<&Path>,
+    outside_attr_file: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let (scratch, ignore_case) = init_scratch_attr_repo(workspace_root)?;
 
-    // 1. Global attributes file (if configured and present).
-    let scratch_global_attr = if let Some(global_path) = global_attr_file {
-        let meta = std::fs::symlink_metadata(global_path).map_err(|e| {
-            format!("Refusing coding_git_stage: cannot inspect global attributes file: {e}")
+    // 1. Attributes outside the repository (the caller's snapshot of the
+    // system file and the effective `core.attributesFile`), if any.
+    let scratch_global_attr = if let Some(outside_path) = outside_attr_file {
+        let meta = std::fs::symlink_metadata(outside_path).map_err(|e| {
+            format!(
+                "Refusing coding_git_stage: cannot inspect the outside attributes snapshot: {e}"
+            )
         })?;
         if meta.file_type().is_file() {
-            let content = std::fs::read(global_path).map_err(|e| {
-                format!("Refusing coding_git_stage: cannot read global attributes file: {e}")
+            let content = std::fs::read(outside_path).map_err(|e| {
+                format!(
+                    "Refusing coding_git_stage: cannot read the outside attributes snapshot: {e}"
+                )
             })?;
             let rewritten = rewrite_ambiguous_filter_tokens(&content);
             let dst = scratch.path().join(".git").join("aero-global-attributes");
@@ -2546,7 +3263,8 @@ fn disambiguate_ambiguous_filter_attrs_native(
             Some(dst)
         } else {
             return Err(
-                "Refusing coding_git_stage: ambiguous non-regular global attributes file".into(),
+                "Refusing coding_git_stage: the outside attributes snapshot is not a regular file"
+                    .into(),
             );
         }
     } else {
@@ -2564,7 +3282,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
         return Err(format!(
             "Refusing coding_git_stage: failed to enumerate .gitattributes for filter disambiguation ({}): {}",
             exit_code(&ls_out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2662,7 +3380,7 @@ fn disambiguate_ambiguous_filter_attrs_native(
         return Err(format!(
             "Refusing coding_git_stage: failed to disambiguate filter attributes ({}): {}",
             exit_code(&out.status),
-            stderr.trim()
+            sanitize_git_stderr(&stderr)
         ));
     }
 
@@ -2690,22 +3408,101 @@ fn disambiguate_ambiguous_filter_attrs_native(
     Ok(blocked)
 }
 
+/// Where Git reads the system-wide gitattributes file, whether or not it
+/// exists. Git 2.42 and later report it (`git var GIT_ATTR_SYSTEM`, with
+/// `GIT_ATTR_NOSYSTEM` unset). An older Git cannot, but it reports where its
+/// system config lives (`git config --system --edit` hands that path to the
+/// editor, here `printf`), and both are built from the same `sysconfdir`
+/// (`$(sysconfdir)/gitconfig`, `$(sysconfdir)/gitattributes`), so the file
+/// beside it is the one. Neither answering refuses: the check cannot know
+/// which filters the system file selects.
+fn resolve_system_attributes_location(root: &Path) -> Result<Option<PathBuf>, String> {
+    // Git reads no system file when the user's environment says so.
+    if system_attributes_disabled(std::env::var_os("GIT_ATTR_NOSYSTEM"))? {
+        return Ok(None);
+    }
+    // The location is fixed for the Git installation: asked once per run.
+    static LOCATION: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    if let Some(location) = LOCATION.get() {
+        return Ok(location.clone());
+    }
+    let location = query_system_attributes_location(root)?;
+    Ok(LOCATION.get_or_init(|| location).clone())
+}
+
+/// Whether a `GIT_ATTR_NOSYSTEM` value turns the system attributes file off,
+/// read as Git reads it (`git_env_bool`): a value that is not a boolean makes
+/// Git die, so it refuses.
+fn system_attributes_disabled(value: Option<OsString>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(false);
+    };
+    value.to_str().and_then(parse_git_bool).ok_or_else(|| {
+        "Refusing the Git operation: GIT_ATTR_NOSYSTEM is not a boolean.".to_string()
+    })
+}
+
+/// `resolve_system_attributes_location` without the cache.
+fn query_system_attributes_location(root: &Path) -> Result<Option<PathBuf>, String> {
+    let mut var = base_isolated_git_command(root);
+    var.env_remove("GIT_ATTR_NOSYSTEM")
+        .args(["var", "GIT_ATTR_SYSTEM"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(location) = reported_git_path(var.output().map_err(map_git_spawn_error)?) {
+        return Ok(location);
+    }
+    system_attributes_beside_system_config(root)
+}
+
+/// The output of a Git query that prints one path: `None` when it failed,
+/// `Some(None)` for an empty answer.
+fn reported_git_path(out: std::process::Output) -> Option<Option<PathBuf>> {
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let text = text.trim_end_matches(['\n', '\r']);
+    Some((!text.is_empty()).then(|| PathBuf::from(text)))
+}
+
+/// The `gitattributes` file beside the system config Git reports (see
+/// `resolve_system_attributes_location`).
+fn system_attributes_beside_system_config(root: &Path) -> Result<Option<PathBuf>, String> {
+    let mut edit = base_isolated_git_command(root);
+    // `GIT_CONFIG_SYSTEM` would name another file than the built-in one.
+    // The editor holds shell quoting, so Git runs it through its shell on
+    // every platform (Git for Windows' `sh` included): `printf` is a builtin.
+    edit.env_remove("GIT_CONFIG_NOSYSTEM")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env("GIT_EDITOR", "printf '%s\\n'")
+        .args(["config", "--system", "--edit"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match reported_git_path(edit.output().map_err(map_git_spawn_error)?) {
+        Some(Some(system_config)) => Ok(system_config
+            .parent()
+            .map(|dir| dir.join("gitattributes"))),
+        _ => Err(
+            "Refusing the Git operation: Git did not report where its system gitattributes file is."
+                .to_string(),
+        ),
+    }
+}
+
 /// The attributes file Git reads besides the repository's own: the effective
 /// `core.attributesFile` (system, global and repository scopes in Git's order,
 /// so a repository setting overrides the global one), turned off by an empty
-/// value, or the XDG default when no scope sets it.
+/// value, or the XDG default when no scope sets it or the last value is an
+/// `:(optional)` path that does not exist.
 fn resolve_effective_attributes_file(
     root: &Path,
-    global_config_override: Option<&Path>,
-    system_config_override: Option<&Path>,
+    list: &ConfigList,
+    overrides: SourceOverrides<'_>,
 ) -> Result<Option<PathBuf>, String> {
-    match read_effective_git_config_entry(
-        root,
-        "core.attributesFile",
-        Some("path"),
-        global_config_override,
-        system_config_override,
-    )? {
+    match resolve_path_config(root, list, "core.attributesFile")? {
         Some(raw_bytes) if raw_bytes.is_empty() => return Ok(None),
         Some(raw_bytes) => {
             let p = os_bytes_to_pathbuf(&raw_bytes)?;
@@ -2717,7 +3514,7 @@ fn resolve_effective_attributes_file(
         }
         None => {}
     }
-    if global_config_override.is_some() || system_config_override.is_some() {
+    if overrides.global_config.is_some() || overrides.system_config.is_some() {
         return Ok(None);
     }
     let default_path =
@@ -2944,6 +3741,61 @@ pub(crate) fn sanitize_git_error_urls(msg: &str) -> String {
     out
 }
 
+/// Git diagnostics as an error may carry them: trimmed, with the config
+/// values Git echoes redacted by the shape of the message (`bad boolean
+/// config value '<v>' for ...`, `malformed value for <key>: <v>`, `invalid
+/// color value: <v>`, `Invalid untracked files mode '<v>'`, ...; a config
+/// value can be a secret) and the userinfo of URLs removed. This is the net
+/// under `redact_config_values`, which removes every value the child read
+/// whatever the message; it also covers short values. Git children run with
+/// `LC_ALL=C`, so the messages are the English ones matched here.
+pub(crate) fn sanitize_git_stderr(stderr: &str) -> String {
+    // A quoted value, quotes and newlines included, up to the `' for '<key>'`
+    // after it (greedy: everything to the last such key is covered).
+    static QUOTED_FOR_KEY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?s)((?:value|Value|mode) ').*(' for ')").expect("regex")
+    });
+    // A quoted value that ends its message, up to the first quote that ends
+    // a line (`Invalid untracked files mode 'X'`, `...config variable: 'X'`).
+    static QUOTED_AT_END: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?s)((?:value|Value|mode|value:|variable:|color) ')(.*?)('[ \t]*(?:\n|$))",
+        )
+        .expect("regex")
+    });
+    // An unquoted value after its words, to the end of the line; the lines
+    // that follow up to the next Git prefix belong to a value with a newline.
+    static TRAILING_VALUE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"((?:(?:value for [^\n:]*|color value|object creation|config parameter|config format): ?)|Invalid cleanup mode )[^\n]*",
+        )
+        .expect("regex")
+    });
+    const GIT_PREFIXES: [&str; 5] = ["fatal: ", "error: ", "warning: ", "hint: ", "usage: "];
+    let redacted = QUOTED_FOR_KEY.replace_all(stderr.trim(), "${1}<redacted>${2}");
+    let redacted = QUOTED_AT_END.replace_all(&redacted, |caps: &regex::Captures<'_>| {
+        if caps[2].contains("' for '") || &caps[2] == "<redacted>" {
+            caps[0].to_string()
+        } else {
+            format!("{}<redacted>{}", &caps[1], &caps[3])
+        }
+    });
+    let mut lines = Vec::new();
+    let mut in_value = false;
+    for line in redacted.lines() {
+        if in_value && !GIT_PREFIXES.iter().any(|prefix| line.starts_with(prefix)) {
+            continue;
+        }
+        in_value = TRAILING_VALUE.is_match(line);
+        lines.push(
+            TRAILING_VALUE
+                .replace_all(line, "${1}<redacted>")
+                .into_owned(),
+        );
+    }
+    sanitize_git_error_urls(&lines.join("\n"))
+}
+
 fn redact_git_config_key(key: &str) -> String {
     if let Some(first_dot) = key.find('.') {
         if let Some(last_dot) = key.rfind('.') {
@@ -2964,18 +3816,127 @@ const GIT_LFS_POINTER_VERSIONS: [&[u8]; 3] = [
     b"http://git-media.io/v/2",
 ];
 
+/// Whether Git LFS decodes `content` as a pointer, following `DecodePointer`
+/// in `lfs/pointer.go`: at most 1024 bytes (`blobSizeCutoff`); the text names
+/// a Git LFS spec; after surrounding white space is trimmed (`TrimSpace`,
+/// Unicode white space included), its non-empty lines (a trailing `\r`
+/// dropped) are `key value` pairs, first `version`, then `oid`, then `size`,
+/// nothing after them, with `ext-<digit>-<word>` extension lines allowed in
+/// between; the version is one of `v1Aliases`; each oid, the extensions'
+/// included, is `sha256:` and then 64 letters or digits (a prefix match, so
+/// more may follow); no two extensions share a priority; the size parses as
+/// a non-negative decimal (`strconv.ParseInt`, so a sign is allowed).
 fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
-    let has_version = GIT_LFS_POINTER_VERSIONS.iter().any(|version| {
-        content
-            .strip_prefix(b"version ".as_slice())
-            .and_then(|rest| rest.strip_prefix(*version))
-            .is_some_and(|rest| rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
-    });
-    if !has_version {
+    if content.len() > 1024 {
         return false;
     }
-    content.windows(12).any(|w| w == b"\noid sha256:")
-        || content.windows(13).any(|w| w == b"\r\noid sha256:")
+    let data = trim_unicode_space(content);
+    let names_spec = [b"git-media".as_slice(), b"hawser", b"git-lfs"]
+        .iter()
+        .any(|word| data.windows(word.len()).any(|w| w == *word));
+    if !names_spec {
+        return false;
+    }
+
+    const KEYS: [&[u8]; 3] = [b"version", b"oid", b"size"];
+    let mut values: [Option<&[u8]>; 3] = [None; 3];
+    // Git LFS keeps extensions in a map: a repeated key keeps its last value.
+    let mut extensions: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut line_index = 0;
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let Some(space) = line.iter().position(|&b| b == b' ') else {
+            return false;
+        };
+        let (key, value) = (&line[..space], &line[space + 1..]);
+        if line_index >= KEYS.len() {
+            return false;
+        }
+        if key == KEYS[line_index] {
+            values[line_index] = Some(value);
+            line_index += 1;
+        } else if git_lfs_extension_priority(key).is_some() {
+            match extensions.iter_mut().find(|(known, _)| *known == key) {
+                Some(entry) => entry.1 = value,
+                None => extensions.push((key, value)),
+            }
+        } else {
+            return false;
+        }
+    }
+    let [Some(version), Some(oid), Some(size)] = values else {
+        return false;
+    };
+    let mut priorities = Vec::new();
+    for (key, value) in &extensions {
+        let priority = git_lfs_extension_priority(key);
+        if !is_git_lfs_oid(value) || priorities.contains(&priority) {
+            return false;
+        }
+        priorities.push(priority);
+    }
+    let size_ok = std::str::from_utf8(size)
+        .ok()
+        .and_then(|size| size.parse::<i64>().ok())
+        .is_some_and(|size| size >= 0);
+    GIT_LFS_POINTER_VERSIONS.contains(&version) && is_git_lfs_oid(oid) && size_ok
+}
+
+/// `parseOid` in `lfs/pointer.go`: `sha256:` and then 64 letters or digits.
+fn is_git_lfs_oid(value: &[u8]) -> bool {
+    value
+        .strip_prefix(b"sha256:".as_slice())
+        .is_some_and(|digest| {
+            digest.len() >= 64 && digest[..64].iter().all(u8::is_ascii_alphanumeric)
+        })
+}
+
+/// `bytes.TrimSpace`: leading and trailing Unicode white space removed (an
+/// invalid UTF-8 sequence is not white space and stops the trim).
+fn trim_unicode_space(bytes: &[u8]) -> &[u8] {
+    let leading_space = |b: &[u8]| -> Option<usize> {
+        (1..=b.len().min(4)).find_map(|n| {
+            std::str::from_utf8(&b[..n])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.is_whitespace())
+                .map(|_| n)
+        })
+    };
+    let trailing_space = |b: &[u8]| -> Option<usize> {
+        (1..=b.len().min(4)).find_map(|n| {
+            std::str::from_utf8(&b[b.len() - n..])
+                .ok()
+                .filter(|s| s.chars().count() == 1)
+                .and_then(|s| s.chars().next())
+                .filter(|c| c.is_whitespace())
+                .map(|_| n)
+        })
+    };
+    let mut data = bytes;
+    while let Some(n) = leading_space(data) {
+        data = &data[n..];
+    }
+    while let Some(n) = trailing_space(data) {
+        data = &data[..data.len() - n];
+    }
+    data
+}
+
+/// The priority of an extension key, `ext-<digit>-<word>` at its start
+/// (`extRE` in `lfs/pointer.go`).
+fn git_lfs_extension_priority(key: &[u8]) -> Option<u8> {
+    match key.strip_prefix(b"ext-".as_slice())? {
+        [digit, b'-', word, ..]
+            if digit.is_ascii_digit() && (word.is_ascii_alphanumeric() || *word == b'_') =>
+        {
+            Some(*digit)
+        }
+        _ => None,
+    }
 }
 
 /// Fail closed before a user-initiated `git push` if repository-local or
@@ -3024,7 +3985,7 @@ pub(crate) fn reject_unsafe_repo_push_config(root: &Path) -> Result<(), String> 
             Err(format!(
                 "Refusing git push: failed to inspect repository config ({}): {}",
                 exit_code(&output.status),
-                stderr.trim()
+                sanitize_git_stderr(&stderr)
             ))
         }
     }
@@ -3259,6 +4220,114 @@ fn path_to_string(path: &Path) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// The production entry points read the environment (HOME and
+    /// XDG_CONFIG_HOME for the global Git config and the default attributes
+    /// file), which other tests change under `crate::test_env::lock()`. These
+    /// wrappers, which the tests below call in their place, take the same
+    /// lock: a writer lock alone does not keep a reader from seeing another
+    /// test's value.
+    ///
+    /// They also read an empty global and system config and no system
+    /// gitattributes file, so the machine's own Git config (an `attr.tree`,
+    /// `core.autocrlf`, an excludes file) cannot change what a test sees.
+    fn git_stage(req: CodingGitStageRequest) -> Result<CodingGitStageResult, String> {
+        let _env = crate::test_env::lock();
+        git_stage_with_sources(req, hermetic_sources())
+    }
+
+    fn git_commit(req: CodingGitCommitRequest) -> Result<CodingGitCommitResult, String> {
+        let _env = crate::test_env::lock();
+        git_commit_with_sources(req, hermetic_sources())
+    }
+
+    fn git_status(
+        workspace_root: String,
+        paths: Option<Vec<String>>,
+    ) -> Result<CodingGitStatusResult, String> {
+        let _env = crate::test_env::lock();
+        git_status_with_sources(workspace_root, paths, hermetic_sources())
+    }
+
+    fn git_diff(req: CodingGitDiffRequest) -> Result<CodingGitDiffResult, String> {
+        let _env = crate::test_env::lock();
+        git_diff_with_sources(req, hermetic_sources())
+    }
+
+    static HERMETIC_DIR: std::sync::LazyLock<tempfile::TempDir> = std::sync::LazyLock::new(|| {
+        let dir = tempfile::tempdir().expect("hermetic config dir");
+        fs::write(dir.path().join("global.gitconfig"), "").expect("global");
+        fs::write(dir.path().join("system.gitconfig"), "").expect("system");
+        dir
+    });
+
+    /// A system gitattributes location where no file exists.
+    pub(super) fn absent_system_attributes() -> &'static Path {
+        static ABSENT: std::sync::LazyLock<PathBuf> =
+            std::sync::LazyLock::new(|| HERMETIC_DIR.path().join("absent-gitattributes"));
+        ABSENT.as_path()
+    }
+
+    fn hermetic_sources() -> SourceOverrides<'static> {
+        static GLOBAL: std::sync::LazyLock<PathBuf> =
+            std::sync::LazyLock::new(|| HERMETIC_DIR.path().join("global.gitconfig"));
+        static SYSTEM: std::sync::LazyLock<PathBuf> =
+            std::sync::LazyLock::new(|| HERMETIC_DIR.path().join("system.gitconfig"));
+        SourceOverrides {
+            global_config: Some(GLOBAL.as_path()),
+            system_config: Some(SYSTEM.as_path()),
+            system_attributes: Some(absent_system_attributes()),
+        }
+    }
+
+    fn global_only(global_config: &Path) -> SourceOverrides<'_> {
+        SourceOverrides {
+            global_config: Some(global_config),
+            ..SourceOverrides::default()
+        }
+    }
+
+    fn sources<'a>(
+        global_config: &'a Path,
+        system_config: &'a Path,
+        system_attributes: Option<&'a Path>,
+    ) -> SourceOverrides<'a> {
+        SourceOverrides {
+            global_config: Some(global_config),
+            system_config: Some(system_config),
+            system_attributes,
+        }
+    }
+
+    thread_local! {
+        static RECORDED_GIT_COMMANDS: std::cell::RefCell<Option<Vec<Vec<OsString>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called for every isolated Git command built on this thread: while a
+    /// test records, its program and full arguments are kept.
+    pub(super) fn record_isolated_git_command(cmd: &Command) {
+        RECORDED_GIT_COMMANDS.with(|recorded| {
+            if let Some(commands) = recorded.borrow_mut().as_mut() {
+                commands.push(
+                    std::iter::once(cmd.get_program().to_os_string())
+                        .chain(cmd.get_args().map(std::ffi::OsStr::to_os_string))
+                        .collect(),
+                );
+            }
+        });
+    }
+
+    /// Run `f`, returning what it returns and the isolated Git commands it
+    /// built.
+    fn recording_git_commands<T>(f: impl FnOnce() -> T) -> (T, Vec<Vec<OsString>>) {
+        RECORDED_GIT_COMMANDS.with(|recorded| *recorded.borrow_mut() = Some(Vec::new()));
+        let result = f();
+        let commands = RECORDED_GIT_COMMANDS
+            .with(|recorded| recorded.borrow_mut().take())
+            .unwrap_or_default();
+        (result, commands)
+    }
 
     #[test]
     fn a_diff_is_cut_between_characters_whatever_the_limit() {
@@ -4489,6 +5558,60 @@ UU conflict.txt
         }
     }
 
+    /// The pointer check follows Git LFS's decoder: forms Git LFS accepts
+    /// (surrounding white space, Unicode spaces included, CRLF, extension
+    /// lines, any 64 letters or digits with more after them, a signed size)
+    /// are pointers; a header alone, an incomplete oid, a missing or negative
+    /// size, keys out of order, an extra line, an extension with a bad oid or
+    /// a repeated priority, and anything over 1024 bytes are not.
+    #[test]
+    fn git_lfs_pointer_bytes_follow_the_git_lfs_decoder() {
+        let hex = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393";
+        let v1 = "version https://git-lfs.github.com/spec/v1";
+        for pointer in [
+            format!("{v1}\noid sha256:{hex}\nsize 12\n"),
+            format!("\n  {v1}\r\noid sha256:{hex}\r\nsize 12\r\n\n"),
+            format!("{v1}\next-0-foo sha256:{hex}\noid sha256:{hex}\nsize 12\n"),
+            format!("{v1}\noid sha256:{}\nsize 12\n", hex.to_uppercase()),
+            format!("{v1}\noid sha256:{hex}extra\nsize 12\n"),
+            format!("{v1}\noid sha256:{hex}\nsize +12\n"),
+            format!("version http://git-media.io/v/2\noid sha256:{hex}\nsize 0"),
+            format!("\u{a0}{v1}\noid sha256:{hex}\nsize 12\u{3000}"),
+            format!("{v1}\next-0-a sha256:{hex}\next-1-b sha256:{hex}\noid sha256:{hex}\nsize 1"),
+            // A repeated key keeps its last value, as in Git LFS's map.
+            format!("{v1}\next-0-a md5:x\next-0-a sha256:{hex}\noid sha256:{hex}\nsize 1"),
+        ] {
+            assert!(is_git_lfs_pointer_bytes(pointer.as_bytes()), "{pointer:?}");
+        }
+        for not_pointer in [
+            format!("{v1}\n"),
+            format!("{v1}\noid sha256:\nsize 12\n"),
+            format!("{v1}\noid sha256:{}\nsize 12\n", &hex[..63]),
+            format!("{v1}\noid sha256:{}-\nsize 12\n", &hex[..63]),
+            format!("{v1}\noid md5:{hex}\nsize 12\n"),
+            format!("{v1}\noid sha256:{hex}\n"),
+            format!("{v1}\noid sha256:{hex}\nsize -1\n"),
+            format!("{v1}\noid sha256:{hex}\nsize 1x\n"),
+            format!("{v1}\nsize 12\noid sha256:{hex}\n"),
+            format!("{v1}\noid sha256:{hex}\nsize 12\nextra line\n"),
+            format!("{v1}\noid sha256:{hex}\nsize 12\next-0-foo sha256:{hex}\n"),
+            format!("{v1}\nnote\noid sha256:{hex}\nsize 12\n"),
+            format!("version https://example.test/spec/v1\noid sha256:{hex}\nsize 12\n"),
+            format!("{v1} \noid sha256:{hex}\nsize 12\n"),
+            // Over 1024 bytes Git LFS decodes nothing, trailing spaces
+            // included.
+            format!("{v1}\noid sha256:{hex}\nsize 12\n{}", "x ".repeat(600)),
+            format!("{v1}\noid sha256:{hex}\nsize 12\n{}", " ".repeat(1024)),
+            format!("{v1}\next-0-foo md5:{hex}\noid sha256:{hex}\nsize 12\n"),
+            format!("{v1}\next-0-a sha256:{hex}\next-0-b sha256:{hex}\noid sha256:{hex}\nsize 1"),
+        ] {
+            assert!(
+                !is_git_lfs_pointer_bytes(not_pointer.as_bytes()),
+                "{not_pointer:?}"
+            );
+        }
+    }
+
     #[test]
     fn git_lfs_pointer_bytes_accepts_every_v1_alias_and_nothing_else() {
         let oid =
@@ -4508,6 +5631,18 @@ UU conflict.txt
             format!("version https://hawser.github.com/spec/v1x\n{oid}"),
             format!("see version https://hawser.github.com/spec/v1\n{oid}"),
             "version https://hawser.github.com/spec/v1\nsize 1\n".to_string(),
+            // The exact header with an incomplete pointer is ordinary text.
+            "version https://hawser.github.com/spec/v1\noid sha256:\n".to_string(),
+            "version https://git-lfs.github.com/spec/v1\noid sha256:\nsize 1\n".to_string(),
+            "version http://git-media.io/v/2\noid sha256:abc\nsize 1\n".to_string(),
+            format!(
+                "version https://hawser.github.com/spec/v1\noid sha256:{}\n",
+                "a".repeat(64)
+            ),
+            format!(
+                "version https://hawser.github.com/spec/v1\noid sha256:{}\nsize x\n",
+                "a".repeat(64)
+            ),
         ] {
             assert!(
                 !is_git_lfs_pointer_bytes(not_pointer.as_bytes()),
@@ -4986,13 +6121,22 @@ UU conflict.txt
         )
         .expect("an empty repository core.attributesFile disables the global file");
         assert_eq!(
-            resolve_effective_attributes_file(cleared.path(), Some(&global_cfg), None)
-                .expect("resolve"),
+            resolve_effective_attributes_file(
+                cleared.path(),
+                &read_effective_config_list(cleared.path(), global_only(&global_cfg))
+                    .expect("list"),
+                global_only(&global_cfg),
+            )
+            .expect("resolve"),
             None
         );
         assert_eq!(
-            resolve_effective_attributes_file(repo.path(), Some(&global_cfg), None)
-                .expect("resolve"),
+            resolve_effective_attributes_file(
+                repo.path(),
+                &read_effective_config_list(repo.path(), global_only(&global_cfg)).expect("list"),
+                global_only(&global_cfg),
+            )
+            .expect("resolve"),
             Some(PathBuf::from(
                 path_to_string(&local_attrs).replace('\\', "/")
             ))
@@ -5052,6 +6196,892 @@ UU conflict.txt
             Some(&system_cfg),
         )
         .expect("`required = false` with no command is no driver for Git either");
+    }
+
+    /// A typed config read that Git rejects returns the key and exit code,
+    /// never Git's diagnostic: Git echoes the invalid value, which can be a
+    /// secret.
+    #[test]
+    fn git_stage_config_errors_never_echo_the_config_value() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join("plain.txt"), "abc\n").expect("write plain");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "").expect("write global cfg");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        let secret = "s3cr3t-placeholder-token";
+        fs::write(
+            &system_cfg,
+            format!("[filter \"unspecified\"]\n\trequired = {secret}\n"),
+        )
+        .expect("write system cfg");
+
+        // The error the stage tool returns.
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: path_to_string(repo.path()),
+                paths: vec!["plain.txt".to_string()],
+                dry_run: false,
+            },
+            sources(&global_cfg, &system_cfg, Some(absent_system_attributes())),
+        )
+        .expect_err("an invalid boolean must still refuse");
+        assert!(err.contains("filter.unspecified.required"), "{err}");
+        assert!(!err.contains(secret), "{err}");
+    }
+
+    /// The system gitattributes file is an attribute source of a plain
+    /// `git add`: a clean filter it alone selects refuses the stage, an
+    /// unfiltered sibling still stages, and a repository rule still wins
+    /// over it as in Git.
+    #[test]
+    fn git_stage_reads_the_system_gitattributes_file() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join("secret.txt"), "abc\n").expect("write secret");
+        fs::write(repo.path().join("plain.txt"), "abc\n").expect("write plain");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "").expect("write global cfg");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "").expect("write system cfg");
+        let system_attrs = cfg_dir.path().join("gitattributes");
+        fs::write(&system_attrs, "secret.txt filter=sysclean\n").expect("write system attrs");
+        let check = |path: &str| {
+            reject_disabled_filters_for_stage_with_sources(
+                repo.path(),
+                &[path.to_string()],
+                Some(&global_cfg),
+                Some(&system_cfg),
+                Some(&system_attrs),
+            )
+        };
+
+        let err = check("secret.txt").expect_err("a system-only clean filter must refuse");
+        assert!(err.contains("filter=sysclean"), "{err}");
+        check("plain.txt").expect("an unfiltered sibling still stages");
+
+        // Through the stage itself: the refused file leaves the index as it
+        // was, and the unfiltered sibling is staged.
+        let stage = |path: &str| {
+            git_stage_with_sources(
+                CodingGitStageRequest {
+                    workspace_root: path_to_string(repo.path()),
+                    paths: vec![path.to_string()],
+                    dry_run: false,
+                },
+                sources(&global_cfg, &system_cfg, Some(&system_attrs)),
+            )
+        };
+        let staged_names = || {
+            String::from_utf8_lossy(
+                &test_git_cmd(repo.path())
+                    .args(["diff", "--cached", "--name-only"])
+                    .output()
+                    .expect("diff cached")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let err = stage("secret.txt").expect_err("the stage must refuse the system rule");
+        assert!(err.contains("filter=sysclean"), "{err}");
+        assert_eq!(staged_names(), "", "index must stay unchanged");
+        stage("plain.txt").expect("unfiltered sibling stages");
+        assert_eq!(staged_names(), "plain.txt");
+
+        // A global attributes file comes after the system one: its rule wins.
+        let global_attrs = cfg_dir.path().join("global-attributes");
+        fs::write(&global_attrs, "secret.txt -filter\n").expect("write global attrs");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n",
+                global_attrs.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("write global cfg");
+        check("secret.txt").expect("a later global `-filter` overrides the system rule");
+
+        // And the repository's own rules win over both.
+        fs::write(&global_cfg, "").expect("reset global cfg");
+        fs::write(repo.path().join(".gitattributes"), "secret.txt -filter\n")
+            .expect("write repo attrs");
+        check("secret.txt").expect("a repository `-filter` overrides the system rule");
+
+        // Production asks Git where the system file is: what the stage
+        // reads is the location `git var GIT_ATTR_SYSTEM` reports.
+        let reported = Command::new("git")
+            .current_dir(repo.path())
+            .env_remove("GIT_ATTR_NOSYSTEM")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .args(["var", "GIT_ATTR_SYSTEM"])
+            .output()
+            .expect("git var");
+        if !reported.status.success() {
+            // A Git before 2.42: the fallback must still name a location.
+            assert!(system_attributes_beside_system_config(repo.path())
+                .expect("fallback")
+                .is_some());
+            return;
+        }
+        let reported = PathBuf::from(String::from_utf8_lossy(&reported.stdout).trim());
+        let production = resolve_outside_sources(
+            repo.path(),
+            sources(&global_cfg, &system_cfg, None),
+            OutsidePurpose::Stage,
+        )
+        .expect("production sources");
+        assert_eq!(
+            production.system_attributes_location,
+            Some(reported.clone())
+        );
+        // A Git too old for `git var GIT_ATTR_SYSTEM` is asked where its
+        // system config is; the attributes file is beside it.
+        assert_eq!(
+            system_attributes_beside_system_config(repo.path()).expect("fallback"),
+            Some(reported)
+        );
+    }
+
+    /// Attribute lookups are batched by command-line length as well as by
+    /// count, against the budget left once the call's fixed arguments (the
+    /// isolation overrides, those mirrored from repository config included)
+    /// are counted: the same number of short paths fits in one call, long ones
+    /// are split so every full command line stays within the Windows limit.
+    #[test]
+    fn attr_candidate_batches_respect_the_command_line_budget() {
+        let repo = init_repo();
+        let oid = "0123456789abcdef0123456789abcdef01234567";
+        let fixed_args = ls_tree_attr_fixed_args(oid);
+        let fixed_cmd = build_isolated_git_command(repo.path(), &fixed_args, &[]).expect("cmd");
+        let fixed_chars: usize = std::iter::once(fixed_cmd.get_program())
+            .chain(fixed_cmd.get_args())
+            .map(|a| windows_quoted_len(a.as_encoded_bytes()))
+            .sum();
+        let budget = attr_candidate_char_budget(&fixed_cmd);
+        assert_eq!(
+            budget,
+            WINDOWS_COMMAND_LINE_LIMIT - COMMAND_LINE_PROGRAM_ALLOWANCE - fixed_chars
+        );
+
+        let short: Vec<Vec<u8>> = (0..256)
+            .map(|i| format!("d{i}/.gitattributes").into_bytes())
+            .collect();
+        let batches = attr_candidate_batches(&short, ATTR_CANDIDATES_PER_CALL, budget);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 256);
+
+        let long: Vec<Vec<u8>> = (0..256)
+            .map(|i| format!("{}{i:03}/.gitattributes", "x".repeat(150)).into_bytes())
+            .collect();
+        let batches = attr_candidate_batches(&long, ATTR_CANDIDATES_PER_CALL, budget);
+        assert!(batches.len() > 1, "{}", batches.len());
+        assert_eq!(batches.iter().map(|b| b.len()).sum::<usize>(), 256);
+        for batch in &batches {
+            let paths: usize = batch.iter().map(|p| windows_quoted_len(p)).sum();
+            assert!(
+                COMMAND_LINE_PROGRAM_ALLOWANCE + fixed_chars + paths <= WINDOWS_COMMAND_LINE_LIMIT,
+                "{paths}"
+            );
+        }
+
+        // Overrides mirrored from repository config take command-line room:
+        // with more of them the budget shrinks by their length.
+        for i in 0..50 {
+            run(
+                repo.path(),
+                &["config", &format!("filter.driver{i}.clean"), "cat"],
+            );
+        }
+        let busier = attr_candidate_char_budget(
+            &build_isolated_git_command(repo.path(), &fixed_args, &[]).expect("cmd"),
+        );
+        assert!(busier < budget, "{busier} < {budget}");
+
+        // Quotes and backslashes count twice; a lone oversized path still gets
+        // its own batch; the count cap still applies with room to spare.
+        assert_eq!(windows_quoted_len(br#"a"b\c"#), 5 + 2 + 3);
+        let oversized = vec![vec![b'x'; 100]];
+        assert_eq!(attr_candidate_batches(&oversized, 256, 10).len(), 1);
+        let count_capped: Vec<Vec<u8>> = (0..600).map(|i| format!("{i}").into_bytes()).collect();
+        assert_eq!(
+            attr_candidate_batches(&count_capped, ATTR_CANDIDATES_PER_CALL, usize::MAX).len(),
+            3
+        );
+        assert!(attr_candidate_batches(&[], ATTR_CANDIDATES_PER_CALL, budget).is_empty());
+
+        // The calls the committed-attributes lookup makes: every full command
+        // line (program, isolation overrides, `ls-tree` arguments, paths)
+        // fits, and together they list every candidate once.
+        let calls = attr_lookup_calls(repo.path(), oid, &long).expect("calls");
+        assert!(calls.len() > 1, "{}", calls.len());
+        let mut listed = 0;
+        for (chunk, args) in &calls {
+            let cmd = build_isolated_git_command(repo.path(), args, &[]).expect("cmd");
+            let chars: usize = std::iter::once(cmd.get_program())
+                .chain(cmd.get_args())
+                .map(|a| windows_quoted_len(a.as_encoded_bytes()))
+                .sum();
+            assert!(
+                chars + COMMAND_LINE_PROGRAM_ALLOWANCE <= WINDOWS_COMMAND_LINE_LIMIT,
+                "{chars}"
+            );
+            listed += chunk.len();
+        }
+        assert_eq!(listed, long.len());
+    }
+
+    /// Sources for a stage test: an empty global config, the given system
+    /// config, and the given system attributes file (a missing path: none).
+    fn stage_with(
+        repo: &Path,
+        path: &str,
+        global_cfg: &Path,
+        system_cfg: &Path,
+        system_attrs: &Path,
+    ) -> Result<CodingGitStageResult, String> {
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: path_to_string(repo),
+                paths: vec![path.to_string()],
+                dry_run: false,
+            },
+            sources(global_cfg, system_cfg, Some(system_attrs)),
+        )
+    }
+
+    fn index_blob(repo: &Path, path: &str) -> Vec<u8> {
+        let out = test_git_cmd(repo)
+            .args(["cat-file", "-p", &format!(":{path}")])
+            .output()
+            .expect("cat-file");
+        assert!(out.status.success(), "{path} is not in the index");
+        out.stdout
+    }
+
+    /// The stage writes the bytes a plain `git add` writes: the line-ending
+    /// config of the system scope and the `text` attribute of the system
+    /// attributes file apply, so CRLF content is stored with LF as in a
+    /// terminal, where the isolated add alone would store CRLF.
+    #[test]
+    fn git_stage_writes_the_line_endings_a_plain_git_add_writes() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        let twin = init_repo();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "").expect("write global cfg");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "[core]\n\tautocrlf = true\n").expect("write system cfg");
+        let no_system_attrs = cfg_dir.path().join("absent-gitattributes");
+        for dir in [repo.path(), twin.path()] {
+            fs::write(dir.join("crlf.txt"), "a\r\nb\r\n").expect("write crlf");
+        }
+
+        stage_with(
+            repo.path(),
+            "crlf.txt",
+            &global_cfg,
+            &system_cfg,
+            &no_system_attrs,
+        )
+        .expect("stage");
+        // The plain add reads the same config and no attributes from this
+        // machine (no system file, no default global one).
+        let plain = Command::new("git")
+            .current_dir(twin.path())
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .env("GIT_CONFIG_SYSTEM", &system_cfg)
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("HOME", cfg_dir.path())
+            .env("XDG_CONFIG_HOME", cfg_dir.path())
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .args(["add", "crlf.txt"])
+            .output()
+            .expect("plain git add");
+        assert!(plain.status.success());
+        assert_eq!(index_blob(repo.path(), "crlf.txt"), b"a\nb\n");
+        assert_eq!(
+            index_blob(repo.path(), "crlf.txt"),
+            index_blob(twin.path(), "crlf.txt"),
+            "the stage and a plain git add store the same bytes"
+        );
+        // Status reads the working tree the same way: the CRLF file is
+        // staged and unchanged, as `git status` shows it, not modified.
+        let status = git_status_with_sources(
+            path_to_string(repo.path()),
+            None,
+            sources(&global_cfg, &system_cfg, Some(&no_system_attrs)),
+        )
+        .expect("status");
+        assert!(
+            status.staged.iter().any(|f| f.path == "crlf.txt"),
+            "{status:?}"
+        );
+        assert!(
+            !status.unstaged.iter().any(|f| f.path == "crlf.txt"),
+            "{status:?}"
+        );
+        let diff = git_diff_with_sources(
+            CodingGitDiffRequest {
+                workspace_root: path_to_string(repo.path()),
+                paths: None,
+                staged: false,
+                max_bytes: None,
+            },
+            sources(&global_cfg, &system_cfg, Some(&no_system_attrs)),
+        )
+        .expect("diff");
+        assert_eq!(diff.file_count, 0, "{diff:?}");
+
+        // A bare `autocrlf` is true for Git, so it normalizes too.
+        fs::write(&system_cfg, "[core]\n\tautocrlf\n").expect("bare autocrlf");
+        fs::write(repo.path().join("bare.txt"), "p\r\nq\r\n").expect("write bare");
+        stage_with(
+            repo.path(),
+            "bare.txt",
+            &global_cfg,
+            &system_cfg,
+            &no_system_attrs,
+        )
+        .expect("stage with a bare autocrlf");
+        assert_eq!(index_blob(repo.path(), "bare.txt"), b"p\nq\n");
+
+        // A `text` rule in the system attributes file normalizes too.
+        fs::write(&system_cfg, "").expect("reset system cfg");
+        let system_attrs = cfg_dir.path().join("gitattributes");
+        fs::write(&system_attrs, "*.dat text\n").expect("write system attrs");
+        fs::write(repo.path().join("data.dat"), "x\r\ny\r\n").expect("write dat");
+        stage_with(
+            repo.path(),
+            "data.dat",
+            &global_cfg,
+            &system_cfg,
+            &system_attrs,
+        )
+        .expect("stage dat");
+        assert_eq!(index_blob(repo.path(), "data.dat"), b"x\ny\n");
+    }
+
+    /// An invalid conversion value refuses the stage without echoing it, and
+    /// an `attr.tree` the check cannot follow refuses as well.
+    #[test]
+    fn git_stage_refuses_invalid_conversion_config_and_attr_tree() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join("plain.txt"), "abc\n").expect("write plain");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "").expect("write system cfg");
+        let no_system_attrs = cfg_dir.path().join("absent-gitattributes");
+        let secret = "s3cr3t-autocrlf-token";
+        for (key, value) in [("autocrlf", secret), ("safecrlf", secret)] {
+            fs::write(&global_cfg, format!("[core]\n\t{key} = {value}\n")).expect("write global");
+            let err = stage_with(
+                repo.path(),
+                "plain.txt",
+                &global_cfg,
+                &system_cfg,
+                &no_system_attrs,
+            )
+            .expect_err("an invalid conversion value must refuse");
+            assert!(err.contains(&format!("core.{key}")), "{err}");
+            assert!(!err.contains(secret), "{err}");
+        }
+        for value in ["input", "TRUE", "off", "1", "warn"] {
+            let key = if value == "warn" {
+                "safecrlf"
+            } else {
+                "autocrlf"
+            };
+            fs::write(&global_cfg, format!("[core]\n\t{key} = {value}\n")).expect("write global");
+            stage_with(
+                repo.path(),
+                "plain.txt",
+                &global_cfg,
+                &system_cfg,
+                &no_system_attrs,
+            )
+            .unwrap_or_else(|e| panic!("core.{key}={value} is valid for Git: {e}"));
+        }
+
+        fs::write(&global_cfg, "[attr]\n\ttree = HEAD\n").expect("write global");
+        let err = stage_with(
+            repo.path(),
+            "plain.txt",
+            &global_cfg,
+            &system_cfg,
+            &no_system_attrs,
+        )
+        .expect_err("attr.tree must refuse");
+        assert!(err.contains("attr.tree"), "{err}");
+    }
+
+    #[test]
+    fn git_stderr_is_sanitized_of_config_values() {
+        let repo = init_repo();
+        let secret = "s3cr3t-config-token";
+        run(repo.path(), &["config", "core.ignorecase", secret]);
+        let out = test_git_cmd(repo.path())
+            .env("LC_ALL", "C")
+            .args(["ls-files"])
+            .output()
+            .expect("ls-files");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(secret), "Git echoes the value: {stderr}");
+        let clean = sanitize_git_stderr(&stderr);
+        assert!(!clean.contains(secret), "{clean}");
+        assert!(clean.contains("core.ignorecase"), "{clean}");
+        run(repo.path(), &["config", "--unset", "core.ignorecase"]);
+        assert_eq!(
+            sanitize_git_stderr(
+                "error: malformed value for push.default: s3cr3t\nerror: must be one of nothing"
+            ),
+            "error: malformed value for push.default: <redacted>\nerror: must be one of nothing"
+        );
+        assert_eq!(
+            sanitize_git_stderr(
+                "fatal: unable to access 'https://user:s3cr3t@example.test/r.git/'"
+            ),
+            "fatal: unable to access 'https://***@example.test/r.git/'"
+        );
+    }
+
+    #[test]
+    fn effective_config_lists_every_value_of_a_list_key() {
+        let repo = init_repo();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "[branch \"main\"]\n\tmerge = refs/heads/g\n").expect("global");
+        run(
+            repo.path(),
+            &["config", "--add", "branch.main.merge", "refs/heads/a"],
+        );
+        run(repo.path(), &["config", "--add", "branch.main.merge", ""]);
+        assert_eq!(
+            read_effective_git_config_all(
+                repo.path(),
+                "branch.main.merge",
+                Some(&global_cfg),
+                None
+            )
+            .expect("read"),
+            vec![
+                b"refs/heads/g".to_vec(),
+                b"refs/heads/a".to_vec(),
+                Vec::new()
+            ]
+        );
+        assert!(read_effective_git_config_all(
+            repo.path(),
+            "branch.none.merge",
+            Some(&global_cfg),
+            None
+        )
+        .expect("read")
+        .is_empty());
+    }
+
+    /// Git skips a UTF-8 byte order mark at the start of each attributes
+    /// file: in the snapshot the global file follows the system one, and its
+    /// first rule must still apply.
+    #[test]
+    fn outside_attributes_keep_each_file_s_byte_order_mark_skipped() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join("big.bin"), "data").expect("write");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "").expect("system cfg");
+        let system_attrs = cfg_dir.path().join("gitattributes");
+        fs::write(&system_attrs, "*.c diff=cpp\n").expect("system attrs");
+        let global_attrs = cfg_dir.path().join("attributes");
+        fs::write(&global_attrs, b"\xEF\xBB\xBF*.bin filter=lfs\n").expect("bom attrs");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n",
+                global_attrs.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("global cfg");
+        let err = reject_disabled_filters_for_stage_with_sources(
+            repo.path(),
+            &["big.bin".into()],
+            Some(&global_cfg),
+            Some(&system_cfg),
+            Some(&system_attrs),
+        )
+        .expect_err("the rule after the BOM applies");
+        assert!(err.contains("filter=lfs"), "{err}");
+    }
+
+    /// A global or system `core.excludesFile` is read as a plain Git command
+    /// reads it: status does not list what it ignores, and the stage refuses
+    /// an ignored path as `git add` does. A bare or empty value follows Git.
+    #[test]
+    fn outside_excludes_file_is_honored_by_status_and_stage() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        fs::write(repo.path().join(".env"), "TOKEN=x\n").expect("write env");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let ignore = cfg_dir.path().join("gitignore_global");
+        fs::write(&ignore, ".env\n").expect("write ignore");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\texcludesFile = {}\n",
+                ignore.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("global cfg");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "").expect("system cfg");
+        let overrides = sources(&global_cfg, &system_cfg, Some(absent_system_attributes()));
+
+        let status =
+            git_status_with_sources(path_to_string(repo.path()), None, overrides).expect("status");
+        assert!(
+            !status.untracked.iter().any(|f| f.path == ".env"),
+            "{status:?}"
+        );
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: path_to_string(repo.path()),
+                paths: vec![".env".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("git add refuses an ignored path");
+        assert!(err.contains("ignored"), "{err}");
+        assert!(index_lacks(repo.path(), ".env"));
+
+        // An empty value turns the excludes file off, as in Git.
+        fs::write(&global_cfg, "[core]\n\texcludesFile =\n").expect("empty");
+        let status =
+            git_status_with_sources(path_to_string(repo.path()), None, overrides).expect("status");
+        assert!(
+            status.untracked.iter().any(|f| f.path == ".env"),
+            "{status:?}"
+        );
+        // An `:(optional)` file that does not exist is unset for Git: the
+        // default excludes file stays in force, nothing is turned off.
+        fs::write(
+            &global_cfg,
+            "[core]\n\texcludesFile = :(optional)/nonexistent/aeroftp-ignore\n",
+        )
+        .expect("optional");
+        let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
+            .expect("optional sources");
+        assert!(
+            !read
+                .command_config()
+                .iter()
+                .any(|(key, _)| *key == "core.excludesFile"),
+            "a missing optional excludes file must not turn the default off"
+        );
+        // The same when an earlier scope sets a file: the last value decides
+        // and leaves the key unset, where `git config --type=path --get`
+        // would answer the global file.
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\texcludesFile = {}\n",
+                ignore.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("global again");
+        run(
+            repo.path(),
+            &[
+                "config",
+                "core.excludesFile",
+                ":(optional)/nonexistent/aeroftp-ignore",
+            ],
+        );
+        let typed_get = read_effective_git_config_entry(
+            repo.path(),
+            "core.excludesFile",
+            Some("path"),
+            Some(&global_cfg),
+            Some(&system_cfg),
+        )
+        .expect("typed get");
+        assert!(
+            typed_get.is_some(),
+            "the typed --get falls back to the global file"
+        );
+        let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
+            .expect("layered optional sources");
+        assert!(
+            !read
+                .command_config()
+                .iter()
+                .any(|(key, _)| *key == "core.excludesFile"),
+            "the last optional value leaves the key unset"
+        );
+        run(
+            repo.path(),
+            &[
+                "config",
+                "core.attributesFile",
+                ":(optional)/nonexistent/aeroftp-attributes",
+            ],
+        );
+        fs::write(cfg_dir.path().join("attributes"), "*.bin filter=lfs\n").expect("attrs");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n",
+                cfg_dir
+                    .path()
+                    .join("attributes")
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            ),
+        )
+        .expect("global attributes");
+        let attrs_list = read_effective_config_list(repo.path(), overrides).expect("list");
+        assert_eq!(
+            resolve_effective_attributes_file(repo.path(), &attrs_list, overrides)
+                .expect("attributes"),
+            None,
+            "the last optional attributesFile leaves the global file unread"
+        );
+        run(repo.path(), &["config", "--unset", "core.excludesFile"]);
+        run(repo.path(), &["config", "--unset", "core.attributesFile"]);
+        // A bare key makes Git die; the operation refuses without running.
+        fs::write(&global_cfg, "[core]\n\texcludesFile\n").expect("bare");
+        let err = git_status_with_sources(path_to_string(repo.path()), None, overrides)
+            .expect_err("a bare excludesFile refuses");
+        assert!(err.contains("core.excludesFile"), "{err}");
+    }
+
+    fn index_lacks(repo: &Path, path: &str) -> bool {
+        !test_git_cmd(repo)
+            .args(["ls-files", "--error-unmatch", path])
+            .output()
+            .expect("ls-files")
+            .status
+            .success()
+    }
+
+    /// A read passes a global `attr.tree` on to the child; a bare `core.eol`
+    /// is unset for Git, so it passes as an empty value; a bare
+    /// `core.checkRoundtripEncoding` refuses, as Git dies on it.
+    #[test]
+    fn outside_config_for_reads_passes_attr_tree_and_bare_keys_as_git_reads_them() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "").expect("system cfg");
+        let overrides = sources(&global_cfg, &system_cfg, Some(absent_system_attributes()));
+        fs::write(&global_cfg, "[attr]\n\ttree = HEAD\n").expect("attr.tree");
+        let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
+            .expect("read sources");
+        assert!(read
+            .command_config()
+            .iter()
+            .any(|(key, value)| *key == "attr.tree" && value == "HEAD"));
+        git_status_with_sources(path_to_string(repo.path()), None, overrides)
+            .expect("status with attr.tree");
+        fs::write(&global_cfg, "[core]\n\teol\n").expect("bare eol");
+        let read = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
+            .expect("a bare core.eol is unset");
+        assert!(read
+            .command_config()
+            .iter()
+            .any(|(key, value)| *key == "core.eol" && value.is_empty()));
+        git_status_with_sources(path_to_string(repo.path()), None, overrides)
+            .expect("status with a bare core.eol");
+        fs::write(&global_cfg, "[core]\n\tcheckRoundtripEncoding\n").expect("bare list");
+        let err = resolve_outside_sources(repo.path(), overrides, OutsidePurpose::Read)
+            .err()
+            .expect("a bare core.checkRoundtripEncoding refuses");
+        assert!(err.contains("core.checkRoundtripEncoding"), "{err}");
+    }
+
+    #[test]
+    fn git_bool_text_follows_git_parse_maybe_bool() {
+        for valid in [
+            "", "true", "Yes", "OFF", "0", "1", "-1", "+2", " 1", "1k", "2M", "1g", "0x10", "010",
+            "0", "0k", "0G",
+        ] {
+            assert!(is_git_bool_text(valid), "{valid:?}");
+        }
+        for invalid in ["maybe", "1x", "08", "0x", "3000000000", "4g", "1 ", "--1"] {
+            assert!(!is_git_bool_text(invalid), "{invalid:?}");
+        }
+    }
+
+    /// Every config value an isolated child read is redacted from its error,
+    /// whatever the message shape, a value holding a quote or a newline
+    /// included; a URL without credentials stays readable.
+    #[test]
+    fn failed_git_errors_redact_every_config_value_the_child_read() {
+        let repo = init_repo();
+        let secret = "s3cr3t'quote\nand-newline-token";
+        fs::write(
+            repo.path().join(".git").join("config"),
+            format!(
+                "{}[core]\n\tignorecase = \"{}\"\n",
+                fs::read_to_string(repo.path().join(".git").join("config")).expect("config"),
+                secret.replace('\n', "\\n")
+            ),
+        )
+        .expect("write config");
+        let err = git_status(path_to_string(repo.path()), None).expect_err("bad boolean");
+        for part in ["s3cr3t", "quote", "and-newline-token"] {
+            assert!(!err.contains(part), "{part} leaked: {err}");
+        }
+        assert!(err.contains("core.ignorecase"), "{err}");
+
+        // A value echoed in a message no shape rule knows (`Not a valid
+        // object name <arg>`) is redacted all the same, on every runner.
+        let repo = init_repo();
+        let token = "s3cr3t-uncovered-token";
+        run(repo.path(), &["config", "aero.note", token]);
+        let args = str_git_args(["cat-file", "-t", token]);
+        let plain = run_isolated_git_output(repo.path(), &args).expect("run");
+        let with_config =
+            run_isolated_git_output_with_extra_config(repo.path(), &args, &[]).expect("run");
+        let with_stdin = run_isolated_git_output_with_stdin(repo.path(), &args, b"").expect("run");
+        for out in [plain, with_config, with_stdin] {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(!out.status.success());
+            assert!(
+                stderr.contains("<redacted>") && !stderr.contains(token),
+                "{stderr}"
+            );
+        }
+
+        let list = b"remote.origin.url\nhttps://github.com/acme/widget.git\0http.extraheader\nAUTHORIZATION: basic dG9rZW4=\0core.bare\nfalse\0core.x\0";
+        let stderr = b"fatal: unable to access 'https://github.com/acme/widget.git/': AUTHORIZATION: basic dG9rZW4= rejected; false";
+        assert_eq!(
+            String::from_utf8(redact_config_values(stderr, list)).expect("utf8"),
+            "fatal: unable to access 'https://github.com/acme/widget.git/': <redacted> rejected; false"
+        );
+        assert!(is_credential_free_url(b"git@github.com:acme/widget.git"));
+        assert!(!is_credential_free_url(
+            b"https://user:pass@example.test/r.git"
+        ));
+        assert!(!is_credential_free_url(
+            b"https://example.test/r.git?token=abc"
+        ));
+        // Scheme-less `user:password@host[:port]` (an `http.proxy` form).
+        assert!(!is_credential_free_url(b"alice:Pa55w0rd@proxy.corp:8080"));
+        assert!(!is_credential_free_url(b"alice:Pa55w0rd@proxy.corp"));
+        // A `name:token` value outside a URL key is never taken for an
+        // scp-like URL; the same URL under `remote.<name>.url` is kept.
+        let list = b"http.extraheader\nPRIVATE-TOKEN:glpat-abcdefgh\0remote.origin.url\ngit@github.com:acme/widget.git\0";
+        let stderr =
+            b"error: PRIVATE-TOKEN:glpat-abcdefgh rejected by git@github.com:acme/widget.git";
+        assert_eq!(
+            String::from_utf8(redact_config_values(stderr, list)).expect("utf8"),
+            "error: <redacted> rejected by git@github.com:acme/widget.git"
+        );
+    }
+
+    /// Git skips an attributes file of `ATTR_MAX_FILE_SIZE` bytes or more,
+    /// so such a source refuses; one byte less is read. Sparse files keep the
+    /// check cheap: the size refuses before anything is read.
+    #[test]
+    fn attributes_sources_refuse_at_git_s_size_limit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let at_limit = dir.path().join("at-limit");
+        fs::File::create(&at_limit)
+            .and_then(|file| file.set_len(GIT_ATTR_MAX_FILE_SIZE))
+            .expect("sparse file");
+        let err = read_attributes_source(&at_limit).expect_err("the limit itself refuses");
+        assert!(!err.is_empty());
+        let small = dir.path().join("small");
+        fs::write(&small, "*.bin -text\n").expect("small");
+        assert_eq!(
+            read_attributes_source(&small).expect("small reads"),
+            Some(b"*.bin -text\n".to_vec())
+        );
+    }
+
+    /// `GIT_ATTR_NOSYSTEM` is read as Git's boolean: true turns the system
+    /// file off, false or absent keeps it, anything else refuses (Git dies).
+    #[test]
+    fn git_attr_nosystem_is_read_as_git_reads_it() {
+        assert!(!system_attributes_disabled(None).expect("absent"));
+        for (value, disabled) in [("1", true), ("yes", true), ("0", false), ("", false)] {
+            assert_eq!(
+                system_attributes_disabled(Some(OsString::from(value))).expect(value),
+                disabled,
+                "{value:?}"
+            );
+        }
+        let err =
+            system_attributes_disabled(Some(OsString::from("maybe"))).expect_err("not a boolean");
+        assert!(err.contains("GIT_ATTR_NOSYSTEM"), "{err}");
+    }
+
+    /// The message-shape net covers the diagnostics that echo a value.
+    #[test]
+    fn git_stderr_shapes_that_echo_a_value_are_redacted() {
+        for (stderr, kept) in [
+            ("fatal: bad boolean config value 'a'b' for 'core.bare'", "for 'core.bare'"),
+            ("fatal: bad numeric config value 'x\ny' for 'pack.depth' in file .git/config: invalid unit", "for 'pack.depth'"),
+            ("error: invalid color value: s3cr3t", "invalid color value"),
+            ("fatal: Invalid untracked files mode 's3cr3t'", "files mode"),
+            ("fatal: Invalid cleanup mode s3cr3t", "cleanup mode"),
+            ("fatal: invalid mode for object creation: s3cr3t", "object creation"),
+            ("error: bogus config parameter: s3cr3t", "config parameter"),
+            ("error: malformed value for push.default: s3\ncr3t\nerror: must be one of nothing", "error: must be one of nothing"),
+            ("fatal: Unknown value for 'diff.submodule' config variable: 's3cr3t'", "config variable"),
+        ] {
+            let clean = sanitize_git_stderr(stderr);
+            assert!(!clean.contains("s3") && !clean.contains("cr3t") && !clean.contains("'b'"), "{clean}");
+            assert!(clean.contains(kept), "{kept} lost: {clean}");
+        }
+    }
+
+    /// The committed-attributes lookup itself stays within the Windows
+    /// command-line limit: every `ls-tree` it runs, counted in full.
+    #[test]
+    fn committed_attribute_lookup_commands_fit_the_windows_command_line() {
+        let repo = init_repo();
+        let head = rev_parse_head(repo.path());
+        let paths: BTreeSet<Vec<u8>> = (0..300)
+            .map(|i| format!("{}{i:03}/file.txt", "d".repeat(150)).into_bytes())
+            .collect();
+        let (entries, commands) =
+            recording_git_commands(|| committed_attribute_entries(repo.path(), &head, &paths));
+        entries.expect("lookup");
+        let ls_trees: Vec<_> = commands
+            .iter()
+            .filter(|cmd| cmd.iter().any(|arg| arg == "ls-tree"))
+            .collect();
+        assert!(ls_trees.len() > 1, "{} ls-tree calls", ls_trees.len());
+        for cmd in ls_trees {
+            let chars: usize = cmd
+                .iter()
+                .map(|a| windows_quoted_len(a.as_encoded_bytes()))
+                .sum();
+            assert!(
+                chars + COMMAND_LINE_PROGRAM_ALLOWANCE <= WINDOWS_COMMAND_LINE_LIMIT,
+                "{chars}"
+            );
+        }
+    }
+
+    fn rev_parse_head(repo: &Path) -> String {
+        let out = test_git_cmd(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     #[cfg(unix)]
@@ -5156,7 +7186,7 @@ UU conflict.txt
 
     #[cfg(unix)]
     #[test]
-    fn git_stage_refuses_ambiguous_symlinked_global_attributes() {
+    fn git_stage_follows_a_symlinked_global_attributes_file_like_git() {
         let repo = init_repo();
         let config = repo.path().join("global.config");
         fs::write(
@@ -5173,7 +7203,9 @@ UU conflict.txt
             Some(&config),
         )
         .unwrap_err();
-        assert!(err.contains("non-regular global"), "{err}");
+        // Git follows the link, so its rule applies: the configured
+        // `filter=unset` driver would run, and the stage refuses the path.
+        assert!(err.contains("item.dat"), "{err}");
     }
 
     #[test]
