@@ -600,12 +600,15 @@ fn force_release_usb_node(bus: u32, devnum: u8) {
         let Ok(pid) = tok.parse::<u32>() else {
             continue;
         };
-        if pid == 0 || pid == self_pid {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        if raw_pid <= 0 || pid == self_pid {
             continue;
         }
-        // SAFETY: pid is a nonzero non-self pid parsed from fuser output and sig is the fixed SIGTERM constant; kill takes no pointers and a dead pid just returns ESRCH.
+        // SAFETY: raw_pid is a positive non-self pid in 1..=pid_t::MAX parsed from fuser output and sig is the fixed SIGTERM constant; kill takes no pointers and a dead pid just returns ESRCH.
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::kill(raw_pid, libc::SIGTERM);
         }
         tracing::info!(
             target: "mtp",

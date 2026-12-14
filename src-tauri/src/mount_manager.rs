@@ -1942,11 +1942,13 @@ async fn stop_mount_outcome(id: &str) -> StopOutcome {
         false
     } else {
         #[cfg(unix)]
-        // SAFETY: entry.pid is checked > 0, SIGTERM is a valid signal number, and kill takes no pointers.
-        unsafe {
-            if entry.pid > 0 {
+        if let Ok(raw_pid) = libc::pid_t::try_from(entry.pid) {
+            if raw_pid > 0 {
                 // Graceful: send SIGTERM, the CLI shutdown_signal handler unmounts.
-                libc::kill(entry.pid as i32, libc::SIGTERM);
+                // SAFETY: raw_pid is verified in 1..=pid_t::MAX, SIGTERM is a valid signal number, and kill takes no pointers.
+                unsafe {
+                    libc::kill(raw_pid, libc::SIGTERM);
+                }
             }
         }
 
