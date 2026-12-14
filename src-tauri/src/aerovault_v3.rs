@@ -194,11 +194,13 @@ pub(crate) fn process_is_alive(_pid: u32) -> bool {
 enum RecordedLockPid {
     /// A syntactically valid, in-range PID that may belong to a live process.
     Valid(u32),
-    /// The lock file explicitly carries an impossible PID (0 or out of `pid_t`
-    /// range on Unix), proving the lock is corrupt/stale immediately.
+    /// The lock file explicitly carries an impossible PID (0, above `u32::MAX`,
+    /// or out of `pid_t` range on Unix), proving the lock is corrupt/stale
+    /// immediately.
     Invalid,
-    /// The lock file could not be read or had no `pid=` token (e.g. truncated
-    /// mid-write); keep the conservative age bound (audit M9).
+    /// The lock file could not be read, had no `pid=` token, or its value is
+    /// empty or malformed (e.g. a fresh lock caught between the `pid=` write
+    /// and the digits); keep the conservative age bound (audit M9).
     Unreadable,
 }
 
@@ -213,8 +215,16 @@ fn lock_recorded_pid(lock_path: &Path) -> RecordedLockPid {
     else {
         return RecordedLockPid::Unreadable;
     };
-    let Ok(pid) = raw.parse::<u32>() else {
-        return RecordedLockPid::Invalid;
+    // Only a numeric overflow proves an impossible PID. Every other parse error
+    // (empty, non-digit) may be a live writer's partially written line: the
+    // `writeln!` in `acquire_vault_write_lock` can land `pid=` before the digits,
+    // so treating it as Invalid would reclaim a live lock (review MAY-01).
+    let pid = match raw.parse::<u32>() {
+        Ok(pid) => pid,
+        Err(e) if *e.kind() == std::num::IntErrorKind::PosOverflow => {
+            return RecordedLockPid::Invalid;
+        }
+        Err(_) => return RecordedLockPid::Unreadable,
     };
     if pid == 0 {
         return RecordedLockPid::Invalid;
@@ -228,7 +238,8 @@ fn lock_recorded_pid(lock_path: &Path) -> RecordedLockPid {
 
 /// A lock is stale when its recorded owner process is provably gone (crash
 /// before `Drop` ran) or its `pid=` field holds an impossible PID (0 or out
-/// of range). When the pid is unreadable (e.g. a crash truncated the write)
+/// of range). When the pid is unreadable (a crash truncated the write, or a
+/// live writer has not finished it yet)
 /// fall back to a generous age bound that no real seal approaches, so a
 /// legitimate in-progress seal is never reclaimed (audit M9).
 fn lock_is_stale(lock_path: &Path) -> bool {
@@ -3384,6 +3395,102 @@ mod tests {
         let started = Instant::now();
         let lock = acquire_vault_write_lock(&vault)
             .expect("lock with out-of-range pid must be reclaimed as stale");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "reclaim must be prompt"
+        );
+        drop(lock);
+        assert!(!lock_path.exists());
+    }
+
+    /// Plant `content` as the lock file of a fresh vault in `dir` and, when
+    /// `age` is given, backdate the lock's mtime by that much.
+    fn plant_lock(dir: &Path, content: &str, age: Option<Duration>) -> PathBuf {
+        let vault = dir.join("v.aerovault");
+        std::fs::write(&vault, b"placeholder").unwrap();
+        let lock_path = lock_path_for(&vault).unwrap();
+        std::fs::write(&lock_path, content).unwrap();
+        if let Some(age) = age {
+            OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        lock_path
+    }
+
+    /// Review MAY-01: a live writer's lock caught between the `pid=` write and
+    /// the digits must not be reclaimed while fresh.
+    #[test]
+    fn fresh_partial_pid_prefix_is_unreadable_not_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = plant_lock(dir.path(), "pid=", None);
+        assert!(matches!(
+            lock_recorded_pid(&lock_path),
+            RecordedLockPid::Unreadable
+        ));
+        assert!(
+            !lock_is_stale(&lock_path),
+            "a fresh `pid=` prefix is a writer mid-write, never stale"
+        );
+    }
+
+    #[test]
+    fn malformed_pid_is_unreadable_not_stale_while_fresh() {
+        for content in ["pid=abc created_at=x\n", "pid=-1\n", "pid=12x\n", "pid=+\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let lock_path = plant_lock(dir.path(), content, None);
+            assert!(
+                matches!(lock_recorded_pid(&lock_path), RecordedLockPid::Unreadable),
+                "{content:?} must classify as Unreadable"
+            );
+            assert!(
+                !lock_is_stale(&lock_path),
+                "{content:?} must not be stale while fresh"
+            );
+        }
+    }
+
+    /// The Unreadable fallback still reclaims after the 600s age bound, so a
+    /// crash that truncated the write does not block writers forever.
+    #[test]
+    fn unreadable_lock_becomes_stale_past_600s() {
+        for content in ["pid=", "pid=abc\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            let young = plant_lock(dir.path(), content, Some(Duration::from_secs(590)));
+            assert!(
+                !lock_is_stale(&young),
+                "{content:?} at 590s must not be stale"
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let old = plant_lock(dir.path(), content, Some(Duration::from_secs(601)));
+            assert!(lock_is_stale(&old), "{content:?} past 600s must be stale");
+        }
+    }
+
+    /// A PID above `u32::MAX` is provably impossible, so the lock is stale at
+    /// once regardless of age, and is reclaimed promptly.
+    #[test]
+    fn pid_overflowing_u32_is_invalid_and_reclaimed_at_once() {
+        let overflow = u64::from(u32::MAX) + 1;
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = plant_lock(
+            dir.path(),
+            &format!("pid={overflow} created_at=2026-12-14T00:00:00Z\n"),
+            None,
+        );
+        assert!(matches!(
+            lock_recorded_pid(&lock_path),
+            RecordedLockPid::Invalid
+        ));
+        assert!(lock_is_stale(&lock_path));
+
+        let started = Instant::now();
+        let lock = acquire_vault_write_lock(&dir.path().join("v.aerovault"))
+            .expect("lock with a pid above u32::MAX must be reclaimed as stale");
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "reclaim must be prompt"
