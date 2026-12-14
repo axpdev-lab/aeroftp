@@ -817,9 +817,7 @@ pub(crate) fn store_bridge_import_secret_for_user(
                     // itself fails is reported alongside the write error, not
                     // discarded: a silently skipped rollback leaves the new
                     // secret in the shared vault.
-                    let kind = key
-                        .starts_with("aws_session_token_")
-                        .then_some("aws_session_token");
+                    let kind = crate::user_partitions::private_token_type(key);
                     match crate::user_partitions::restore_credential_for_user(
                         store, uid, key, kind, secret, &prior,
                     ) {
@@ -880,14 +878,10 @@ fn store_bridge_import_secret_for_user_inner(
     key: &str,
     secret: &str,
 ) -> Result<(), String> {
-    if key.starts_with("aws_session_token_") {
+    if let Some(kind) = crate::user_partitions::private_token_type(key) {
         return match user_id {
             Some(uid) => crate::user_partitions::store_credential_for_user_typed_dual(
-                store,
-                uid,
-                key,
-                "aws_session_token",
-                secret,
+                store, uid, key, kind, secret,
             ),
             // Confirmed legacy-only (the wrapper refused an active account):
             // the shared vault is the token's only home, never a re-resolved
@@ -914,7 +908,7 @@ pub(crate) fn delete_bridge_import_secret_for_user(
     key: &str,
 ) -> Result<(), String> {
     match user_id {
-        Some(uid) if key.starts_with("aws_session_token_") => {
+        Some(uid) if crate::user_partitions::private_token_type(key).is_some() => {
             crate::user_partitions::delete_imported_credential_for_user(store, uid, key)
         }
         _ => crate::user_partitions::delete_credential_dual_as(store, user_id, key),

@@ -21056,6 +21056,201 @@ mod tests {
         assert_eq!(asked.borrow().len(), 1);
     }
 
+    /// F1 regression test: a non-owner account saving `filen_api_key_<id>`
+    /// through the generic save path (`store_credential_dual_as`) must get
+    /// that key back when `to_provider_config_for_user` connects with
+    /// `use_saved_credential = true`, while account A and account B remain
+    /// isolated (no cross-account read and no shared-vault fallback for a
+    /// non-owner). Also verifies idempotent migration of pre-existing shared
+    /// vault Filen API keys into their owning account's partition while
+    /// orphan keys stay in the vault for the legacy owner only.
+    #[test]
+    fn a_non_owner_account_filen_api_key_resolves_from_its_partition_and_migrates_safely() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_passphrase = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        crate::credential_store::CredentialStore::clear_cache();
+        crate::credential_store::CredentialStore::bootstrap_master_password("filen-f1-master")
+            .unwrap();
+        crate::credential_store::CredentialStore::unlock_with_master("filen-f1-master", None)
+            .unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let owner_id = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("legacy owner")
+            .id;
+        let account_b = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
+            .unwrap()
+            .id;
+
+        // 1. Account B saves a Filen API key through the generic store path.
+        crate::user_partitions::store_credential_dual_as(
+            &store,
+            Some(account_b),
+            "filen_api_key_srv_bob",
+            "BOB-API-KEY",
+        )
+        .unwrap();
+        crate::user_partitions::store_credential_dual_as(
+            &store,
+            Some(account_b),
+            "server_srv_bob",
+            "bob-pass",
+        )
+        .unwrap();
+
+        let mut bob_params = s3_params(None);
+        bob_params.protocol = "filen".to_string();
+        bob_params.password = String::new();
+        bob_params.profile_id = Some("srv_bob".to_string());
+        bob_params.use_saved_credential = Some(true);
+
+        let bob_config = bob_params
+            .to_provider_config_for_user(Some(account_b))
+            .unwrap();
+        assert_eq!(
+            bob_config.extra.get("filen_api_key").map(String::as_str),
+            Some("BOB-API-KEY"),
+            "non-owner account B must read its own saved Filen API key"
+        );
+
+        // Account A (legacy owner) must NOT read account B's key.
+        let owner_probe = bob_params
+            .to_provider_config_for_user(Some(owner_id))
+            .unwrap();
+        assert_eq!(
+            owner_probe.extra.get("filen_api_key"),
+            None,
+            "legacy owner A must not read account B's Filen API key"
+        );
+
+        // 2. Account B must NOT fall back to a shared-vault key belonging to A.
+        store
+            .store("filen_api_key_srv_owner_only", "OWNER-VAULT-KEY")
+            .unwrap();
+        let mut shared_params = s3_params(None);
+        shared_params.protocol = "filen".to_string();
+        shared_params.password = "pw".to_string();
+        shared_params.profile_id = Some("srv_owner_only".to_string());
+        shared_params.use_saved_credential = Some(true);
+
+        let b_reads_a = shared_params
+            .to_provider_config_for_user(Some(account_b))
+            .unwrap();
+        assert_eq!(
+            b_reads_a.extra.get("filen_api_key"),
+            None,
+            "non-owner B must not fall back to the shared vault for A's Filen API key"
+        );
+        let a_reads_a = shared_params
+            .to_provider_config_for_user(Some(owner_id))
+            .unwrap();
+        assert_eq!(
+            a_reads_a.extra.get("filen_api_key").map(String::as_str),
+            Some("OWNER-VAULT-KEY"),
+            "legacy owner A keeps reading its own vault Filen API key"
+        );
+
+        // 3. Upgrade migration: simulate an already-aligned 4.2.8 secondary
+        // account C whose Filen API key was written only to the shared vault,
+        // plus an orphan key owned by no profile.
+        let account_c = crate::user_partitions::cli_create_user(&store, "carol", None, None, None)
+            .unwrap()
+            .id;
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            account_c,
+            &[serde_json::json!({
+                "id": "srv_carol_legacy",
+                "name": "Carol Filen",
+                "protocol": "filen",
+                "host": "filen.io",
+                "port": 443,
+                "username": "carol@example.test",
+                "hasStoredFilenApiKey": true
+            })],
+        )
+        .unwrap();
+        store
+            .store("filen_api_key_srv_carol_legacy", "CAROL-PRE429-KEY")
+            .unwrap();
+        store
+            .store("filen_api_key_srv_orphan", "ORPHAN-KEY")
+            .unwrap();
+        // Reset the new marker (simulating an upgrade from 4.2.8 where
+        // creds_migrated and private_tokens_aligned were already set).
+        {
+            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key = ?1",
+                rusqlite::params![format!("filen_api_keys_aligned_{account_c}")],
+            )
+            .unwrap();
+        }
+        // Trigger migration twice to confirm idempotence.
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let mut carol_params = s3_params(None);
+        carol_params.protocol = "filen".to_string();
+        carol_params.password = "pw".to_string();
+        carol_params.profile_id = Some("srv_carol_legacy".to_string());
+        carol_params.use_saved_credential = Some(true);
+        let carol_config = carol_params
+            .to_provider_config_for_user(Some(account_c))
+            .unwrap();
+        assert_eq!(
+            carol_config.extra.get("filen_api_key").map(String::as_str),
+            Some("CAROL-PRE429-KEY"),
+            "migrated pre-4.2.9 Filen API key must resolve from Carol's partition"
+        );
+        // Moved out of the shared vault so legacy owner cannot read Carol's key.
+        assert!(
+            store.get("filen_api_key_srv_carol_legacy").is_err(),
+            "migrated non-owner Filen API key must leave the shared vault"
+        );
+        // Orphan key stays in the shared vault for the legacy owner only.
+        assert_eq!(
+            store.get("filen_api_key_srv_orphan").ok().as_deref(),
+            Some("ORPHAN-KEY")
+        );
+        let mut orphan_params = carol_params.clone();
+        orphan_params.profile_id = Some("srv_orphan".to_string());
+        assert_eq!(
+            orphan_params
+                .to_provider_config_for_user(Some(account_c))
+                .unwrap()
+                .extra
+                .get("filen_api_key"),
+            None
+        );
+        assert_eq!(
+            orphan_params
+                .to_provider_config_for_user(Some(owner_id))
+                .unwrap()
+                .extra
+                .get("filen_api_key")
+                .map(String::as_str),
+            Some("ORPHAN-KEY")
+        );
+
+        crate::credential_store::CredentialStore::clear_cache();
+        match previous_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match previous_passphrase {
+            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
+    }
+
     fn s3_params(path_style: Option<bool>) -> ProviderConnectionParams {
         ProviderConnectionParams {
             protocol: "s3".to_string(),

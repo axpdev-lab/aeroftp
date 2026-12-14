@@ -22,22 +22,17 @@ pub fn read_vault_secret(
     })
 }
 
-/// True for a secret no writer gives a partition home: the editor saves the
-/// Filen API key through `store_credential` and the OneDrive drive id and type
-/// are captured at connect, both into the shared vault, unless an import or a
-/// relocation gave the account a row. Connections and exports read them from
+/// True for a secret no writer gives a partition home: the OneDrive drive id
+/// and type are captured at connect into the shared vault unless an import or
+/// a relocation gave the account a row. Connections and exports read them from
 /// the account's row first, then the vault (`get_credential`,
 /// `resolve_active_credential` in the profile export), so a duplicate reads
 /// them the same way: the owner-aware reader would skip them for any account
 /// but the legacy owner and the copy would lose them.
 pub fn is_shared_vault_key(key: &str) -> bool {
-    [
-        "filen_api_key_",
-        "onedrive_drive_id_",
-        "onedrive_drive_type_",
-    ]
-    .iter()
-    .any(|prefix| key.starts_with(prefix))
+    ["onedrive_drive_id_", "onedrive_drive_type_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 /// The partition credential type a copied secret is written with, `None` for a
@@ -49,6 +44,8 @@ pub fn copied_secret_type(base: &str) -> Option<&'static str> {
         Some("oauth")
     } else if base == "aws_session_token" {
         Some("aws_session_token")
+    } else if base == "filen_api_key" {
+        Some("filen_api_key")
     } else if base == "proton_native_session" {
         Some("proton_native_session")
     } else if base == "jottacloud_refresh" {
@@ -418,7 +415,7 @@ mod tests {
         );
         assert_eq!(copied_secret_type("oauth__client_id"), None);
         assert_eq!(copied_secret_type("server"), None);
-        assert_eq!(copied_secret_type("filen_api_key"), None);
+        assert_eq!(copied_secret_type("filen_api_key"), Some("filen_api_key"));
     }
 
     #[test]
@@ -440,17 +437,14 @@ mod tests {
 
     #[test]
     fn only_keys_without_a_partition_home_are_read_from_the_shared_vault() {
-        for key in [
-            "filen_api_key_srv",
-            "onedrive_drive_id_srv",
-            "onedrive_drive_type_srv",
-        ] {
+        for key in ["onedrive_drive_id_srv", "onedrive_drive_type_srv"] {
             assert!(is_shared_vault_key(key), "{key}");
         }
         for key in [
             "server_srv",
             "server_modes_srv",
             "aws_session_token_srv",
+            "filen_api_key_srv",
             "oauth_google_srv",
             "jottacloud_refresh_srv",
             "aerocrypt_overlay_pw_srv",

@@ -27855,9 +27855,8 @@ fn cmd_profile_add(
     let seeded_filen_api_key = filen_api_key.is_some();
     if let Some(key) = filen_api_key {
         let vault_key = format!("filen_api_key_{}", new_id);
-        if let Err(e) = ftp_client_gui_lib::user_partitions::store_active_credential_dual(
-            &store, &vault_key, key,
-        ) {
+        let scoped_uid = scoped_credential_user_id(cli, &store);
+        if let Err(e) = dual_store_server_cred_checked(&store, scoped_uid, &vault_key, key) {
             print_error(
                 format,
                 &format!(
