@@ -435,35 +435,32 @@ fn webdav_url_port(
 }
 
 /// The port AeroCloud opens for a WebDAV profile, read by the connect's own
-/// functions: `cloud_provider_factory::server_with_profile_port` writes the
-/// port field after a host with no `:` of its own, `parse_server_field`
-/// splits the server field so made, and `WebDavConfig` builds the URL. A host
-/// with a `:` is read alone, its port field never used: `h.test/dav:123`
-/// opens 123, as do `h.test/dav?v=a:123` (the last `:digits` after the first
-/// `/`, query and fragment included) and `h.test/dav:+123` (a `u16` takes a
-/// leading `+`), while `h.test/dav:123 ` (a trailing space) and
-/// `h.test/dav:99999` read no port and open 443, and `https://nas.home:8443`
-/// opens 443 (the `:8443` is split off and a URL ignores the port).
-/// Mirrors the TS `aeroCloudWebDavPort`.
+/// functions: `cloud_provider_factory::server_field_with_port` writes the
+/// port field into the field when the field names no port of its own,
+/// `parse_server_field_for` splits it as every reader does
+/// (`util::endpoint::split_server_field`), and `WebDavConfig` builds the URL.
+/// A saved `options.port` is not read for WebDAV (only an AeroCloud job's
+/// own port is). Mirrors the TS `aeroCloudWebDavPort`.
 fn aerocloud_webdav_port(
     raw_host: &str,
     field_port: u64,
     username: &str,
     extra: &SurfaceExtra,
 ) -> Option<u64> {
-    let server = crate::cloud_provider_factory::server_with_profile_port(
+    let server = crate::cloud_provider_factory::server_field_with_port(
         raw_host,
         (field_port != 0).then_some(field_port),
     );
-    let (host, port) = crate::cloud_provider_factory::parse_server_field(&server);
+    let (host, port) = crate::cloud_provider_factory::parse_server_field_for(
+        crate::providers::ProviderType::WebDav,
+        &server,
+    );
     // `profile_connection_extra` puts a preset's own server in an empty host.
     let host = crate::profile_loader::apply_webdav_profile_defaults(
         extra.get("provider_id").map(String::as_str),
         &host,
     )
     .unwrap_or(host);
-    // A saved `options.port` wins over the port in the field, as on connect.
-    let port = crate::cloud_provider_factory::aerocloud_port(extra, port);
     webdav_url_port(&host, port, username, extra)
 }
 
@@ -502,12 +499,10 @@ fn split_inline_host_port(server: &str) -> Option<(&str, u16)> {
 }
 
 /// The port the GUI opens for a saved WebDAV profile from My Servers
-/// (`onSavedServerConnect`): the field goes to the connect whole,
-/// `ProviderConnectionParams::to_provider_config` cuts a trailing `:port` off
-/// it (`without_port_suffix`) and `WebDavConfig` builds the URL from what is
-/// left and the port field. So `nas.home:8443` on the port field 443 opens 443
-/// there, and `https://nas.home:8443` opens 443. #1712 stops the cut for
-/// WebDAV (`connect_host`). Mirrors the TS `guiSavedWebDavPort`.
+/// (`onSavedServerConnect`): the field goes to the connect whole
+/// (`ProviderConnectionParams::to_provider_config` keeps a WebDAV field as
+/// written, `connect_host`) with the port field, and `WebDavConfig` builds
+/// the URL. Mirrors the TS `guiSavedWebDavPort`.
 fn gui_saved_webdav_port(
     raw_host: &str,
     field_port: u64,
@@ -516,7 +511,7 @@ fn gui_saved_webdav_port(
 ) -> Option<u64> {
     // The saved port is a `u16` there: a larger one never reaches the connect.
     webdav_url_port(
-        crate::provider_commands::without_port_suffix(raw_host),
+        raw_host,
         Some(u16::try_from(field_port).ok()?),
         username,
         extra,
@@ -2266,7 +2261,8 @@ mod tests {
         let other = p("a", "webdav", None, "nas.home", 5006, "alice", None, None);
         let standard = p("b", "webdav", None, "nas.home", 443, "alice", None, None);
         assert_ne!(dedup_key(&other), dedup_key(&standard));
-        // AeroCloud opens 5006, the GUI 443: neither drive above.
+        // Every surface opens the port written after the path, 5006
+        // (`read_server_field`): the drive on 5006, not the one on 443.
         let path_port = p(
             "c",
             "webdav",
@@ -2277,16 +2273,15 @@ mod tests {
             None,
             None,
         );
-        assert_ne!(dedup_key(&path_port), dedup_key(&other));
+        assert_eq!(dedup_key(&path_port), dedup_key(&other));
         assert_ne!(dedup_key(&path_port), dedup_key(&standard));
     }
 
     /// A WebDAV host without a scheme that writes its port at the end of its
     /// path (`h.test/dav:123`, the form CloudPanel saves) keys with that port,
-    /// the one AeroCloud connects to (`parse_server_field`), and with the
-    /// port field the GUI, MCP and the CLI open when it differs: keyed with
-    /// 443 alone it was one drive with `h.test:443` and the quota of two
-    /// servers was merged. The rows are the shared table both twins read
+    /// the one every surface connects to (`util::endpoint::read_server_field`
+    /// since #1712): keyed with 443 alone it was one drive with `h.test:443`
+    /// and the quota of two servers was merged. The rows are the shared table both twins read
     /// (`dedup-path-port-cases` in `storageDedup.test.ts`).
     #[test]
     fn a_port_written_at_the_end_of_the_path_is_the_key_port() {
@@ -2343,7 +2338,7 @@ mod tests {
 
     /// The port each surface opens for a WebDAV profile of `alice` on main,
     /// read from the connects' own builders, `None` where one builds no URL:
-    /// AeroCloud (`server_with_profile_port`, `parse_server_field`,
+    /// AeroCloud (`server_field_with_port`, `parse_server_field_for`,
     /// `profile_connection_extra`, `WebDavConfig`), the GUI from My Servers
     /// (the field whole into `ProviderConnectionParams::to_provider_config`,
     /// then `WebDavConfig`), the GUI form (`split_inline_host_port` first),
@@ -2401,16 +2396,18 @@ mod tests {
         });
         let webdav = crate::providers::ProviderType::WebDav;
 
-        let server = crate::cloud_provider_factory::server_with_profile_port(
+        // AeroCloud (`direct_provider_config`): the port field written into
+        // the field, the field split as every reader splits it; with no job
+        // port the split port is the one opened (`options.port` is not read).
+        let server = crate::cloud_provider_factory::server_field_with_port(
             host,
             (field_port != 0).then_some(field_port),
         );
-        let (split_host, split_port) = crate::cloud_provider_factory::parse_server_field(&server);
+        let (split_host, split_port) =
+            crate::cloud_provider_factory::parse_server_field_for(webdav, &server);
         let (aerocloud_extra, aerocloud_host) =
             crate::profile_loader::profile_connection_extra(&profile, webdav, &split_host);
-        let aerocloud_port =
-            crate::cloud_provider_factory::aerocloud_port(&aerocloud_extra, split_port);
-        let aerocloud = reached(&config(aerocloud_host, aerocloud_port, aerocloud_extra));
+        let aerocloud = reached(&config(aerocloud_host, split_port, aerocloud_extra));
         let gui_tls = options
             .as_object()
             .and_then(crate::profile_security::gui_webdav_scheme);
@@ -2637,11 +2634,12 @@ mod tests {
         let key = |host: &str, port: u64, user: &str| {
             dedup_key(&p("r", "webdav", None, host, port, user, None, None))
         };
-        // MCP and the CLI cut a port field over 65535 to 16 bits and open the
-        // port written in the URL: not the 443 drive.
+        // A port field over 65535 is no port for the GUI (a `u16` there) and
+        // is cut to 16 bits by MCP and the CLI; every surface that builds a
+        // URL opens the port the URL writes: not the 443 drive.
         assert_eq!(
             ports_the_surfaces_open("https://nas.home:8443", 65536),
-            [Some(443), None, None, Some(8443)]
+            [Some(8443), None, None, Some(8443)]
         );
         assert_ne!(
             key("https://nas.home:8443", 65536, "alice"),
@@ -2649,7 +2647,7 @@ mod tests {
         );
         assert_eq!(
             key("https://nas.home:8443", 65536, "alice"),
-            "webdav-host:nas.home:443~-~-~8443:alice"
+            "webdav-host:nas.home:8443:alice"
         );
         // A `:` in the user name never reads as a port, and a `%3A` written in
         // the name is not the `:` the key writes so.
@@ -2727,7 +2725,11 @@ mod tests {
             checked += 1;
             apart += usize::from(expected.len() > 1);
         }
-        assert!(checked >= 60 && apart >= 15, "{checked} {apart}");
+        // Since #1712 every reader reads the field by one rule
+        // (`util::endpoint::read_server_field`), so the surfaces agree; the
+        // GUI connect form still splits a bare `host:port` first
+        // (`h.test?v=a:123` on 8443 opens 123 there), so one row stays apart.
+        assert!(checked >= 60 && apart >= 1, "{checked} {apart}");
         assert_eq!(webdav_port_label(&[Some(443)]), None);
         assert_eq!(webdav_port_label(&[Some(8443)]).as_deref(), Some("8443"));
         assert_eq!(
@@ -2736,12 +2738,12 @@ mod tests {
         );
     }
 
-    /// A hosted Nextcloud key keeps every port when the surfaces disagree:
-    /// AeroCloud opens 443, the other surfaces 8443, so the key is not the
-    /// 443 drive.
+    /// A hosted Nextcloud key reads the port written in its field as every
+    /// surface opens it (`read_server_field`, since #1712): `/dav:443` on the
+    /// port field 8443 opens 443 everywhere, so it is the 443 drive.
     /// Held equal to the TS test of the same name.
     #[test]
-    fn a_hosted_nextcloud_key_keeps_both_ports_when_the_surfaces_disagree() {
+    fn a_hosted_nextcloud_key_reads_the_port_written_in_its_field() {
         let key = |pid: &str, host: &str, port: u64| {
             dedup_key(&p(
                 "f",
@@ -2756,7 +2758,7 @@ mod tests {
         };
         assert_eq!(
             key("felicloud", "cloud.felicloud.com/dav:443", 8443),
-            "webdav:felicloud:443~8443~8443~8443:alice"
+            "webdav:felicloud:alice"
         );
         assert_eq!(
             key("felicloud", "cloud.felicloud.com/dav:443", 443),
@@ -2764,16 +2766,22 @@ mod tests {
         );
         assert_eq!(
             key("tabdigital", "fie.nl.tab.digital/dav:443", 8443),
-            "webdav:tabdigital:fie.nl.tab.digital:443~8443~8443~8443:alice"
+            "webdav:tabdigital:fie.nl.tab.digital:alice"
+        );
+        assert_ne!(
+            key("tabdigital", "fie.nl.tab.digital/dav:8443", 443),
+            key("tabdigital", "fie.nl.tab.digital/dav:443", 443)
         );
     }
 
-    /// The pairs of CodeRabbit's reviews on #1718: each pair is two servers
-    /// on one surface, so the two keys differ; the URL with a path after its
-    /// port is the same server everywhere, so it keys as the bare host on
-    /// that port.
+    /// The pairs of CodeRabbit's reviews on #1718. Before #1712 each pair
+    /// was two servers on one surface; since #1712 every reader reads the
+    /// field by one rule (`util::endpoint::read_server_field`), so each pair
+    /// opens one port on every surface and is one drive. Two profiles share
+    /// a key exactly when every surface opens them on the same port: the
+    /// last pairs still differ on a surface and keep two keys.
     #[test]
-    fn profiles_a_surface_opens_on_different_ports_never_share_a_key() {
+    fn profiles_share_a_key_exactly_when_every_surface_opens_one_port() {
         let key = |host: &str, port: u64| {
             dedup_key(&p(
                 "n",
@@ -2788,40 +2796,56 @@ mod tests {
         };
         // (host, port field, [AeroCloud, GUI from My Servers, GUI form, MCP and CLI])
         type Profile = (&'static str, u64, [u64; 4]);
-        let pairs: [(Profile, Profile); 6] = [
-            // A trailing space: AeroCloud reads no port and opens 443.
+        let pairs: [(Profile, Profile, bool); 8] = [
+            // A trailing space: trimmed, the written port is read.
             (
-                (" h.test/dav:123 ", 443, [443; 4]),
+                (" h.test/dav:123 ", 443, [123; 4]),
                 ("h.test", 123, [123; 4]),
+                true,
             ),
-            // A port after a query: AeroCloud opens it.
+            // A `:digits` in a query is part of the query.
             (
-                ("h.test/dav?v=a:123", 8443, [123, 8443, 8443, 8443]),
-                ("h.test/dav:8443", 443, [8443, 443, 443, 443]),
+                ("h.test/dav?v=a:123", 8443, [8443; 4]),
+                ("h.test/dav:8443", 443, [8443; 4]),
+                true,
             ),
-            // The GUI opens the port field, not the port of the path.
+            // The port written after the path wins over the port field.
             (
-                ("h.test/dav:123", 8443, [123, 8443, 8443, 8443]),
+                ("h.test/dav:123", 8443, [123; 4]),
                 ("h.test", 123, [123; 4]),
+                true,
             ),
-            // AeroCloud and the GUI cut the port off a URL with no path.
+            // A URL keeps its port on every surface.
             (
-                ("https://nas.home:8443", 443, [443, 443, 443, 8443]),
+                ("https://nas.home:8443", 443, [8443; 4]),
                 ("nas.home", 8443, [8443; 4]),
+                true,
             ),
-            // My Servers cuts `:8443` off the field whole and opens 443; only
-            // the form splits `host:port`.
+            // A port written after the host wins over the port field.
             (
-                ("nas.home:8443", 443, [8443, 443, 8443, 8443]),
+                ("nas.home:8443", 443, [8443; 4]),
                 ("nas.home", 8443, [8443; 4]),
+                true,
             ),
-            // The same ports on other surfaces.
             (
-                ("nas.home/dav:8443", 443, [8443, 443, 443, 443]),
-                ("https://nas.home:8443", 443, [443, 443, 443, 8443]),
+                ("nas.home/dav:8443", 443, [8443; 4]),
+                ("https://nas.home:8443", 443, [8443; 4]),
+                true,
+            ),
+            // Another port: two servers.
+            (
+                ("h.test/dav:123", 8443, [123; 4]),
+                ("h.test", 8443, [8443; 4]),
+                false,
+            ),
+            // The GUI connect form still splits a bare `host:port` first.
+            (
+                ("h.test?v=a:123", 8443, [8443, 8443, 123, 8443]),
+                ("h.test", 8443, [8443; 4]),
+                false,
             ),
         ];
-        for ((host_a, port_a, opens_a), (host_b, port_b, opens_b)) in pairs {
+        for ((host_a, port_a, opens_a), (host_b, port_b, opens_b), shared) in pairs {
             assert_eq!(
                 ports_the_surfaces_open(host_a, port_a),
                 opens_a.map(Some),
@@ -2832,9 +2856,9 @@ mod tests {
                 opens_b.map(Some),
                 "{host_b}"
             );
-            assert_ne!(
-                key(host_a, port_a),
-                key(host_b, port_b),
+            assert_eq!(
+                key(host_a, port_a) == key(host_b, port_b),
+                shared,
                 "{host_a} vs {host_b}"
             );
         }
@@ -2843,17 +2867,16 @@ mod tests {
             [Some(8443); 4]
         );
         assert_eq!(key("https://nas.home:8443/dav", 443), key("nas.home", 8443));
-        // Every surface that builds a URL opens 8443 (MCP and the CLI write
-        // the port field after the one in the host and build none).
+        // Every surface opens 8443: the port written after the host wins.
         assert_eq!(
             ports_the_surfaces_open("nas.home:8443", 8443),
-            [Some(8443), Some(8443), Some(8443), None]
+            [Some(8443); 4]
         );
         assert_eq!(key("nas.home:8443", 8443), key("nas.home", 8443));
         // A `{username}` template opens what its expansion opens.
         assert_eq!(
             ports_the_surfaces_open("nas.home/dav/{username}:8443", 443),
-            [Some(8443), Some(443), Some(443), Some(443)]
+            [Some(8443); 4]
         );
         assert_eq!(
             key("nas.home/dav/{username}:8443", 443),

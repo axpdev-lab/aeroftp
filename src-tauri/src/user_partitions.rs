@@ -353,6 +353,41 @@ pub fn open_or_init_cli() -> Result<Connection, String> {
     open_or_init_path(cli_db_path()?)
 }
 
+/// The CLI partition database for `store`. An unbound store opens it as
+/// [`open_or_init_cli`] does, creating and upgrading it. A store bound to a
+/// vault session (reopened for a deferred write) opens only an existing
+/// database already at this build's schema, without any DDL: a missing file
+/// stays missing and an older schema stays as it is, refused here, since
+/// the vault may have locked since the write was queued (review on #1712).
+pub(crate) fn open_cli_for(store: &CredentialStore) -> Result<Connection, String> {
+    if !store.is_bound_to_session() {
+        return open_or_init_cli();
+    }
+    open_current_schema_only(&cli_db_path()?)
+}
+
+/// [`open_cli_for`] for a bound store: the existing database at `path`,
+/// read and written without creating it or changing its schema.
+fn open_current_schema_only(path: &std::path::Path) -> Result<Connection, String> {
+    use rusqlite::OpenFlags;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("Open user partitions DB without creating it: {e}"))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|e| format!("Prepare user partitions DB: {e}"))?;
+    match current_schema_version(&conn)?.as_deref() {
+        Some(SCHEMA_VERSION) => Ok(conn),
+        _ => Err(
+            "the profile database is not at this build's schema; a deferred write does not upgrade it"
+                .to_string(),
+        ),
+    }
+}
+
 pub fn init_empty_db(app: &AppHandle) -> Result<(), String> {
     let _conn = open_or_init(app)?;
     Ok(())
@@ -1168,8 +1203,8 @@ fn profile_dedup_key(
     let provider_id = value_str(profile, &["providerId", "provider_id"]);
     // Host and user name as saved, untrimmed: `dedup_key` folds them itself,
     // and the WebDAV key reads the server field the way each connect does,
-    // where a trailing space decides which port AeroCloud reads
-    // (`h.test/dav:123 ` is not `h.test/dav:123`). A trimmed copy would tag
+    // where a leading space hides the scheme from AeroCloud's URL
+    // (` https://h.test:8443` is not `https://h.test:8443`). A trimmed copy would tag
     // another identity than the key the storage summary groups by, the TS
     // `getStorageDedupKey` on the raw profile (review on #1718, round 5).
     let host = value_raw_str(profile, &["host", "hostname", "endpoint"]).unwrap_or("");
@@ -2212,6 +2247,11 @@ impl ProfileListLock {
                 _file: file,
             });
         }
+        // Another writer holds the lock: this writer is about to wait.
+        #[cfg(test)]
+        if let Some(blocked) = PROFILE_LIST_LOCK_BLOCKED.lock().unwrap().take() {
+            blocked();
+        }
         let wait_for_it = || {
             let deadline = std::time::Instant::now() + wait;
             loop {
@@ -2862,7 +2902,7 @@ fn insert_profiles_with_dek(
         tracing::warn!("Profile names checked without the previous list: {e}");
         Vec::new()
     });
-    let (profiles, renamed) = crate::util::profile_name::unique_profile_names(&previous, profiles);
+    let (profiles, renamed) = settle_written_profiles(&previous, profiles);
     for r in &renamed {
         tracing::info!(
             "Profile {} saved as {:?}: {:?} is already another profile's name",
@@ -2873,6 +2913,22 @@ fn insert_profiles_with_dek(
     }
     insert_profile_rows(tx, root_secret, user_id, dek, &profiles)?;
     Ok(profiles)
+}
+
+/// What every write of a profile list stores, against the list it replaces:
+/// no two profiles of one name (the list being replaced decides who had a
+/// name first, `util::profile_name::unique_profile_names`), and no Jianguoyun
+/// `dav` answer a profile carried over from another endpoint
+/// (`jianguoyun_dav_folder::forget_moved_answers`). The partition write and
+/// the GUI's and the CLI's legacy-blob writes all store through it.
+pub fn settle_written_profiles(
+    previous: &[Value],
+    profiles: &[Value],
+) -> (Vec<Value>, Vec<crate::util::profile_name::RenamedProfile>) {
+    let (mut profiles, renamed) =
+        crate::util::profile_name::unique_profile_names(previous, profiles);
+    crate::jianguoyun_dav_folder::forget_moved_answers(previous, &mut profiles);
+    (profiles, renamed)
 }
 
 /// `user_id`'s rows replaced by `profiles`, as given. Production writes reach
@@ -3568,7 +3624,33 @@ pub fn update_server_profiles_for(
     user_id: i64,
     apply: impl FnOnce(&mut Vec<Value>) -> bool,
 ) -> Result<(Vec<Value>, bool), String> {
+    update_server_profiles_for_under(conn, root_key, user_id, apply, |commit| commit())
+}
+
+/// [`update_server_profiles_for`] whose commit runs inside `commit_under`,
+/// for a writer whose authorization must still hold when the transaction
+/// commits (`CredentialStore::while_authorized`). `commit_under` gets the
+/// commit to run; an error from it rolls the transaction back.
+pub fn update_server_profiles_for_under(
+    conn: &mut Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+    commit_under: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(Vec<Value>, bool), String> {
     let _lock = ProfileListLock::acquire(conn)?;
+    update_server_profiles_held(conn, root_key, user_id, apply, commit_under)
+}
+
+/// [`update_server_profiles_for_under`] for a caller that holds the
+/// [`ProfileListLock`] of `conn`'s database.
+fn update_server_profiles_held(
+    conn: &mut Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+    commit_under: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> Result<(), String>,
+) -> Result<(Vec<Value>, bool), String> {
     let root_secret = user_crypto::secret_key_from_bytes(root_key);
     // The session before the reservation ([`SessionHold`]).
     let _session = hold_user_session(conn, user_id);
@@ -3585,8 +3667,13 @@ pub fn update_server_profiles_for(
         Ok((stored, true))
     })?;
     if written {
-        tx.commit()
-            .map_err(|e| format!("Commit update profiles: {e}"))?;
+        let mut tx = Some(tx);
+        commit_under(&mut || {
+            tx.take()
+                .ok_or_else(|| "Commit update profiles: already committed".to_string())?
+                .commit()
+                .map_err(|e| format!("Commit update profiles: {e}"))
+        })?;
     }
     Ok((stored, written))
 }
@@ -3912,7 +3999,7 @@ pub(crate) fn profile_moved_away(
     profile_id: &str,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = moved_away_key(user, profile_id);
     let marked = conn
         .query_row(
@@ -5049,7 +5136,7 @@ pub(crate) fn delete_user_credential_where(
     still_holds: &dyn Fn(&str) -> bool,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !partition_row_exists(&conn, user_id, credential_id)? {
         return Ok(false);
     }
@@ -5086,7 +5173,7 @@ pub(crate) fn refresh_user_credential(
     replacement: &str,
 ) -> Result<RefreshOutcome, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !partition_row_exists(&conn, user_id, credential_id)? {
         return Ok(RefreshOutcome::Changed);
     }
@@ -5168,7 +5255,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
             return vault();
         }
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let tx =
             rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("Begin conditional credential write: {e}"))?;
@@ -5191,7 +5278,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
                     return Err("refused (test)".to_string());
                 }
                 init_or_migrate_cli(store)?;
-                let conn = open_or_init_cli()?;
+                let conn = open_cli_for(store)?;
                 let Some(owner) = nonprofile_secret_owner(&conn)? else {
                     return Ok(());
                 };
@@ -5225,7 +5312,7 @@ pub(crate) fn replace_owner_aware_if_unchanged(
         return Ok(written);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let Some(user_id) = (match user {
         Some(user) => Some(user),
         // No active account: the vault, as the active reader reads it then
@@ -5713,7 +5800,7 @@ pub(crate) fn set_chain_deletions_raw(
     value: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     upsert_global_state(
@@ -5737,7 +5824,7 @@ pub(crate) fn chain_deletions(
         return Err("Read chain deletions: refused (test)".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = chain_deletion_key(store, owner, account)?;
     let record = DeletionRecord::read(&conn, &key)?;
     let now = now_ms();
@@ -5763,7 +5850,7 @@ pub(crate) fn begin_chain_deletion(
         return Err("Begin chain deletion: refused (test)".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let key = chain_deletion_key(store, owner, account)?;
     let this = this_process();
     let deletion = ChainDeletion {
@@ -5804,7 +5891,7 @@ pub(crate) fn end_chain_deletion(
             return Err("End chain deletion: refused (test)".to_string());
         }
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let key = chain_deletion_key(store, owner, account)?;
         update_chain_deletions(&conn, &key, |record| {
             let before = record.running.len();
@@ -5888,7 +5975,7 @@ fn running_chain_deletions(
     account: &str,
 ) -> Result<Vec<String>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let record = DeletionRecord::read(&conn, &chain_deletion_key(store, owner, account)?)?;
     Ok(record
         .running
@@ -8378,7 +8465,7 @@ pub fn resolve_active_credential(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     match active_user_id(&conn)? {
         None => {
             let publish = CredentialPublishLock::acquire_shared(&conn)?;
@@ -8405,7 +8492,7 @@ pub fn resolve_credential_for_user(
         return read_legacy_only_credential(store, credential_id);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     read_credential_for_user(&conn, store, user_id, credential_id)
 }
 
@@ -8462,7 +8549,7 @@ fn read_legacy_only_credential(
             LegacyOnlyCopies::OwnersRow(owner) => owner,
         };
         init_or_migrate_cli(store)?;
-        let conn = open_or_init_cli()?;
+        let conn = open_cli_for(store)?;
         let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
         match read_checked_row_with(&conn, &root_key, owner, credential_id, &read_secret)? {
             CheckedRow::Value(value) => Ok(Some(value)),
@@ -8504,7 +8591,7 @@ pub fn resolve_active_credential_owner_aware(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let publish = CredentialPublishLock::acquire_shared(&conn)?;
     let read_secret = |key: &str| get_optional_secret(store, key);
     let value = match active_user_id(&conn)? {
@@ -8528,7 +8615,7 @@ pub fn resolve_credential_for_user_owner_aware(
         return read_legacy_only_credential(store, credential_id);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     read_credential_for_user_owner_aware(&conn, store, user_id, credential_id)
 }
 
@@ -8550,7 +8637,7 @@ pub(crate) fn resolve_owner_aware_checked(
         return read_legacy_only_credential(store, credential_id).map(checked);
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let user_id = match user {
         Some(user_id) => user_id,
         None => match active_user_id(&conn)? {
@@ -8629,7 +8716,7 @@ pub(crate) fn another_account_may_hold_session(
     uid: &str,
 ) -> Result<bool, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let rows = conn
         .prepare(&format!(
             "SELECT user_id, credential_id FROM user_credentials
@@ -8777,7 +8864,7 @@ pub(crate) fn index_proton_session(
     credential_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     with_user_dek(&conn, &root_secret, user_id, |id, dek| {
@@ -8885,7 +8972,7 @@ pub(crate) fn other_accounts_holding_session(
     uid: &str,
 ) -> Result<OtherAccounts, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     other_accounts_holding_session_in(&conn, &root_key, user, uid)
 }
@@ -9589,7 +9676,7 @@ fn store_credential_for_user_as(
     signed_in: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
     let write = if signed_in {
         set_signed_in_credential_for
@@ -9927,6 +10014,14 @@ fn clear_published_vault_record_standalone(
 #[cfg(test)]
 type DualWriteHook = RefCell<Option<Box<dyn FnOnce()>>>;
 
+/// Runs once when a writer finds [`ProfileListLock`] held by another and is
+/// about to wait for it, on whatever thread that writer runs (a runtime
+/// worker, unlike the thread-local [`DualWriteHook`]s). A test that holds
+/// the lock learns the exact moment another write blocks on it.
+#[cfg(test)]
+pub(crate) static PROFILE_LIST_LOCK_BLOCKED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
 #[cfg(test)]
 thread_local! {
     /// Runs once on this thread in the next [`store_vault_then_mirror`],
@@ -10083,7 +10178,7 @@ pub fn user_credentials_of_type(
     credential_type: &str,
 ) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let ids = user_credential_ids_of_type(&conn, user_id, credential_type)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let mut rows = Vec::with_capacity(ids.len());
@@ -11933,6 +12028,15 @@ fn run_eager_credential_migration_cli(conn: &Connection, store: &CredentialStore
 /// would plan again; on a database with a schema it writes no profile row, and
 /// neither do the schema upgrades.
 pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, String> {
+    // A store bound to a vault session (a deferred write) migrates and
+    // initializes nothing: [`open_cli_for`] opens only a database already at
+    // this build's schema, so no step of a schema upgrade, a first
+    // initialization or a migration pass runs after the vault may have
+    // locked (review on #1712).
+    if store.is_bound_to_session() {
+        open_cli_for(store)?;
+        return Ok(already_migrated_report());
+    }
     let mut conn = open_or_init_cli()?;
     // Same cascade as the GUI path (`init_or_migrate`): bring an existing
     // database forward (v2 -> v3 -> v4) before falling through to the
@@ -11962,13 +12066,13 @@ pub fn init_or_migrate_cli(store: &CredentialStore) -> Result<MigrationReport, S
 
 pub fn cli_list_users(store: &CredentialStore) -> Result<Vec<UserMetadata>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     list_users(&conn)
 }
 
 pub fn cli_get_active_user(store: &CredentialStore) -> Result<Option<UserMetadata>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     get_active_user(&conn)
 }
 
@@ -11980,7 +12084,7 @@ pub fn cli_create_user(
     passphrase: Option<&str>,
 ) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = create_user(
         &mut conn,
@@ -12000,7 +12104,7 @@ pub fn cli_unlock_user(
     passphrase: Option<&str>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = unlock_user(&conn, &root_key, user_id, passphrase);
     // MUV-2 lazy: a passphrase account's DEK is now primed, so migrate its
@@ -12020,7 +12124,7 @@ pub fn cli_unlock_user_transient(
     passphrase: Option<&str>,
 ) -> Result<UserUnlockStatus, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = unlock_user_transient(&conn, &root_key, user_id, passphrase);
     if result.is_ok() {
@@ -12036,7 +12140,7 @@ pub fn cli_verify_user_passphrase(
     passphrase: Option<&str>,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = verify_user_passphrase(&conn, &root_key, user_id, passphrase);
     root_key.zeroize();
@@ -12050,7 +12154,7 @@ pub fn cli_change_user_passphrase(
     new_passphrase: Option<&str>,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = change_user_passphrase(&conn, &root_key, user_id, old_passphrase, new_passphrase);
     root_key.zeroize();
@@ -12059,25 +12163,25 @@ pub fn cli_change_user_passphrase(
 
 pub fn cli_set_active_user(store: &CredentialStore, user_id: i64) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     set_active_user(&conn, user_id)
 }
 
 pub fn cli_rename_user(store: &CredentialStore, user_id: i64, name: &str) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     rename_user(&conn, user_id, name)
 }
 
 pub fn cli_reorder_users(store: &CredentialStore, user_ids: &[i64]) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     reorder_users(&mut conn, user_ids)
 }
 
 pub fn cli_delete_user(store: &CredentialStore, user_id: i64) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     delete_user(&mut conn, user_id)
 }
 
@@ -12090,13 +12194,13 @@ pub fn cli_set_default_user(
     make_default: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     set_default_user(&mut conn, user_id, make_default)
 }
 
 pub fn cli_storage_stats(store: &CredentialStore) -> Result<Vec<UserStorageStats>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     user_storage_stats(&conn)
 }
 
@@ -12111,7 +12215,7 @@ pub fn cli_lock_session() {
 /// user exists (uncommon, migration always creates `default`).
 pub fn cli_list_active_server_profiles(store: &CredentialStore) -> Result<Vec<Value>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = list_active_server_profiles(&conn, &root_key);
     root_key.zeroize();
@@ -12214,7 +12318,7 @@ pub fn cli_list_server_profiles_for_user(
     user_id: i64,
 ) -> Result<Vec<Value>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = list_server_profiles_for(&conn, &root_key, user_id);
     root_key.zeroize();
@@ -12238,7 +12342,7 @@ pub fn cli_replace_server_profiles_for_user(
 ) -> Result<Vec<Value>, String> {
     let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
     init_or_migrate_cli(store).map_err(unavailable)?;
-    let mut conn = open_or_init_cli().map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = replace_server_profiles_for(&mut conn, &root_key, user_id, profiles);
     root_key.zeroize();
@@ -12253,9 +12357,56 @@ pub fn cli_update_server_profiles_for_user(
 ) -> Result<(Vec<Value>, bool), String> {
     let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
     init_or_migrate_cli(store).map_err(unavailable)?;
-    let mut conn = open_or_init_cli().map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
-    let result = update_server_profiles_for(&mut conn, &root_key, user_id, apply);
+    // A store reopened for a deferred write (a Jianguoyun answer) commits
+    // only while the vault session it was bound to is still open (review
+    // on #1712, M06 and M15); any other store commits as before.
+    let result = update_server_profiles_for_under(&mut conn, &root_key, user_id, apply, |commit| {
+        store.while_authorized(commit)
+    });
+    root_key.zeroize();
+    result
+}
+
+/// [`cli_update_server_profiles_for_user`] whose change lands only while
+/// `check` holds, with no credential published between the two: `check` runs
+/// under the [`ProfileListLock`] and then the exclusive credential publish
+/// lock, the order a profile and credential save takes them
+/// ([`save_profiles_and_credential_at_revision`], [`store_profile_credential`]),
+/// before the transaction opens and never inside it, and both stay held until
+/// the transaction commits. A credential read in `check` reads through the
+/// publish lock this thread holds. An error from `check` writes nothing and is
+/// returned as it is.
+pub fn cli_update_server_profiles_for_user_while(
+    store: &CredentialStore,
+    user_id: i64,
+    check: impl FnOnce() -> Result<(), String>,
+    apply: impl FnOnce(&mut Vec<Value>) -> bool,
+) -> Result<(Vec<Value>, bool), String> {
+    let unavailable = |e: String| format!("{PARTITION_UNAVAILABLE}: {e}");
+    init_or_migrate_cli(store).map_err(unavailable)?;
+    let mut conn = open_cli_for(store).map_err(unavailable)?;
+    // The check is only a check while both locks really exclude the other
+    // writers: on a filesystem without file locks each acquisition succeeds
+    // without holding anything, so the change is refused before `check` runs.
+    // An in-memory database has no lock, and a publish lock this thread
+    // already holds exclusively comes back as `None`: both are accepted.
+    let lock = ProfileListLock::acquire(&conn)?;
+    if lock.as_ref().is_some_and(|lock| !lock.is_exclusive()) {
+        return Err(NO_FILE_LOCKS.to_string());
+    }
+    let _lock = lock;
+    let publish = CredentialPublishLock::acquire_exclusive()?;
+    if publish.as_ref().is_some_and(|publish| !publish.exclusive) {
+        return Err(NO_FILE_LOCKS.to_string());
+    }
+    let _publish = publish;
+    check()?;
+    let mut root_key = store.derive_user_partition_wrapping_key();
+    let result = update_server_profiles_held(&mut conn, &root_key, user_id, apply, |commit| {
+        store.while_authorized(commit)
+    });
     root_key.zeroize();
     result
 }
@@ -12356,7 +12507,7 @@ pub fn cli_get_active_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = get_active_user_setting(&conn, &root_key, scope);
     root_key.zeroize();
@@ -12374,7 +12525,7 @@ pub fn cli_set_active_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = set_active_user_setting(&conn, &root_key, scope, value);
     root_key.zeroize();
@@ -12396,7 +12547,7 @@ pub fn cli_get_user_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = get_user_setting_for(&conn, &root_key, user_id, scope);
     root_key.zeroize();
@@ -12416,7 +12567,7 @@ pub fn cli_set_user_setting(
         return Err("USER_SETTING_RESERVED_SCOPE".to_string());
     }
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = set_user_setting_for(&conn, &root_key, user_id, scope, value);
     root_key.zeroize();
@@ -12491,7 +12642,7 @@ pub fn mcp_list_server_profiles(
         other => other,
     };
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let active = match user {
         Some(id) => list_users(&conn)?
             .into_iter()
@@ -12543,6 +12694,156 @@ pub(crate) fn read_legacy_server_profiles_blob(
     serde_json::from_str(&raw).map_err(|e| format!("Failed to parse profiles: {e}"))
 }
 
+/// The endpoint a GUI connect is about to open, sent with the settle request:
+/// the answer describes the stored profile the factory read, so it is
+/// returned only when that profile still names this endpoint.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettleEndpoint {
+    pub host: Option<String>,
+    pub port: Option<u64>,
+    /// The WebDAV scheme the connect uses (`http`, `https`, or none for the
+    /// default), as the GUI sends it in `tls_mode`.
+    #[serde(default)]
+    pub scheme: Option<String>,
+    pub username: Option<String>,
+    /// Whether the connect skips authentication (the WebDAV `anonymous`
+    /// option): an answer recorded in the other mode is not about this
+    /// connection (review on #1712, M08).
+    #[serde(default)]
+    pub anonymous: bool,
+}
+
+impl SettleEndpoint {
+    /// Whether `profile` names this endpoint: the same URL opened and user
+    /// ([`crate::jianguoyun_dav_folder::endpoint_of`]): a Quick Connect form
+    /// edited to another path, scheme or port, or a profile edited to another
+    /// server after the form was filled, does not.
+    pub fn describes(&self, profile: &Value) -> bool {
+        crate::jianguoyun_dav_folder::endpoint_of(profile)
+            == (
+                crate::jianguoyun_dav_folder::endpoint_url(
+                    crate::jianguoyun_dav_folder::filled_host(
+                        self.host.as_deref(),
+                        self.username.as_deref(),
+                    )
+                    .as_deref(),
+                    self.port,
+                    self.scheme.as_deref(),
+                ),
+                self.username.as_deref(),
+            )
+            && crate::jianguoyun_dav_folder::anonymous(profile) == self.anonymous
+    }
+
+    /// The settle's answer for this endpoint: the answer probed for
+    /// `settled_profile` when that profile names this endpoint, else None.
+    pub fn answer(&self, settled_profile: &Value, settled: Option<bool>) -> Option<bool> {
+        settled.filter(|_| self.describes(settled_profile))
+    }
+}
+
+/// Ask the server once whether the Jianguoyun account behind
+/// `saved_server_id` has a real top-level `dav` folder and record the answer
+/// in the profile (`jianguoyun_dav_folder`), so the start-folder readers keep
+/// a real one as written. The GUI calls it before reading the start folder
+/// of a saved connect. `Ok(None)` when the profile does not match the probe
+/// rule, so no connection is opened for it, and when the profile the probe
+/// ran for no longer names `expected_endpoint`: that answer is recorded for
+/// the profile but says nothing about the endpoint this connect opens.
+///
+/// The command captures the active account once, before its gate read, and
+/// the probe runs under that account
+/// (`mcp::pool::create_provider_from_vault_for_account`): the profile read,
+/// the credentials, the short-lived probe provider and the record all belong
+/// to it, even when another account becomes active meanwhile (T1/T9).
+#[tauri::command]
+pub async fn settle_saved_jianguoyun_dav_folder(
+    saved_server_id: String,
+    expected_endpoint: SettleEndpoint,
+    connect_token: Option<String>,
+    cancel_registry: tauri::State<'_, crate::provider_commands::ConnectionCancelRegistry>,
+) -> Result<Option<bool>, String> {
+    let store = CredentialStore::from_cache().ok_or_else(|| "STORE_NOT_READY".to_string())?;
+    let user_id = cli_get_active_user(&store)?.map(|user| user.id);
+    settle_saved_under(
+        &store,
+        user_id,
+        saved_server_id,
+        expected_endpoint,
+        cancel_registry.inner(),
+        connect_token.as_deref(),
+    )
+    .await
+}
+
+/// [`settle_saved_jianguoyun_dav_folder`] under `user_id`, the account
+/// captured before the gate read: the probe reads the profile and its
+/// credentials from that account and records the answer there, even when
+/// another account becomes active meanwhile (`None`, no account, is
+/// [`LEGACY_ONLY_ACCOUNT`]).
+pub(crate) async fn settle_saved_under(
+    store: &CredentialStore,
+    user_id: Option<i64>,
+    saved_server_id: String,
+    expected_endpoint: SettleEndpoint,
+    cancel_registry: &crate::provider_commands::ConnectionCancelRegistry,
+    connect_token: Option<&str>,
+) -> Result<Option<bool>, String> {
+    let account = user_id.unwrap_or(LEGACY_ONLY_ACCOUNT);
+    let profiles = mcp_list_server_profiles(store, Some(account))?;
+    let profile = profiles
+        .iter()
+        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(saved_server_id.as_str()))
+        .cloned()
+        .ok_or_else(|| format!("Profile '{saved_server_id}' not found"))?;
+    if !crate::jianguoyun_dav_folder::needs_probe(&profile) {
+        return Ok(None);
+    }
+    // The factory builds (but does not connect) the real provider on the
+    // settled start folder; only its probe answer is needed here, and the
+    // unconnected provider is dropped.
+    settle_detached(cancel_registry, connect_token, SETTLE_WAIT, async move {
+        let (_provider, _, _, _, settled_profile, _, settled, _) =
+            crate::mcp::pool::create_provider_from_vault_for_account(&saved_server_id, account)
+                .await?;
+        Ok(expected_endpoint.answer(&settled_profile, settled))
+    })
+    .await
+}
+
+/// How long the GUI connect waits for its settle: the probe's own budget
+/// (`jianguoyun_dav_folder::PROBE_DEADLINE`, connection and `stat`) plus
+/// room for the profile read and an uncontended answer write.
+pub(crate) const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Runs the settle on a task of its own and waits for it under the connect
+/// token, at most `wait`: an Escape ends the wait at once, and so does the
+/// limit (as an unknown answer, `Ok(None)`, so the current rule decides),
+/// even while the answer's write waits for the profile-list lock (up to a
+/// minute, on its own thread); the write goes on on that thread and lands
+/// if the lock frees while the app still runs, as the answer is certain;
+/// otherwise the next connect asks again. The task is spawned inside the guarded future,
+/// so a connect cancelled before it registered (an Escape that arrived
+/// first) never starts the probe at all.
+pub(crate) async fn settle_detached<F>(
+    cancel_registry: &crate::provider_commands::ConnectionCancelRegistry,
+    connect_token: Option<&str>,
+    wait: std::time::Duration,
+    settle: F,
+) -> Result<Option<bool>, String>
+where
+    F: std::future::Future<Output = Result<Option<bool>, String>> + Send + 'static,
+{
+    crate::provider_commands::run_cancellable_connect(cancel_registry, connect_token, async move {
+        match tokio::time::timeout(wait, tokio::spawn(settle)).await {
+            Ok(joined) => joined.map_err(|e| format!("Jianguoyun dav probe task failed: {e}"))?,
+            Err(_) => Ok(None),
+        }
+    })
+    .await
+}
+
 /// CLI bridge: read a credential preferring the per-user store and falling back
 /// to the legacy vault (MUV-2 rollout net). MUV-3 points the CLI's credential
 /// resolution at this.
@@ -12552,7 +12853,7 @@ pub fn cli_read_credential_with_fallback(
     credential_id: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = read_credential_with_fallback(&conn, store, &root_key, user_id, credential_id);
     root_key.zeroize();
@@ -12575,7 +12876,7 @@ pub fn cli_relocate_server_profile(
     remove_from_source: bool,
 ) -> Result<ProfileRelocation, String> {
     init_or_migrate_cli(store)?;
-    let mut conn = open_or_init_cli()?;
+    let mut conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let result = relocate_server_profile_and_credentials(
         &mut conn,
@@ -12596,7 +12897,7 @@ pub fn cli_relocate_server_profile(
 /// or `Err("USER_NOT_FOUND: <name>")` if the canonical lookup fails.
 pub fn cli_find_user_by_name(store: &CredentialStore, name: &str) -> Result<UserMetadata, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let (_, canonical) = normalize_name(name)?;
     let users = list_users(&conn)?;
     users
@@ -12627,7 +12928,7 @@ pub fn cli_peer_identity_store(
     force: bool,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     if !force && crate::peer_identity::identity_public_id(&conn, user_id)?.is_some() {
         return Err("PEER_IDENTITY_EXISTS".to_string());
     }
@@ -12646,7 +12947,7 @@ pub fn cli_peer_identity_show(
     user_id: i64,
 ) -> Result<Option<String>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::identity_public_id(&conn, user_id)
 }
 
@@ -12656,7 +12957,7 @@ pub fn cli_peer_identity_load(
     user_id: i64,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -12674,7 +12975,7 @@ pub fn cli_peer_contact_add(
     alias: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::add_contact(&conn, user_id, contact_id, alias)
 }
 
@@ -12684,7 +12985,7 @@ pub fn cli_peer_contact_list(
     user_id: i64,
 ) -> Result<Vec<(String, String)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::list_contacts(&conn, user_id)
 }
 
@@ -12695,7 +12996,7 @@ pub fn cli_peer_contact_remove(
     contact_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::remove_contact(&conn, user_id, contact_id)
 }
 
@@ -12709,7 +13010,7 @@ pub fn cli_peer_drive_store(
     content_key: &[u8],
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -12726,7 +13027,7 @@ pub fn cli_peer_drive_load(
     namespace_id: &str,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     let mut root_key = store.derive_user_partition_wrapping_key();
     let root_secret = user_crypto::secret_key_from_bytes(&root_key);
     let result = with_user_dek(&conn, &root_secret, user_id, |_uid, dek| {
@@ -13056,7 +13357,7 @@ pub fn cli_peer_drive_list(
     user_id: i64,
 ) -> Result<Vec<(String, String)>, String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::list_drives(&conn, user_id)
 }
 
@@ -13067,7 +13368,7 @@ pub fn cli_peer_drive_forget(
     namespace_id: &str,
 ) -> Result<(), String> {
     init_or_migrate_cli(store)?;
-    let conn = open_or_init_cli()?;
+    let conn = open_cli_for(store)?;
     crate::peer_identity::delete_drive(&conn, user_id, namespace_id)
 }
 
@@ -13795,7 +14096,7 @@ fn store_legacy_server_profiles_at(
     } else {
         profiles
     };
-    let (stored, _) = crate::util::profile_name::unique_profile_names(&held, &to_store);
+    let (stored, _) = settle_written_profiles(&held, &to_store);
     // The account the read was bound to must still be the active one: an
     // active account that is not it, including one that appeared after an
     // account-free read, refuses the write before any key is touched. The
@@ -14504,6 +14805,211 @@ pub(crate) fn wait_for_the_session_without_reserving<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
+    /// Escape ends a settle whose answer's write waits for the profile-list
+    /// lock: the write waits as `ProfileListLock::acquire_within` does (a
+    /// blocking wait on a runtime worker, `block_in_place`), and the cancel
+    /// returns well before that wait is over (review on #1712).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escape_ends_a_settle_whose_record_waits_for_the_profile_list_lock() {
+        let registry =
+            std::sync::Arc::new(crate::provider_commands::ConnectionCancelRegistry::default());
+        let canceller = registry.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.cancel("settle-token");
+        });
+        let started = std::time::Instant::now();
+        let outcome =
+            super::settle_detached(&registry, Some("settle-token"), super::SETTLE_WAIT, async {
+                tokio::task::block_in_place(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(4))
+                });
+                Ok(Some(true))
+            })
+            .await;
+        assert_eq!(
+            outcome,
+            Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the cancel waited for the write: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The GUI wait ends at its limit as an unknown answer, and the settle
+    /// still finishes in the background: a certain answer whose write waits
+    /// on another writer is not lost, and the connect does not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_settle_past_its_wait_reads_as_unknown_and_still_finishes() {
+        let registry = crate::provider_commands::ConnectionCancelRegistry::default();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let started = tokio::time::Instant::now();
+        let outcome = super::settle_detached(
+            &registry,
+            Some("slow-token"),
+            std::time::Duration::from_secs(1),
+            async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let _ = done_tx.send(());
+                Ok(Some(true))
+            },
+        )
+        .await;
+        assert_eq!(outcome, Ok(None));
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(1));
+        done_rx
+            .await
+            .expect("the settle finished in the background");
+    }
+
+    /// An Escape that arrived before the settle registered (the registry
+    /// keeps it as an early cancel) ends the settle before it starts: the
+    /// probe never opens a connection and never writes an answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_settle_cancelled_before_it_registers_never_starts() {
+        let registry = crate::provider_commands::ConnectionCancelRegistry::default();
+        registry.cancel("early-token");
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let outcome = super::settle_detached(
+            &registry,
+            Some("early-token"),
+            super::SETTLE_WAIT,
+            async move {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(true))
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            Err(crate::provider_commands::CONNECT_CANCELLED.to_string())
+        );
+        // Give a task that was spawned anyway the time to run.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "the settle ran after an early cancel"
+        );
+    }
+
+    /// The settle answer is returned only for the endpoint the connect opens.
+    /// M08 (review on #1712): a settle endpoint describes a profile only in
+    /// the same authentication mode, so an anonymous connect never reads the
+    /// answer an authenticated one recorded, nor the other way round.
+    #[test]
+    fn a_settle_endpoint_is_bound_to_the_authentication_mode() {
+        let profile = |anonymous: bool| {
+            serde_json::json!({
+                "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c",
+                "options": { "anonymous": anonymous },
+            })
+        };
+        let endpoint = |anonymous: bool| super::SettleEndpoint {
+            host: Some("https://dav.jianguoyun.com/dav".to_string()),
+            port: None,
+            scheme: None,
+            username: Some("a@b.c".to_string()),
+            anonymous,
+        };
+        assert!(endpoint(false).describes(&profile(false)));
+        assert!(endpoint(true).describes(&profile(true)));
+        assert!(!endpoint(true).describes(&profile(false)));
+        assert!(!endpoint(false).describes(&profile(true)));
+        // The GUI sends no `anonymous` for an authenticated connect.
+        let sent: super::SettleEndpoint = serde_json::from_value(serde_json::json!({
+            "host": "https://dav.jianguoyun.com/dav", "port": null, "scheme": null,
+            "username": "a@b.c",
+        }))
+        .unwrap();
+        assert!(!sent.anonymous);
+    }
+
+    #[test]
+    fn a_settle_answer_describes_only_the_endpoint_it_was_probed_for() {
+        let profile = serde_json::json!({
+            "host": "https://dav.jianguoyun.com/dav",
+            "port": 443,
+            "username": "user@example.test",
+        });
+        let endpoint = |host: &str, username: &str| super::SettleEndpoint {
+            anonymous: false,
+            host: Some(host.to_string()),
+            port: Some(443),
+            scheme: None,
+            username: Some(username.to_string()),
+        };
+        assert!(
+            endpoint("https://dav.jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test")
+                .describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/dav", "other@example.test").describes(&profile)
+        );
+        assert!(!super::SettleEndpoint {
+            anonymous: false,
+            host: None,
+            port: None,
+            scheme: None,
+            username: None
+        }
+        .describes(&profile));
+        // The scheme and the host name are case-insensitive: a connect that
+        // spells them otherwise opens the same URL. The path is not.
+        assert!(
+            endpoint("HTTPS://DAV.Jianguoyun.com/dav", "user@example.test").describes(&profile)
+        );
+        assert!(
+            !endpoint("https://dav.jianguoyun.com/DAV", "user@example.test").describes(&profile)
+        );
+        // A URL with a scheme names its own port: the port field does not
+        // move the endpoint (the connection ignores it).
+        assert!(super::SettleEndpoint {
+            anonymous: false,
+            host: Some("https://dav.jianguoyun.com/dav".to_string()),
+            port: Some(8443),
+            scheme: Some("http".to_string()),
+            username: Some("user@example.test".to_string()),
+        }
+        .describes(&profile));
+        // Without a scheme it does: another port is another service, and a
+        // profile saved with no port is the connect's default 443.
+        let bare = serde_json::json!({
+            "host": "dav.jianguoyun.com/dav",
+            "username": "user@example.test",
+        });
+        let bare_endpoint = |port: u64, scheme: Option<&str>| super::SettleEndpoint {
+            anonymous: false,
+            host: Some("dav.jianguoyun.com/dav".to_string()),
+            port: Some(port),
+            scheme: scheme.map(str::to_string),
+            username: Some("user@example.test".to_string()),
+        };
+        assert!(bare_endpoint(443, None).describes(&bare));
+        assert!(!bare_endpoint(8443, None).describes(&bare));
+        // So does the scheme: the default on 443 is https, so an explicit
+        // https is the same URL and http is another service.
+        assert!(bare_endpoint(443, Some("https")).describes(&bare));
+        assert!(!bare_endpoint(443, Some("http")).describes(&bare));
+        let mut bare_http = bare.clone();
+        bare_http["options"] = serde_json::json!({ "webdavScheme": "http" });
+        assert!(bare_endpoint(443, Some("http")).describes(&bare_http));
+        assert!(!bare_endpoint(443, None).describes(&bare_http));
+        // The probe's answer for that profile reaches only a connect to it.
+        let same = endpoint("https://dav.jianguoyun.com/dav", "user@example.test");
+        let other = endpoint("https://dav.jianguoyun.com/two/dav", "user@example.test");
+        assert_eq!(same.answer(&profile, Some(true)), Some(true));
+        assert_eq!(same.answer(&profile, Some(false)), Some(false));
+        assert_eq!(other.answer(&profile, Some(true)), None);
+        assert_eq!(other.answer(&profile, Some(false)), None);
+        assert_eq!(same.answer(&profile, None), None);
+    }
+
     use super::*;
     use rusqlite::params;
     use serde_json::json;
@@ -14600,6 +15106,133 @@ mod tests {
         let mut permissions = std::fs::metadata(path).unwrap().permissions();
         permissions.set_readonly(false);
         std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    /// The GUI's legacy-store write settles its list as the partition does:
+    /// a profile edited to another server URL is stored without the
+    /// Jianguoyun `dav` answer about the old one (review on #1712).
+    #[test]
+    fn a_legacy_store_write_that_moves_the_endpoint_drops_the_dav_answer() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(dir.path());
+        let (db, _account_a, account_b) = readonly_active_account_db(&test_root());
+        let vault_path = dir.path().join("vault.db");
+        CredentialStore::write_test_vault(&vault_path, &test_root());
+        CredentialStore::cache_vault(vault_path.clone(), test_root());
+        let store = CredentialStore::from_verified_key(&vault_path, &test_root());
+        let profile = |host: &str| {
+            json!({"id": "srv_dav", "name": "Dav", "providerId": "jianguoyun",
+                   "host": host, "username": "a@b.c", "jianguoyunDavFolder": "present"})
+        };
+        let held = vec![profile("https://files.example.test/one/dav")];
+        store
+            .store(LEGACY_PROFILES_BLOB, &serde_json::to_string(&held).unwrap())
+            .unwrap();
+        let written = store_legacy_server_profiles_at(
+            &store,
+            &db,
+            vec![profile("https://files.example.test/two/dav")],
+            Some(held),
+            Some(account_b),
+            None,
+        );
+        let blob = store.get(LEGACY_PROFILES_BLOB).unwrap();
+        restore_write_bit(&db);
+        CredentialStore::clear_cache();
+        let written = written.unwrap();
+        assert!(
+            written[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            written[0]
+        );
+        let stored: Vec<Value> = serde_json::from_str(&blob).unwrap();
+        assert!(
+            stored[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            stored[0]
+        );
+    }
+
+    /// The GUI edit `https://files.example.test/one/dav` to
+    /// `files.example.test/one/dav` on port 443 opens the same WebDAV
+    /// endpoint, so the stored `dav` answer stays and an uncertain probe
+    /// still opens the real `/dav/` folder; a port that really moves the
+    /// endpoint (8443) still drops it (review on #1712).
+    #[test]
+    fn a_legacy_store_write_to_an_equal_default_port_spelling_keeps_the_dav_answer() {
+        let _env = crate::test_env::lock();
+        let _guard = test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let _root = LegacyStoreDataRoot::new(dir.path());
+        let (db, _account_a, account_b) = readonly_active_account_db(&test_root());
+        let vault_path = dir.path().join("vault.db");
+        CredentialStore::write_test_vault(&vault_path, &test_root());
+        CredentialStore::cache_vault(vault_path.clone(), test_root());
+        let store = CredentialStore::from_verified_key(&vault_path, &test_root());
+        let profile = |id: &str, host: &str, port: Option<u64>| {
+            let mut p = json!({"id": id, "name": "Dav", "providerId": "jianguoyun",
+                   "protocol": "webdav", "host": host, "username": "a@b.c",
+                   "initialPath": "/dav/", "jianguoyunDavFolder": "present"});
+            if let Some(port) = port {
+                p["port"] = json!(port);
+            }
+            p
+        };
+        let held = vec![
+            profile("srv_dav", "https://files.example.test/one/dav", None),
+            profile("srv_dav2", "https://files.example.test/two/dav", None),
+        ];
+        store
+            .store(LEGACY_PROFILES_BLOB, &serde_json::to_string(&held).unwrap())
+            .unwrap();
+        // The GUI edit: the scheme URL becomes a bare host on the default
+        // port for one profile, on a real other port for the other.
+        let written = store_legacy_server_profiles_at(
+            &store,
+            &db,
+            vec![
+                profile("srv_dav", "files.example.test/one/dav", Some(443)),
+                profile("srv_dav2", "files.example.test/two/dav", Some(8443)),
+            ],
+            Some(held),
+            Some(account_b),
+            None,
+        );
+        let blob = store.get(LEGACY_PROFILES_BLOB).unwrap();
+        restore_write_bit(&db);
+        CredentialStore::clear_cache();
+        let written = written.unwrap();
+        assert_eq!(
+            written[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            written[0]
+        );
+        // An uncertain probe keeps the written start: the profile still
+        // opens the real `/dav/` folder.
+        assert_eq!(
+            crate::profile_loader::profile_start_and_scope(&written[0]).start,
+            "/dav/"
+        );
+        assert!(
+            written[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            written[1]
+        );
+        let stored: Vec<Value> = serde_json::from_str(&blob).unwrap();
+        assert_eq!(
+            stored[0].get("jianguoyunDavFolder"),
+            Some(&json!("present")),
+            "{}",
+            stored[0]
+        );
+        assert!(
+            stored[1].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            stored[1]
+        );
     }
 
     /// The legacy-store write is bound to the account its read captured:
@@ -16544,6 +17177,53 @@ mod tests {
         );
         assert!(deleted.borrow().is_empty());
         assert!(private_tokens_aligned(&conn, owner).unwrap());
+    }
+
+    /// A saved profile edited to another server URL is stored without the
+    /// Jianguoyun `dav` answer about the old one; a write that keeps the
+    /// endpoint keeps the answer (review on #1712).
+    #[test]
+    fn a_profile_write_that_moves_the_endpoint_drops_the_dav_answer() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(1);
+        let root = test_root();
+        let user = create_passphrase_less_user(&mut conn, &root, "Dav", None, None).unwrap();
+        clear_user_session();
+        let profile = |host: &str| {
+            json!({"id": "srv_dav", "name": "Dav", "protocol": "webdav", "providerId": "jianguoyun",
+                   "host": host, "port": 443, "username": "a@b.c", "initialPath": "/dav/",
+                   "jianguoyunDavFolder": "present"})
+        };
+        let one = "https://files.example.test/one/dav";
+        replace_server_profiles_for(&mut conn, &root, user.id, &[profile(one)]).unwrap();
+        let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert_eq!(kept[0]["jianguoyunDavFolder"], "present");
+        // An import overwrite of the same target that respells only the
+        // case of the scheme and host name (`profile_import_plan::same_target`
+        // reads it as the same server) keeps the answer through the write.
+        let respelled = crate::profile_import_plan::overwrite_profile(
+            &kept[0],
+            &profile("HTTPS://FILES.example.test/one/dav"),
+        );
+        assert!(crate::profile_import_plan::same_target(
+            &kept[0], &respelled
+        ));
+        replace_server_profiles_for(&mut conn, &root, user.id, &[respelled]).unwrap();
+        let kept = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert_eq!(kept[0]["jianguoyunDavFolder"], "present", "{}", kept[0]);
+        replace_server_profiles_for(
+            &mut conn,
+            &root,
+            user.id,
+            &[profile("https://files.example.test/two/dav")],
+        )
+        .unwrap();
+        let moved = list_server_profiles_for(&conn, &root, user.id).unwrap();
+        assert!(
+            moved[0].get("jianguoyunDavFolder").is_none(),
+            "{}",
+            moved[0]
+        );
     }
 
     /// A private-token row the alignment inserted follows the vault chain a
@@ -19016,6 +19696,70 @@ mod tests {
             None,
             "the rowless owner reads the crashed publish's value as absent"
         );
+    }
+
+    /// Review on #1712 (round 13): the checked profile write must not run its
+    /// check or commit when the profile list lock and the credential publish
+    /// lock exclude nobody (a filesystem without file locks); where locks work
+    /// it runs the check and writes.
+    #[test]
+    fn the_checked_profile_write_refuses_without_file_locks_and_writes_with_them() {
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "user_partitions::tests::the_checked_profile_write_refuses_without_file_locks_and_writes_with_them",
+        ) {
+            return;
+        }
+        let _guard = test_lock();
+        let store = isolated_cli_store();
+        let owner = active_user_id(&open_or_init_cli().unwrap())
+            .unwrap()
+            .unwrap();
+        let profile = json!({"id": "p", "name": "before", "protocol": "ftp", "host": "h.test",
+                             "port": 21, "username": "u"});
+        cli_update_server_profiles_for_user(&store, owner, |list| {
+            list.push(profile.clone());
+            true
+        })
+        .unwrap();
+        let name_of = |store: &CredentialStore| {
+            let (list, _) = cli_update_server_profiles_for_user(store, owner, |_| false).unwrap();
+            list[0]["name"].as_str().unwrap().to_string()
+        };
+        let rename = |list: &mut Vec<Value>| {
+            list[0]["name"] = json!("after");
+            true
+        };
+
+        // No file locks: refused, `check` never runs, nothing is written.
+        let checked = std::cell::Cell::new(false);
+        NO_FILE_LOCKS_IN_TEST.set(true);
+        let refused = cli_update_server_profiles_for_user_while(
+            &store,
+            owner,
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            rename,
+        );
+        NO_FILE_LOCKS_IN_TEST.set(false);
+        assert_eq!(refused.unwrap_err(), NO_FILE_LOCKS);
+        assert!(!checked.get(), "check ran without an exclusive lock");
+        assert_eq!(name_of(&store), "before");
+
+        // Control: with working locks the check runs and the change lands.
+        let written = cli_update_server_profiles_for_user_while(
+            &store,
+            owner,
+            || {
+                checked.set(true);
+                Ok(())
+            },
+            rename,
+        );
+        written.unwrap();
+        assert!(checked.get());
+        assert_eq!(name_of(&store), "after");
     }
 
     /// Without file locks the publish goes on unlocked, and the fallback read
@@ -22022,6 +22766,41 @@ mod tests {
         assert_eq!(after[0], before[0]);
     }
 
+    /// N1 (review on #1712): the GUI save path
+    /// (`user_partitions_save_active_server_profiles`: launch secrets
+    /// stripped, then the list replaced) stores a duplicated Jianguoyun
+    /// profile with its `dav` answer under the new id, and a reload reads it
+    /// back.
+    #[test]
+    fn a_gui_duplicate_keeps_the_dav_answer_through_the_save_path() {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let field = crate::jianguoyun_dav_folder::FIELD;
+        let generation = crate::jianguoyun_dav_folder::GENERATION;
+        let mut original = json!({
+            "id": "srv_dav", "name": "dav", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "username": "a@b.c", "initialPath": "/dav/",
+        });
+        original[field] = json!("present");
+        original[generation] = json!(4);
+        let mut copy = original.clone();
+        copy["id"] = json!("srv_copy");
+        copy["name"] = json!("dav (copy)");
+        let mut profiles = vec![original, copy];
+        crate::launch_url::launch_secret::strip_from_profiles(&mut profiles);
+        replace_active_server_profiles(&mut conn, &root, &profiles).expect("save the copy");
+        let after = list_active_server_profiles(&conn, &root).expect("reload");
+        let copy = after
+            .iter()
+            .find(|p| p["id"] == "srv_copy")
+            .expect("the copy is stored");
+        assert_eq!(copy[field], "present");
+        // The counter is never the one a writer sends (review on #1712,
+        // M05): the copy, new to the list, starts without one.
+        assert!(copy.get(generation).is_none_or(Value::is_null), "{copy}");
+    }
+
     #[test]
     fn active_profiles_round_trip_through_encrypted_rows() {
         let _guard = test_lock();
@@ -24157,10 +24936,11 @@ mod tests {
 
     /// The cross-user tag is the identity the storage summary groups by: the
     /// key of the profile as saved, its server field untrimmed. A generic
-    /// WebDAV server field `h.test/dav:123 ` keys as `h.test` on 443 (the
-    /// trailing space hides the `:123` from AeroCloud), so another account's
-    /// `h.test` on 443 with the same user is found; `h.test/dav:123` without
-    /// the space is AeroCloud's port 123 and is not (control). The other
+    /// WebDAV server field ` https://h.test:8443` keys with AeroCloud's 443
+    /// beside the 8443 of the other surfaces (the leading space hides the
+    /// scheme from AeroCloud's URL), so another account's profile with the
+    /// same field is found, and `https://h.test:8443` without the space, 8443
+    /// everywhere, is not (control). The other
     /// protocols fold host and user name in `dedup_key` already, so a padded
     /// SFTP host still finds the unpadded one (control).
     #[test]
@@ -24178,9 +24958,9 @@ mod tests {
                 "host": host, "port": 443, "username": "alice",
             })
         };
-        let padded = webdav("padded", "h.test/dav:123 ");
-        let plain = webdav("plain", "h.test");
-        let path_port = webdav("path-port", "h.test/dav:123");
+        let padded = webdav("padded", " https://h.test:8443");
+        let same = webdav("same", " https://h.test:8443");
+        let plain = webdav("plain", "https://h.test:8443");
         let key_of = |profile: &Value| {
             dedup_key(&ProfileView {
                 id: profile["id"].as_str().unwrap(),
@@ -24194,23 +24974,20 @@ mod tests {
                 options: None,
             })
         };
-        // The facts the test stands on, read from the key itself.
-        assert_eq!(key_of(&padded), key_of(&plain));
-        assert_ne!(key_of(&path_port), key_of(&plain));
+        // The fact the test stands on, read from the key itself.
+        assert_ne!(key_of(&padded), key_of(&plain));
 
         replace_active_server_profiles(&mut conn, &root, std::slice::from_ref(&padded))
             .expect("save on default");
         set_active_user(&conn, other.id).expect("switch");
-        let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
-        assert_eq!(found.len(), 1, "the padded field is h.test on 443");
+        let found = cross_user_dedup_matches(&conn, &root, other.id, &same).expect("query");
+        assert_eq!(found.len(), 1, "the field as saved finds its twin");
         assert_eq!(found[0].user_id, default.id);
-
-        set_active_user(&conn, default.id).expect("switch back");
-        replace_active_server_profiles(&mut conn, &root, std::slice::from_ref(&path_port))
-            .expect("save on default");
-        set_active_user(&conn, other.id).expect("switch");
         let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
-        assert!(found.is_empty(), "h.test/dav:123 is port 123 for AeroCloud");
+        assert!(
+            found.is_empty(),
+            "AeroCloud opens 443 for the padded field, 8443 for the plain one"
+        );
 
         set_active_user(&conn, default.id).expect("switch back");
         let sftp = |id: &str, host: &str| {
@@ -24355,11 +25132,14 @@ mod tests {
     }
 
     /// A tag revision 2 made reads a trimmed copy of the server field:
-    /// `h.test/dav:123 ` was tagged as `h.test/dav:123`, AeroCloud's port 123,
-    /// while the profile as saved keys as `h.test` on 443. A list recorded at
-    /// revision 2 is made again by the first lookup of this build, so another
-    /// account's `h.test` on 443 finds it, the encrypted profile is left as it
-    /// was and the list is recorded at the current revision.
+    /// ` https://h.test:8443` was tagged as `https://h.test:8443`, 8443 on
+    /// every surface, while the profile as saved keys with AeroCloud's 443
+    /// beside it. A list recorded at revision 2 is made again by the first
+    /// lookup of this build, so another account's profile with the same
+    /// field finds it, the encrypted profile is left as it was and the list
+    /// is recorded at the current revision. Revision 2 never shipped (it came
+    /// and went inside #1718); the lists main writes carry no revision and
+    /// are covered by `cross_user_dedup_makes_old_tags_again_before_it_matches`.
     #[test]
     fn cross_user_dedup_makes_revision_2_tags_again_before_it_matches() {
         let _guard = test_lock();
@@ -24375,8 +25155,8 @@ mod tests {
                 "host": host, "port": 443, "username": "alice",
             })
         };
-        let padded = webdav("padded", "h.test/dav:123 ");
-        let plain = webdav("plain", "h.test");
+        let padded = webdav("padded", " https://h.test:8443");
+        let same = webdav("same", " https://h.test:8443");
         replace_server_profiles_for(&mut conn, &root, default.id, std::slice::from_ref(&padded))
             .expect("save on default");
 
@@ -24396,11 +25176,14 @@ mod tests {
                 options: None,
             })
         };
-        assert_ne!(key_of("h.test/dav:123"), key_of("h.test/dav:123 "));
+        assert_ne!(
+            key_of("https://h.test:8443"),
+            key_of(" https://h.test:8443")
+        );
         let revision_2_tag = user_crypto::metadata_tag(
             &user_crypto::secret_key_from_bytes(&root),
             b"dedup-key",
-            &key_of("h.test/dav:123"),
+            &key_of("https://h.test:8443"),
         )
         .unwrap();
         let blob = || -> Vec<u8> {
@@ -24424,7 +25207,7 @@ mod tests {
         )
         .unwrap();
 
-        let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
+        let found = cross_user_dedup_matches(&conn, &root, other.id, &same).expect("query");
         assert_eq!(
             found.iter().map(|m| m.user_id).collect::<Vec<_>>(),
             vec![default.id],

@@ -282,11 +282,13 @@ fn server_url_path(host: &str) -> &str {
 /// account does not have (measured live on 2026-12-08: the account root
 /// holds `Cloud/` and the default folder, no `dav/`, and the released CLI
 /// fails to list the start folder of such a profile). It is the root. A
-/// profile with an encrypted folder bound keeps it as written, so it goes on
-/// writing where it wrote before; `/dav/projects`, or `/dav` under a server
-/// URL without that path, is a folder of its own.
-fn is_legacy_jianguoyun_dav(path: &str, provider_id: &str, host: &str, bound: bool) -> bool {
-    !bound
+/// profile that keeps its written start folder (`keep_written`: an encrypted
+/// folder is bound, or the server said the account has a real `dav` folder,
+/// `jianguoyun_dav_folder::keeps_written_start`) keeps `/dav` as written, so
+/// it goes on writing where it wrote before; `/dav/projects`, or `/dav`
+/// under a server URL without that path, is a folder of its own.
+fn is_legacy_jianguoyun_dav(path: &str, provider_id: &str, host: &str, keep_written: bool) -> bool {
+    !keep_written
         && provider_id == "jianguoyun"
         && path.trim_end_matches('/') == "/dav"
         && server_url_path(host)
@@ -328,19 +330,19 @@ pub struct StartAndScope {
 /// (`profile_overlay_scope`). The GUI twin is `startAndScope` in
 /// `src/utils/legacyStartFolder.ts`; both run the case table
 /// `src/shared/start-and-scope-cases.json`. A Jianguoyun `/dav` that the
-/// server URL already names is the root too, unless an encrypted folder is
-/// bound (`bound`, [`is_legacy_jianguoyun_dav`]); any other folder is kept as
-/// written. `host` is the profile's server URL.
+/// server URL already names is the root too, unless the profile keeps its
+/// written start folder (`keep_written`, [`is_legacy_jianguoyun_dav`]); any
+/// other folder is kept as written. `host` is the profile's server URL.
 pub fn start_and_scope(
     initial_path: &str,
     remote_scope: &str,
     provider_id: &str,
     username: &str,
     host: &str,
-    bound: bool,
+    keep_written: bool,
 ) -> StartAndScope {
     let read = |path: &str| {
-        if is_legacy_jianguoyun_dav(path, provider_id, host, bound) {
+        if is_legacy_jianguoyun_dav(path, provider_id, host, keep_written) {
             "/".to_string()
         } else {
             strip_legacy_nextcloud_webdav_root(path, provider_id, username)
@@ -377,6 +379,36 @@ pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
         &filled(text("/aeroCryptOverlay/remoteScope")),
         text("/providerId"),
         username,
+        text("/host"),
+        crate::jianguoyun_dav_folder::keeps_written_start(profile),
+    )
+}
+
+/// Whether a saved profile matches [`is_legacy_jianguoyun_dav`] with only an
+/// encrypted folder bound as "keep written", whatever
+/// `jianguoyunDavFolder` says: the connect then asks the server whether a
+/// real `dav` folder exists (`jianguoyun_dav_folder::settle_before_connect`).
+/// Only a WebDAV profile is probed: the answer is a WebDAV `stat` on `/dav`,
+/// and a record of another protocol that happens to carry the Jianguoyun
+/// provider id (an edited `.aeroftp` import) would store a WebDAV answer its
+/// connection never uses, or worse move its start folder (review on #1712).
+pub(crate) fn profile_needs_jianguoyun_dav_probe(profile: &serde_json::Value) -> bool {
+    let text = |pointer: &str| {
+        profile
+            .pointer(pointer)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    if ProviderType::from_lowercase(text("/protocol")) != Some(ProviderType::WebDav) {
+        return false;
+    }
+    let username = text("/username");
+    let filled =
+        crate::connection_manifest::expand_username_in_path(text("/initialPath"), username)
+            .unwrap_or_else(|_| text("/initialPath").to_string());
+    is_legacy_jianguoyun_dav(
+        &filled,
+        text("/providerId"),
         text("/host"),
         profile_overlay_bound(profile),
     )
@@ -1513,9 +1545,13 @@ mod tests {
             let scope = case.get("remoteScope").and_then(|v| v.as_str());
             let host = case.get("host").and_then(|v| v.as_str()).unwrap_or("");
             // A binding that names a folder is enabled, as the profile form
-            // saves it; `bound` binds one with no folder of its own.
+            // saves it; `bound` binds one with no folder of its own. The
+            // server's answer that a real `dav` folder exists keeps the
+            // written folder the same way (`davFolder`).
             let bound =
                 scope.is_some() || case.get("bound").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dav_folder = case.get("davFolder").and_then(|v| v.as_str());
+            let keep_written = bound || dav_folder == Some("present");
             let expected = StartAndScope {
                 start: case["start"].as_str().unwrap().to_string(),
                 scope: case["scope"].as_str().unwrap().to_string(),
@@ -1530,7 +1566,7 @@ mod tests {
                             id,
                             user,
                             host,
-                            bound
+                            keep_written
                         ),
                         expected,
                         "{name} ({id})"
@@ -1545,6 +1581,9 @@ mod tests {
                 } else if bound {
                     profile["aeroCryptOverlay"] = json!({ "enabled": true });
                 }
+                if let Some(dav_folder) = dav_folder {
+                    profile["jianguoyunDavFolder"] = json!(dav_folder);
+                }
                 assert_eq!(
                     profile_start_and_scope(&profile),
                     expected,
@@ -1554,6 +1593,36 @@ mod tests {
             }
         }
         assert!(runs >= 30, "{runs}");
+    }
+
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps the written start folder; a missing or "absent" answer reads
+    /// the old-preset root, exactly as an unprobed profile does.
+    #[test]
+    fn the_dav_folder_answer_keeps_or_strips_the_written_start() {
+        let profile = |field: Option<&str>| {
+            let mut profile = json!({
+                "id": "srv_dav",
+                "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav",
+                "username": "a@b.c",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = json!(field);
+            }
+            profile
+        };
+        assert_eq!(profile_start_folder(&profile(None)), "/");
+        assert_eq!(profile_start_folder(&profile(Some("absent"))), "/");
+        assert_eq!(profile_start_folder(&profile(Some("present"))), "/dav/");
+        assert_eq!(
+            profile_start_and_scope(&profile(Some("present"))),
+            StartAndScope {
+                start: "/dav/".to_string(),
+                scope: "/dav/".to_string(),
+            }
+        );
     }
 
     /// A user name that cannot fill the template leaves both folders as

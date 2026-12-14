@@ -296,6 +296,7 @@ import { useOpenRequests } from './hooks/useOpenRequests';
 import { createNavigationGate, OS_OPEN_NAV_WAIT_MS } from './utils/navigationGate';
 import { addFolderTabs, mergeOpenBatch, openInFolderTab, planLocalOpen, sameLocalFolder, settleReusedTab, takeTabSelection, type LastLocalOpen, type LocalOpenGroup } from './utils/openRequestPlan';
 import { CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError, isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError } from './utils/connectCancel';
+import type { HeldConnectAttempt } from './utils/connectCancel';
 import { shouldPersistUsedScan } from './utils/usedScanPersist';
 import { usedScanBoundKey } from './utils/usedScanBound';
 import type { UpdateVerificationInfo } from './utils/updateVerification';
@@ -489,6 +490,7 @@ import { updateAppSettings } from './utils/appSettings';
 import { notifyVaultReady, secureGetWithFallback } from './utils/secureStorage';
 import {
   loadSavedServerProfiles,
+  loadSavedServerProfilesStrict,
   loadSavedServerProfilesWithAccount,
   mergeSavedServerProfile,
   storeSavedServerProfiles,
@@ -516,6 +518,7 @@ import { syncRunQueueBridge } from './utils/syncRunQueueBridge';
 import { buildRemoteSyncInput, buildMirrorSyncInput } from './utils/presetToSyncRun';
 import { adaptFileComparisons } from './utils/recursiveCompare';
 import { usedScanRoot } from './utils/protonPaths';
+import { profileHoldsAccount, profileMatchesConnection, profileOwnsConnection, quotaScanRoot, quotaTabOf, resolveQuotaOwner, scanMeasuresProfileStart, type QuotaOwner, type QuotaTab } from './utils/quotaOwner';
 import { compareOutcome, describeScanIncompleteError, isCompareCancelled, isScanIncompleteError } from './utils/scanCompleteness';
 import { useCancelStaleCompare } from './hooks/useCancelStaleCompare';
 import { translationsInEveryLanguage, useTranslation } from './i18n';
@@ -587,7 +590,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { profileScanRoot, profileStartAndScope, startAndScope } from './utils/legacyStartFolder';
+import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
 
@@ -2776,17 +2779,22 @@ const App: React.FC = () => {
   // the backend, which makes the connect's tokio::select return CONNECT_CANCELLED;
   // `runConnect` then surfaces the calm cancelled toast. Idempotent and safe to
   // call when nothing is connecting.
-  const cancelActiveConnect = useCallback(async () => {
-    const token = activeConnectTokenRef.current;
-    if (!token) return;
-    connectCancelledRef.current = true;
+  // Cancels one attempt by its token: the cancel flag is that attempt's only
+  // while it is the live one, so a stale attempt's cancel never marks another.
+  const cancelConnectAttempt = useCallback(async (token: string) => {
+    if (activeConnectTokenRef.current === token) connectCancelledRef.current = true;
     try {
       await invoke('cancel_connection', { token });
     } catch (e) {
       // The backend call is best-effort: the connect may have already resolved.
-      logger.debug('[cancelActiveConnect] cancel_connection failed (likely already resolved):', e);
+      logger.debug('[cancelConnectAttempt] cancel_connection failed (likely already resolved):', e);
     }
   }, []);
+  const cancelActiveConnect = useCallback(async () => {
+    const token = activeConnectTokenRef.current;
+    if (!token) return;
+    await cancelConnectAttempt(token);
+  }, [cancelConnectAttempt]);
 
   // Arm a fresh connect attempt: mint a token, register it as the live attempt
   // so the Esc handler / "still connecting" Cancel can abort it, and start the
@@ -2805,16 +2813,35 @@ const App: React.FC = () => {
     return token;
   }, []);
 
+  // Ends one attempt: a no-op for an attempt another one replaced as the live
+  // one, whose still-connecting timer belongs to the live attempt.
   const endConnectAttempt = useCallback((token: string) => {
+    if (activeConnectTokenRef.current !== token) return;
     if (stillConnectingTimerRef.current) {
       clearTimeout(stillConnectingTimerRef.current);
       stillConnectingTimerRef.current = null;
     }
-    if (activeConnectTokenRef.current === token) {
-      activeConnectTokenRef.current = null;
-      setStillConnecting(false);
-    }
+    activeConnectTokenRef.current = null;
+    setStillConnecting(false);
   }, []);
+
+  // A saved connect's preparation (the Jianguoyun `dav` probe, the profile
+  // read and what follows until the connect command) runs under one held
+  // attempt that its own connect takes over, by passing the held token to
+  // `runConnect` / `cancellableConnect`, instead of arming a fresh one.
+  // Escape anywhere in that stretch cancels the whole logical connect: a fresh
+  // attempt would reset `connectCancelledRef`, and between the two attempts no
+  // token would be armed at all (Titan review 4604, F4/T10). The token has one
+  // owner: no other connect consumes, cancels or ends it (review 4612).
+  const holdConnectAttempt = useCallback((): string => beginConnectAttempt(), [beginConnectAttempt]);
+  // Ends a held attempt (an early return, a failure before the connect
+  // command, or after its connect); a no-op once it was ended or replaced.
+  const releaseHeldAttempt = useCallback((token: string) => {
+    endConnectAttempt(token);
+  }, [endConnectAttempt]);
+  // Whether this attempt was cancelled while it was the live one.
+  const attemptCancelled = (token: string): boolean =>
+    activeConnectTokenRef.current === token && connectCancelledRef.current;
 
   // Every connect in flight, by its connect token, with the connect phase that
   // was current when it began. The backend keeps one provider slot: a connect
@@ -2927,8 +2954,13 @@ const App: React.FC = () => {
   const cancellableConnect = useCallback(async <T,>(
     run: (connectToken: string) => Promise<T>,
     receipt?: ConnectReceipt,
+    held?: HeldConnectAttempt,
   ): Promise<T> => {
-    const token = beginConnectAttempt();
+    // Take over this connect's own held preparation attempt
+    // (`holdConnectAttempt`): same token, same cancel state, no gap in which
+    // Escape finds nothing armed. Never a fresh attempt then: arming one would
+    // make it the live attempt and reset the cancel of a newer connect's.
+    const token = held?.token ?? beginConnectAttempt();
     let hardTimer: ReturnType<typeof setTimeout> | null = null;
     // This connect replaces the backend's provider (`replacingBackend`),
     // unless the backend refuses it as cancelled before its install.
@@ -2947,6 +2979,9 @@ const App: React.FC = () => {
       }
     };
     try {
+      // Cancelled while it was held: the connect command is never sent, and
+      // the catch below shows the cancel toast.
+      if (held && attemptCancelled(token)) throw new Error(CONNECT_CANCELLED_MARKER);
       // Race the connect against a hard-timeout deadline so even a backend
       // command that can never answer (a panic strands the IPC resolver) still
       // resolves the UI. The deadline is re-armable so "Keep waiting" extends it.
@@ -2976,13 +3011,13 @@ const App: React.FC = () => {
       // calm "cancelled" path. Detect it before the cancel check because the
       // best-effort cancel below flips connectCancelledRef.
       if (isConnectHardTimeoutError(error)) {
-        void cancelActiveConnect();
+        void cancelConnectAttempt(token);
         throw t('toast.connectTimedOut');
       }
       // A user cancel surfaces a calm toast here (single point), then re-throws
       // so the connect flow's success path is aborted. The per-flow catch sees
       // the CONNECT_CANCELLED marker and skips its "connection failed" report.
-      if (connectCancelledRef.current || isConnectCancelledError(error)) {
+      if (attemptCancelled(token) || isConnectCancelledError(error)) {
         notify.info(t('toast.connectionCancelled'));
         throw new Error(CONNECT_CANCELLED_MARKER);
       }
@@ -2990,11 +3025,13 @@ const App: React.FC = () => {
     } finally {
       if (hardTimer) clearTimeout(hardTimer);
       extendHardTimeoutRef.current = null;
-      endConnectAttempt(token);
+      // A held attempt borrowed for a step of the preparation stays armed for
+      // the connect that follows; its owner ends it.
+      if (!held?.keep) endConnectAttempt(token);
       const mark = endReplacement(sent && !refusedBeforeInstall);
       if (receipt) receipt.mark = mark;
     }
-  }, [beginConnectAttempt, cancelActiveConnect, endConnectAttempt, notify, t]);
+  }, [beginConnectAttempt, cancelConnectAttempt, endConnectAttempt, notify, t]);
 
   // Whether the live connection is an SFTP profile that went on over SCP:
   // cleared by every connect, set by the `scp-mode` session event that
@@ -3028,12 +3065,13 @@ const App: React.FC = () => {
     params: Record<string, unknown>,
     scope?: ConnectScope,
     receipt?: ConnectReceipt,
+    heldToken?: string | null,
   ): Promise<T> => cancellableConnect<T>((token) => {
     wentOnOverScpRef.current = false;
     return scope ? scope.cancellable(() => invoke<void>('cancel_connection', { token }),
       () => invoke<T>(command, { params: { ...params, connectToken: token } })) :
       invoke<T>(command, { params: { ...params, connectToken: token } });
-  }, receipt).then((answer) => {
+  }, receipt, heldToken ? { token: heldToken } : undefined).then((answer) => {
     if (command === 'provider_connect') {
       noteSavedAccountStamp(params, answer);
       showConnectWarnings(answer);
@@ -3876,10 +3914,14 @@ const App: React.FC = () => {
       mode?: string;
       algorithm?: string;
     },
+    /** Whether the answer still describes the profile as stored now: an edit
+     *  of its bucket or endpoint while the read ran leaves it as it was. */
+    stillOwns?: (server: ServerProfile) => boolean,
   ) => {
     if (!profileId) return;
     try {
       await mergeSavedServerProfile(profileId, server => {
+        if (stillOwns && !stillOwns(server)) return server;
         const prev = server.lastBucketEncryption;
         if (read.state === 'unknown' && prev && prev.state !== 'unknown') return server;
         return {
@@ -3912,10 +3954,15 @@ const App: React.FC = () => {
       fileCount?: number;
       versioningBytes?: number;
     },
+    /** Whether the figure still describes the profile as stored now: an edit
+     *  of its endpoint, account or start folder while the read or scan ran
+     *  leaves the stored figure as it was (review on #1712). */
+    stillOwns?: (server: ServerProfile) => boolean,
   ) => {
     if (!profileId) return;
     try {
       await mergeSavedServerProfile(profileId, server => {
+        if (stillOwns && !stillOwns(server)) return server;
         // Single effective-quota rule (item 4a): the API total wins; when
         // it is 0 (B2, no-quota S3/WebDAV/FTP) fall back to the profile's
         // manual override so the cached My Servers bar still renders.
@@ -4034,16 +4081,10 @@ const App: React.FC = () => {
       const byId = all.find(s => s.id === cand);
       if (byId) return byId;
     }
-    const liveProto = cp.protocol || 'ftp';
-    const liveUser = cp.username;
-    const liveHostRaw = cp.server || '';
-    const liveHost = serverHost(liveHostRaw.split('/')[0]);
-    const matchesLive = (s: ServerProfile): boolean =>
-      (s.protocol || 'ftp') === liveProto
-      && s.username === liveUser
-      && (s.host === liveHostRaw
-        || serverHost((s.host || '').split('/')[0]) === liveHost);
-    const matches = all.filter(matchesLive);
+    // Protocol, user and host; for WebDAV the whole endpoint (scheme, host,
+    // effective port, base URL, user, anonymity): two servers that share a
+    // user name and a folder layout are not one account (review on #1712).
+    const matches = all.filter(s => profileMatchesConnection(s, cp));
     return matches.length === 1 ? matches[0] : undefined;
   };
 
@@ -4052,7 +4093,7 @@ const App: React.FC = () => {
   // command answers from the bucket listing read at connect, so this costs no
   // request, and it refuses on every other provider, which is why the call is
   // gated by protocol rather than by catching the refusal.
-  const fetchBucketEncryption = async (protocol?: string, freshSessionParams?: ConnectionParams) => {
+  const fetchBucketEncryption = async (protocol: string | undefined, tab: QuotaTab) => {
     // Typed against the union on purpose. `protocol` arrives as a bare string,
     // so a wrong literal here compiles and the guard simply never opens, which
     // is how this shipped reading `'b2'`, a value no profile ever carries. As a
@@ -4067,12 +4108,13 @@ const App: React.FC = () => {
         algorithm?: string;
       }>('provider_bucket_encryption');
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
-      // Resolved here, as the quota read does it: the session is state on the
-      // component, not something this scope inherits.
-      const activeSession = sessions.find(s => s.id === activeSessionId);
-      const liveCp = freshSessionParams || liveConnectionParams;
-      const profileId = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId)?.id;
-      void persistBucketEncryptionToProfile(profileId, read);
+      // Resolved against the tab the quota read is about, as the quota read
+      // does it: never the session of the render that started the read.
+      const owner = resolveQuotaOwner(all, tab);
+      // The setting is the bucket's: saved only on a profile that names this
+      // bucket, checked again on the stored profile (review on #1712).
+      void persistBucketEncryptionToProfile(owner.owns ? owner.profile?.id : undefined, read,
+        server => profileOwnsConnection(server, tab.params));
     } catch (e) {
       console.warn('[BucketEncryption] read failed:', e);
     }
@@ -4081,9 +4123,16 @@ const App: React.FC = () => {
   const fetchStorageQuota = async (
     protocol?: string,
     freshSessionParams?: ConnectionParams,
-    lifecycle?: { newConnection?: boolean },
+    lifecycle?: {
+      newConnection?: boolean;
+      /** The tab this read is about, from the connect, reuse or switch that
+       *  made it live: the render that calls here still holds the outgoing
+       *  tab's session and folder, so neither is read for it. */
+      tab?: QuotaTab;
+    },
   ) => {
-    void fetchBucketEncryption(protocol, freshSessionParams);
+    const tab = lifecycle?.tab ?? currentQuotaTab(freshSessionParams);
+    void fetchBucketEncryption(protocol, tab);
     // A caller that has just connected opens a new quota connection. The
     // automatic scan below inherits `connection`, so it stays tied to the
     // backend this fetch resolved its profile against.
@@ -4095,17 +4144,17 @@ const App: React.FC = () => {
     // again, reading the new provider and persisting its data under the old ID.
 
     // InfiniCloud: use REST API for quota (more accurate than WebDAV PROPFIND)
-    // freshSessionParams provides enriched options (infinicloudNode) immediately after connect,
-    // before the session state is updated by React
-    const activeSession = sessions.find(s => s.id === activeSessionId);
-    const opts = freshSessionParams?.options || liveConnectionParams.options;
-    const pid = freshSessionParams?.providerId || liveConnectionParams.providerId;
+    // The tab's params carry the enriched options (infinicloudNode) right
+    // after connect, before the session state is updated by React.
+    const liveCp = tab.params;
+    const opts = liveCp.options;
+    const pid = liveCp.providerId;
     if (pid === 'infinicloud' && opts?.apiKey && opts?.infinicloudNode) {
       try {
         const quota = await invoke<{ total: number; used: number; available: number }>('infinicloud_quota', {
           node: opts.infinicloudNode,
-          username: freshSessionParams?.username || liveConnectionParams.username || '',
-          password: freshSessionParams?.password || liveConnectionParams.password || '',
+          username: liveCp.username || '',
+          password: liveCp.password || '',
           apiKey: opts.apiKey,
         });
         if (version === quotaVersionRef.current) {
@@ -4116,9 +4165,11 @@ const App: React.FC = () => {
         // written onto a different profile's card across open sessions.
         const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const profileId = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId)?.id;
-        void persistQuotaToProfile(profileId, { used: quota.used, total: quota.total, usedSource: 'api' });
+        // An account figure: saved on the profile that holds this account.
+        const owner = resolveQuotaOwner(all, tab);
+        void persistQuotaToProfile(owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined,
+          { used: quota.used, total: quota.total, usedSource: 'api' },
+          server => profileHoldsAccount(server, liveCp));
       } catch (e) {
         console.warn('[StorageQuota] InfiniCloud quota failed:', e);
         if (version === quotaVersionRef.current) setStorageQuota(null);
@@ -4142,9 +4193,16 @@ const App: React.FC = () => {
         // open session's.
         const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const prof = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId);
-        const profileId = prof?.id;
+        // The tab's own profile, or the one its connection alone matches.
+        // The API figure is the account's: it is saved only on a profile
+        // that holds this account (its own connection, or another mode of a
+        // provider whose modes address one account, #385).
+        const owner = resolveQuotaOwner(all, tab);
+        const profileId = owner.profile && profileHoldsAccount(owner.profile, liveCp) ? owner.profile.id : undefined;
+        // Its cached figure, manual cap and scan opt-in only from a profile
+        // that owns this connection: a match the destination check refused
+        // (another base path, port or bucket) lends none (review on #1712).
+        const prof = owner.owns ? owner.profile : undefined;
         // A user-set manual cap is a TRUE override and wins even over an
         // API total (SFTP statfs = whole server disk, not the user's
         // allotment), so resolve it from the matched profile (source of
@@ -4190,12 +4248,7 @@ const App: React.FC = () => {
             }
           }
           if (autoScan && !hasScanBaseline) {
-            void scanUsedStorage({
-              automatic: true,
-              connectionParams: liveCp,
-              profileHint: prof,
-              connection,
-            });
+            void scanUsedStorage({ automatic: true, tab, connection });
           }
           return;
         }
@@ -4204,19 +4257,16 @@ const App: React.FC = () => {
         if (version === quotaVersionRef.current) {
           setStorageQuota({ used: eff.used, total: eff.total, free: info.free });
         }
-        void persistQuotaToProfile(profileId, { used: info.used, total: info.total, usedSource: 'api', versioningBytes: info.versioningBytes });
+        void persistQuotaToProfile(profileId,
+          { used: info.used, total: info.total, usedSource: 'api', versioningBytes: info.versioningBytes },
+          server => profileHoldsAccount(server, liveCp));
         const autoScan = !!(prof?.options?.autoScanUsedOnConnect || opts?.autoScanUsedOnConnect);
         const hasScanBaseline = !!prof?.lastQuota && (prof.lastQuota.usedSource === 'scan' || prof.lastQuota.used > 0);
         const scanEligibleProtocol =
           ['ftp', 'ftps', 'sftp', 'scp', 's3', 'webdav'].includes(protocol) ||
           isMegaCmdQuotaProfile(liveCp, prof);
         if (autoScan && scanEligibleProtocol && !hasScanBaseline) {
-          void scanUsedStorage({
-            automatic: true,
-            connectionParams: liveCp,
-            profileHint: prof,
-            connection,
-          });
+          void scanUsedStorage({ automatic: true, tab, connection });
         }
       } catch (e) {
         console.warn('[StorageQuota] Failed to fetch:', e);
@@ -4240,8 +4290,10 @@ const App: React.FC = () => {
       try {
         const all = await loadSavedServerProfiles();
         if (version !== quotaVersionRef.current) return;
-        const liveCp = freshSessionParams || liveConnectionParams;
-        const prof = resolveLiveProfile(all, liveCp, activeSession, freshSessionParams?.savedServerId);
+        // Only a profile that owns this connection lends its cache, cap and
+        // opt-in (review on #1712).
+        const owner = resolveQuotaOwner(all, tab);
+        const prof = owner.owns ? owner.profile : undefined;
         if (prof) {
           const q = prof.lastQuota;
           // The saved profile is the source of truth for the manual cap
@@ -4277,12 +4329,7 @@ const App: React.FC = () => {
             if (manualTotal && manualTotal > 0 && version === quotaVersionRef.current && !q) {
               setStorageQuota({ used: 0, total: manualTotal, free: manualTotal });
             }
-            void scanUsedStorage({
-              automatic: true,
-              connectionParams: liveCp,
-              profileHint: prof,
-              connection,
-            });
+            void scanUsedStorage({ automatic: true, tab, connection });
             seeded = true;
           } else if (manualTotal && manualTotal > 0 && !q) {
             // A manual cap is configured but nothing scanned yet: show
@@ -4300,6 +4347,17 @@ const App: React.FC = () => {
     }
   };
 
+  // The tab this render shows, for a quota read or a scan this render starts
+  // itself (the status bar action, the refresh after an upload). A connect,
+  // reuse or switch hands its own tab over instead (`QuotaTab`).
+  const currentQuotaTab = (params?: ConnectionParams): QuotaTab => {
+    const active = sessions.find(s => s.id === activeSessionId);
+    const shown = active
+      ? quotaTabOf(active, currentRemotePath)
+      : { savedServerId: null, currentPath: currentRemotePath, capture: null };
+    return { ...shown, params: params || liveConnectionParams, savedServerId: params?.savedServerId || shown.savedServerId };
+  };
+
   // Item 4b: explicit "used storage" scan for the connected provider.
   // Triggered by the StatusBar action or by the per-profile opt-in on first
   // connect. Computes `used` recursively (S3 flat / WebDAV infinity / BFS),
@@ -4308,9 +4366,10 @@ const App: React.FC = () => {
   // show it without rescanning.
   const scanUsedStorage = async (scanOptions?: {
     automatic?: boolean;
-    connectionParams?: ConnectionParams;
-    profileHint?: ServerProfile;
-    /** quotaConnectionRef value the caller resolved `profileHint` against. */
+    /** The tab to scan, from the connect, reuse or switch that made it live
+     *  (see `QuotaTab`); the tab this render shows otherwise. */
+    tab?: QuotaTab;
+    /** quotaConnectionRef value the caller read `tab` against. */
     connection?: number;
   }) => {
     // Synchronous re-entry latch: usedScanStatus?.running is React state
@@ -4328,47 +4387,33 @@ const App: React.FC = () => {
     const version = ++quotaVersionRef.current;
     const connection = scanOptions?.connection ?? quotaConnectionRef.current;
     const connectionChanged = () => connection !== quotaConnectionRef.current;
-    const activeSession = sessions.find(s => s.id === activeSessionId);
-    const cp = scanOptions?.connectionParams || liveConnectionParams;
+    // One decision for the automatic scans and the status bar one: the tab,
+    // never the session or folder of a render that showed another tab.
+    const tab = scanOptions?.tab ?? currentQuotaTab();
+    const automatic = scanOptions?.automatic === true;
+    const cp = tab.params;
     const opts = cp.options;
-    // Resolve the saved profile against the LIVE connection identity (see
-    // resolveLiveProfile). A stale connectionParams.savedServerId must
-    // never win here: it caused the scanned `used` to be written onto a
-    // different profile's card (cross-profile contamination). When no
-    // profile matches confidently the result is still shown live but is
-    // NOT persisted (profileId stays undefined) rather than corrupting
-    // another card.
+    // The profile the tab carries the id of, else the only one its
+    // connection matches (see resolveQuotaOwner). A candidate found by
+    // attributes lends no folder: the tab scans where it stands. A figure is
+    // saved only on a profile that owns the connection, and a folder's used
+    // only when that folder is the profile's own start; otherwise it is shown
+    // live and not persisted rather than corrupting another card.
     let manualTotal: number | undefined;
-    const scanRootArgs = {
-      currentRemotePath,
-      automatic: scanOptions?.automatic === true,
-      protocol: cp.protocol,
-      options: opts,
-    };
-    let scanRoot = usedScanRoot(scanRootArgs);
-    let profileId: string | undefined;
-    let quotaProfile: ServerProfile | undefined;
+    let scanRoot = usedScanRoot({ currentRemotePath: tab.currentPath, automatic, protocol: cp.protocol, options: opts });
+    let owner: QuotaOwner = { bound: false, owns: false };
     try {
       const all = await loadSavedServerProfiles();
-      const prof = scanOptions?.profileHint
-        || resolveLiveProfile(all, cp, activeSession, scanOptions?.connectionParams?.savedServerId);
-      if (prof) {
-        quotaProfile = prof;
-        profileId = prof.id;
-        if (prof.initialPath) {
-          const resolved = resolveUsernameTemplate(prof.initialPath, cp.username);
-          scanRoot = usedScanRoot({
-            ...scanRootArgs,
-            // The start folder the connection opens, `/` for a stripped root:
-            // falling back to the legacy path scanned the root a second time
-            // below itself (`/remote.php/dav/files/<user>/` twice).
-            profileRoot: profileScanRoot(resolved ?? prof.initialPath, prof.providerId, cp.username, prof.host, !!prof.aeroCryptOverlay?.enabled),
-          });
-        }
-        const m = prof.options?.manualTotalBytes;
-        if (typeof m === 'number' && m > 0) manualTotal = m;
-      }
-    } catch { /* fall back to currentRemotePath + session opts */ }
+      owner = resolveQuotaOwner(all, tab);
+      scanRoot = quotaScanRoot(owner, tab, automatic);
+      // A manual cap only from a profile that owns this connection.
+      const m = owner.owns ? owner.profile?.options?.manualTotalBytes : undefined;
+      if (typeof m === 'number' && m > 0) manualTotal = m;
+    } catch { /* fall back to the tab's folder + session opts */ }
+    const quotaProfile = owner.profile;
+    // The account quota (mega-df) goes to the profile holding the account;
+    // a folder's used only to one that owns the connection (see below).
+    const accountProfileId = quotaProfile && profileHoldsAccount(quotaProfile, cp) ? quotaProfile.id : undefined;
     if (manualTotal === undefined) manualTotal = opts?.manualTotalBytes;
     // Drop a stale manual cap for providers that now serve their own quota
     // (MEGAcmd mega-df, Koofr/OpenDrive WebDAV) so it cannot override the
@@ -4436,7 +4481,7 @@ const App: React.FC = () => {
     if (isMegaCmdQuotaProfile(cp, quotaProfile)) {
       try {
         const [used, total] = await invoke<[number, number]>('mega_df_query', {
-          profileId: profileId || '',
+          profileId: quotaProfile?.id || '',
         });
         const eff = resolveEffectiveQuota(used, total, manualTotal);
         if (version === quotaVersionRef.current) {
@@ -4446,12 +4491,14 @@ const App: React.FC = () => {
             free: eff.total > eff.used ? eff.total - eff.used : 0,
           });
         }
-        await persistQuotaToProfile(profileId, {
+        // The account's quota, wherever the tab stands: saved on the
+        // profile that owns the connection.
+        await persistQuotaToProfile(accountProfileId, {
           used,
           total,
           usedSource: 'api',
           used_at: new Date().toISOString(),
-        });
+        }, server => profileHoldsAccount(server, cp));
         const doneDetail = formatBytes(used);
         notify.success(t('statusBar.usedScanDone'), doneDetail);
         activityLog.updateEntry(scanLogId, {
@@ -4551,14 +4598,19 @@ const App: React.FC = () => {
         // authoritative "used" across sessions (an S3 listing cut at the
         // provider cap used to land here because the GUI fast path never
         // read `fast.truncated`). Shown for this run, deliberately not saved.
+        // A folder's total is the profile's used only when that folder is the
+        // profile's own start, with a known id too: a tab standing below it
+        // (a Quick Connect opened there, a tab reconnected there) measured a
+        // subtree. Checked again on the stored profile when it is written.
         if (shouldPersistUsedScan(res)) {
-          await persistQuotaToProfile(profileId, {
+          const measured = (server: ServerProfile) => scanMeasuresProfileStart(server, tab, scanRoot, automatic);
+          await persistQuotaToProfile(quotaProfile && measured(quotaProfile) ? quotaProfile.id : undefined, {
             used: res.used,
             total: 0,
             usedSource: 'scan',
             used_at: new Date().toISOString(),
             fileCount: res.file_count,
-          });
+          }, measured);
         }
         // Which word a lower bound carries is decided in one tested place that
         // mirrors `size_bound_marker` on the Rust side: a cancelled scan is
@@ -4604,14 +4656,27 @@ const App: React.FC = () => {
   //   stays explicit-only by design). Folder transfers report a file count,
   //   not bytes (bytes==0): skipped so the cache is never corrupted.
   const quotaRefreshTimer = useRef<number | null>(null);
+  // The pending refresh belongs to the connection its upload ran on: a
+  // connect, switch or disconnect drops it with that connection.
+  const dropQuotaRefresh = () => {
+    if (quotaRefreshTimer.current) window.clearTimeout(quotaRefreshTimer.current);
+    quotaRefreshTimer.current = null;
+  };
   const handleQuotaAfterTransfer = (info: { direction: string; bytes: number }) => {
     if (info.direction !== 'upload') return;
     const activeSession = sessions.find(s => s.id === activeSessionId);
     const protocol = liveConnectionParams.protocol;
     if (protocol && connectionSupportsStorageQuota(protocol as ProviderType, liveConnectionParams.options)) {
-      if (quotaRefreshTimer.current) window.clearTimeout(quotaRefreshTimer.current);
+      dropQuotaRefresh();
+      // The quota connection this upload ran on. The timer closes over this
+      // render's tab; once a connect, switch or disconnect moved the counter
+      // on, the live backend is another tab's, and its answer would be read
+      // and saved as this tab's (review on #1712): the refresh is dropped
+      // before it reads or bumps anything.
+      const uploadedOn = quotaConnectionRef.current;
       quotaRefreshTimer.current = window.setTimeout(() => {
         quotaRefreshTimer.current = null;
+        if (uploadedOn !== quotaConnectionRef.current) return;
         const s = sessions.find(x => x.id === activeSessionId);
         void fetchStorageQuota(protocol, s?.connectionParams);
       }, 1500);
@@ -4649,6 +4714,9 @@ const App: React.FC = () => {
         const target = resolveLiveProfile(all, cp, activeSession);
         if (!target) return;
         await mergeSavedServerProfile(target.id, server => {
+          // Only on a profile this connection lands on, as stored now: an id
+          // carried over another destination is not (review on #1712).
+          if (!profileOwnsConnection(server, cp)) return server;
           const prev = server.lastQuota;
           const hasManual = !!(server.options?.manualTotalBytes && server.options.manualTotalBytes > 0);
           const hasScanBaseline = !!prev && (prev.usedSource === 'scan' || (prev.used ?? 0) > 0);
@@ -5595,6 +5663,7 @@ const App: React.FC = () => {
     // the provider that replaces it (as switchSession does).
     quotaVersionRef.current++;
     quotaConnectionRef.current++;
+    dropQuotaRefresh();
     setStorageQuota(null);
     setActiveSessionId(null);
     setIsSyncNavigation(false);
@@ -7124,16 +7193,10 @@ const App: React.FC = () => {
   // activation gate of maybeAutoUnlockProfileOverlay (enabled + a stored
   // password), so we only suppress when the unlock will actually be attempted.
   // Returns the overlay kind + anchored remote folder, or null.
-  // Whether the saved profile behind a connect has an encrypted folder bound:
-  // an old-preset Jianguoyun `/dav` start folder is then kept as written
-  // (startAndScope). Profiles that cannot be read count as bound, which keeps
-  // the start folder as the profile wrote it.
-  const savedOverlayBound = async (savedServerId?: string): Promise<boolean> => {
-    if (!savedServerId) return false;
-    const profiles = await loadSavedServerProfiles().catch(() => null);
-    if (!profiles) return true;
-    return !!profiles.find((p) => p.id === savedServerId)?.aeroCryptOverlay?.enabled;
-  };
+  // The keep-written answer a saved-profile connect uses is resolved by
+  // `resolveSavedKeepWritten` (legacyStartFolder.ts): the one-time Jianguoyun
+  // `dav` probe first, armed under the connect attempt's token so Escape
+  // reaches it, then the profile list, combined by `keepWrittenForConnect`.
 
   const getProfileOverlayHint = async (
     savedServerId?: string,
@@ -8256,7 +8319,7 @@ const App: React.FC = () => {
     supportsSftpTransferPresets,
   ]);
 
-  const buildProviderParams = useLatestCallback(async (params: ConnectionParams, initialPath: string | null, connectScope: ConnectScope = new ConnectScope()) => {
+  const buildProviderParams = useLatestCallback(async (params: ConnectionParams, initialPath: string | null, connectScope: ConnectScope = new ConnectScope(), heldToken: string | null = null) => {
     const scopedInvoke = <T,>(command: string, args?: Record<string, unknown>) => connectScope.step(() => invoke<T>(command, args));
     connectScope.assert();
     let effectiveParams = normalizeProviderConnectionParams(params);
@@ -8276,9 +8339,11 @@ const App: React.FC = () => {
         // daemon is not running, and this preflight runs BEFORE runConnect's
         // token is armed, so Esc could not abort it. Run it under a connect
         // token so the backend honors a cancel and the Esc handler is live.
+        // A saved connect's held attempt is borrowed, not ended: the connect
+        // that follows takes it over.
         const url = await cancellableConnect<string>((connectToken) => connectScope.cancellable(
           () => invoke<void>('cancel_connection', { token: connectToken }),
-          () => invoke<string>('mega_webdav_url', { connectToken })));
+          () => invoke<string>('mega_webdav_url', { connectToken })), undefined, heldToken ? { token: heldToken, keep: true } : undefined);
         if (url) {
           let port = effectiveParams.port || 4443;
           try {
@@ -8299,6 +8364,11 @@ const App: React.FC = () => {
         // A user cancel (Esc) must abort the whole connect, not silently fall
         // through to a connect against the saved endpoint (#360).
         if (isConnectCancelledError(e)) throw e;
+        // The borrowed held attempt was cancelled (the preflight's hard
+        // timeout stops the hung bridge call on that token): the connect that
+        // would take it over cannot run, so this failure is the connect's own
+        // (a timeout stays a timeout, never a cancel).
+        if (heldToken && attemptCancelled(heldToken)) throw e;
         // Bridge not reachable (MEGAcmd missing / not logged in): fall back to
         // the saved endpoint.
       }
@@ -8441,6 +8511,9 @@ const App: React.FC = () => {
       protocol,
       provider_id: effectiveParams.providerId || null,
       profile_id: effectiveParams.savedServerId || null,
+      // The profile's start folder as the read that decided this connect saw
+      // it, apart from `initial_path`, the folder it opens (review on #1712, D5).
+      profile_start: effectiveParams.savedServerId ? (effectiveParams.profileStart ?? null) : null,
       server: effectiveParams.server,
       port: effectiveParams.port,
       username: effectiveParams.username,
@@ -8452,7 +8525,7 @@ const App: React.FC = () => {
       region: s3Location.signingRegion,
       endpoint: s3Location.endpoint,
       path_style: effectiveParams.options?.pathStyle,
-      anonymous: effectiveParams.options?.anonymous || false,
+      anonymous: loadedOptionOn(effectiveParams.options, 'anonymous'),
       storage_class: effectiveParams.options?.storage_class || null,
       sse_mode: effectiveParams.options?.sse_mode || null,
       sse_kms_key_id: effectiveParams.options?.sse_kms_key_id || null,
@@ -9064,6 +9137,9 @@ const App: React.FC = () => {
     // the branches below that swallow a failed listing (rather than throwing out
     // of here) test it before they go on to build the session.
     const connectEpoch = connectAbortEpochRef.current;
+    // The account this connect began in: the saved profile it reads after
+    // the Jianguoyun settle must still be that account's.
+    const accountAtStart = accountChangeGeneration();
     // The connect phase this connect belongs to (`asConnectPhase` began it):
     // one a newer phase overtook during a preflight neither ends the newer
     // connection nor sends its own (`trackedConnect`).
@@ -9160,15 +9236,22 @@ const App: React.FC = () => {
           const liveGroup = findActiveModeGroup(effectiveParams.providerId, effectiveParams.protocol || protocol);
           const liveUser = effectiveParams.username;
           if (liveGroup?.sharedCredentials && liveUser) {
+            // Another mode only: a profile of the live mode that the exact
+            // match above refused names another destination (a base path, a
+            // port) and is not this connection's (review on #1712).
+            const liveMode = (effectiveParams.protocol || protocol || 'ftp');
             const cryptSiblings = all.filter(s =>
               s.aeroCryptOverlay?.enabled
               && s.username === liveUser
+              && (s.protocol || 'ftp') !== liveMode
               && findActiveModeGroup(s.providerId, s.protocol)?.id === liveGroup.id
             );
             if (cryptSiblings.length === 1) match = cryptSiblings[0];
           }
         }
-        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id };
+        // A Quick Connect may open a different folder from the matched profile.
+        // Keep the profile snapshot from this read through the probe and tab restore.
+        if (match) effectiveParams = { ...effectiveParams, savedServerId: match.id, profileStart: match.initialPath ?? '' };
       } catch { /* best-effort profile linkage only */ }
     }
 
@@ -9301,9 +9384,14 @@ const App: React.FC = () => {
       if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint) && (overlayHint || await getEnabledProfileOverlay(overlaySavedId))) {
         setPendingOverlayUnlock(overlaySavedId);
       }
-      // Pass effectiveParams so persistQuotaToProfile receives the saved server id
-      // (connectionParams state is async, may still be stale when this runs).
-      fetchStorageQuota(protocol, effectiveParams, { newConnection: true });
+      // The new tab, as this connect made it: the render running here still
+      // shows the outgoing tab (its session, its folder).
+      fetchStorageQuota(protocol, effectiveParams, { newConnection: true, tab: {
+        params: effectiveParams,
+        savedServerId: effectiveParams.savedServerId || null,
+        currentPath: oauthResponse?.current_path || oauthInitialPath,
+        capture: null,
+      } });
       return;
     }
 
@@ -9313,7 +9401,7 @@ const App: React.FC = () => {
       // Anonymous local bridges (MEGAcmd WebDAV) have no username and may have a
       // blank endpoint: buildProviderParams runs `mega-webdav /` to fill it, so
       // neither field is required here (#215).
-      const isAnonymousBridge = !!effectiveParams.options?.anonymous;
+      const isAnonymousBridge = loadedOptionOn(effectiveParams.options, 'anonymous');
       if ((!effectiveParams.server && !infinicloudWithApiKey && !isAnonymousBridge && protocol !== 'ftp' && protocol !== 'ftps' && protocol !== 'mega' && protocol !== 'proton' && protocol !== 'internxt' && protocol !== 'filen' && protocol !== 'kdrive' && protocol !== 'jottacloud' && protocol !== 'drime' && protocol !== 'azure' && protocol !== 'opendrive' && protocol !== 'yandexdisk' && protocol !== 'github') || (!effectiveParams.username && protocol !== 'github' && protocol !== 'proton' && !isAnonymousBridge)) {
         notify.error(t('toast.missingFields'), t('toast.fillEndpointCreds'));
         return;
@@ -9394,7 +9482,7 @@ const App: React.FC = () => {
               setLocalFiles(localFilesData);
             } catch { /* keep the current local pane on failure */ }
             setCurrentLocalPath(reusable.localPath);
-            fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true });
+            fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true, tab: quotaTabOf(reusable) });
             return;
           }
         }
@@ -9452,6 +9540,9 @@ const App: React.FC = () => {
       // On a 2FA retry, reuse the original attempt's entry (#128) instead of
       // minting a new one, so the single line carries the whole lifecycle.
       const logId = opts?.existingLogId ?? humanLog.logStart('CONNECT', { server: maskedProviderName, protocol: protocolLabel });
+      // The saved connect's held preparation attempt, ended below if no
+      // connect took it over.
+      let heldProbeToken: string | null = null;
 
       try {
         // SEC-P1-06: TOFU host key check for SFTP and SCP (one known_hosts),
@@ -9488,7 +9579,46 @@ const App: React.FC = () => {
         // start folder as the root, by the rule the overlay folder is read
         // with (see startAndScope).
         const qcTemplateResolved = providerStartFolder;
-        const qcBound = await savedOverlayBound(effectiveParams.savedServerId);
+        // Ask the server once whether the account has a real top-level `dav`
+        // folder. The connect attempt is armed first so Escape reaches the
+        // probe (the backend registers the token and a cancel drops the
+        // wait), and a cancelled probe never reaches `runConnect`. The
+        // settle's certain answer is used even when its record failed.
+        let qcBound = false;
+        if (effectiveParams.savedServerId) {
+          // A newer connect began meanwhile: it owns the workspace and the
+          // live attempt, which holding this one would replace (review 4612).
+          if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+            humanLog.updateEntry(logId, { status: 'cancelled' });
+            return;
+          }
+          // Held until `runConnect` takes it over (`holdConnectAttempt`), so
+          // an Escape after the probe answered still stops the connect.
+          const probeToken = holdConnectAttempt();
+          heldProbeToken = probeToken;
+          // The endpoint this connect opens: the probe's answer and the
+          // stored one are used only when the profile names it.
+          const qcEndpoint = connectEndpoint(effectiveParams);
+          try {
+            qcBound = await resolveSavedKeepWritten(effectiveParams.savedServerId, {
+              settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: qcEndpoint, connectToken: probeToken }),
+              // Strict: a store that could not answer rejects (the resolver
+              // keeps the folder as written) instead of reading as an empty
+              // list, which would strip /dav for a profile never missing.
+              loadProfiles: () => loadSavedServerProfilesStrict(),
+              endpoint: qcEndpoint,
+              account: { before: accountAtStart, now: accountChangeGeneration },
+            });
+            if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
+          } catch (error) {
+            releaseHeldAttempt(probeToken);
+            if (isConnectCancelledError(error)) {
+              humanLog.updateEntry(logId, { status: 'cancelled' });
+              notify.info(t('toast.connectionCancelled'));
+            }
+            throw error;
+          }
+        }
         const resolvedRemoteDir = startAndScope(
           qcTemplateResolved,
           null,
@@ -9497,18 +9627,27 @@ const App: React.FC = () => {
           effectiveParams.server,
           qcBound,
         ).start;
-        const providerPayload = await buildProviderParams(effectiveParams, resolvedRemoteDir);
+        const providerPayload = await buildProviderParams({ ...effectiveParams, profileStart: effectiveParams.profileStart ?? qcTemplateResolved ?? '' }, resolvedRemoteDir, undefined, heldProbeToken);
         effectiveParams = providerPayload.effectiveParams;
         setConnectionParams(effectiveParams);
         const providerParams = providerPayload.providerParams;
 
 
-        logger.debug('[connectToFtp] provider_connect params:', { ...providerParams, password: providerParams.password ? '***' : null, key_passphrase: providerParams.key_passphrase ? '***' : null });
+        logger.debug('[connectToFtp] provider protocol:', providerParams.protocol);
         const connHost = effectiveParams.server || getProviderHostFallback(protocol, effectiveParams.username);
         const { resolvedIp: connIp, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol);
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
-        await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt));
+        await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt, heldProbeToken));
         const providerReplacedAt = providerReceipt.mark!;
+        // The start folder this connection opened, for the used-storage
+        // scan: it must not be recomputed from a `dav` answer another
+        // writer may have changed since (review on #1712).
+        // The capture travels with this connect into its own tab
+        // (`createSession`), so two tabs of one profile that opened different
+        // folders never lend each other theirs (review on #1712, M12).
+        const providerScanCapture: ScanCapture | null = effectiveParams.savedServerId
+          ? scanCaptureOf(effectiveParams, resolvedRemoteDir || '/')
+          : null;
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
         if (connectingLogId) humanLog.updateEntry(connectingLogId, { status: 'success', message: t('activity.connected_to', { ip: connIp || connHost, port: String(effectiveParams.port || 443) }) });
@@ -9605,6 +9744,14 @@ const App: React.FC = () => {
           await changeLocalDirectory(quickConnectDirs.localDir);
         }
 
+        // Given no folder, the connect landed in the login folder the server
+        // picks: the start of a profile that names none, kept with the tab.
+        // A tab with no id keeps it too: a profile its connection matches
+        // lands there as well.
+        const tabScanCapture: ScanCapture | null = !resolvedRemoteDir
+          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, '/')), start: response.current_path }
+          : providerScanCapture;
+
         // Create session with provider options preserved
         const sessionParams: ConnectionParams = {
           protocol: protocol,
@@ -9615,6 +9762,7 @@ const App: React.FC = () => {
           options: effectiveParams.options,
           providerId: effectiveParams.providerId,
           savedServerId: effectiveParams.savedServerId,
+          profileStart: effectiveParams.profileStart,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
         };
@@ -9627,6 +9775,7 @@ const App: React.FC = () => {
           undefined,
           overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
           providerReplacedAt,
+          tabScanCapture,
         ) === 'stale') return;
         if (overlayHint && overlaySavedId) {
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
@@ -9638,12 +9787,21 @@ const App: React.FC = () => {
         if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint) && (overlayHint || await getEnabledProfileOverlay(overlaySavedId))) {
           setPendingOverlayUnlock(overlaySavedId);
         }
-        fetchStorageQuota(protocol, sessionParams, { newConnection: true });
+        fetchStorageQuota(protocol, sessionParams, { newConnection: true, tab: {
+          params: sessionParams,
+          savedServerId: sessionParams.savedServerId || null,
+          currentPath: response.current_path,
+          capture: tabScanCapture,
+        } });
       } catch (error) {
         // W3.1: a user-initiated cancel is not a failure. runConnect already
         // showed the calm "cancelled" toast; skip the error path and the
-        // connect-failure marker. finally still re-enables the form.
-        if (isConnectCancelledError(error)) return;
+        // connect-failure marker. finally still re-enables the form. Its
+        // CONNECT row is settled as cancelled, not left running.
+        if (isConnectCancelledError(error)) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          return;
+        }
         // Same for a listing aborted from the panel spinner's Cancel: the login
         // itself succeeded, so a "connection failed" toast and a failure marker
         // on the saved-server card would both be lies. cancelRemoteNavigation is
@@ -9666,7 +9824,10 @@ const App: React.FC = () => {
           void recordProfileConnectFailure(effectiveParams.savedServerId, error);
         }
       }
-      finally { setLoading(false); }
+      finally {
+        if (heldProbeToken) releaseHeldAttempt(heldProbeToken);
+        setLoading(false);
+      }
       return;
     }
 
@@ -9805,6 +9966,7 @@ const App: React.FC = () => {
       }
       quotaVersionRef.current++;
       quotaConnectionRef.current++;
+      dropQuotaRefresh();
       setStorageQuota(null);
       sessions.forEach(session => forgetSiteSession(session.id));
       if (activeSessionId) forgetSiteSession(activeSessionId);
@@ -9848,7 +10010,7 @@ const App: React.FC = () => {
   // Session Management for Multi-Tab
   // Accept optional file lists to avoid stale closure captures: callers that
   // just did setRemoteFiles/setLocalFiles should pass the fresh arrays here.
-  const createSession = async (serverName: string, params: ConnectionParams, remotePath: string, localPath: string, freshRemoteFiles?: RemoteFile[], freshLocalFiles?: LocalFile[], initialPathOverride?: string, replacedAt?: BackendMark): Promise<'live' | 'stale'> => {
+  const createSession = async (serverName: string, params: ConnectionParams, remotePath: string, localPath: string, freshRemoteFiles?: RemoteFile[], freshLocalFiles?: LocalFile[], initialPathOverride?: string, replacedAt?: BackendMark, scanCapture: ScanCapture | null = null): Promise<'live' | 'stale'> => {
     // Deep copy params to prevent reference mutation when switching tabs
     const paramsCopy: ConnectionParams = JSON.parse(JSON.stringify(params));
 
@@ -9903,6 +10065,10 @@ const App: React.FC = () => {
       isSyncNavigation: false,
       syncBasePaths: null,
       aeroVaultOverlaySession: null,
+      // The folder this connect opened, handed over by the connect itself:
+      // never re-read from the live map, which a concurrent connect of the
+      // same profile may have written meanwhile (review on #1712, M12).
+      scanCapture,
     };
     // Reset global sync state for the new session, when it becomes the live
     // one: a stale tab leaves the live connection's settings alone.
@@ -10034,6 +10200,7 @@ const App: React.FC = () => {
     setShowRemotePanel(true); // Exit AeroFile mode when switching to a connection tab
     quotaVersionRef.current++; // Invalidate any in-flight quota response
     quotaConnectionRef.current++; // ...and any scan of the session left behind
+    dropQuotaRefresh(); // ...and the refresh an upload on it scheduled
     setStorageQuota(null); // Clear stale quota while reconnecting
     providerCapsVersionRef.current++; // Invalidate any in-flight capability response from the previous session
     setProviderCaps({ versions: false, versionDelete: false, versionRestore: false, thumbnails: false, permissions: false, locking: false });
@@ -10094,6 +10261,16 @@ const App: React.FC = () => {
       // (`backendReplacementSeqRef`).
       let switchReplacedAt = backendReplacementSeqRef.current;
       let stillAlive = false;
+      // The folder a real provider-api reconnect below opens its provider at
+      // (the tab folder, passed as initial_path): the scan capture is
+      // recaptured for it further down. A live slot reuse opens nothing.
+      let providerReconnectRoot: string | null = null;
+      // The tab's connection as a real provider-api reconnect rebuilt it
+      // (a discovered InfiniCloud node, the URL, port and anonymity the
+      // MEGAcmd bridge serves now): the tab, its capture and its quota read
+      // use it from here on (review on #1712). A live slot reuse and the
+      // other branches rebuild nothing and keep the tab's own.
+      let reconnectedParams: ConnectionParams | null = null;
       if (!targetSession.cryptOverlay) {
         try {
           stillAlive = await connectScope.step(() => invoke<boolean>('provider_probe_alive', probeAliveArgs(targetSession.connectionParams, protocol)));
@@ -10252,6 +10429,23 @@ const App: React.FC = () => {
         const providerPayload = await connectScope.step(() => buildProviderParams(connectParams, targetSession.remotePath || null, connectScope));
         connectParams = providerPayload.effectiveParams;
         const providerParams = providerPayload.providerParams;
+        // Where the rebuilt connection lands, with the tab's own secret: a
+        // value the rebuild only put in for this connect is not kept.
+        reconnectedParams = {
+          ...targetSession.connectionParams,
+          server: connectParams.server,
+          port: connectParams.port,
+          username: connectParams.username,
+          providerId: connectParams.providerId,
+          options: connectParams.options,
+        };
+        // Only a provider that roots its namespace at the folder it opens
+        // (WebDAV) needs the capture moved there; an SFTP initial path is a
+        // working directory, so the original capture still names the folder
+        // to scan (review on #1712).
+        providerReconnectRoot = providerRootsAtInitialPath(providerParams.protocol)
+          ? targetSession.remotePath || '/'
+          : null;
 
         logger.debug('[switchSession] provider protocol:', providerParams.protocol);
         await connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, switchReceipt));
@@ -10409,15 +10603,26 @@ const App: React.FC = () => {
       setCurrentRemoteDisplayPath((response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path);
       setSelectedRemoteFiles(new Set());
 
+      // A real reconnect opened its provider at the folder this tab stood
+      // in, so the capture names that folder from now on (stored on the tab
+      // with the refresh below); a live slot reuse kept the original one.
+      // The connection the tab now stands on: the rebuilt one after a real
+      // reconnect, the tab's own on a live slot reuse.
+      const tabParams = reconnectedParams ?? targetSession.connectionParams;
+      const scanCapture = scanCaptureAfterReconnect(targetSession, stillAlive ? null : providerReconnectRoot, stillAlive, tabParams);
+
       // Update session cache with fresh data
       setSessions(prev => prev.map(s =>
         s.id === sessionId
-          ? { ...s, remoteFiles: response.files, remotePath: response.current_path }
+          ? { ...s, remoteFiles: response.files, remotePath: response.current_path, scanCapture, connectionParams: tabParams }
           : s
       ));
 
-      // Fetch storage quota after successful reconnection
-      fetchStorageQuota(protocol, targetSession.connectionParams, { newConnection: true });
+      // Fetch storage quota after successful reconnection. The tab switched
+      // to, standing where this switch listed it, with its own capture: the
+      // render running here still shows the outgoing tab, and another tab of
+      // the same profile may have opened another folder (review on #1712, M12).
+      fetchStorageQuota(protocol, tabParams, { newConnection: true, tab: quotaTabOf({ ...targetSession, connectionParams: tabParams, scanCapture }, response.current_path) });
       // Refresh provider capabilities for the newly active session (e.g. switching between AWS S3 and Fastly S3 where isConnected and protocol stay unchanged)
       void refreshProviderCaps(protocol);
       setLockedFiles(new Map());
@@ -10833,6 +11038,8 @@ const App: React.FC = () => {
             protocol,
             provider_id: cloudServer.providerId || null,
             profile_id: cloudServer.id || null,
+            profile_start: cloudServer.id ? (cloudServer.initialPath ?? '') : null,
+            anonymous: loadedOptionOn(cloudServer.options, 'anonymous'),
             server: cloudServer.host,
             port: cloudServer.port || (isSshProtocol(protocol) ? 22 : 443),
             username: cloudServer.username || '',
@@ -10995,7 +11202,7 @@ const App: React.FC = () => {
         // The saved profile AeroCloud syncs with, as every saved-profile
         // connect records it: the backend connection already names it
         // (`profile_id` above), and AeroSync's histories record it.
-        ...(cloudServer.id ? { savedServerId: cloudServer.id } : {}),
+        ...(cloudServer.id ? { savedServerId: cloudServer.id, profileStart: cloudServer.initialPath ?? '' } : {}),
       };
 
       // === SCENARIO 1: ALREADY CONNECTED ===
@@ -13177,6 +13384,7 @@ const App: React.FC = () => {
         options,
         providerId: profile.providerId,
         savedServerId: profile.id,
+        profileStart: profile.initialPath ?? '',
         useSavedCredential: passwordStaysInRust,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
@@ -14201,6 +14409,9 @@ const App: React.FC = () => {
               host: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.host
                 ?? liveConnectionParams.server,
               aeroCryptOverlay: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.aeroCryptOverlay,
+              // The server's saved `dav` answer, which keeps a real `/dav`
+              // folder as written, as the CLI reads it.
+              jianguoyunDavFolder: endpointSelectorProfiles.find(p => p.id === activeUnifiedRemoteProfile.savedProfileId)?.jianguoyunDavFolder,
             }).start ?? undefined
             : undefined,
           activeProfileSaved: activeUnifiedRemoteProfile?.saved,
@@ -20131,6 +20342,7 @@ const App: React.FC = () => {
       matchedProfile = match;
       if (match) {
         params.savedServerId = match.id;
+        params.profileStart = match.initialPath ?? '';
         params.displayName = match.name;
         params.providerId = match.providerId ?? req.providerId;
         params.options = {
@@ -22268,7 +22480,12 @@ const App: React.FC = () => {
                   // Pass normalizedParams so persistQuotaToProfile picks up
                   // savedServerId from the saved profile (connectionParams state
                   // is intentionally not mutated during onSavedServerConnect).
-                  fetchStorageQuota(normalizedParams.protocol, normalizedParams, { newConnection: true });
+                  fetchStorageQuota(normalizedParams.protocol, normalizedParams, { newConnection: true, tab: {
+                    params: normalizedParams,
+                    savedServerId: normalizedParams.savedServerId || null,
+                    currentPath: savedOauthResp?.current_path || savedOauthInitialPath,
+                    capture: null,
+                  } });
                   // Reset form for next "Add New Server"
                   setConnectionParams({ server: '', username: '', password: '' });
                   setQuickConnectDirs({ remoteDir: '', localDir: '' });
@@ -22316,6 +22533,9 @@ const App: React.FC = () => {
                     : providerName;
                   const logId = humanLog.logStart('CONNECT', { server: maskedProviderName, protocol: protocolLabel });
 
+                  // The held preparation attempt of this saved connect, ended
+                  // below if no connect took it over.
+                  let savedHeldProbeToken: string | null = null;
                   try {
                     // Refused before any state change or request (connectStartFolder).
                     const savedProviderStartFolder = connectStartFolder(initialPath, normalizedParams.username);
@@ -22344,7 +22564,45 @@ const App: React.FC = () => {
                     // start folder as the root, by the rule the overlay
                     // folder is read with (see startAndScope).
                     const templateResolved = savedProviderStartFolder;
-                    const savedBound = await connectScope.step(() => savedOverlayBound(normalizedParams.savedServerId));
+                    // Same one-time server probe as the other connect path:
+                    // the attempt is armed first so Escape reaches it, and a
+                    // cancelled probe never reaches `runConnect`.
+                    let savedBound = false;
+                    if (normalizedParams.savedServerId) {
+                      // A newer connect began meanwhile, as on the other
+                      // saved-connect path: this one ends here.
+                      if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+                        humanLog.updateEntry(logId, { status: 'cancelled' });
+                        return 'failed' as const;
+                      }
+                      // Held until `runConnect` takes it over, as on the other
+                      // saved-connect path.
+                      const probeToken = holdConnectAttempt();
+                      savedHeldProbeToken = probeToken;
+                      // The endpoint this connect opens, as on the other path.
+                      const savedEndpoint = connectEndpoint(normalizedParams);
+                      try {
+                        savedBound = await connectScope.step(() => resolveSavedKeepWritten(normalizedParams.savedServerId, {
+                          settle: (savedServerId) => invoke<boolean | null>('settle_saved_jianguoyun_dav_folder', { savedServerId, expectedEndpoint: savedEndpoint, connectToken: probeToken }),
+                          // Strict, as on the other saved connect path above.
+                          loadProfiles: () => loadSavedServerProfilesStrict(),
+                          endpoint: savedEndpoint,
+                          account: { before: connectScope.accountAt, now: accountChangeGeneration },
+                        }));
+                        if (attemptCancelled(probeToken)) throw new Error(CONNECT_CANCELLED_MARKER);
+                      } catch (error) {
+                        releaseHeldAttempt(probeToken);
+                        // The catch below stays silent on a cancel because
+                        // runConnect toasts it; a cancel here never reached
+                        // runConnect, so it is toasted here. Its CONNECT row
+                        // is settled as cancelled, not left running.
+                        if (isConnectCancelledError(error)) {
+                          humanLog.updateEntry(logId, { status: 'cancelled' });
+                          notify.info(t('toast.connectionCancelled'));
+                        }
+                        throw error;
+                      }
+                    }
                     const resolvedSavedInitialPath = startAndScope(
                         templateResolved,
                         null,
@@ -22353,7 +22611,7 @@ const App: React.FC = () => {
                         normalizedParams.server,
                         savedBound,
                     ).start;
-                    const providerPayload = await connectScope.step(() => buildProviderParams(normalizedParams, resolvedSavedInitialPath, connectScope));
+                    const providerPayload = await connectScope.step(() => buildProviderParams({ ...normalizedParams, profileStart: initialPath ?? '' }, resolvedSavedInitialPath, connectScope, savedHeldProbeToken));
                     const connectedParams = providerPayload.effectiveParams;
                     const providerParams = providerPayload.providerParams;
 
@@ -22361,8 +22619,15 @@ const App: React.FC = () => {
                     const savedConnHost = connectedParams.server || getProviderHostFallback(connectedParams.protocol, connectedParams.username);
                     const { resolvedIp: savedIp, connectingLogId: savedConnLogId } = await connectScope.step(() => logConnectionSteps(savedConnHost, connectedParams.port || 443, connectedParams.protocol || 'ftp'));
                       const savedProviderReceipt: ConnectReceipt = { phase: connectPhase };
-                      await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt)));
+                      await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt, savedHeldProbeToken)));
                       const savedProviderReplacedAt = savedProviderReceipt.mark!;
+                      // The start folder this connection opened, for the
+                      // used-storage scan, as on the other connect path.
+                      // It travels with this connect into its tab (M12).
+                      const savedScanProfileId = connectedParams.savedServerId || normalizedParams.savedServerId;
+                      const savedScanCapture: ScanCapture | null = savedScanProfileId
+                        ? scanCaptureOf(connectedParams, resolvedSavedInitialPath || '/')
+                        : null;
 
                       const isFilenConnect =
                         connectedParams.protocol === 'filen' ||
@@ -22444,6 +22709,11 @@ const App: React.FC = () => {
                       resolvedLocalPath2 = await connectScope.step(() => safeChangeLocalDirectory(localInitialPath));
                     }
 
+                    // Given no folder, the connect landed in the login folder
+                    // the server picks: the start of a profile that names none.
+                    const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath
+                      ? { ...savedScanCapture, start: response.current_path }
+                      : savedScanCapture;
                     if (await connectScope.step(() => createSession(
                       providerName,
                       connectedParams,
@@ -22453,6 +22723,7 @@ const App: React.FC = () => {
                       undefined,
                       overlayHint ? placeUnderLoginFolder(startFolder, overlayHint.loginFolder) || response.current_path || '/' : undefined,
                       savedProviderReplacedAt,
+                      savedTabScanCapture,
                     )) === 'stale') return 'failed' as const;
                     if (overlayHint && overlaySavedId) {
                       markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
@@ -22463,7 +22734,12 @@ const App: React.FC = () => {
                     // reload hit "Not connected"; the effect runs once the connection
                     // state has settled, exactly like the manual Refresh that works.
                     if (overlaySavedId && shouldAutoUnlockOverlayOnConnect(overlayHint)) setPendingOverlayUnlock(overlaySavedId);
-                    fetchStorageQuota(connectedParams.protocol, connectedParams, { newConnection: true });
+                    fetchStorageQuota(connectedParams.protocol, connectedParams, { newConnection: true, tab: {
+                      params: connectedParams,
+                      savedServerId: connectedParams.savedServerId || normalizedParams.savedServerId || null,
+                      currentPath: response.current_path,
+                      capture: savedTabScanCapture,
+                    } });
                     // Clear the standalone connect-failure marker (#180 /
                     // 4486730822). Separate signal from health.
                     {
@@ -22474,13 +22750,24 @@ const App: React.FC = () => {
                     setConnectionParams({ server: '', username: '', password: '' });
                     setQuickConnectDirs({ remoteDir: '', localDir: '' });
                     return 'connected' as const;
-                  } catch (error) { connectScope.assert();
+                  } catch (error) {
+                    // A connect the GUI controller stopped (its scope rethrows
+                    // here) settles its CONNECT row first, so the row is not
+                    // left running; the stop still propagates.
+                    try { connectScope.assert(); } catch (stopped) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      throw stopped;
+                    }
                     // W3.1: user-cancelled connect, no error toast (runConnect
                     // already toasted). finally re-enables the form. Still
                     // report 'failed': a bare return reaches performConnect as
                     // undefined, which it maps to 'connected', leaving the GUI
                     // controller waiting on a commit that will never happen.
-                    if (isConnectCancelledError(error)) return 'failed' as const;
+                    // Its CONNECT row is settled as cancelled, not left running.
+                    if (isConnectCancelledError(error)) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'failed' as const;
+                    }
                     // Nor is a listing aborted from the panel spinner's Cancel.
                     if (isListingCancelled(error)) return 'failed' as const;
                     // Issue #128: surface dedicated 2FA prompt for MEGA / Filen / Internxt.
@@ -22501,6 +22788,7 @@ const App: React.FC = () => {
                       if (savedId) void recordProfileConnectFailure(savedId, error);
                     }
                   } finally {
+                    if (savedHeldProbeToken) releaseHeldAttempt(savedHeldProbeToken);
                     setLoading(false);
                   }
                   return 'failed' as const;

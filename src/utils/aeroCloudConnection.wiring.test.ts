@@ -156,7 +156,7 @@ it('forwards the effective scheme, S3 consent and preset id', async () => {
     const context = {
         confirmBackendConnection: () => undefined, remoteConnectPhaseVersionRef: { current: 0 }, phaseVersion: 0, invoke: async () => 0,
       isProvider: true, protocol,
-      cloudServer: { id: 'profile', providerId, host: 'dav.example.test', port: 80, username: 'user', options },
+      cloudServer: { id: 'profile', providerId, host: 'dav.example.test', port: 80, username: 'user', initialPath: '/photos', options },
       resolveProfileS3Location: () => ({ endpoint: options.endpoint ?? null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
       runConnect, scpFallbackConnectParam, connectTlsMode, webdavConnectBasePath, loadedCertificateCheck, loadedOption, loadedOptionOn,
@@ -168,6 +168,11 @@ it('forwards the effective scheme, S3 consent and preset id', async () => {
     return runConnect.mock.calls[0][1] as Record<string, unknown>;
   };
   expect(await connectWith('webdav', 'custom-webdav', { tls_mode: 'https' })).toMatchObject({ tls_mode: 'https', provider_id: 'custom-webdav' });
+  for (const anonymous of [true, false, 'true', 'false']) {
+    expect(await connectWith('webdav', 'jianguoyun', { anonymous })).toMatchObject({
+      anonymous: String(anonymous) === 'true', profile_start: '/photos', initial_path: '/',
+    });
+  }
   expect(await connectWith('s3', 'custom-s3', { allowCleartextEndpoint: true })).toMatchObject({ allow_cleartext_endpoint: true, provider_id: 'custom-s3' });
   expect(await connectWith('swift', 'blomp', {})).toMatchObject({ provider_id: 'blomp' });
   const reset = makeSafe({ host: 'dav.example.test', protocol: 'webdav', options: { webdavScheme: 'http' } }).profile;

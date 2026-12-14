@@ -74,10 +74,10 @@ describe('warnIfSavedByOtherAccount', () => {
         );
     });
 
-    it('logs the profile id, never a storage key that holds digits from the query of the host', async () => {
+    it('logs the profile id, never a storage key that holds text from the server field', async () => {
         mockInvoke.mockResolvedValue([{ userId: 2, userName: 'Bob' }]);
-        // A synthetic credential in the query whose last `:digits` AeroCloud reads as a port.
-        const saved = profile({ protocol: 'webdav', host: 'h.test/dav?token=Zx81Q:4242', port: 443 });
+        // The port written after the path is read from the field into the key.
+        const saved = profile({ protocol: 'webdav', host: 'h.test/dav:4242', port: 443 });
         expect(getStorageDedupKey(saved)).toContain('4242');
 
         await warnIfSavedByOtherAccount(saved, undefined, t, logActivity);

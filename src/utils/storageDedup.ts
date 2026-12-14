@@ -28,6 +28,7 @@ import { canonicalPresetId, getConnectionPreset } from '../providers/connectionM
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
+import { isLocalOrFilenHost, readServerField } from './legacyStartFolder';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
 const OAUTH_PROTOCOLS: ReadonlyArray<ProviderType> = [
@@ -355,36 +356,32 @@ const asU16 = (text: string): number | undefined =>
     /^\+?\d+$/.test(text) && Number(text) <= 65535 ? Number(text) : undefined;
 
 /**
- * The host and the port `cloud_provider_factory::parse_server_field` splits a
- * server field into: a bracketed IPv6 host and the port after it; else, when
- * the field has a `/`, the port after the host, then the last `:digits` after
- * the first `/` (query and fragment included); else the port after the last
- * `:`. A port is what a Rust `u16` parses (`asU16`). Mirrors the Rust.
+ * `util::endpoint::split_server_field`: the field read by the rule every
+ * reader shares (`readServerField`), kept as written when the text left
+ * without its port would read as another port (`h:80/dav:123`).
  */
-const parseServerField = (server: string): { host: string; port?: number } => {
-    if (server.startsWith('[')) {
-        const end = server.indexOf(']');
-        if (end !== -1) {
-            const rest = server.slice(end + 1);
-            const host = server.slice(1, end);
-            return rest.startsWith(':') ? { host, port: asU16(rest.slice(1).split('/')[0]) } : { host };
-        }
+const splitServerField = (server: string): { host: string; port?: number } => {
+    const [host, port] = readServerField(server);
+    if (port === null) return { host };
+    return readServerField(host)[1] !== null ? { host: server, port } : { host, port };
+};
+
+/**
+ * `util::endpoint::server_field_with_port`: the port field written into the
+ * authority, after the host name and before any path, only when the field
+ * names no port of its own; a field with a scheme, an empty one and one whose
+ * host is an unbracketed IPv6 literal are kept as written.
+ */
+const serverFieldWithPort = (server: string, port: number | undefined): string => {
+    if (port === undefined || server === '' || server.includes('://') || readServerField(server)[1] !== null) {
+        return server;
     }
-    const slash = server.indexOf('/');
-    if (slash !== -1) {
-        const hostPart = server.slice(0, slash);
-        const hostColon = hostPart.lastIndexOf(':');
-        const hostPort = hostColon === -1 ? undefined : asU16(hostPart.slice(hostColon + 1));
-        if (hostPort !== undefined) {
-            return { host: `${hostPart.slice(0, hostColon)}${server.slice(slash)}`, port: hostPort };
-        }
-        const colon = server.lastIndexOf(':');
-        const pathPort = colon > slash ? asU16(server.slice(colon + 1)) : undefined;
-        return pathPort === undefined ? { host: server } : { host: server.slice(0, colon), port: pathPort };
-    }
-    const colon = server.lastIndexOf(':');
-    const port = colon === -1 ? undefined : asU16(server.slice(colon + 1));
-    return port === undefined ? { host: server } : { host: server.slice(0, colon), port };
+    const cut = server.search(/[/?#]/);
+    const authority = cut === -1 ? server : server.slice(0, cut);
+    const rest = cut === -1 ? '' : server.slice(cut);
+    const name = authority.slice(authority.lastIndexOf('@') + 1);
+    if (name.includes(':') && !(name.startsWith('[') && name.endsWith(']'))) return server;
+    return `${authority}:${port}${rest}`;
 };
 
 /** Whether a user name can stand in a host name, as `expand_username_in_url` checks it. */
@@ -424,33 +421,6 @@ const expandUsernameInWebDavUrl = (url: string, username: string): string | unde
 };
 
 /**
- * Whether `WebDavConfig` reads a host as local and picks `http` for a port
- * other than 443 and 80: the host the field names (`endpoint_host`: parsed as
- * a URL, `http://` put first when it has no `://`) is `localhost`, under
- * `.localhost` or `.local`, a Filen Desktop name, or a loopback, private or
- * link-local IPv4 address or the IPv6 loopback. Mirrors the Rust
- * `WebDavConfig::is_local_or_filen_host`.
- */
-const isLocalOrFilenHost = (rawHost: string): boolean => {
-    const trimmed = rustTrim(rawHost);
-    if (!trimmed) return false;
-    let name: string;
-    try {
-        name = asciiLower(new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname);
-    } catch {
-        return false;
-    }
-    if (name.startsWith('[') && name.endsWith(']')) return name === '[::1]';
-    const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(name);
-    if (v4 && v4.slice(1).every((octet) => Number(octet) <= 255 && (octet === '0' || !octet.startsWith('0')))) {
-        const [a, b] = [Number(v4[1]), Number(v4[2])];
-        return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
-    }
-    return name === 'localhost' || name.endsWith('.localhost') || name.endsWith('.local')
-        || name === 'local.webdav.filen.io' || name === 'local.s3.filen.io';
-};
-
-/**
  * The port of the URL `WebDavConfig::from_provider_config` builds from a WebDAV
  * host and port, as a URL parser reads it: a known scheme is the URL as
  * written, so its port is the one after the host or the scheme's; a host with
@@ -458,9 +428,27 @@ const isLocalOrFilenHost = (rawHost: string): boolean => {
  * the default of the scheme the builder then picks. `undefined` when it builds
  * no URL a parser takes. Mirrors the Rust `webdav_url_port`.
  */
+/** An unbracketed IPv6 literal in the authority, which the WebDAV builder
+ *  refuses (`authority_is_bare_ipv6` in Rust). */
+const authorityIsBareIpv6 = (host: string): boolean => {
+    const schemeAt = host.indexOf('://');
+    const rest = schemeAt === -1 ? host : host.slice(schemeAt + 3);
+    const cut = rest.search(/[/?#]/);
+    const authority = cut === -1 ? rest : rest.slice(0, cut);
+    const name = authority.slice(authority.lastIndexOf('@') + 1);
+    return !name.startsWith('[') && name.split(':').length - 1 > 1;
+};
+
 const webDavUrlPort = (rawHost: string, port: number, username: string, extra: SurfaceExtra = {}): number | undefined => {
     const host = rustTrim(rawHost);
-    const effective = port || presetWebDavPort(extra.providerId);
+    // An unbracketed IPv6 literal is refused before any URL is built.
+    if (authorityIsBareIpv6(host)) return undefined;
+    // A port written in a schemeless field wins over the port field, by the
+    // rule every reader shares (`read_server_field`, `readServerField`); a
+    // written 0 is the default.
+    const [schemeless, embedded] = host.includes('://') ? [host, null] : readServerField(host);
+    const fallback = presetWebDavPort(extra.providerId);
+    const effective = embedded !== null ? (embedded || fallback) : (port || fallback);
     const mode = extra.tlsMode === undefined ? undefined : asciiLower(extra.tlsMode);
     const scheme = mode === 'http' ? 'http'
         : mode === 'https' ? 'https'
@@ -480,9 +468,9 @@ const webDavUrlPort = (rawHost: string, port: number, username: string, extra: S
             ? `${scheme}://${host}${suffix}`
             : `${known === 80 ? 'http' : 'https'}://${host.slice(schemeEnd + 3)}`;
     } else {
-        const cut = host.search(/[/?#]/);
-        const authority = cut === -1 ? host : host.slice(0, cut);
-        url = `${scheme}://${authority}${suffix}${cut === -1 ? '' : host.slice(cut)}`;
+        const cut = schemeless.search(/[/?#]/);
+        const authority = cut === -1 ? schemeless : schemeless.slice(0, cut);
+        url = `${scheme}://${authority}${suffix}${cut === -1 ? '' : schemeless.slice(cut)}`;
     }
     const expanded = expandUsernameInWebDavUrl(url, username);
     if (expanded === undefined) return undefined;
@@ -497,49 +485,31 @@ const webDavUrlPort = (rawHost: string, port: number, username: string, extra: S
 
 /**
  * The port AeroCloud opens for a WebDAV profile, read as the connect reads it:
- * `cloud_provider_factory::server_with_profile_port` writes the port field
- * after a host with no `:` of its own, `parse_server_field`
- * (`parseServerField`) splits the server field so made, and `WebDavConfig`
- * builds the URL (`webDavUrlPort`). A host with a `:` is read alone, its port
- * field never used: `h.test/dav:123` opens 123, as do `h.test/dav?v=a:123` and
- * `h.test/dav:+123`, while `h.test/dav:123 ` (a trailing space) and
- * `h.test/dav:99999` read no port and open 443, and `https://nas.home:8443`
- * opens 443. Mirrors the Rust `aerocloud_webdav_port`.
+ * `cloud_provider_factory::server_field_with_port` (`serverFieldWithPort`)
+ * writes the port field into a field that names no port of its own,
+ * `parse_server_field_for` (`splitServerField`) splits it as every reader
+ * does, and `WebDavConfig` builds the URL (`webDavUrlPort`). A saved
+ * `options.port` is not read for WebDAV. Mirrors the Rust
+ * `aerocloud_webdav_port`.
  */
 const aeroCloudWebDavPort = (
     rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
 ): number | undefined => {
-    const server = fieldPort && rawHost && !rawHost.includes(':') ? `${rawHost}:${fieldPort}` : rawHost;
-    const { host, port } = parseServerField(server);
-    // A saved `options.port` wins over the port in the field, as on connect
-    // (`cloud_provider_factory::aerocloud_port`).
-    const opened = extra.port ?? port ?? 0;
-    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, opened, username, extra);
-};
-
-/**
- * The server field without a trailing `:port`, as
- * `provider_commands::without_port_suffix` cuts it: the text after the last
- * `:` when a Rust `u16` parses it. Mirrors that Rust function.
- */
-const withoutPortSuffix = (host: string): string => {
-    const colon = host.lastIndexOf(':');
-    return colon !== -1 && asU16(host.slice(colon + 1)) !== undefined ? host.slice(0, colon) : host;
+    const { host, port } = splitServerField(serverFieldWithPort(rawHost, fieldPort || undefined));
+    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? 0, username, extra);
 };
 
 /**
  * The port the GUI opens for a saved WebDAV profile from My Servers
- * (`onSavedServerConnect`): the field goes to the connect whole,
- * `ProviderConnectionParams::to_provider_config` cuts a trailing `:port` off
- * it (`withoutPortSuffix`) and `WebDavConfig` builds the URL from what is left
- * and the port field (`webDavUrlPort`). So `nas.home:8443` on the port field
- * 443 opens 443 there, and `https://nas.home:8443` opens 443. #1712 stops the
- * cut for WebDAV (`connect_host`). Mirrors the Rust `gui_saved_webdav_port`.
+ * (`onSavedServerConnect`): the field goes to the connect whole, as
+ * `ProviderConnectionParams::to_provider_config` keeps a WebDAV field
+ * (`connect_host`), with the port field, and `WebDavConfig` builds the URL
+ * (`webDavUrlPort`). Mirrors the Rust `gui_saved_webdav_port`.
  */
 const guiSavedWebDavPort = (
     rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
 ): number | undefined =>
-    fieldPort > 65535 ? undefined : webDavUrlPort(withoutPortSuffix(rawHost), fieldPort, username, extra);
+    fieldPort > 65535 ? undefined : webDavUrlPort(rawHost, fieldPort, username, extra);
 
 /**
  * The port the GUI opens for a WebDAV profile from the connect form (Quick
@@ -573,13 +543,11 @@ interface SurfaceExtra {
     tlsMode?: string;
     /** `provider_id`: the preset whose port a missing port falls back to. */
     providerId?: string;
-    /** `port` as a `u16`, which AeroCloud opens before the field's port. */
-    port?: number;
 }
 
 /**
- * Rust `profile_loader::canonicalize_profile_option_key` for the two keys the
- * WebDAV key reads (`tls_mode` and `port`): the alias table first, else
+ * Rust `profile_loader::canonicalize_profile_option_key` for the key the
+ * WebDAV key reads (`tls_mode`): the alias table first, else
  * camelCase to snake_case one ASCII capital at a time.
  */
 const LOADER_TLS_ALIASES = new Set(['tlsMode', 'webdavScheme', 'ftpsMode']);
@@ -614,7 +582,7 @@ const loaderOptionText = (value: unknown): string | undefined => {
 };
 
 /**
- * The `tls_mode` and `port` that `profile_loader::profile_connection_extra`
+ * The `tls_mode` that `profile_loader::profile_connection_extra`
  * hands AeroCloud, MCP and the CLI: the scheme the preset lends first, then
  * the profile's options in key order, each spelling overwriting the last, a
  * blank `tls_mode` skipped and an `ftpsMode` never replacing a mode already
@@ -622,20 +590,20 @@ const loaderOptionText = (value: unknown): string | undefined => {
  */
 const loaderConnectionOptions = (
     options: unknown, lentScheme: string | undefined,
-): { tlsMode?: string; port?: number } => {
+): { tlsMode?: string } => {
     const extra: Record<string, string> = {};
     if (lentScheme !== undefined && rustTrim(lentScheme) !== '') extra.tls_mode = lentScheme;
     const saved = options && typeof options === 'object' ? options as Record<string, unknown> : {};
     for (const key of Object.keys(saved).sort(byCodePoint)) {
         const canonical = loaderOptionKey(key);
-        if (canonical !== 'tls_mode' && canonical !== 'port') continue;
+        if (canonical !== 'tls_mode') continue;
         if (key === 'ftpsMode' && canonical in extra) continue;
         const text = loaderOptionText(saved[key]);
         if (text === undefined) continue;
-        if (canonical === 'tls_mode' && rustTrim(text) === '') continue;
+        if (rustTrim(text) === '') continue;
         extra[canonical] = text;
     }
-    return { tlsMode: extra.tls_mode, port: extra.port === undefined ? undefined : asU16(extra.port) };
+    return { tlsMode: extra.tls_mode };
 };
 
 /** The WebDAV preset a provider id names, as `connection_manifest::preset` finds it. */

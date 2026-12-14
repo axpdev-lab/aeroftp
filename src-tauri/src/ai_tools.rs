@@ -2232,8 +2232,15 @@ pub(crate) async fn create_temp_provider_expecting(
     let provider_type = agent_provider_type(&server.protocol)
         .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?;
 
-    let (parsed_host, embedded_port) =
-        crate::cloud_provider_factory::parse_server_field(&creds.server);
+    let (parsed_host, port) = crate::cloud_provider_factory::server_address(
+        provider_type,
+        &creds.server,
+        if server.port > 0 {
+            Some(server.port)
+        } else {
+            None
+        },
+    );
 
     let mut extra = std::collections::HashMap::new();
     crate::profile_loader::apply_profile_options(&mut extra, profile);
@@ -2246,12 +2253,6 @@ pub(crate) async fn create_temp_provider_expecting(
     } else {
         parsed_host
     };
-    let port = embedded_port.or(if server.port > 0 {
-        Some(server.port)
-    } else {
-        None
-    });
-
     let mut provider_config = crate::providers::ProviderConfig {
         name: server.name.clone(),
         provider_type,

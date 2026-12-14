@@ -365,7 +365,7 @@ describe('parkActiveSession', () => {
     const park = async (activeSessionId: string | null, keepDeviceTab?: boolean) => {
         const ctx: Record<string, unknown> = {
             ...state, activeSessionId, useLatestCallback: (fn: unknown) => fn, mtpGvfsMountPathRef: { current: '/run/user/gvfs/mtp' },
-            quotaVersionRef: { current: 4 }, quotaConnectionRef: { current: 9 },
+            quotaVersionRef: { current: 4 }, quotaConnectionRef: { current: 9 }, dropQuotaRefresh: vi.fn(),
         };
         const fn = await runSlice<(keep?: boolean) => void>('  const parkActiveSession = useLatestCallback(', '  /** Shared open path', 'parkActiveSession', ctx);
         fn(keepDeviceTab);
@@ -406,6 +406,8 @@ describe('parkActiveSession', () => {
         // A quota fetch or scan of the parked session cannot land on the next.
         expect(ctx.quotaVersionRef.current).toBe(5);
         expect(ctx.quotaConnectionRef.current).toBe(10);
+        // The refresh an upload on the parked tab scheduled goes with it.
+        expect(ctx.dropQuotaRefresh).toHaveBeenCalledOnce();
         expect(ctx.setStorageQuota).toHaveBeenCalledWith(null);
     });
 
