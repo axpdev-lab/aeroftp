@@ -26,6 +26,7 @@ import {
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
 import { connectTlsMode, isRelaxedValue, loadedWebdavScheme, presetOwnsProfileAddress } from './profileSecurity';
+import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
@@ -107,24 +108,9 @@ const S3_PRESET_IDS = new Set<string>([
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */
 /**
- * What Rust's `str::trim` strips: the Unicode `White_Space` characters at
- * either end (U+0085 included, U+FEFF not), where JS `trim` strips U+FEFF and
- * keeps U+0085. Used wherever this module mirrors a Rust `trim`.
- */
-const RUST_WHITE_SPACE = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-const RUST_TRIM = new RegExp(`^[${RUST_WHITE_SPACE}]+|[${RUST_WHITE_SPACE}]+$`, 'g');
-export const rustTrim = (text: string): string => text.replace(RUST_TRIM, '');
-
-/**
- * What Rust's `to_ascii_lowercase` does: `A` to `Z` lowercased, every other
- * character kept (`É` stays `É`), where JS `toLowerCase` folds all of Unicode.
- */
-export const asciiLower = (text: string): string => text.replace(/[A-Z]/g, (c) => c.toLowerCase());
-
-/**
  * The server's authority as every key reads it: no scheme, path, query,
  * fragment or userinfo, lowercased (ASCII). Unlike `normalizeHost` it keeps a
- * leading `www.`: a WebDAV key reads it so (`webDavKeyHost`). Mirrors the Rust
+ * leading `www.`: the WebDAV branch of `getStorageDedupKey` keys it so. Mirrors the Rust
  * `host_authority`.
  */
 const hostAuthority = (raw: string | undefined): string => {

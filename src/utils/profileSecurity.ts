@@ -11,6 +11,7 @@
 
 import table from '../shared/profile-security-relaxations.json';
 import { connectionManifest, connectionProtocol, getConnectionPreset } from '../providers/connectionManifest';
+import { rustTrim } from './rustText';
 
 interface RelaxationRule {
     key: string;
@@ -126,7 +127,8 @@ export const presetOwnsProfileAddress = (profile: {
     const options = (profile.options ?? {}) as Record<string, unknown>;
     return [profile.host, typeof options.endpoint === 'string' ? options.endpoint : undefined]
         .filter((address): address is string => typeof address === 'string')
-        .map(address => address.trim())
+        // `str::trim`, as the Rust `profile_addresses` reads them.
+        .map(address => rustTrim(address))
         .filter(address => address !== '')
         .every(address => endpointStaysOnThisMachine(address) || own.includes(endpointHost(address) ?? '\0'));
 };

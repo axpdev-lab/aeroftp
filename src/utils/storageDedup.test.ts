@@ -545,6 +545,7 @@ describe('storageDedup', () => {
         {"host":"foo://0x7f.1","port":8443,"options":{},"key":"webdav-host:foo:alice"},
         {"host":"foo://167772161","port":8443,"options":{},"key":"webdav-host:foo:alice"},
         {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"foo://127.0.0.1\u0085","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
         {"host":"foo://remote.example","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:alice"},
         {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"endpoint":"https://remote.example"},"key":"webdav-host:foo:80~443~443~443:alice"},
         {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"webdavScheme":"auto"},"key":"webdav-host:foo:80~443~443~443:alice"},
