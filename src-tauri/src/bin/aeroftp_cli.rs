@@ -14353,7 +14353,7 @@ fn ensure_active_user_unlocked(
     // the partition layer already records. We do NOT call set_active_user
     // here: --user is per-invocation, persistence is `users switch`.
     let target = if let Some(ref name) = cli.user {
-        user_partitions::cli_find_user_by_name(store, name)?
+        find_cli_user_by_name(store, name)?
     } else {
         match user_partitions::cli_get_active_user(store)? {
             Some(u) => u,
@@ -14394,6 +14394,18 @@ fn ensure_active_user_unlocked(
     }
 }
 
+/// The account `--user <name>` names, as [`ensure_active_user_unlocked`] and
+/// [`scoped_credential_user_id`] look it up.
+fn find_cli_user_by_name(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    name: &str,
+) -> Result<ftp_client_gui_lib::user_partitions::UserMetadata, String> {
+    let found = ftp_client_gui_lib::user_partitions::cli_find_user_by_name(store, name);
+    #[cfg(test)]
+    let found = tests::inject_user_lookup_failure(found);
+    found
+}
+
 // --- MUV-3: per-user `server_*` credential dual-write helpers (CLI) ---------
 //
 // The vault stays the source of truth + fallback; `server_<id>` secrets are
@@ -14415,9 +14427,7 @@ fn scoped_credential_user_id(
 ) -> Option<i64> {
     use ftp_client_gui_lib::user_partitions;
     if let Some(ref name) = cli.user {
-        user_partitions::cli_find_user_by_name(store, name)
-            .ok()
-            .map(|u| u.id)
+        find_cli_user_by_name(store, name).ok().map(|u| u.id)
     } else if let Some(pinned) = PROFILE_ACCOUNT.with(|slot| slot.borrow().as_ref().map(|u| u.id)) {
         Some(pinned)
     } else {
@@ -28631,12 +28641,14 @@ fn resolve_mode_password(
     Ok(None)
 }
 
-/// Copy every per-profile secret of `source_id` onto `new_id`, in the vault and
-/// the scoped user's partition, all or nothing
+/// Copy every per-profile secret of `source_id` onto `new_id` for the account
+/// `uid` the duplicate was saved under, all or nothing
 /// ([`ftp_client_gui_lib::profile_secret_copy::copy_profile_secret_keys`]).
+/// The account is the one the command already resolved, never looked up again:
+/// a second lookup that failed would read and write the shared vault instead.
 fn copy_duplicate_secrets(
     store: &CredentialStore,
-    scoped_uid: Option<i64>,
+    uid: i64,
     source_id: &str,
     new_id: &str,
     protocol: Option<&str>,
@@ -28646,27 +28658,25 @@ fn copy_duplicate_secrets(
         source_id,
         new_id,
         ftp_client_gui_lib::per_profile_vault_keys(source_id, protocol),
-        |key| match scoped_uid {
-            // A key with no partition home is read as its connection reads it.
-            Some(uid) if profile_secret_copy::is_shared_vault_key(key) => {
+        |key| {
+            if profile_secret_copy::is_shared_vault_key(key) {
+                // A key with no partition home is read as its connection reads it.
                 ftp_client_gui_lib::user_partitions::resolve_credential_for_user(store, uid, key)
-            }
-            // Owner-aware: a shared vault entry under the same key may be another
-            // account's (an imported profile keeps its id), so only the proven
-            // legacy owner falls back to it.
-            Some(uid) => {
+            } else {
+                // Owner-aware: a shared vault entry under the same key may be another
+                // account's (an imported profile keeps its id), so only the proven
+                // legacy owner falls back to it.
                 ftp_client_gui_lib::user_partitions::resolve_credential_for_user_owner_aware(
                     store, uid, key,
                 )
             }
-            None => profile_secret_copy::read_vault_secret(store, key),
         },
         |base, target_key, value| {
             #[cfg(feature = "proton-native")]
             if base == "proton_native_session" {
                 use ftp_client_gui_lib::providers::proton_native::vault;
                 return vault::restore_session_blocking(
-                    vault::SessionOwner::for_user(scoped_uid),
+                    vault::SessionOwner::for_user(Some(uid)),
                     new_id,
                     value,
                 )
@@ -28674,32 +28684,39 @@ fn copy_duplicate_secrets(
             }
             match profile_secret_copy::copied_secret_type(base) {
                 Some(kind) if kind == "filen_api_key" => dual_store_signed_in_typed_cred_checked(
-                    store, scoped_uid, target_key, kind, value,
+                    store,
+                    Some(uid),
+                    target_key,
+                    kind,
+                    value,
                 ),
                 Some(kind) => {
-                    dual_store_typed_cred_checked(store, scoped_uid, target_key, kind, value)
+                    dual_store_typed_cred_checked(store, Some(uid), target_key, kind, value)
                 }
-                None => dual_store_server_cred_checked(store, scoped_uid, target_key, value),
+                None => dual_store_server_cred_checked(store, Some(uid), target_key, value),
             }
         },
         |base, target_key| {
-            profile_secret_copy::remove_copied_secret(store, scoped_uid, new_id, base, target_key)
+            profile_secret_copy::remove_copied_secret(store, Some(uid), new_id, base, target_key)
         },
     )
     .map(|_| ())
 }
 
-/// Remove a duplicate whose secrets could not be copied, never its source, and
-/// return `error` with what the removal could not do.
+/// Remove a duplicate whose secrets could not be copied, never its source, from
+/// the account `target` it was saved under, and return `error` with what the
+/// removal could not do.
 fn remove_incomplete_duplicate(
     cli: &Cli,
     store: &CredentialStore,
+    target: &ftp_client_gui_lib::user_partitions::UserMetadata,
     new_id: &str,
     error: String,
 ) -> String {
-    let removed = update_active_user_profiles(
+    let removed = update_profiles_of(
         cli,
         store,
+        target,
         |e| e,
         |profiles| {
             profiles.retain(|profile| profile.get("id").and_then(|id| id.as_str()) != Some(new_id));
@@ -28750,9 +28767,20 @@ fn cmd_profile_duplicate(
         }
     };
 
-    let updated = update_active_user_profiles(
+    // The account is resolved once: the save, the secret copy and the rollback
+    // of an incomplete copy all work on it.
+    let target = match profile_target(cli, &store) {
+        Ok(target) => target,
+        Err(e) => {
+            let code = 5;
+            print_error(format, &unreadable_profiles(&e), code);
+            return code;
+        }
+    };
+    let updated = update_profiles_of(
         cli,
         &store,
+        &target,
         |e| (e, 5),
         |profiles| {
             let source_idx = resolve_profile_selector(profiles, selector)
@@ -28840,14 +28868,12 @@ fn cmd_profile_duplicate(
     // cannot be read or written removes the copy, so no duplicate is left
     // without a secret its source has.
     if !source_id.is_empty() {
-        let scoped_uid = scoped_credential_user_id(cli, &store);
         let protocol = source.get("protocol").and_then(|v| v.as_str());
-        if let Err(error) =
-            copy_duplicate_secrets(&store, scoped_uid, &source_id, &new_id, protocol)
+        if let Err(error) = copy_duplicate_secrets(&store, target.id, &source_id, &new_id, protocol)
         {
             print_error(
                 format,
-                &remove_incomplete_duplicate(cli, &store, &new_id, error),
+                &remove_incomplete_duplicate(cli, &store, &target, &new_id, error),
                 5,
             );
             return 5;
@@ -30693,9 +30719,13 @@ fn duplicate_profile_in_vault(
     source_id: &str,
     new_name: Option<&str>,
 ) -> Result<(String, String, Vec<serde_json::Value>), String> {
-    let ((new_id, resolved_name), _, stored) = update_active_user_profiles(
+    // The account is resolved once: the save, the secret copy and the rollback
+    // of an incomplete copy all work on it.
+    let target = profile_target(cli, store).map_err(|e| unreadable_profiles(&e))?;
+    let ((new_id, resolved_name), _, stored) = update_profiles_of(
         cli,
         store,
+        &target,
         |e| e,
         |profiles| {
             let source = profiles
@@ -30742,14 +30772,13 @@ fn duplicate_profile_in_vault(
     )?;
     // MUV-3: clone every secret into vault + the scoped user's partition, as
     // `profile duplicate` does; a copy that cannot be completed is removed.
-    let scoped_uid = scoped_credential_user_id(cli, store);
     let protocol = stored
         .iter()
         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(new_id.as_str()))
         .and_then(|p| p.get("protocol"))
         .and_then(|v| v.as_str());
-    copy_duplicate_secrets(store, scoped_uid, source_id, &new_id, protocol)
-        .map_err(|error| remove_incomplete_duplicate(cli, store, &new_id, error))?;
+    copy_duplicate_secrets(store, target.id, source_id, &new_id, protocol)
+        .map_err(|error| remove_incomplete_duplicate(cli, store, &target, &new_id, error))?;
     // The name that selects the copy: " (1)", ... when it was taken.
     let resolved_name = name_of(&stored, &new_id)
         .map(str::to_string)
@@ -87745,6 +87774,36 @@ mod tests {
     pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
+    /// How many `--user` lookups ([`super::find_cli_user_by_name`]) pass
+    /// before every later one fails (`-1`: none fails).
+    static USER_LOOKUP_FAILS_AFTER: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(-1);
+
+    /// Make every `--user` lookup after the next `pass` ones fail, as an
+    /// account renamed or a database that stopped answering mid-command does.
+    pub(super) fn arm_user_lookup_failure_after(pass: usize) {
+        USER_LOOKUP_FAILS_AFTER.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// No `--user` lookup fails any more.
+    pub(super) fn disarm_user_lookup_failure() {
+        USER_LOOKUP_FAILS_AFTER.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed failure in place of the lookup's answer.
+    pub(super) fn inject_user_lookup_failure<T>(found: Result<T, String>) -> Result<T, String> {
+        let left = USER_LOOKUP_FAILS_AFTER.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| (left > 0).then(|| left - 1),
+        );
+        if left == Err(0) {
+            Err("injected --user lookup failure".to_string())
+        } else {
+            found
+        }
+    }
+
     /// One-shot failure of an account's profile-list read: how many reads
     /// pass before the next one fails (`-1`: none fails).
     static PROFILE_LIST_FAILURE: std::sync::atomic::AtomicIsize =
@@ -95673,6 +95732,102 @@ mod tests {
             root.path(),
             "tests::cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error",
             &[(CHILD, "1")],
+        );
+    }
+
+    /// MAY-08 regression: both CLI duplicate paths (`profile duplicate` and
+    /// the interactive shell's copy) resolve the `--user` account once and
+    /// copy the secrets under it. A later lookup of the same `--user` that
+    /// fails must not turn the copy into a shared-vault one: Bob's Filen key is
+    /// copied into Bob's partition, never the other account's key stored in
+    /// the shared vault under the same profile id, and nothing new reaches the
+    /// shared vault.
+    #[test]
+    fn a_cli_duplicate_copies_secrets_under_the_user_it_resolved_once() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DUPLICATE_USER_RESOLVED_ONCE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                let source = serde_json::json!({
+                    "id": "srv_filen", "name": "filen", "protocol": "filen",
+                    "username": "bob@example.invalid",
+                });
+                up::cli_replace_server_profiles_for_user(
+                    &store,
+                    bob,
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                up::store_signed_in_credential_for_user_typed_dual(
+                    &store,
+                    bob,
+                    "filen_api_key_srv_filen",
+                    "filen_api_key",
+                    "BOB-FILEN-KEY",
+                )
+                .unwrap();
+                // Another account's key under the same profile id, in the
+                // shared vault.
+                store
+                    .store("filen_api_key_srv_filen", "OTHER-ACCOUNT-KEY")
+                    .unwrap();
+                cli.user = Some("Bob".to_string());
+
+                let copied = |new_id: &str| {
+                    let key = format!("filen_api_key_{new_id}");
+                    assert!(
+                        store.get(&key).is_err(),
+                        "the copy reached the shared vault: {key}"
+                    );
+                    up::resolve_credential_for_user_owner_aware(&store, bob, &key)
+                        .unwrap()
+                        .map(|v| v.to_string())
+                };
+
+                // `profile duplicate`: the lookup after the one that resolved
+                // the account fails.
+                arm_user_lookup_failure_after(1);
+                let exit = cmd_profile_duplicate(
+                    &cli,
+                    OutputFormat::Json,
+                    "srv_filen",
+                    Some("via command"),
+                    None,
+                );
+                disarm_user_lookup_failure();
+                assert_eq!(exit, 0, "profile duplicate");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                let first = saved
+                    .iter()
+                    .find(|p| p["name"] == "via command")
+                    .and_then(|p| p["id"].as_str())
+                    .expect("the copy is saved in Bob's list")
+                    .to_string();
+                assert_eq!(copied(&first).as_deref(), Some("BOB-FILEN-KEY"));
+
+                // The interactive shell's copy, same failure.
+                arm_user_lookup_failure_after(1);
+                let duplicated = duplicate_profile_in_vault(&cli, &store, "srv_filen", None);
+                disarm_user_lookup_failure();
+                let (second, _, _) = duplicated.expect("shell duplicate");
+                assert_eq!(copied(&second).as_deref(), Some("BOB-FILEN-KEY"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_duplicate_copies_secrets_under_the_user_it_resolved_once",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
         );
     }
 

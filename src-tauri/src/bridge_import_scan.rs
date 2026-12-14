@@ -195,10 +195,29 @@ fn release(id: &str) {
 /// the file was read.
 pub(crate) const SCAN_ACCOUNT_CHANGED: &str = "The active account changed while the file was read, so nothing was imported. Make the account you want to import into the active one again and import the same file again.";
 
-/// The header of a scan's ledger: the account its secrets went to.
+/// The header of a scan's ledger: the account its secrets went to, and
+/// whether that account was the legacy owner when the scan wrote them (its
+/// private tokens then went to the shared vault too). Recorded at the start of
+/// the scan, so a settle after the account was deleted still knows where its
+/// writes went. A ledger an older build wrote has no `legacy_owner`.
 #[derive(Serialize, Deserialize, Default)]
 struct Header {
     user: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_owner: Option<bool>,
+}
+
+impl Header {
+    /// Whether the deleted account `user` of this scan wrote its private
+    /// tokens to the shared vault as the legacy owner. A ledger without the
+    /// record compares the legacy owner id the database keeps, which outlives
+    /// the account's row.
+    fn deleted_user_was_legacy_owner(&self, conn: &Connection, user: i64) -> Result<bool, String> {
+        match self.legacy_owner {
+            Some(recorded) => Ok(recorded),
+            None => Ok(crate::user_partitions::recorded_legacy_owner(conn)? == Some(user)),
+        }
+    }
 }
 
 /// One write of a scan: the profile it is for, its key, and the MAC of the
@@ -287,7 +306,10 @@ impl Scan {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push((id.clone(), lock));
         let begun = crate::user_partitions::open_or_init_cli().and_then(|conn| {
-            let header = serde_json::to_string(&Header { user })
+            let legacy_owner = user
+                .map(|user| crate::user_partitions::is_legacy_owner(&conn, user))
+                .transpose()?;
+            let header = serde_json::to_string(&Header { user, legacy_owner })
                 .map_err(|e| format!("Encode the import record: {e}"))?;
             conn.execute(
                 "INSERT INTO global_state(key, value, updated_at) VALUES (?1, ?2, ?3)",
@@ -563,7 +585,7 @@ enum Owner {
     /// with it, so private tokens (which never touched the shared vault) have
     /// nothing left to discard in the vault, while non-private keys still
     /// clean their shared vault entries.
-    DeletedNonOwner,
+    DeletedNonLegacy,
 }
 
 /// What became of one write of a scan a settle looked at.
@@ -659,7 +681,7 @@ fn discard(
                     !is_private || crate::user_partitions::is_legacy_owner(conn, user)?
                 }
                 Owner::VaultOnly => true,
-                Owner::DeletedNonOwner => !is_private,
+                Owner::DeletedNonLegacy => !is_private,
             };
             if touches_vault {
                 discard_vault_key(store, &written.key, |value| mac(key, value) == written.mac)?;
@@ -704,7 +726,7 @@ fn discard_proton_session(
             })?;
             Ok(Discarded::Done)
         }
-        Owner::DeletedNonOwner => Ok(Discarded::Done),
+        Owner::DeletedNonLegacy => Ok(Discarded::Done),
     }
 }
 
@@ -888,11 +910,13 @@ fn settle_ledger(store: &CredentialStore, id: &str) -> Result<(), String> {
         // The account was deleted: its rows went with it. If it was a
         // non-owner, its private tokens never touched the shared vault, so
         // discard must leave the legacy owner's shared vault entries intact.
+        // Whether it was the owner is what the scan recorded: the deleted
+        // account has no row left to ask about.
         Some(deleted_user) => {
-            let deleted_owner = if crate::user_partitions::is_legacy_owner(&conn, deleted_user)? {
+            let deleted_owner = if header.deleted_user_was_legacy_owner(&conn, deleted_user)? {
                 Owner::VaultOnly
             } else {
-                Owner::DeletedNonOwner
+                Owner::DeletedNonLegacy
             };
             (deleted_owner, legacy_listed(store, &conn)?)
         }

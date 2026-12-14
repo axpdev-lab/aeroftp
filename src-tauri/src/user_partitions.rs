@@ -10947,6 +10947,26 @@ pub fn private_token_type(credential_id: &str) -> Option<&'static str> {
         .then_some("oauth")
 }
 
+/// The legacy owner id the database keeps, whether or not that account still
+/// exists (deleting an account leaves the record). `None` when none was
+/// recorded yet. For a question about an account that may have been deleted;
+/// [`is_legacy_owner`] answers for a live one.
+pub(crate) fn recorded_legacy_owner(conn: &Connection) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT value FROM global_state WHERE key = ?1",
+        params![LEGACY_OWNER_KEY],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| format!("Read legacy credential owner: {e}"))?
+    .map(|stored| {
+        stored
+            .parse::<i64>()
+            .map_err(|e| format!("Read legacy credential owner: {e}"))
+    })
+    .transpose()
+}
+
 /// Whether `user_id` is the legacy owner, whose private tokens are also the
 /// vault's ([`vault_copy_is_another_accounts`]); answered on a read-only
 /// connection too.
