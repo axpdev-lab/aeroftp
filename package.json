@@ -56,7 +56,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-markdown": "^10.1.0",
-    "react-virtuoso": "^4.18.22",
+    "react-virtuoso": "^4.18.26",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
