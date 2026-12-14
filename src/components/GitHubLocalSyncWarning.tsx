@@ -8,7 +8,8 @@ import { useGuardedClose } from '../hooks/useGuardedClose';
 interface GitHubLocalSyncWarningProps {
   unpushedCount: number;
   branch: string;
-  onPushFirst: () => void;
+  /** Absent when the confirmed push would not update the connected branch. */
+  onPushFirst?: () => void;
   onContinue: () => void;
   onCancel: () => void;
 }
@@ -80,13 +81,15 @@ export function GitHubLocalSyncWarning({
           >
             {t('github.continueAnyway')}
           </button>
-          <button
-            onClick={onPushFirst}
-            className="px-4 py-1.5 text-sm bg-blue-500 hover:bg-blue-600 text-white rounded transition-colors flex items-center gap-1.5"
-          >
-            <Upload size={13} />
-            {t('github.pushFirst')}
-          </button>
+          {onPushFirst && (
+            <button
+              onClick={onPushFirst}
+              className="px-4 py-1.5 text-sm bg-blue-500 hover:bg-blue-600 text-white rounded transition-colors flex items-center gap-1.5"
+            >
+              <Upload size={13} />
+              {t('github.pushFirst')}
+            </button>
+          )}
         </div>
       </div>
     </div>

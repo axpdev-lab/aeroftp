@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ai_core::local_tools::{is_dangerous_root, validate_path, validate_path_native};
+use crate::ai_core::local_tools::{is_dangerous_root, validate_path_native};
 
 const MAX_GIT_PATHS: usize = 100;
 const DEFAULT_DIFF_BYTES: usize = 64 * 1024;
@@ -666,7 +666,7 @@ fn join_git_relative(base: &Path, target: &str) -> PathBuf {
 }
 
 fn validate_git_workspace(root: &str) -> Result<GitWorkspace, String> {
-    validate_path(root, "workspace_root")?;
+    validate_path_native(Path::new(root), "workspace_root")?;
     let workspace_root =
         canonicalize_plain(Path::new(root)).map_err(|e| format!("Resolve workspace root: {e}"))?;
     if !workspace_root.is_dir() {
@@ -703,7 +703,7 @@ pub(crate) fn validate_git_context_root(
     canonical_dir: &Path,
     allow_parent_repo: bool,
 ) -> Result<PathBuf, String> {
-    validate_path(&path_to_string(canonical_dir), "path")?;
+    validate_path_native(canonical_dir, "path")?;
     if !canonical_dir.is_dir() {
         return Err(format!(
             "Git context path is not a directory: {}",
@@ -754,12 +754,12 @@ fn resolve_git_roots(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     let repo_root =
         canonicalize_plain(Path::new(repo_root_raw.trim_end_matches(&['\r', '\n'][..])))
             .map_err(|e| format!("Resolve git repository root: {e}"))?;
-    validate_path(&path_to_string(&repo_root), "repo_root")?;
+    validate_path_native(&repo_root, "repo_root")?;
 
     let git_dir_raw = run_git_stdout(dir, &str_git_args(["rev-parse", "--absolute-git-dir"]))?;
     let git_dir = canonicalize_plain(Path::new(git_dir_raw.trim_end_matches(&['\r', '\n'][..])))
         .map_err(|e| format!("Resolve git directory: {e}"))?;
-    validate_path(&path_to_string(&git_dir), "git_dir")?;
+    validate_path_native(&git_dir, "git_dir")?;
 
     Ok((repo_root, git_dir))
 }
@@ -1111,8 +1111,10 @@ fn normalize_pathspec(workspace_root: &Path, raw: &str) -> Result<String, String
     }
 
     let path = Path::new(raw);
+    // Native components on both branches: on Unix `draft\..\notes.txt` is
+    // one literal file name, whether it is spelled relative or absolute.
     let relative = if path.is_absolute() || raw.starts_with('/') {
-        validate_path(raw, "paths[]")?;
+        validate_path_native(path, "paths[]")?;
         let absolute = canonicalize_existing_or_parent(path)?;
         absolute
             .strip_prefix(workspace_root)
@@ -1304,11 +1306,7 @@ pub(crate) fn run_effective_config_only_git_output(
     if let Some(override_path) = global_config_override {
         cmd.env("GIT_CONFIG_GLOBAL", override_path);
     }
-    if let Some(override_path) = system_config_override {
-        cmd.env("GIT_CONFIG_SYSTEM", override_path);
-    } else if global_config_override.is_some() {
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    }
+    apply_config_scope_overrides(&mut cmd, global_config_override, system_config_override);
 
     cmd.env("GIT_CONFIG_COUNT", dynamic_overrides.len().to_string());
     for (idx, (key, value)) in dynamic_overrides.iter().enumerate() {
@@ -1327,6 +1325,92 @@ pub(crate) fn run_effective_config_only_git_output(
     }
     cmd.args(args);
     cmd.output().map_err(map_git_spawn_error)
+}
+
+/// Point the global and system config scopes at test fixtures when given.
+/// An explicit system fixture is read even when the caller's environment
+/// exports `GIT_CONFIG_NOSYSTEM`; with only a global fixture the system scope
+/// is turned off so no machine config reaches a test. With neither, the
+/// ambient scopes stay exactly as an ordinary `git` command sees them.
+fn apply_config_scope_overrides(
+    cmd: &mut Command,
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+) {
+    if let Some(override_path) = global_config_override {
+        cmd.env("GIT_CONFIG_GLOBAL", override_path);
+    }
+    if let Some(override_path) = system_config_override {
+        cmd.env_remove("GIT_CONFIG_NOSYSTEM");
+        cmd.env("GIT_CONFIG_SYSTEM", override_path);
+    } else if global_config_override.is_some() {
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    }
+}
+
+/// Read `key` the way an ordinary Git command resolves it: system, global and
+/// repository scopes in Git's own order, includes followed, last value wins.
+/// Only a config parse runs: no filter, hook, helper or transport. A key set
+/// to an empty value is `Some(empty)`, because Git honours it as such (an
+/// empty repository `core.attributesFile` turns the global file off); an
+/// absent key is `None`.
+pub(crate) fn read_effective_git_config_entry(
+    root: &Path,
+    key: &str,
+    value_type: Option<&str>,
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut cmd = crate::hidden_command("git");
+    cmd.current_dir(root);
+    for var in STRIPPED_GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("LC_ALL", "C")
+        .env("GIT_PAGER", "cat")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
+    apply_config_scope_overrides(&mut cmd, global_config_override, system_config_override);
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.fsmonitor=false",
+        "config",
+        "--includes",
+    ]);
+    if let Some(ty) = value_type {
+        cmd.args(["--type", ty]);
+    }
+    cmd.args(["--null", "--get", key]);
+    parse_config_get_output(cmd.output().map_err(map_git_spawn_error)?, key)
+}
+
+/// One `git config --null --get` answer: `None` for an absent key, the value
+/// bytes (possibly empty) otherwise, an error for anything else.
+fn parse_config_get_output(
+    output: std::process::Output,
+    key: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    match output.status.code() {
+        Some(1) => Ok(None),
+        Some(0) => Ok(Some(
+            output
+                .stdout
+                .strip_suffix(&[0])
+                .unwrap_or(&output.stdout)
+                .to_vec(),
+        )),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(format!(
+                "Failed to read git config '{key}' ({}): {}",
+                exit_code(&output.status),
+                stderr.trim()
+            ))
+        }
+    }
 }
 
 fn run_isolated_git_output_with_env(
@@ -1473,7 +1557,7 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
 /// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
 /// selected by `paths` (including directory expansion, respecting `.gitignore`)
 /// carries an active git `filter` attribute (such as `filter=lfs`), including
-/// rules declared via the user's global `core.attributesFile` or a driver
+/// rules declared via the effective `core.attributesFile` or a driver
 /// literally named `unset`. Staging with filters disabled would silently write
 /// raw uncleaned bytes into the index instead of the expected filter output.
 fn reject_disabled_filters_for_stage(
@@ -1532,13 +1616,14 @@ fn reject_disabled_filters_for_stage_with_global_config(
     }
 
     // `git check-attr` is purely metadata-only and never executes filters, hooks,
-    // fsmonitor, or transports. Pass the user's effective global attributes file
-    // (if any, preserving spaces and resolving relative paths against the repo
-    // root) so globally configured clean filters are still detected and refused
-    // before `git add` touches the index.
-    let global_attr_file = resolve_global_attributes_file(workspace_root, global_config_override)?;
+    // fsmonitor, or transports. Pass the attributes file Git itself would read
+    // (`core.attributesFile` in Git's scope order, so a repository setting wins
+    // over the global one and an empty value turns the file off; preserving
+    // spaces and resolving relative paths against the repo root) so filters it
+    // selects are still detected and refused before `git add` touches the index.
+    let attr_file = resolve_effective_attributes_file(workspace_root, global_config_override)?;
     let mut extra_cfg: Vec<(&str, OsString)> = Vec::new();
-    if let Some(ref attr_path) = global_attr_file {
+    if let Some(ref attr_path) = attr_file {
         extra_cfg.push(("core.attributesFile", attr_path.as_os_str().to_os_string()));
     }
 
@@ -1586,7 +1671,7 @@ fn reject_disabled_filters_for_stage_with_global_config(
         let disambiguated = disambiguate_ambiguous_filter_attrs_native(
             workspace_root,
             &ambiguous_paths,
-            global_attr_file.as_deref(),
+            attr_file.as_deref(),
         )?;
         for entry in disambiguated {
             if blocked.len() < 10 {
@@ -1644,19 +1729,28 @@ fn reject_outgoing_lfs_push(
         None,
         None,
     )
+    .map(|_| ())
 }
 
 /// Same as `reject_outgoing_lfs_push`, but inspects the exact resolved
 /// `source_commit` OID that will be passed to `git push` against the confirmed
 /// push-destination base so concurrent branch updates or stale fetch tracking
 /// refs cannot slip an uninspected LFS commit between preflight and push.
+///
+/// Returns the destination tip the scan subtracted, if it subtracted one: the
+/// push must then be leased to that exact tip (`--force-with-lease`), so a
+/// destination moved back to an older commit after the scan cannot receive
+/// commits the scan left out. The tip is checked to be an ancestor of
+/// `source_commit`, so the leased update stays a fast-forward. `None` means
+/// the whole reachable history was scanned and any destination state is
+/// covered.
 pub(crate) fn reject_outgoing_lfs_push_for_commit(
     root: &Path,
     push_remote: &str,
     remote_branch: Option<&str>,
     source_commit: &str,
     history_base: PushHistoryBase<'_>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     reject_outgoing_lfs_push_for_commit_with_options(
         root,
         push_remote,
@@ -1676,7 +1770,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
     history_base: PushHistoryBase<'_>,
     global_config_override: Option<&Path>,
     system_config_override: Option<&Path>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let target_branch = match remote_branch {
         Some(name) if !name.is_empty() => Some(name.to_string()),
         _ => {
@@ -1713,6 +1807,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
         "--no-show-signature".into(),
     ];
 
+    let mut scanned_from: Option<String> = None;
     match history_base {
         PushHistoryBase::ConfirmedTip(tip_sha) => {
             let commit_spec = format!("{tip_sha}^{{commit}}");
@@ -1726,7 +1821,34 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
                 ],
             )?;
             if verify.status.success() {
+                let ancestor = run_isolated_git_output(
+                    root,
+                    &[
+                        OsString::from("merge-base"),
+                        OsString::from("--is-ancestor"),
+                        OsString::from(&commit_spec),
+                        OsString::from(format!("{source_commit}^{{commit}}")),
+                    ],
+                )?;
+                match ancestor.status.code() {
+                    Some(0) => {}
+                    Some(1) => {
+                        return Err(
+                            "Refusing git push: the destination branch has commits that are not in your local branch. Pull or rebase first."
+                                .to_string(),
+                        )
+                    }
+                    _ => {
+                        let stderr = String::from_utf8_lossy(&ancestor.stderr);
+                        return Err(format!(
+                            "Refusing git push: failed to compare the destination tip with the local branch ({}): {}",
+                            exit_code(&ancestor.status),
+                            stderr.trim()
+                        ));
+                    }
+                }
                 range_args.push(OsString::from(format!("{tip_sha}..{source_commit}")));
+                scanned_from = Some(tip_sha.to_string());
             } else {
                 // Destination tip is not present locally -> scan all reachable commits.
                 range_args.push(OsString::from(source_commit));
@@ -1838,7 +1960,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
     }
 
     if outgoing_oids.is_empty() {
-        return Ok(());
+        return Ok(scanned_from);
     }
 
     // 1. Check whether any outgoing path is marked `filter=lfs` strictly in the
@@ -1896,7 +2018,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
     }
 
     if small_blobs.is_empty() {
-        return Ok(());
+        return Ok(scanned_from);
     }
 
     let batch_out = run_isolated_git_output_with_stdin(
@@ -1927,7 +2049,7 @@ fn reject_outgoing_lfs_push_for_commit_with_options(
     if !raw.is_empty() {
         return Err(INVALID_BLOB_BATCH.into());
     }
-    Ok(())
+    Ok(scanned_from)
 }
 
 // cat-file can report missing objects on stdout and still exit successfully.
@@ -2138,6 +2260,84 @@ fn run_scratch_check_attr(
     })
 }
 
+/// Paths per `ls-tree` call when listing candidate attribute files, so a push
+/// touching many directories never reaches the platform's argument limit.
+const ATTR_CANDIDATES_PER_CALL: usize = 256;
+
+/// The committed `.gitattributes` blobs that can apply to `paths` in
+/// `commit_oid`: the root one and the one in every ancestor directory of a
+/// changed path. Only those entries are listed (`ls-tree` with literal,
+/// top-level pathspecs), never the whole tree, so the cost follows the depth
+/// of the changed paths and not the size of the repository.
+fn committed_attribute_entries(
+    root: &Path,
+    commit_oid: &str,
+    paths: &BTreeSet<Vec<u8>>,
+) -> Result<Vec<(Vec<u8>, String)>, String> {
+    let mut candidates: BTreeSet<Vec<u8>> = BTreeSet::new();
+    for path in paths {
+        candidates.insert(b".gitattributes".to_vec());
+        let mut end = 0;
+        while let Some(pos) = path[end..].iter().position(|&b| b == b'/') {
+            end += pos;
+            let mut candidate = path[..end].to_vec();
+            candidate.extend_from_slice(b"/.gitattributes");
+            candidates.insert(candidate);
+            end += 1;
+        }
+    }
+
+    let candidates: Vec<Vec<u8>> = candidates.into_iter().collect();
+    let mut attr_entries: Vec<(Vec<u8>, String)> = Vec::new();
+    for chunk in candidates.chunks(ATTR_CANDIDATES_PER_CALL) {
+        let mut args: Vec<OsString> = vec![
+            OsString::from("--literal-pathspecs"),
+            OsString::from("ls-tree"),
+            OsString::from("--full-tree"),
+            OsString::from("-z"),
+            OsString::from(commit_oid),
+            OsString::from("--"),
+        ];
+        for candidate in chunk {
+            args.push(os_bytes_to_pathbuf(candidate)?.into_os_string());
+        }
+        let tree_out = run_isolated_git_output(root, &args)?;
+        if !tree_out.status.success() {
+            let stderr = String::from_utf8_lossy(&tree_out.stderr);
+            return Err(format!(
+                "Refusing git push: failed to inspect committed tree for Git LFS ({}): {}",
+                exit_code(&tree_out.status),
+                stderr.trim()
+            ));
+        }
+        for entry in tree_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let path_bytes = &entry[tab_pos + 1..];
+            if !chunk
+                .iter()
+                .any(|candidate| candidate.as_slice() == path_bytes)
+            {
+                continue;
+            }
+            let meta = String::from_utf8_lossy(&entry[..tab_pos]);
+            let mut parts = meta.split_whitespace();
+            let mode = parts.next();
+            let Some(kind) = parts.next() else {
+                continue;
+            };
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            if matches!(mode, Some("100644" | "100755")) && kind == "blob" && !oid.is_empty() {
+                attr_entries.push((path_bytes.to_vec(), oid.to_string()));
+            }
+        }
+    }
+    Ok(attr_entries)
+}
+
 /// Evaluate committed `.gitattributes` blobs inside `commit_oid` for the exact
 /// `paths` modified by that commit using native `git check-attr` inside an
 /// isolated temporary repository. This preserves 100% of Git's native attribute
@@ -2150,49 +2350,7 @@ fn committed_tree_paths_match_lfs_filter(
     commit_oid: &str,
     paths: &BTreeSet<Vec<u8>>,
 ) -> Result<bool, String> {
-    let tree_out = run_isolated_git_output(
-        root,
-        &[
-            OsString::from("ls-tree"),
-            OsString::from("-r"),
-            OsString::from("-z"),
-            OsString::from(commit_oid),
-        ],
-    )?;
-    if !tree_out.status.success() {
-        let stderr = String::from_utf8_lossy(&tree_out.stderr);
-        return Err(format!(
-            "Refusing git push: failed to inspect committed tree for Git LFS ({}): {}",
-            exit_code(&tree_out.status),
-            stderr.trim()
-        ));
-    }
-
-    let mut attr_entries: Vec<(Vec<u8>, String)> = Vec::new();
-    for entry in tree_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
-            continue;
-        };
-        let path_bytes = &entry[tab_pos + 1..];
-        let is_gitattributes =
-            path_bytes == b".gitattributes" || path_bytes.ends_with(b"/.gitattributes");
-        if !is_gitattributes {
-            continue;
-        }
-        let meta = String::from_utf8_lossy(&entry[..tab_pos]);
-        let mut parts = meta.split_whitespace();
-        let mode = parts.next();
-        let Some(kind) = parts.next() else {
-            continue;
-        };
-        let Some(oid) = parts.next() else {
-            continue;
-        };
-        if matches!(mode, Some("100644" | "100755")) && kind == "blob" && !oid.is_empty() {
-            attr_entries.push((path_bytes.to_vec(), oid.to_string()));
-        }
-    }
-
+    let attr_entries = committed_attribute_entries(root, commit_oid, paths)?;
     if attr_entries.is_empty() {
         return Ok(false);
     }
@@ -2508,23 +2666,31 @@ fn disambiguate_ambiguous_filter_attrs_native(
     Ok(blocked)
 }
 
-fn resolve_global_attributes_file(
+/// The attributes file Git reads besides the repository's own: the effective
+/// `core.attributesFile` (system, global and repository scopes in Git's order,
+/// so a repository setting overrides the global one), turned off by an empty
+/// value, or the XDG default when no scope sets it.
+fn resolve_effective_attributes_file(
     root: &Path,
     global_config_override: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
-    if let Some(raw_bytes) = read_git_config_raw_bytes(
+    match read_effective_git_config_entry(
         root,
         "core.attributesFile",
         Some("path"),
-        true,
         global_config_override,
+        None,
     )? {
-        let p = os_bytes_to_pathbuf(&raw_bytes)?;
-        let resolved = if p.is_absolute() { p } else { root.join(p) };
-        if resolved.is_file() {
-            return Ok(Some(resolved));
+        Some(raw_bytes) if raw_bytes.is_empty() => return Ok(None),
+        Some(raw_bytes) => {
+            let p = os_bytes_to_pathbuf(&raw_bytes)?;
+            let resolved = if p.is_absolute() { p } else { root.join(p) };
+            if resolved.is_file() {
+                return Ok(Some(resolved));
+            }
+            return Ok(None);
         }
-        return Ok(None);
+        None => {}
     }
     if global_config_override.is_some() {
         return Ok(None);
@@ -2744,9 +2910,22 @@ fn redact_git_config_key(key: &str) -> String {
     key.to_string()
 }
 
+/// Version values Git LFS decodes as a v1 pointer (`v1Aliases` in
+/// `lfs/pointer.go`): the canonical header plus the pre-release and alpha
+/// ones. A blob carrying a legacy header still needs the pre-push hook.
+const GIT_LFS_POINTER_VERSIONS: [&[u8]; 3] = [
+    b"https://git-lfs.github.com/spec/v1",
+    b"https://hawser.github.com/spec/v1",
+    b"http://git-media.io/v/2",
+];
+
 fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
-    let has_version = content.starts_with(b"version https://git-lfs.github.com/spec/v1\n")
-        || content.starts_with(b"version https://git-lfs.github.com/spec/v1\r\n");
+    let has_version = GIT_LFS_POINTER_VERSIONS.iter().any(|version| {
+        content
+            .strip_prefix(b"version ".as_slice())
+            .and_then(|rest| rest.strip_prefix(*version))
+            .is_some_and(|rest| rest.starts_with(b"\n") || rest.starts_with(b"\r\n"))
+    });
     if !has_version {
         return false;
     }
@@ -2820,6 +2999,17 @@ fn resolve_commit_identity_env_with_env(
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
+    // The commit runs without the global scope, so a value only the global
+    // config holds is passed in the environment. A repository key set to an
+    // empty value still overrides the global one, as in Git: an empty local
+    // `author.email` makes Git fall back to `user.email`, never to the global
+    // `author.email`, and an empty local `user.email` is what the commit sees.
+    let local_entry = |key: &str| {
+        read_git_config_entry(workspace_root, key, None, false, None)
+            .ok()
+            .flatten()
+            .map(|raw| String::from_utf8_lossy(&raw).trim().to_string())
+    };
     let mut ensure_role_field = |role_key: &str, generic_key: &str, env_var: &str| {
         if env_lookup(env_var).is_some() {
             return;
@@ -2828,16 +3018,19 @@ fn resolve_commit_identity_env_with_env(
         //   1. explicit env var (GIT_AUTHOR_* / GIT_COMMITTER_*)
         //   2. role-specific config (`author.*` / `committer.*`: local > global)
         //   3. generic config (`user.*`: local > global)
-        if read_git_config_value(workspace_root, role_key, false, None).is_some() {
-            return;
+        match local_entry(role_key) {
+            Some(local_role) if !local_role.is_empty() => return,
+            Some(_) => {}
+            None => {
+                if let Some(global_role) =
+                    read_git_config_value(workspace_root, role_key, true, global_config_override)
+                {
+                    env.push((env_var.to_string(), global_role));
+                    return;
+                }
+            }
         }
-        if let Some(global_role) =
-            read_git_config_value(workspace_root, role_key, true, global_config_override)
-        {
-            env.push((env_var.to_string(), global_role));
-            return;
-        }
-        if read_git_config_value(workspace_root, generic_key, false, None).is_some() {
+        if local_entry(generic_key).is_some() {
             return;
         }
         if let Some(global_generic) =
@@ -2870,8 +3063,25 @@ fn read_git_config_value(
 }
 
 /// Read a single config value via `--null` so significant leading/trailing
-/// whitespace and arbitrary OS path bytes are preserved verbatim.
+/// whitespace and arbitrary OS path bytes are preserved verbatim. A key set to
+/// an empty value reads as absent here; [`read_git_config_entry`] keeps the
+/// difference for callers that follow Git's handling of an empty value.
 fn read_git_config_raw_bytes(
+    root: &Path,
+    key: &str,
+    value_type: Option<&str>,
+    global: bool,
+    global_config_override: Option<&Path>,
+) -> Result<Option<Vec<u8>>, String> {
+    Ok(
+        read_git_config_entry(root, key, value_type, global, global_config_override)?
+            .filter(|value| !value.is_empty()),
+    )
+}
+
+/// One scope of the config (`global` or the repository's own), with a key set
+/// to an empty value kept as `Some(empty)` and an absent key as `None`.
+fn read_git_config_entry(
     root: &Path,
     key: &str,
     value_type: Option<&str>,
@@ -2909,34 +3119,7 @@ fn read_git_config_raw_bytes(
         cmd.args(["--type", ty]);
     }
     cmd.args(["--null", "--get", key]);
-    let output = cmd.output().map_err(map_git_spawn_error)?;
-    match output.status.code() {
-        Some(1) => Ok(None),
-        Some(0) => {
-            let trimmed = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
-            if trimmed.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_vec()))
-            }
-        }
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(format!(
-                "Failed to read git config '{key}' ({}): {}",
-                exit_code(&output.status),
-                stderr.trim()
-            ))
-        }
-    }
-}
-
-pub(crate) fn read_global_git_config_value(
-    workspace_root: &Path,
-    key: &str,
-    global_config_override: Option<&Path>,
-) -> Option<String> {
-    read_git_config_value(workspace_root, key, true, global_config_override)
+    parse_config_get_output(cmd.output().map_err(map_git_spawn_error)?, key)
 }
 
 fn map_git_spawn_error(e: std::io::Error) -> String {
@@ -4211,6 +4394,83 @@ UU conflict.txt
             .expect("plain commit after already-pushed LFS commit must pass");
     }
 
+    /// Git LFS still decodes the pre-release (Hawser) and alpha (git-media)
+    /// version headers as pointers. Without a committed `.gitattributes`
+    /// rule, only the blob check sees them, so it must know every alias; a
+    /// plain text file that merely mentions the header stays pushable.
+    #[test]
+    fn reject_outgoing_lfs_push_blocks_legacy_pointer_headers_without_attributes() {
+        for header in [
+            "version https://hawser.github.com/spec/v1\n",
+            "version http://git-media.io/v/2\r\n",
+        ] {
+            let bare = tempfile::tempdir().expect("bare remote");
+            run(bare.path(), &["init", "--bare", "-q"]);
+
+            let repo = init_repo();
+            run(
+                repo.path(),
+                &["remote", "add", "origin", &path_to_string(bare.path())],
+            );
+            run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+            // A plain text file that merely mentions the header passes.
+            fs::write(
+                repo.path().join("notes.txt"),
+                format!("see {header}oid sha256:abc\n"),
+            )
+            .expect("write notes");
+            run(repo.path(), &["add", "notes.txt"]);
+            run(repo.path(), &["commit", "-qm", "plain notes"]);
+            reject_outgoing_lfs_push(repo.path(), "origin", None).expect("plain text must pass");
+
+            // Legacy LFS pointer, no .gitattributes: must be refused.
+            let eol = if header.ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let legacy_pointer = format!(
+                "{header}oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393{eol}size 12345{eol}"
+            );
+            fs::write(repo.path().join("legacy.dat"), legacy_pointer)
+                .expect("write legacy pointer");
+            run(repo.path(), &["add", "legacy.dat"]);
+            run(repo.path(), &["commit", "-qm", "add legacy lfs pointer"]);
+
+            let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
+                .expect_err("legacy LFS pointer header must be refused");
+            assert!(err.contains("Git LFS"), "{header}: {err}");
+        }
+    }
+
+    #[test]
+    fn git_lfs_pointer_bytes_accepts_every_v1_alias_and_nothing_else() {
+        let oid =
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\nsize 1\n";
+        for version in [
+            "https://git-lfs.github.com/spec/v1",
+            "https://hawser.github.com/spec/v1",
+            "http://git-media.io/v/2",
+        ] {
+            assert!(
+                is_git_lfs_pointer_bytes(format!("version {version}\n{oid}").as_bytes()),
+                "{version}"
+            );
+        }
+        for not_pointer in [
+            format!("version https://git-lfs.github.com/spec/v10\n{oid}"),
+            format!("version https://hawser.github.com/spec/v1x\n{oid}"),
+            format!("see version https://hawser.github.com/spec/v1\n{oid}"),
+            "version https://hawser.github.com/spec/v1\nsize 1\n".to_string(),
+        ] {
+            assert!(
+                !is_git_lfs_pointer_bytes(not_pointer.as_bytes()),
+                "{not_pointer:?}"
+            );
+        }
+    }
+
     #[test]
     fn resolve_commit_identity_env_supports_global_includes_and_respects_precedence() {
         let sandbox = tempfile::tempdir().expect("sandbox");
@@ -4448,6 +4708,96 @@ UU conflict.txt
         assert!(err.contains("Git LFS"), "{err}");
     }
 
+    /// The committed attributes of a changed path are read from the root and
+    /// its ancestor directories only: nested rules still apply, unrelated
+    /// subtrees are never listed, and a directory name with glob characters
+    /// is matched literally.
+    #[test]
+    fn committed_attributes_are_read_only_from_the_changed_paths_ancestors() {
+        let repo = init_repo();
+        let mut files: Vec<(&str, &str)> = vec![
+            (".gitattributes", "*.root filter=lfs\n"),
+            ("a/.gitattributes", "*.mid filter=lfs\n"),
+            ("a/b/.gitattributes", "*.bin filter=lfs\n"),
+            ("a/b/x.bin", "x\n"),
+            ("a/b/y.txt", "y\n"),
+            ("a/c/.gitattributes", "*.txt filter=lfs\n"),
+            ("unrelated/.gitattributes", "* filter=lfs\n"),
+            ("unrelated/deep/z.txt", "z\n"),
+        ];
+        if cfg!(unix) {
+            files.push(("glob*/.gitattributes", "*.g filter=lfs\n"));
+            files.push(("glob*/f.g", "f\n"));
+            files.push(("globX/.gitattributes", "* filter=lfs\n"));
+        }
+        for (rel, content) in &files {
+            let path = repo.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(&path, content).expect("write");
+        }
+        run(repo.path(), &["add", "-A"]);
+        run(repo.path(), &["commit", "-qm", "nested attributes"]);
+        let head = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        let set = |paths: &[&str]| -> BTreeSet<Vec<u8>> {
+            paths.iter().map(|p| p.as_bytes().to_vec()).collect()
+        };
+
+        let listed: Vec<Vec<u8>> =
+            committed_attribute_entries(repo.path(), &head, &set(&["a/b/y.txt"]))
+                .expect("entries")
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect();
+        assert_eq!(
+            listed,
+            vec![
+                b".gitattributes".to_vec(),
+                b"a/.gitattributes".to_vec(),
+                b"a/b/.gitattributes".to_vec(),
+            ],
+            "only the root and ancestor attribute files are read"
+        );
+
+        assert!(
+            committed_tree_paths_match_lfs_filter(repo.path(), &head, &set(&["a/b/x.bin"]))
+                .expect("nested rule"),
+            "a nested .gitattributes rule must still apply"
+        );
+        assert!(
+            !committed_tree_paths_match_lfs_filter(repo.path(), &head, &set(&["a/b/y.txt"]))
+                .expect("sibling rule"),
+            "a sibling directory's rule must not apply"
+        );
+
+        if cfg!(unix) {
+            let listed: Vec<Vec<u8>> =
+                committed_attribute_entries(repo.path(), &head, &set(&["glob*/f.g"]))
+                    .expect("glob entries")
+                    .into_iter()
+                    .map(|(path, _)| path)
+                    .collect();
+            assert_eq!(
+                listed,
+                vec![b".gitattributes".to_vec(), b"glob*/.gitattributes".to_vec()],
+                "a glob character in a directory name is matched literally"
+            );
+            assert!(committed_tree_paths_match_lfs_filter(
+                repo.path(),
+                &head,
+                &set(&["glob*/f.g"])
+            )
+            .expect("glob dir rule"));
+        }
+    }
+
     #[test]
     fn git_stage_refuses_global_attributes_file_filter_and_keeps_index_clean() {
         let repo = init_repo();
@@ -4494,6 +4844,114 @@ UU conflict.txt
         .expect("unfiltered plain file must remain allowed");
     }
 
+    /// A repository `core.attributesFile` overrides the global one, as in Git:
+    /// the preflight reads the repository file (its filter refuses staging
+    /// and leaves the index unchanged) and not the global file (whose rule for
+    /// the sibling no longer applies). An empty repository value turns the
+    /// global file off altogether.
+    #[test]
+    fn git_stage_honors_the_repository_attributes_file_over_the_global_one() {
+        let repo = init_repo();
+        let local_attrs = repo.path().join(".git").join("local-attributes");
+        fs::write(&local_attrs, "secret.txt filter=localclean\n").expect("write local attrs");
+        run(
+            repo.path(),
+            &[
+                "config",
+                "core.attributesFile",
+                &path_to_string(&local_attrs).replace('\\', "/"),
+            ],
+        );
+        run(
+            repo.path(),
+            &["config", "filter.localclean.clean", "tr a-z A-Z"],
+        );
+
+        let global_dir = tempfile::tempdir().expect("global dir");
+        let global_attrs = global_dir.path().join("global-attributes");
+        fs::write(
+            &global_attrs,
+            "plain.txt filter=globalclean\nsecret.txt -filter\n",
+        )
+        .expect("write global attrs");
+        let global_cfg = global_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n[filter \"globalclean\"]\n\tclean = tr a-z A-Z\n",
+                path_to_string(&global_attrs).replace('\\', "/")
+            ),
+        )
+        .expect("write global cfg");
+
+        fs::write(repo.path().join("secret.txt"), "abc\n").expect("write secret");
+        fs::write(repo.path().join("plain.txt"), "plain\n").expect("write plain");
+
+        let err = reject_disabled_filters_for_stage_with_global_config(
+            repo.path(),
+            &["secret.txt".to_string()],
+            Some(&global_cfg),
+        )
+        .expect_err("the repository attributes file selects a filter");
+        assert!(err.contains("localclean"), "{err}");
+        reject_disabled_filters_for_stage_with_global_config(
+            repo.path(),
+            &["plain.txt".to_string()],
+            Some(&global_cfg),
+        )
+        .expect("the overridden global attributes file must not apply");
+
+        // Through git_stage: the repository setting decides whatever global
+        // config the test runner has.
+        let err = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(repo.path()),
+            paths: vec!["secret.txt".to_string()],
+            dry_run: false,
+        })
+        .expect_err("filtered file must not be staged");
+        assert!(err.contains("localclean"), "{err}");
+        let staged_names = |dir: &Path| {
+            String::from_utf8_lossy(
+                &test_git_cmd(dir)
+                    .args(["diff", "--cached", "--name-only"])
+                    .output()
+                    .expect("diff cached")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        assert_eq!(staged_names(repo.path()), "", "index must stay unchanged");
+        git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(repo.path()),
+            paths: vec!["plain.txt".to_string()],
+            dry_run: false,
+        })
+        .expect("unfiltered sibling stages");
+        assert_eq!(staged_names(repo.path()), "plain.txt");
+
+        // An empty repository value turns the global attributes file off.
+        let cleared = init_repo();
+        run(cleared.path(), &["config", "core.attributesFile", ""]);
+        fs::write(cleared.path().join("plain.txt"), "plain\n").expect("write plain");
+        reject_disabled_filters_for_stage_with_global_config(
+            cleared.path(),
+            &["plain.txt".to_string()],
+            Some(&global_cfg),
+        )
+        .expect("an empty repository core.attributesFile disables the global file");
+        assert_eq!(
+            resolve_effective_attributes_file(cleared.path(), Some(&global_cfg)).expect("resolve"),
+            None
+        );
+        assert_eq!(
+            resolve_effective_attributes_file(repo.path(), Some(&global_cfg)).expect("resolve"),
+            Some(PathBuf::from(
+                path_to_string(&local_attrs).replace('\\', "/")
+            ))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn literal_unix_backslash_parent_like_filename_round_trips_status_to_stage() {
@@ -4527,13 +4985,43 @@ UU conflict.txt
             .collect();
         assert_eq!(names, vec![weird_name.as_bytes()]);
 
-        // Real parent traversal must still be rejected.
+        // The same kind of name spelled as an absolute path keeps its meaning.
+        let abs_name = r"other\..\abs.txt";
+        fs::write(dir.path().join(abs_name), "abs\n").expect("write absolute-form file");
+        let absolute = path_to_string(&dir.path().join(abs_name));
+        git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec![absolute],
+            dry_run: false,
+        })
+        .expect("absolute literal backslash filename must stage too");
+        let index_out = test_git_cmd(dir.path())
+            .args(["diff", "--cached", "--name-only", "-z"])
+            .output()
+            .expect("diff cached");
+        let mut names: Vec<&[u8]> = index_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![weird_name.as_bytes(), abs_name.as_bytes()]);
+
+        // Real parent traversal must still be rejected, in both spellings.
         let traversal_err = git_stage(CodingGitStageRequest {
             workspace_root: path_to_string(dir.path()),
             paths: vec!["../notes.txt".to_string()],
             dry_run: true,
         })
         .expect_err("real parent traversal must be rejected");
+        assert!(traversal_err.contains(".."), "{traversal_err}");
+        let absolute_traversal = format!("{}/../notes.txt", path_to_string(dir.path()));
+        let traversal_err = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec![absolute_traversal],
+            dry_run: true,
+        })
+        .expect_err("real absolute parent traversal must be rejected");
         assert!(traversal_err.contains(".."), "{traversal_err}");
     }
 
@@ -5208,5 +5696,85 @@ UU conflict.txt
             ),
             "fatal: unable to access 'https://***@github.com/a/b.git/'"
         );
+    }
+
+    /// A repository role key set to an empty value overrides the global role
+    /// key, as in Git: the commit falls back to `user.email`, never to the
+    /// global `author.email` / `committer.email`. The isolated commit records
+    /// the same identity an ordinary `git commit` records with the same config.
+    #[test]
+    fn git_commit_does_not_restore_a_global_role_identity_cleared_by_local_config() {
+        let global_dir = tempfile::tempdir().expect("global");
+        let global_cfg = global_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            "[author]\n\temail = global-author@example.test\n[committer]\n\temail = global-committer@example.test\n[user]\n\tname = Global User\n\temail = global-user@example.test\n",
+        )
+        .expect("write global cfg");
+
+        let identity_of = |repo: &Path| {
+            String::from_utf8_lossy(
+                &test_git_cmd(repo)
+                    .args(["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])
+                    .output()
+                    .expect("show head")
+                    .stdout,
+            )
+            .trim()
+            .to_string()
+        };
+        let prepare = || {
+            let repo = tempfile::tempdir().expect("repo");
+            run(repo.path(), &["init", "-q"]);
+            run(repo.path(), &["config", "author.email", ""]);
+            run(repo.path(), &["config", "committer.email", ""]);
+            fs::write(repo.path().join("note.txt"), "hello\n").expect("write note");
+            run(repo.path(), &["add", "note.txt"]);
+            repo
+        };
+
+        // Ordinary Git, reading the same global config.
+        let plain = prepare();
+        let out = test_git_cmd(plain.path())
+            .env("GIT_CONFIG_GLOBAL", &global_cfg)
+            .args([
+                "commit",
+                "-q",
+                "--no-verify",
+                "--no-gpg-sign",
+                "-m",
+                "plain",
+            ])
+            .output()
+            .expect("plain commit");
+        assert!(
+            out.status.success(),
+            "plain commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // The isolated commit with the identity the resolver passes on.
+        let isolated = prepare();
+        let resolved_env =
+            resolve_commit_identity_env_with_env(isolated.path(), Some(&global_cfg), |_| None);
+        let env_pairs: Vec<(&str, &str)> = resolved_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let out = run_isolated_git_output_with_env(
+            isolated.path(),
+            &str_git_args(["commit", "--no-verify", "--no-gpg-sign", "-m", "isolated"]),
+            &env_pairs,
+        )
+        .expect("run isolated commit");
+        assert!(
+            out.status.success(),
+            "isolated commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let expected = "Global User|global-user@example.test|Global User|global-user@example.test";
+        assert_eq!(identity_of(plain.path()), expected, "ordinary Git");
+        assert_eq!(identity_of(isolated.path()), expected, "isolated commit");
     }
 }

@@ -355,8 +355,8 @@ impl PathPolicy {
                 param, raw
             ));
         };
-        let s = comparable_path(&canonical.to_string_lossy(), cfg!(windows));
-        let normalized = comparable_path(&raw, cfg!(windows));
+        let s = native_comparable_path(&canonical);
+        let normalized = native_comparable_path(path);
         for protected in &self.protected {
             if protected.system {
                 if path_matches_prefix(&s, &protected.location) {
@@ -438,6 +438,26 @@ pub(crate) fn comparable_path(path: &str, case_insensitive: bool) -> String {
         out = out.to_lowercase();
     }
     out
+}
+
+/// `comparable_path` for a native path. On Windows it is the same spelling.
+/// On Unix a backslash is an ordinary filename byte, so it stays literal:
+/// `.ssh\notes.txt` is a file beside `.ssh`, not one inside it, and a path Git
+/// status lists must keep its meaning when it is staged. Only trailing
+/// separators are dropped.
+fn native_comparable_path(path: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        comparable_path(&path.to_string_lossy(), true)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut out = path.to_string_lossy().into_owned();
+        while out.len() > 1 && out.ends_with('/') {
+            out.pop();
+        }
+        out
+    }
 }
 
 /// Canonical form of `path` even when its tail does not exist yet: walk up to
@@ -2237,6 +2257,33 @@ mod tests {
             Some(v) => std::env::set_var("USERPROFILE", v),
             None => std::env::remove_var("USERPROFILE"),
         }
+    }
+    /// On Unix a backslash is part of a file name: `.ssh\notes.txt` in a home
+    /// that is also a Git worktree sits beside `.ssh` and stays usable, while
+    /// a real `.ssh` descendant and a symlink into `.ssh` are still refused.
+    #[cfg(unix)]
+    #[test]
+    fn native_check_keeps_unix_backslashes_literal_beside_a_protected_folder() {
+        let home = tempfile::tempdir().expect("home");
+        let home_path = home.path().to_path_buf();
+        std::fs::create_dir_all(home_path.join(".ssh")).expect("mkdir .ssh");
+        std::fs::write(home_path.join(".ssh").join("id_test"), "key\n").expect("write key");
+        std::fs::write(home_path.join(r".ssh\notes.txt"), "notes\n").expect("write sibling");
+        std::os::unix::fs::symlink(home_path.join(".ssh"), home_path.join("keys"))
+            .expect("symlink");
+
+        with_home(&home_path.to_string_lossy(), || {
+            super::validate_path_native(&home_path.join(r".ssh\notes.txt"), "path")
+                .expect("a literal backslash sibling of .ssh must stay usable");
+            let inside =
+                super::validate_path_native(&home_path.join(".ssh").join("id_test"), "path")
+                    .expect_err("a real .ssh descendant must be refused");
+            assert!(inside.contains("sensitive path"), "{inside}");
+            let via_link =
+                super::validate_path_native(&home_path.join("keys").join("id_test"), "path")
+                    .expect_err("a symlink into .ssh must be refused");
+            assert!(via_link.contains("sensitive path"), "{via_link}");
+        });
     }
 }
 

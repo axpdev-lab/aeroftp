@@ -633,11 +633,28 @@ describe('a folder whose files failed fails its queue row', () => {
       localPath: LOCAL, expectedRepo: githubSync.expected_repo,
       expectedBranch: githubSync.branch, expectedSourceOid: githubSync.expected_source_oid,
     });
+    expect(f.setGitHubSyncWarning).toHaveBeenCalledWith(expect.objectContaining({ unpushedCount: 2, branch: 'release/v1', canPushFirst: true }));
     for (const change of [{ push_branch: 'other' }, { expected_source_oid: null }, { expected_repo: '' }]) {
       const other = fixture({ ...options, githubSync: { ...githubSync, ...change } });
       await other.drop([file], false, INBOX, 'local');
       expect(other.invoke.mock.calls.some(([cmd]) => cmd === 'github_push_local')).toBe(false);
     }
+
+    // Commits the connected branch lacks still raise the warning when Push
+    // First is unavailable (another branch would be updated): no push runs.
+    const otherBranch = fixture({
+      ...options,
+      githubSync: { ...githubSync, push_branch: 'feature', push_matches_upload_branch: false, expected_source_oid: null },
+    });
+    await otherBranch.drop([file], false, INBOX, 'local');
+    expect(otherBranch.invoke.mock.calls.some(([cmd]) => cmd === 'github_push_local')).toBe(false);
+    expect(otherBranch.setGitHubSyncWarning).toHaveBeenCalledWith(expect.objectContaining({ unpushedCount: 2, branch: 'release/v1', canPushFirst: false }));
+
+    // Nothing unpushed: no warning, no push.
+    const upToDate = fixture({ ...options, githubSync: { ...githubSync, unpushed_count: 0 } });
+    await upToDate.drop([file], false, INBOX, 'local');
+    expect(upToDate.invoke.mock.calls.some(([cmd]) => cmd === 'github_push_local')).toBe(false);
+    expect(upToDate.setGitHubSyncWarning).not.toHaveBeenCalledWith(expect.objectContaining({ unpushedCount: expect.any(Number) }));
   });
 
   // After a GitHub commit the folders go one by one, without a retry.

@@ -1754,6 +1754,7 @@ const App: React.FC = () => {
   const [gitHubSyncWarning, setGitHubSyncWarning] = useState<{
     unpushedCount: number;
     branch: string;
+    canPushFirst: boolean;
     resolve: (action: 'push' | 'continue' | 'cancel') => void;
   } | null>(null);
   // SEC-P1-06: TOFU host key dialog state
@@ -16199,24 +16200,30 @@ const App: React.FC = () => {
             if (
               syncStatus.is_local_repo &&
               syncStatus.repo_matches &&
-              syncStatus.push_matches_upload_branch === true &&
-              syncStatus.push_branch &&
-              syncStatus.push_branch === syncStatus.branch &&
-              syncStatus.expected_repo &&
-              syncStatus.expected_source_oid &&
               (syncStatus.unpushed_count || 0) > 0
             ) {
-              const confirmedBranch = syncStatus.push_branch;
+              // The warning (Continue / Cancel) shows whenever local commits are
+              // missing from the connected branch; Push First only when the push
+              // is bound to that branch, repository and commit.
+              const confirmedBranch =
+                syncStatus.push_matches_upload_branch === true &&
+                syncStatus.push_branch &&
+                syncStatus.push_branch === syncStatus.branch &&
+                syncStatus.expected_repo &&
+                syncStatus.expected_source_oid
+                  ? syncStatus.push_branch
+                  : null;
               const action = await new Promise<'push' | 'continue' | 'cancel'>((resolve) => {
                 setGitHubSyncWarning({
                   unpushedCount: syncStatus.unpushed_count!,
-                  branch: confirmedBranch,
+                  branch: confirmedBranch ?? syncStatus.branch ?? '',
+                  canPushFirst: confirmedBranch !== null,
                   resolve,
                 });
               });
               setGitHubSyncWarning(null);
               if (action === 'cancel') return;
-              if (action === 'push') {
+              if (action === 'push' && confirmedBranch !== null) {
                 try {
                   await invoke('github_push_local', {
                     localPath: panel.currentPath,
@@ -21266,7 +21273,7 @@ const App: React.FC = () => {
           <GitHubLocalSyncWarning
             unpushedCount={gitHubSyncWarning.unpushedCount}
             branch={gitHubSyncWarning.branch}
-            onPushFirst={() => gitHubSyncWarning.resolve('push')}
+            onPushFirst={gitHubSyncWarning.canPushFirst ? () => gitHubSyncWarning.resolve('push') : undefined}
             onContinue={() => gitHubSyncWarning.resolve('continue')}
             onCancel={() => gitHubSyncWarning.resolve('cancel')}
           />
