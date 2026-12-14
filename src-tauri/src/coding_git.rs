@@ -1564,13 +1564,28 @@ fn reject_disabled_filters_for_stage(
     workspace_root: &Path,
     paths: &[String],
 ) -> Result<(), String> {
-    reject_disabled_filters_for_stage_with_global_config(workspace_root, paths, None)
+    reject_disabled_filters_for_stage_with_config(workspace_root, paths, None, None)
 }
 
+#[cfg(test)]
 fn reject_disabled_filters_for_stage_with_global_config(
     workspace_root: &Path,
     paths: &[String],
     global_config_override: Option<&Path>,
+) -> Result<(), String> {
+    reject_disabled_filters_for_stage_with_config(
+        workspace_root,
+        paths,
+        global_config_override,
+        None,
+    )
+}
+
+fn reject_disabled_filters_for_stage_with_config(
+    workspace_root: &Path,
+    paths: &[String],
+    global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
 ) -> Result<(), String> {
     let mut ls_args = literal_git_args([
         "ls-files",
@@ -1621,7 +1636,11 @@ fn reject_disabled_filters_for_stage_with_global_config(
     // over the global one and an empty value turns the file off; preserving
     // spaces and resolving relative paths against the repo root) so filters it
     // selects are still detected and refused before `git add` touches the index.
-    let attr_file = resolve_effective_attributes_file(workspace_root, global_config_override)?;
+    let attr_file = resolve_effective_attributes_file(
+        workspace_root,
+        global_config_override,
+        system_config_override,
+    )?;
     let mut extra_cfg: Vec<(&str, OsString)> = Vec::new();
     if let Some(ref attr_path) = attr_file {
         extra_cfg.push(("core.attributesFile", attr_path.as_os_str().to_os_string()));
@@ -1653,7 +1672,12 @@ fn reject_disabled_filters_for_stage_with_global_config(
                 "unspecified"
             };
             let configured = drivers.entry(driver).or_insert_with(|| {
-                has_configured_filter_driver(workspace_root, driver, global_config_override)
+                has_configured_filter_driver(
+                    workspace_root,
+                    driver,
+                    global_config_override,
+                    system_config_override,
+                )
             });
             if *configured.as_ref().map_err(Clone::clone)? {
                 ambiguous_paths.push((path_bytes, value_bytes));
@@ -2673,13 +2697,14 @@ fn disambiguate_ambiguous_filter_attrs_native(
 fn resolve_effective_attributes_file(
     root: &Path,
     global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
     match read_effective_git_config_entry(
         root,
         "core.attributesFile",
         Some("path"),
         global_config_override,
-        None,
+        system_config_override,
     )? {
         Some(raw_bytes) if raw_bytes.is_empty() => return Ok(None),
         Some(raw_bytes) => {
@@ -2692,7 +2717,7 @@ fn resolve_effective_attributes_file(
         }
         None => {}
     }
-    if global_config_override.is_some() {
+    if global_config_override.is_some() || system_config_override.is_some() {
         return Ok(None);
     }
     let default_path =
@@ -2716,15 +2741,26 @@ fn resolve_effective_attributes_file(
     }
 }
 
+/// Whether a filter driver named `driver` is configured in the effective
+/// config (system, global and repository scopes in Git's order, last value
+/// wins), so a driver literally named `unset` or `unspecified` defined only in
+/// the system config is still told apart from an unset attribute.
 fn has_configured_filter_driver(
     root: &Path,
     driver: &str,
     global_config_override: Option<&Path>,
+    system_config_override: Option<&Path>,
 ) -> Result<bool, String> {
     for suffix in ["clean", "smudge", "process", "required"] {
         let key = format!("filter.{driver}.{suffix}");
-        if read_git_config_raw_bytes(root, &key, None, false, None)?.is_some()
-            || read_git_config_raw_bytes(root, &key, None, true, global_config_override)?.is_some()
+        if read_effective_git_config_entry(
+            root,
+            &key,
+            None,
+            global_config_override,
+            system_config_override,
+        )?
+        .is_some_and(|value| !value.is_empty())
         {
             return Ok(true);
         }
@@ -4941,15 +4977,50 @@ UU conflict.txt
         )
         .expect("an empty repository core.attributesFile disables the global file");
         assert_eq!(
-            resolve_effective_attributes_file(cleared.path(), Some(&global_cfg)).expect("resolve"),
+            resolve_effective_attributes_file(cleared.path(), Some(&global_cfg), None)
+                .expect("resolve"),
             None
         );
         assert_eq!(
-            resolve_effective_attributes_file(repo.path(), Some(&global_cfg)).expect("resolve"),
+            resolve_effective_attributes_file(repo.path(), Some(&global_cfg), None)
+                .expect("resolve"),
             Some(PathBuf::from(
                 path_to_string(&local_attrs).replace('\\', "/")
             ))
         );
+    }
+
+    /// A filter driver literally named `unset` configured only in the system
+    /// config is still a driver: `filter=unset` must refuse staging when the
+    /// system scope defines it, and stays an unset attribute when no scope does.
+    #[test]
+    fn git_stage_refuses_a_system_only_driver_named_unset() {
+        let repo = init_repo();
+        fs::write(
+            repo.path().join(".gitattributes"),
+            "secret.txt filter=unset\n",
+        )
+        .expect("write attrs");
+        fs::write(repo.path().join("secret.txt"), "abc\n").expect("write secret");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(&global_cfg, "").expect("write global cfg");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(&system_cfg, "[filter \"unset\"]\n\tclean = tr a-z A-Z\n")
+            .expect("write system cfg");
+        let paths = ["secret.txt".to_string()];
+
+        let err = reject_disabled_filters_for_stage_with_config(
+            repo.path(),
+            &paths,
+            Some(&global_cfg),
+            Some(&system_cfg),
+        )
+        .expect_err("a system-only `unset` driver must refuse staging");
+        assert!(err.contains("filter=unset"), "{err}");
+
+        reject_disabled_filters_for_stage_with_config(repo.path(), &paths, Some(&global_cfg), None)
+            .expect("with no driver configured anywhere `unset` is an unset attribute");
     }
 
     #[cfg(unix)]

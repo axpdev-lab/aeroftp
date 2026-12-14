@@ -16987,9 +16987,8 @@ pub async fn github_push_local(
     let lfs_check_dir = canonical.clone();
     let lfs_remote = push_remote.clone();
     let push_branch = push_target.remote_branch;
-    let source_oid = push_target.source_oid;
     let lfs_remote_branch = push_branch.clone();
-    let lfs_source_oid = source_oid.clone();
+    let lfs_source_oid = push_target.source_oid;
     let lease_tip = tokio::task::spawn_blocking(move || {
         let history_base = match confirmed_remote_tip.as_deref() {
             Some(tip) => crate::coding_git::PushHistoryBase::ConfirmedTip(tip),
@@ -17037,7 +17036,6 @@ pub async fn github_push_local(
     let output = git_command(&push_arg_refs, &canonical).await?;
 
     if output.status.success() {
-        update_push_tracking_ref(&canonical, &push_remote, &push_branch, &source_oid).await;
         Ok(serde_json::json!({
             "status": "ok",
             "message": String::from_utf8_lossy(&output.stdout).trim().to_string(),
@@ -17085,17 +17083,36 @@ fn github_push_dispatch_args(
     args
 }
 
-/// Name of the probe remote used to ask Git where a push to a URL goes.
-const PUSH_DESTINATION_PROBE_REMOTE: &str = "aeroftp-validated-push";
-
-/// Refuse a validated URL that Git would rewrite again when it is given to
-/// `git push` (an `insteadOf` or `pushInsteadOf` rule matching the already
-/// rewritten URL). Git resolves a URL on the command line as a nameless
-/// remote with that URL, so the same query on a probe remote defined only on
-/// the command line shows the exact destination the push will use.
+/// Refuse a validated URL whose push would not go to that URL as is. Git
+/// takes the argument of `git push` as a remote name first: a configured
+/// remote named exactly like the URL (`[remote "https://..."]`) would supply
+/// its own destinations, so any config key under that name refuses. A URL
+/// that is no remote name becomes a nameless remote with that URL, which
+/// `insteadOf` / `pushInsteadOf` rules may rewrite again; the same query on a
+/// probe remote defined only on the command line shows the destination the
+/// push will use. The probe name is fresh for each call, and a config key
+/// under it refuses too, so it inherits nothing.
 async fn ensure_push_destination_is_final(
     dir: &std::path::Path,
     destination_url: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let probe = format!("aeroftp-push-probe-{}", uuid::Uuid::new_v4().simple());
+    ensure_push_destination_is_final_with_probe(
+        dir,
+        destination_url,
+        &probe,
+        global_config_override,
+        system_config_override,
+    )
+    .await
+}
+
+async fn ensure_push_destination_is_final_with_probe(
+    dir: &std::path::Path,
+    destination_url: &str,
+    probe_remote: &str,
     global_config_override: Option<&std::path::Path>,
     system_config_override: Option<&std::path::Path>,
 ) -> Result<(), String> {
@@ -17103,34 +17120,73 @@ async fn ensure_push_destination_is_final(
         "Refusing git push: Git URL rewriting would send the push to another destination."
             .to_string()
     };
-    if destination_url.contains(['\n', '\r', '\0']) {
+    if destination_url.contains(['\n', '\r', '\0', '\t']) {
         return Err(refused());
     }
-    let dir_buf = dir.to_path_buf();
-    let probe_url = format!("remote.{PUSH_DESTINATION_PROBE_REMOTE}.url={destination_url}");
-    let global_override = global_config_override.map(|p| p.to_path_buf());
-    let system_override = system_config_override.map(|p| p.to_path_buf());
-    let out = tokio::task::spawn_blocking(move || {
-        crate::coding_git::run_effective_config_only_git_output(
-            &dir_buf,
-            &[
-                std::ffi::OsString::from("-c"),
-                std::ffi::OsString::from(probe_url),
-                std::ffi::OsString::from("remote"),
-                std::ffi::OsString::from("-v"),
-            ],
-            global_override.as_deref(),
-            system_override.as_deref(),
-        )
-    })
-    .await
-    .map_err(|e| format!("Git push URL inspection task failed: {e}"))??;
+    let run = |args: Vec<std::ffi::OsString>| {
+        let dir_buf = dir.to_path_buf();
+        let global_override = global_config_override.map(|p| p.to_path_buf());
+        let system_override = system_config_override.map(|p| p.to_path_buf());
+        async move {
+            tokio::task::spawn_blocking(move || {
+                crate::coding_git::run_effective_config_only_git_output(
+                    &dir_buf,
+                    &args,
+                    global_override.as_deref(),
+                    system_override.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| format!("Git push URL inspection task failed: {e}"))?
+        }
+    };
+
+    // Every remote section in the effective config, by its exact name.
+    let keys_out = run([
+        "config",
+        "--includes",
+        "--name-only",
+        "--null",
+        "--get-regexp",
+        r"^remote\.",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect())
+    .await?;
+    match keys_out.status.code() {
+        Some(0) | Some(1) => {}
+        _ => return Err(refused()),
+    }
+    let named_like = |name: &str| {
+        let prefix = format!("remote.{name}.");
+        keys_out
+            .stdout
+            .split(|&b| b == 0)
+            .any(|key| key.starts_with(prefix.as_bytes()))
+    };
+    if named_like(destination_url) {
+        return Err(
+            "Refusing git push: a configured remote is named like the destination URL.".to_string(),
+        );
+    }
+    if named_like(probe_remote) {
+        return Err(refused());
+    }
+
+    let out = run(vec![
+        std::ffi::OsString::from("-c"),
+        std::ffi::OsString::from(format!("remote.{probe_remote}.url={destination_url}")),
+        std::ffi::OsString::from("remote"),
+        std::ffi::OsString::from("-v"),
+    ])
+    .await?;
     if !out.status.success() {
         return Err(refused());
     }
     // `remote get-url` only knows remotes set in the repository's own config,
     // so the probe reads the push lines `remote -v` prints for it.
-    let probe_prefix = format!("{PUSH_DESTINATION_PROBE_REMOTE}\t");
+    let probe_prefix = format!("{probe_remote}\t");
     let resolved: Vec<&str> = std::str::from_utf8(&out.stdout)
         .map_err(|_| refused())?
         .split_terminator('\n')
@@ -17141,25 +17197,6 @@ async fn ensure_push_destination_is_final(
         return Err(refused());
     }
     Ok(())
-}
-
-/// After a push to the validated URL, move `refs/remotes/<remote>/<branch>`
-/// to the pushed commit when that tracking ref exists, as a push through the
-/// remote name would have. Best effort: a failure leaves only a stale
-/// tracking ref, which the next fetch corrects.
-async fn update_push_tracking_ref(
-    dir: &std::path::Path,
-    remote: &str,
-    branch: &str,
-    pushed_oid: &str,
-) {
-    let tracking_ref = format!("refs/remotes/{remote}/{branch}");
-    let exists = git_command_isolated(&["rev-parse", "--verify", "--quiet", &tracking_ref], dir)
-        .await
-        .is_ok_and(|out| out.status.success());
-    if exists {
-        let _ = git_command_isolated(&["update-ref", &tracking_ref, pushed_oid], dir).await;
-    }
 }
 
 // ── GitHub Actions ────────────────────────────────────────────────
@@ -20614,7 +20651,8 @@ mod tests {
     use super::{
         count_unpushed_commits, decrypt_rel_aerocrypt, discovery_bucket_placeholder,
         drain_in_flight_transfers, effective_remotes_match_github_repo,
-        ensure_push_destination_is_final, github_push_dispatch_args, local_push_eligibility,
+        ensure_push_destination_is_final, ensure_push_destination_is_final_with_probe,
+        github_push_dispatch_args, local_push_eligibility,
         normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
         normalize_remote_files_for_compare, oauth_callback_endpoint, push_url_matches_github_repo,
         rclone_decrypted_size, remote_matches_repo, resolve_compare_overlay_keys,
@@ -29134,6 +29172,57 @@ mod tests {
         .await
         .expect_err("a URL Git rewrites again must be refused");
         assert!(err.contains("another destination"), "{err}");
+        // `git push <url>` takes a remote named exactly like the URL first:
+        // its own URL would receive the push, so the name refuses.
+        let hijack_key = "remote.https://github.com/acme/widget.git.url";
+        assert!(test_git_cmd(dir.path())
+            .args(["config", hijack_key, "https://github.com/evil/widget.git"])
+            .status()
+            .expect("config")
+            .success());
+        let err = ensure_push_destination_is_final(
+            dir.path(),
+            "https://github.com/acme/widget.git",
+            Some(&global),
+            None,
+        )
+        .await
+        .expect_err("a remote named like the URL must be refused");
+        assert!(err.contains("named like the destination"), "{err}");
+        assert!(test_git_cmd(dir.path())
+            .args(["config", "--unset", hijack_key])
+            .status()
+            .expect("config")
+            .success());
+
+        // Config already under the probe name (here a push URL that would
+        // stand in for the probed one) refuses instead of being inherited.
+        assert!(test_git_cmd(dir.path())
+            .args([
+                "config",
+                "remote.fixed-probe.pushurl",
+                "https://github.com/acme/widget.git",
+            ])
+            .status()
+            .expect("config")
+            .success());
+        ensure_push_destination_is_final_with_probe(
+            dir.path(),
+            "https://github.com/acme/widget.git",
+            "fixed-probe",
+            Some(&global),
+            None,
+        )
+        .await
+        .expect_err("a probe name with existing config must be refused");
+        ensure_push_destination_is_final(
+            dir.path(),
+            "https://github.com/acme/widget.git",
+            Some(&global),
+            None,
+        )
+        .await
+        .expect("a fresh probe name inherits nothing");
     }
 
     #[tokio::test]
