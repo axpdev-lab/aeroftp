@@ -789,10 +789,13 @@ fn without_private_export_options(entry: &Value) -> Value {
     entry
 }
 
-/// Write one bridge-import secret scoped to `user_id` when captured. AWS STS
-/// session tokens (`aws_session_token_*`) use the explicitly typed private-token
-/// writer so a secondary account with an empty partition gets its own partition
-/// row without ever touching the legacy owner's shared vault fallback.
+/// Write one bridge-import secret scoped to `user_id` when captured. Private
+/// tokens (`private_token_type`, including `aws_session_token_*` and
+/// `filen_api_key_*`) use the explicitly typed private-token writer so a
+/// secondary account writes strictly into its own partition row without ever
+/// touching the legacy owner's shared vault fallback. Verified imported Filen
+/// API keys are stamped as explicit account-owned writes so alignment on a
+/// shared profile id never drops them as legacy copies.
 pub(crate) fn store_bridge_import_secret_for_user(
     store: &CredentialStore,
     user_id: Option<i64>,
@@ -880,6 +883,11 @@ fn store_bridge_import_secret_for_user_inner(
 ) -> Result<(), String> {
     if let Some(kind) = crate::user_partitions::private_token_type(key) {
         return match user_id {
+            Some(uid) if kind == "filen_api_key" => {
+                crate::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                    store, uid, key, kind, secret,
+                )
+            }
             Some(uid) => crate::user_partitions::store_credential_for_user_typed_dual(
                 store, uid, key, kind, secret,
             ),
@@ -4921,6 +4929,85 @@ mod tests {
             .unwrap();
         bridge_import_scan::settle(&store, scan.id()).unwrap();
         stored("a write read by its key");
+    }
+
+    /// MAY-02 regression: cancelling a bridge import scan for a non-owner
+    /// account B whose imported Filen API key shares both profile id AND
+    /// secret value with legacy owner A must remove only B's partition row and
+    /// leave A's shared vault copy untouched.
+    #[test]
+    fn cancelling_non_owner_bridge_import_filen_key_preserves_owners_identical_vault_copy() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_pass = std::env::var_os("AEROFTP_USER_PASSPHRASE");
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        crate::credential_store::CredentialStore::clear_cache();
+        crate::credential_store::CredentialStore::bootstrap_master_password("may02-master")
+            .unwrap();
+        crate::credential_store::CredentialStore::unlock_with_master("may02-master", None).unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+
+        let owner_id = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("owner")
+            .id;
+        let other_id = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
+            .unwrap()
+            .id;
+        let key = "filen_api_key_srv_shared";
+        let shared_secret = "IDENTICAL-FILEN-KEY";
+        // Legacy owner A holds the key in the shared vault.
+        store.store(key, shared_secret).unwrap();
+
+        // Non-owner B starts a bridge import scan with the same id and value.
+        let scan =
+            bridge_import_scan::Scan::begin(&store, Some(other_id), vec!["srv_shared".to_string()])
+                .unwrap();
+        scan.record(key, bridge_import_scan::Kind::Secret, shared_secret)
+            .unwrap();
+        store_bridge_import_secret_for_user(&store, Some(other_id), key, shared_secret).unwrap();
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, other_id, key)
+                .unwrap()
+                .map(|v| v.to_string()),
+            Some(shared_secret.to_string())
+        );
+
+        // User cancels the import (profile never persisted for B): settle discards.
+        bridge_import_scan::settle(&store, scan.id()).unwrap();
+
+        // B's partition row is gone, and legacy owner A's vault copy is intact.
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, other_id, key)
+                .unwrap(),
+            None,
+            "cancelled non-owner import must clear B's partition row"
+        );
+        assert_eq!(
+            store.get(key).ok().as_deref(),
+            Some(shared_secret),
+            "cancelling B's import must not delete legacy owner A's shared vault key"
+        );
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(&store, owner_id, key)
+                .unwrap()
+                .map(|v| v.to_string()),
+            Some(shared_secret.to_string())
+        );
+
+        crate::credential_store::CredentialStore::clear_cache();
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_pass {
+            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
+            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
     }
 
     /// CodeRabbit r4668518983: an rclone export captured under account A

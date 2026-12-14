@@ -28814,12 +28814,13 @@ async fn store_credential(
     };
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    // Dual-write. The vault is written for every key (source of truth +
-    // fallback); `server_*` (MUV-3) and `ai_apikey_*` (MUV-5) keys are also
-    // mirrored into the active user's partition by the prefix classifier, as
-    // are the four per-profile overlay secret prefixes. OAuth
-    // and GitHub tokens stay vault-only on this generic path: they are mirrored
-    // by their own type-explicit call-sites (MUV-4/5).
+    // Partition-aware write. Private tokens (`private_token_type`, including
+    // `filen_api_key_*` and `aws_session_token_*`) owned by a non-owner
+    // account write strictly to that account's partition without touching the
+    // shared vault. The legacy owner and MUV-3/MUV-5 keys (`server_*`,
+    // `ai_apikey_*`, and the four per-profile overlay secret prefixes) write
+    // the vault and mirror into the active user's partition. Unclassified keys
+    // stay vault-only on this generic path.
     // The vault write may wait for another process's lock: keep it off the
     // async workers. The account is the one active now, not when the blocking
     // job runs or its write gets the lock.
@@ -29238,6 +29239,11 @@ pub(crate) fn copy_profile_secrets_for(
                 .map_err(|error| error.to_string());
             }
             match (user_id, profile_secret_copy::copied_secret_type(base)) {
+                (Some(user), Some(kind)) if kind == "filen_api_key" => {
+                    user_partitions::store_signed_in_credential_for_user_typed_dual(
+                        store, user, target_key, kind, value,
+                    )
+                }
                 (Some(user), Some(kind)) => user_partitions::store_credential_for_user_typed_dual(
                     store, user, target_key, kind, value,
                 ),
@@ -29444,6 +29450,110 @@ mod copy_profile_secrets_for_tests {
                 "{key}"
             );
         }
+    }
+
+    /// MAY-06 regression: verified Filen API keys written by bridge import or
+    /// profile duplication for a non-owner account carry the sign-in stamp so
+    /// they survive private-token alignment even when the legacy owner holds a
+    /// profile with the same id.
+    #[test]
+    fn imported_and_duplicated_filen_api_keys_survive_realignment_on_shared_profile_id() {
+        let env = Accounts::new();
+        let owner_profile = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "protocol": "filen",
+                "host": "filen.io",
+                "port": 443,
+                "username": "a@example.test",
+            })
+        };
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.owner,
+            &[owner_profile("srv_imp"), owner_profile("srv_dup")],
+        )
+        .unwrap();
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.other,
+            &[
+                owner_profile("srv_src"),
+                owner_profile("srv_imp"),
+                owner_profile("srv_dup"),
+            ],
+        )
+        .unwrap();
+        // Legacy owner holds its own keys in the shared vault for both shared ids.
+        env.store
+            .store("filen_api_key_srv_imp", "OWNER-IMP-KEY")
+            .unwrap();
+        env.store
+            .store("filen_api_key_srv_dup", "OWNER-DUP-KEY")
+            .unwrap();
+
+        // Non-owner B imports srv_imp and duplicates srv_src -> srv_dup.
+        bridge_commands::store_bridge_import_secret_for_user(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_imp",
+            "BOB-IMP-KEY",
+        )
+        .unwrap();
+        user_partitions::store_credential_dual_as(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_src",
+            "BOB-DUP-KEY",
+        )
+        .unwrap();
+        copy_profile_secrets_for(&env.store, Some(env.other), "srv_src", "srv_dup", None).unwrap();
+
+        // Force a full private-token + Filen realignment pass for account B.
+        {
+            let conn = user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key IN (?1, ?2)",
+                rusqlite::params![
+                    format!("private_tokens_aligned_{}", env.other),
+                    format!("filen_api_keys_aligned_{}", env.other),
+                ],
+            )
+            .unwrap();
+        }
+        user_partitions::init_or_migrate_cli(&env.store).unwrap();
+
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_imp",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-IMP-KEY".to_string()),
+            "imported non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_dup",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-DUP-KEY".to_string()),
+            "duplicated non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_imp").ok().as_deref(),
+            Some("OWNER-IMP-KEY")
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_dup").ok().as_deref(),
+            Some("OWNER-DUP-KEY")
+        );
     }
 
     #[test]

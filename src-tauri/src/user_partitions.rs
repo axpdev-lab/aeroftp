@@ -6669,40 +6669,72 @@ fn align_filen_api_keys_of(
         return Ok(Some(0));
     }
     if nonprofile_secret_owner(conn)? == Some(user_id) {
-        mark_filen_api_keys_aligned(conn, user_id)?;
-        return Ok(Some(0));
+        return finish_filen_api_keys_alignment(conn, user_id).map(|done| done.then_some(0));
     }
     let only: Vec<String> = vault_keys
         .iter()
         .filter(|key| private_token_type(key) == Some("filen_api_key"))
         .cloned()
         .collect();
-    if only.is_empty() {
-        mark_filen_api_keys_aligned(conn, user_id)?;
-        return Ok(Some(0));
-    }
-    let moved = align_private_tokens_of(
-        conn,
-        root_key,
-        user_id,
-        vault_keys,
-        Some(&only),
-        read_secret,
-        delete_secret,
-    )?;
-    let Some(count) = moved else {
-        return Ok(None);
+    let count = if only.is_empty() {
+        0
+    } else {
+        let Some(moved) = align_private_tokens_of(
+            conn,
+            root_key,
+            user_id,
+            vault_keys,
+            Some(&only),
+            read_secret,
+            delete_secret,
+        )?
+        else {
+            return Ok(None);
+        };
+        moved
     };
-    let mut inserted = read_inserted_row_digests(conn, user_id)?;
+    if !finish_filen_api_keys_alignment(conn, user_id)? {
+        return Ok(None);
+    }
+    Ok(Some(count))
+}
+
+/// Atomically clear any stale `filen_api_key_*` entries from
+/// `inserted_row_digests` (preserving every other token's digest) and set
+/// `filen_api_keys_aligned_<user_id> = 1` under the profile-list lock and an
+/// `IMMEDIATE` SQLite transaction. Returns `Ok(false)` when the profile-list
+/// lock is busy so the pass retries on the next boot.
+fn finish_filen_api_keys_alignment(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    let _lock = match conn.path() {
+        Some(path) if !path.is_empty() => {
+            match ProfileListLock::acquire_within(
+                std::path::Path::new(path),
+                std::time::Duration::ZERO,
+            ) {
+                Ok(lock) => Some(lock),
+                Err(e) if e == PROFILE_LIST_BUSY => {
+                    tracing::debug!("Filen API key alignment completion deferred: {e}");
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        _ => None,
+    };
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Start Filen API key alignment completion: {e}"))?;
+    let mut inserted = read_inserted_row_digests(&tx, user_id)?;
     let had_filen = inserted
         .keys()
         .any(|key| private_token_type(key) == Some("filen_api_key"));
     if had_filen {
         inserted.retain(|key, _| private_token_type(key) != Some("filen_api_key"));
-        write_inserted_row_digests(conn, user_id, &inserted)?;
+        write_inserted_row_digests(&tx, user_id, &inserted)?;
     }
-    mark_filen_api_keys_aligned(conn, user_id)?;
-    Ok(Some(count))
+    mark_filen_api_keys_aligned(&tx, user_id)?;
+    tx.commit()
+        .map_err(|e| format!("Commit Filen API key alignment completion: {e}"))?;
+    Ok(true)
 }
 
 /// Marks the private token keys a targeted pass after a restore could not
@@ -9833,11 +9865,13 @@ fn read_credential_owner_aware_inner(
     }
 }
 
-/// Active-user dual writer (GUI): write the vault first, then mirror in-scope
-/// keys, and any key that already has a row, into the active user's partition.
-/// Other keys land in the vault only, which is the correct MUV-3 behaviour for the
-/// generic `store_credential` command. A failed mirror is an error
-/// ([`mirror_into_partition`]).
+/// Active-user dual writer (GUI): private tokens ([`private_token_type`],
+/// including `filen_api_key_*` and `aws_session_token_*`) owned by a non-owner
+/// account write strictly to that account's partition without touching the
+/// shared vault; the legacy owner and non-private in-scope keys (`server_*`,
+/// `ai_apikey_*`, overlay keys, or keys that already have a row) write the
+/// vault first and mirror into the active user's partition. Other keys land in
+/// the vault only. A failed partition write is an error ([`mirror_into_partition`]).
 ///
 /// The account is the one active when the call starts: the vault write may wait
 /// for another process's lock, and an account switched to meanwhile must not
@@ -19137,6 +19171,7 @@ mod tests {
         assert_eq!(retag_restored_profiles(&conn, &here, &rekey).unwrap(), 1);
         mark_creds_migrated(&conn, owner).unwrap();
         mark_private_tokens_aligned(&conn, owner).unwrap();
+        mark_filen_api_keys_aligned(&conn, owner).unwrap();
         let (keys, read) = fake_vault(&[("oauth_dropbox_p", "token")]);
         let deleted = RefCell::new(Vec::<String>::new());
         let delete = |key: &str, _: Option<&str>| {
@@ -20602,8 +20637,15 @@ mod tests {
         if !lock_path.exists() {
             std::fs::create_dir(&lock_path).unwrap();
         }
-        store_vault_without_account(&store, "filen_api_key_x", "plain-key").unwrap();
-        assert_eq!(store.get("filen_api_key_x").unwrap(), "plain-key");
+        store_vault_without_account(&store, "onedrive_drive_id_x", "plain-hint").unwrap();
+        assert_eq!(store.get("onedrive_drive_id_x").unwrap(), "plain-hint");
+        let filen_covered = store_vault_without_account(&store, "filen_api_key_x", "filen-secret");
+        let filen_error = filen_covered.expect_err("a covered Filen key opens the publish lock");
+        assert!(
+            filen_error.contains("Open credential publish lock"),
+            "{filen_error}"
+        );
+        assert!(store.get("filen_api_key_x").is_err());
         let covered = store_vault_without_account(&store, "server_srv_needs_lock", "secret");
         let error = covered.expect_err("a covered key still opens the publish lock");
         assert!(error.contains("Open credential publish lock"), "{error}");
@@ -21665,7 +21707,59 @@ mod tests {
         for user in list_users(&conn).unwrap() {
             mark_private_tokens_aligned(&conn, user.id).unwrap();
         }
+        assert!(
+            has_eager_pending_users(&conn).unwrap(),
+            "missing filen_api_keys_aligned marker alone must keep the account pending"
+        );
+        for user in list_users(&conn).unwrap() {
+            mark_filen_api_keys_aligned(&conn, user.id).unwrap();
+        }
         assert!(!has_eager_pending_users(&conn).unwrap());
+    }
+
+    /// MAY-05 regression: an interrupted Filen alignment that already deleted
+    /// the vault key still clears stale `filen_api_key_*` digests atomically
+    /// when completing on the empty-vault path, while preserving unrelated
+    /// token digests in `inserted_row_digests`.
+    #[test]
+    fn filen_alignment_clears_stale_filen_digests_even_when_vault_is_empty_and_preserves_other_digests(
+    ) {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None).unwrap();
+        clear_user_session();
+        mark_creds_migrated(&conn, other.id).unwrap();
+        mark_private_tokens_aligned(&conn, other.id).unwrap();
+
+        let mut digests = HashMap::new();
+        digests.insert(
+            "filen_api_key_srv_interrupted".to_string(),
+            "stale-filen-digest".to_string(),
+        );
+        digests.insert(
+            "oauth_dropbox_srv_other".to_string(),
+            "keep-oauth-digest".to_string(),
+        );
+        write_inserted_row_digests(&conn, other.id, &digests).unwrap();
+
+        let (keys, read) = fake_vault(&[]);
+        let delete = |_: &str, _: Option<&str>| Ok(true);
+        let aligned =
+            align_filen_api_keys_of(&conn, &root, other.id, &keys, &read, &delete).unwrap();
+        assert_eq!(aligned, Some(0));
+        assert!(filen_api_keys_aligned(&conn, other.id).unwrap());
+
+        let remaining = read_inserted_row_digests(&conn, other.id).unwrap();
+        assert!(
+            !remaining.contains_key("filen_api_key_srv_interrupted"),
+            "stale Filen digest must be cleared on completion: {remaining:?}"
+        );
+        assert_eq!(
+            remaining.get("oauth_dropbox_srv_other").map(String::as_str),
+            Some("keep-oauth-digest"),
+            "unrelated token digests must be preserved"
+        );
     }
 
     /// Whose a private token's vault key is, asked on a read-only connection

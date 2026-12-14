@@ -553,11 +553,17 @@ fn exists(conn: &Connection, user: i64) -> Result<bool, String> {
 /// Whose stores a settle reads the writes of a scan in.
 #[derive(Clone, Copy)]
 enum Owner {
-    /// The account the scan wrote to: its row, and the vault key.
+    /// The account the scan wrote to: its row, and (for non-private keys or
+    /// the legacy owner) the vault key.
     Account(i64),
-    /// No account (the scan began with none), or one deleted since, whose
-    /// rows went with it: the vault key alone.
+    /// No account (the scan began with none), or the deleted legacy owner:
+    /// the vault key alone.
     VaultOnly,
+    /// A non-owner account deleted since the scan: its partition rows went
+    /// with it, so private tokens (which never touched the shared vault) have
+    /// nothing left to discard in the vault, while non-private keys still
+    /// clean their shared vault entries.
+    DeletedNonOwner,
 }
 
 /// What became of one write of a scan a settle looked at.
@@ -623,33 +629,41 @@ fn discard(
     }
     match written.kind {
         Kind::Secret => {
-            if let Owner::Account(user) = owner {
-                let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
-                let row = crate::user_partitions::get_user_credential_for(
-                    conn,
-                    &root_key,
-                    user,
-                    &written.key,
-                )?;
-                #[cfg(test)]
-                if let Some(between) = *BETWEEN_READ_AND_REMOVAL.lock().unwrap() {
-                    between(store, user, &written.key);
-                }
-                if let Some(row) = row.filter(|row| mac(key, row) == written.mac) {
-                    // Compared again in the transaction of the removal: a
-                    // value saved since the read stays.
-                    crate::user_partitions::swap_user_credential_if(
+            let is_private = crate::user_partitions::private_token_type(&written.key).is_some();
+            let touches_vault = match owner {
+                Owner::Account(user) => {
+                    let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
+                    let row = crate::user_partitions::get_user_credential_for(
                         conn,
                         &root_key,
                         user,
                         &written.key,
-                        "",
-                        Some(&row),
-                        None,
                     )?;
+                    #[cfg(test)]
+                    if let Some(between) = *BETWEEN_READ_AND_REMOVAL.lock().unwrap() {
+                        between(store, user, &written.key);
+                    }
+                    if let Some(row) = row.filter(|row| mac(key, row) == written.mac) {
+                        // Compared again in the transaction of the removal: a
+                        // value saved since the read stays.
+                        crate::user_partitions::swap_user_credential_if(
+                            conn,
+                            &root_key,
+                            user,
+                            &written.key,
+                            "",
+                            Some(&row),
+                            None,
+                        )?;
+                    }
+                    !is_private || crate::user_partitions::is_legacy_owner(conn, user)?
                 }
+                Owner::VaultOnly => true,
+                Owner::DeletedNonOwner => !is_private,
+            };
+            if touches_vault {
+                discard_vault_key(store, &written.key, |value| mac(key, value) == written.mac)?;
             }
-            discard_vault_key(store, &written.key, |value| mac(key, value) == written.mac)?;
             Ok(Discarded::Done)
         }
         Kind::ProtonSession => discard_proton_session(store, key, owner, written),
@@ -690,6 +704,7 @@ fn discard_proton_session(
             })?;
             Ok(Discarded::Done)
         }
+        Owner::DeletedNonOwner => Ok(Discarded::Done),
     }
 }
 
@@ -870,9 +885,18 @@ fn settle_ledger(store: &CredentialStore, id: &str) -> Result<(), String> {
                 crate::user_partitions::list_server_profiles_for(&conn, &root_key, user)?;
             (Owner::Account(user), ids(&profiles).collect())
         }
-        // The account was deleted: its rows went with it, and what stays is
-        // in the vault, which the legacy owner reads.
-        Some(_) | None => (Owner::VaultOnly, legacy_listed(store, &conn)?),
+        // The account was deleted: its rows went with it. If it was a
+        // non-owner, its private tokens never touched the shared vault, so
+        // discard must leave the legacy owner's shared vault entries intact.
+        Some(deleted_user) => {
+            let deleted_owner = if crate::user_partitions::is_legacy_owner(&conn, deleted_user)? {
+                Owner::VaultOnly
+            } else {
+                Owner::DeletedNonOwner
+            };
+            (deleted_owner, legacy_listed(store, &conn)?)
+        }
+        None => (Owner::VaultOnly, legacy_listed(store, &conn)?),
     };
     let key = mac_key(store);
     let mut settled = Vec::new();

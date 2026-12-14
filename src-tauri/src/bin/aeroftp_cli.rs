@@ -14481,6 +14481,42 @@ fn dual_store_server_cred_checked(
     }
 }
 
+fn dual_store_signed_in_typed_cred_checked(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    uid: Option<i64>,
+    credential_id: &str,
+    credential_type: &str,
+    secret: &str,
+) -> Result<(), String> {
+    match uid {
+        Some(uid) => {
+            ftp_client_gui_lib::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                store,
+                uid,
+                credential_id,
+                credential_type,
+                secret,
+            )
+        }
+        None => store
+            .store(credential_id, secret)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Persist a secret for a profile whose owning account id was already resolved
+/// (or propagate an account-resolution failure without falling back to the
+/// shared vault).
+fn store_profile_secret_for_resolved_user(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    target_uid: Result<i64, String>,
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let uid = target_uid?;
+    dual_store_server_cred_checked(store, Some(uid), credential_id, secret)
+}
+
 /// Dual-write with an EXPLICIT credential type (vault + the user's partition
 /// when `uid` is known), returning the authoritative vault error. For
 /// non-`server_` keys (OAuth tokens, Jottacloud refresh) the prefix classifier
@@ -27794,7 +27830,7 @@ fn cmd_profile_add(
     let resolved_initial_path = resolved["initialPath"].as_str().unwrap_or("/");
     let stored_protocol = resolved["protocol"].as_str().unwrap_or(protocol);
     let resolved_provider_id = resolved.get("providerId").and_then(|value| value.as_str());
-    let (new_id, stored_name) = match persist_new_profile_entry(
+    let (new_id, stored_name, target_uid) = match persist_new_profile_entry(
         cli,
         &store,
         trimmed_name,
@@ -27834,8 +27870,8 @@ fn cmd_profile_add(
     let seeded_credential = credential_value.is_some();
     if let Some(cred) = credential_value {
         let key = format!("server_{}", new_id);
-        let scoped_uid = scoped_credential_user_id(cli, &store);
-        if let Err(e) = dual_store_server_cred_checked(&store, scoped_uid, &key, &cred) {
+        if let Err(e) = store_profile_secret_for_resolved_user(&store, Ok(target_uid), &key, &cred)
+        {
             print_error(
                 format,
                 &format!(
@@ -27848,15 +27884,16 @@ fn cmd_profile_add(
         }
     }
 
-    // Issue #230: seed the Filen CLI API key into its own vault slot
-    // (`filen_api_key_<id>`), exactly where the GUI Edit modal writes it and
-    // where `collect_provider_secrets_for_server` reads it for the profile
-    // export. Same hard-error contract as the main credential.
+    // Issue #230: seed the Filen CLI API key into its own partitioned slot
+    // (`filen_api_key_<id>`) for the exact account that created the profile
+    // (no second lookup and no fallback to the shared vault). Same hard-error
+    // contract as the main credential.
     let seeded_filen_api_key = filen_api_key.is_some();
     if let Some(key) = filen_api_key {
         let vault_key = format!("filen_api_key_{}", new_id);
-        let scoped_uid = scoped_credential_user_id(cli, &store);
-        if let Err(e) = dual_store_server_cred_checked(&store, scoped_uid, &vault_key, key) {
+        if let Err(e) =
+            store_profile_secret_for_resolved_user(&store, Ok(target_uid), &vault_key, key)
+        {
             print_error(
                 format,
                 &format!(
@@ -27941,7 +27978,7 @@ fn persist_new_profile_entry(
     skip_delta_eligibility_prompt: bool,
     has_filen_api_key: bool,
     profile_options: Option<&serde_json::Value>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, i64), String> {
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let rand_suffix: String = {
         use rand::Rng;
@@ -28040,9 +28077,11 @@ fn persist_new_profile_entry(
     }
 
     let entry = serde_json::Value::Object(entry);
-    let (_, _, stored) = update_active_user_profiles(
+    let target = profile_target(cli, store).map_err(|e| unreadable_profiles(&e))?;
+    let (_, _, stored) = update_profiles_of(
         cli,
         store,
+        &target,
         |e| e,
         |profiles| {
             profiles.insert(0, entry.clone());
@@ -28050,7 +28089,7 @@ fn persist_new_profile_entry(
         },
     )?;
     let stored_name = name_of(&stored, &new_id).unwrap_or(name).to_string();
-    Ok((new_id, stored_name))
+    Ok((new_id, stored_name, target.id))
 }
 
 /// Protocols whose endpoint is user-supplied (self-hosted / generic network),
@@ -28506,7 +28545,7 @@ fn interactive_new_profile(
     apply_proton_creation_mode(&protocol, None, &mut profile_options)?;
     let native_proton = is_native_proton_options(Some(&profile_options));
     let profile_options = serde_json::Value::Object(profile_options);
-    let (id, name) = persist_new_profile_entry(
+    let (id, name, _) = persist_new_profile_entry(
         cli,
         store,
         &name,
@@ -28634,6 +28673,9 @@ fn copy_duplicate_secrets(
                 .map_err(|error| error.to_string());
             }
             match profile_secret_copy::copied_secret_type(base) {
+                Some(kind) if kind == "filen_api_key" => dual_store_signed_in_typed_cred_checked(
+                    store, scoped_uid, target_key, kind, value,
+                ),
                 Some(kind) => {
                     dual_store_typed_cred_checked(store, scoped_uid, target_key, kind, value)
                 }
@@ -95559,6 +95601,78 @@ mod tests {
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
             ],
+        );
+    }
+
+    /// MAY-01 regression: a failed user resolution between profile creation
+    /// and Filen API key seeding must propagate the error and never fall back
+    /// to writing the key into the legacy owner's shared vault.
+    #[test]
+    fn cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error() {
+        const CHILD: &str = "AEROFTP_TEST_MAY01_FILEN_SEED";
+        if std::env::var_os(CHILD).is_some() {
+            ftp_client_gui_lib::credential_store::CredentialStore::clear_cache();
+            ftp_client_gui_lib::credential_store::CredentialStore::bootstrap_master_password(
+                "may01-master",
+            )
+            .unwrap();
+            ftp_client_gui_lib::credential_store::CredentialStore::unlock_with_master(
+                "may01-master",
+                None,
+            )
+            .unwrap();
+            let store =
+                ftp_client_gui_lib::credential_store::CredentialStore::from_cache().unwrap();
+            ftp_client_gui_lib::user_partitions::init_or_migrate_cli(&store).unwrap();
+            let bob = ftp_client_gui_lib::user_partitions::cli_create_user(
+                &store, "bob", None, None, None,
+            )
+            .unwrap()
+            .id;
+
+            // 1. A lookup error must abort without touching the shared vault.
+            let err = super::store_profile_secret_for_resolved_user(
+                &store,
+                Err("user lookup failed".to_string()),
+                "filen_api_key_srv_fail",
+                "SECRET-MUST-NOT-LEAK",
+            )
+            .unwrap_err();
+            assert!(err.contains("user lookup failed"), "{err}");
+            assert!(
+                store.get("filen_api_key_srv_fail").is_err(),
+                "failed user lookup must never fall back to writing the shared vault"
+            );
+
+            // 2. A resolved non-owner UID writes strictly into bob's partition.
+            super::store_profile_secret_for_resolved_user(
+                &store,
+                Ok(bob),
+                "filen_api_key_srv_bob_cli",
+                "BOB-CLI-FILEN-KEY",
+            )
+            .unwrap();
+            assert!(
+                store.get("filen_api_key_srv_bob_cli").is_err(),
+                "non-owner CLI seed must not write into the shared vault"
+            );
+            assert_eq!(
+                ftp_client_gui_lib::user_partitions::resolve_credential_for_user_owner_aware(
+                    &store,
+                    bob,
+                    "filen_api_key_srv_bob_cli",
+                )
+                .unwrap()
+                .map(|v| v.to_string()),
+                Some("BOB-CLI-FILEN-KEY".to_string())
+            );
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error",
+            &[(CHILD, "1")],
         );
     }
 
