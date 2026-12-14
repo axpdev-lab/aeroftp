@@ -2104,7 +2104,7 @@ pub(crate) async fn create_temp_provider(
 /// The provider AeroAgent opens a saved profile of `protocol` with
 /// ([`create_temp_provider_expecting`]), `None` for a protocol it refuses.
 /// Every type here gets its server field split by
-/// [`crate::cloud_provider_factory::parse_server_field`] and its port handed
+/// [`crate::cloud_provider_factory::server_address`] and its port handed
 /// over apart, so none may be one that reads its port from the host alone
 /// (`host_carries_port`), pinned by
 /// `no_reader_that_splits_the_server_field_opens_a_host_only_provider`.
