@@ -1492,7 +1492,8 @@ fn reject_disabled_filters_for_stage(
 /// Evaluates `.gitattributes` against each outgoing commit's committed tree
 /// (`git check-attr --source=<commit>`) rather than the working tree so
 /// uncommitted `.gitattributes` edits cannot cause false positives.
-pub(crate) fn reject_outgoing_lfs_push(
+#[cfg(test)]
+fn reject_outgoing_lfs_push(
     root: &Path,
     push_remote: &str,
     remote_branch: Option<&str>,
