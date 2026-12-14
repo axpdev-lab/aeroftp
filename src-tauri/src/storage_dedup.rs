@@ -462,6 +462,8 @@ fn aerocloud_webdav_port(
         &host,
     )
     .unwrap_or(host);
+    // A saved `options.port` wins over the port in the field, as on connect.
+    let port = crate::cloud_provider_factory::aerocloud_port(extra, port);
     webdav_url_port(&host, port, username, extra)
 }
 
@@ -566,7 +568,7 @@ type SurfaceExtra = std::collections::HashMap<String, String>;
 
 /// The `extra` each surface hands the WebDAV connect, as `(GUI, AeroCloud and
 /// MCP/CLI)`. The GUI sends the preset id and the saved scheme alone
-/// (`connectTlsMode`, read as `profile_security::loaded_webdav_scheme`);
+/// (`connectTlsMode`, read as `profile_security::gui_webdav_scheme`);
 /// AeroCloud, MCP and the CLI build theirs in
 /// `profile_loader::profile_connection_extra`, which also lends a preset's
 /// default (`webdavScheme: http` for MEGAcmd and Filen Desktop) to a profile
@@ -589,7 +591,7 @@ fn webdav_surface_extras(profile: &ProfileView<'_>) -> (SurfaceExtra, SurfaceExt
     {
         gui.insert("provider_id".to_string(), id.to_string());
     }
-    if let Some(scheme) = crate::profile_security::loaded_webdav_scheme(options) {
+    if let Some(scheme) = crate::profile_security::gui_webdav_scheme(options) {
         gui.insert("tls_mode".to_string(), scheme.to_string());
     }
     let saved = serde_json::json!({
@@ -2406,10 +2408,12 @@ mod tests {
         let (split_host, split_port) = crate::cloud_provider_factory::parse_server_field(&server);
         let (aerocloud_extra, aerocloud_host) =
             crate::profile_loader::profile_connection_extra(&profile, webdav, &split_host);
-        let aerocloud = reached(&config(aerocloud_host, split_port, aerocloud_extra));
+        let aerocloud_port =
+            crate::cloud_provider_factory::aerocloud_port(&aerocloud_extra, split_port);
+        let aerocloud = reached(&config(aerocloud_host, aerocloud_port, aerocloud_extra));
         let gui_tls = options
             .as_object()
-            .and_then(crate::profile_security::loaded_webdav_scheme);
+            .and_then(crate::profile_security::gui_webdav_scheme);
 
         let gui = |server: &str, port: u64| {
             serde_json::from_value::<crate::provider_commands::ProviderConnectionParams>(

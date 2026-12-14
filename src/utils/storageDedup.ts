@@ -25,7 +25,7 @@ import {
     getProfileProtocolClass,
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
-import { connectTlsMode, isRelaxedValue, loadedWebdavScheme, presetOwnsProfileAddress } from './profileSecurity';
+import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
@@ -511,7 +511,10 @@ const aeroCloudWebDavPort = (
 ): number | undefined => {
     const server = fieldPort && rawHost && !rawHost.includes(':') ? `${rawHost}:${fieldPort}` : rawHost;
     const { host, port } = parseServerField(server);
-    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? 0, username, extra);
+    // A saved `options.port` wins over the port in the field, as on connect
+    // (`cloud_provider_factory::aerocloud_port`).
+    const opened = extra.port ?? port ?? 0;
+    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, opened, username, extra);
 };
 
 /**
@@ -570,7 +573,70 @@ interface SurfaceExtra {
     tlsMode?: string;
     /** `provider_id`: the preset whose port a missing port falls back to. */
     providerId?: string;
+    /** `port` as a `u16`, which AeroCloud opens before the field's port. */
+    port?: number;
 }
+
+/**
+ * Rust `profile_loader::canonicalize_profile_option_key` for the two keys the
+ * WebDAV key reads (`tls_mode` and `port`): the alias table first, else
+ * camelCase to snake_case one ASCII capital at a time.
+ */
+const LOADER_TLS_ALIASES = new Set(['tlsMode', 'webdavScheme', 'ftpsMode']);
+const loaderOptionKey = (key: string): string => {
+    if (LOADER_TLS_ALIASES.has(key)) return 'tls_mode';
+    return Array.from(key)
+        .map((ch, i) => (/^[A-Z]$/.test(ch) ? `${i > 0 ? '_' : ''}${ch.toLowerCase()}` : ch))
+        .join('');
+};
+
+/** Rust's `Ord` for `String`: UTF-8 bytes, which is code point order. */
+const byCodePoint = (a: string, b: string): number => {
+    const x = Array.from(a);
+    const y = Array.from(b);
+    for (let i = 0; i < Math.min(x.length, y.length); i++) {
+        const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
+        if (d !== 0) return d;
+    }
+    return x.length - y.length;
+};
+
+/**
+ * A JSON value as `insert_profile_option` writes it into `extra`: a string as
+ * it is, a boolean as `true` / `false`, a number in digits; anything else is
+ * not written. A number Rust prints apart from JS (`1e21`, `8443.5`) reads
+ * back as no port and no scheme on both sides.
+ */
+const loaderOptionText = (value: unknown): string | undefined => {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'boolean' || typeof value === 'number') return String(value);
+    return undefined;
+};
+
+/**
+ * The `tls_mode` and `port` that `profile_loader::profile_connection_extra`
+ * hands AeroCloud, MCP and the CLI: the scheme the preset lends first, then
+ * the profile's options in key order, each spelling overwriting the last, a
+ * blank `tls_mode` skipped and an `ftpsMode` never replacing a mode already
+ * set (`insert_profile_option`). Mirrors that Rust function.
+ */
+const loaderConnectionOptions = (
+    options: unknown, lentScheme: string | undefined,
+): { tlsMode?: string; port?: number } => {
+    const extra: Record<string, string> = {};
+    if (lentScheme !== undefined && rustTrim(lentScheme) !== '') extra.tls_mode = lentScheme;
+    const saved = options && typeof options === 'object' ? options as Record<string, unknown> : {};
+    for (const key of Object.keys(saved).sort(byCodePoint)) {
+        const canonical = loaderOptionKey(key);
+        if (canonical !== 'tls_mode' && canonical !== 'port') continue;
+        if (key === 'ftpsMode' && canonical in extra) continue;
+        const text = loaderOptionText(saved[key]);
+        if (text === undefined) continue;
+        if (canonical === 'tls_mode' && rustTrim(text) === '') continue;
+        extra[canonical] = text;
+    }
+    return { tlsMode: extra.tls_mode, port: extra.port === undefined ? undefined : asU16(extra.port) };
+};
 
 /** The WebDAV preset a provider id names, as `connection_manifest::preset` finds it. */
 const webDavPreset = (providerId: string | undefined) => {
@@ -616,8 +682,6 @@ const presetWebDavServer = (providerId: string | undefined, host: string): strin
 const webDavSurfaceExtras = (server: ServerProfile): { gui: SurfaceExtra; loader: SurfaceExtra } => {
     const providerId = server.providerId === undefined ? undefined : rustTrim(server.providerId) || undefined;
     const gui = { tlsMode: connectTlsMode('webdav', server.options), providerId };
-    const saved = loadedWebdavScheme(server.options);
-    if (saved !== undefined) return { gui, loader: { tlsMode: saved, providerId } };
     const presetId = canonicalPresetId(server.providerId);
     const preset = presetId ? getConnectionPreset(presetId) : undefined;
     const fallback = preset?.protocol === 'webdav'
@@ -625,7 +689,8 @@ const webDavSurfaceExtras = (server: ServerProfile): { gui: SurfaceExtra; loader
         : undefined;
     const lent = typeof fallback === 'string'
         && (!isRelaxedValue('webdavScheme', fallback) || presetOwnsProfileAddress({ ...server, protocol: 'webdav' }));
-    return { gui, loader: { tlsMode: lent ? fallback : undefined, providerId } };
+    const loader = loaderConnectionOptions(server.options, lent ? fallback : undefined);
+    return { gui, loader: { ...loader, providerId } };
 };
 
 /**

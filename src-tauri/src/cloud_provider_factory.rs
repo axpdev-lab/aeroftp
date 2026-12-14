@@ -1025,6 +1025,21 @@ fn profile_creds(
     })
 }
 
+/// The port AeroCloud opens: a `port` in the connection's `extra` (the
+/// AeroCloud config's connection params, or a saved `options.port`) when it
+/// reads as a `u16`, else the port written in the server field, else none (the
+/// provider's default). The storage-dedup key reads AeroCloud's port through
+/// this function too.
+pub(crate) fn aerocloud_port(
+    extra: &HashMap<String, String>,
+    embedded_port: Option<u16>,
+) -> Option<u16> {
+    extra
+        .get("port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .or(embedded_port)
+}
+
 /// The server field AeroCloud reads for a saved profile: the host with the
 /// profile's port written after it, so [`parse_server_field`] picks it up (the
 /// host field usually carries no port of its own). A host with a `:` of its
@@ -1153,11 +1168,7 @@ fn direct_provider_config(
         &config.connection_params,
     );
 
-    // Port priority: connection_params > embedded in server field > provider default
-    let port = extra
-        .get("port")
-        .and_then(|p| p.parse::<u16>().ok())
-        .or(embedded_port);
+    let port = aerocloud_port(&extra, embedded_port);
 
     let provider_config = ProviderConfig {
         name: config.cloud_name.clone(),

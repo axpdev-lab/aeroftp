@@ -562,7 +562,32 @@ describe('storageDedup', () => {
         {"host":"","port":8443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host::1900~-~-~8443:alice"},
         {"host":":4443","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host::4443:4443:alice"},
         {"host":"h.test/dav:123 ","port":443,"providerId":"filen-desktop-s3","options":{},"key":"webdav-host:h.test:alice"},
-        {"host":"foo://localhost","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"}
+        {"host":"foo://localhost","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"tlsMode":"http","webdavScheme":""},"key":"webdav-host:nas.home:80~443~443~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"tls_mode":"http","webdavScheme":"  "},"key":"webdav-host:nas.home:80~443~443~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"ftpsMode":"http"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"ftpsMode":"http","tlsMode":"https"},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"TlsMode":"http"},"key":"webdav-host:nas.home:80~443~443~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"tlsMode":true},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":443,"options":{"port":8443},"key":"webdav-host:nas.home:8443~443~443~443:alice"},
+        {"host":"nas.home","port":443,"options":{"port":"8443"},"key":"webdav-host:nas.home:8443~443~443~443:alice"},
+        {"host":"nas.home","port":443,"options":{"Port":8443},"key":"webdav-host:nas.home:8443~443~443~443:alice"},
+        {"host":"nas.home","port":443,"options":{"port":"+8443"},"key":"webdav-host:nas.home:8443~443~443~443:alice"},
+        {"host":"nas.home","port":443,"options":{"port":"8443 "},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":443,"options":{"port":70000},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":443,"options":{"port":8443.5},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":443,"options":{"port":true},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home","port":443,"options":{"port":-1},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home:8443","port":443,"options":{"port":0},"key":"webdav-host:nas.home:443~443~8443~8443:alice"},
+        {"host":"nas.home:8443","port":443,"options":{"port":"0"},"key":"webdav-host:nas.home:443~443~8443~8443:alice"},
+        {"host":"nas.home","port":0,"providerId":"quotaless-webdav","options":{"port":"9000"},"key":"webdav-host:nas.home:9000~8080~8080~8080:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"ftpsMode":"https"},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"tlsMode":""},"key":"webdav-host:foo:80~443~443~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"tls_mode":"http","tlsMode":"https"},"key":"webdav-host:nas.home:80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":443,"options":{"ftpsMode":"http","tlsMode":true},"key":"webdav-host:nas.home:alice"},
+        {"host":"nas.home:8443","port":443,"options":{"port":9000},"key":"webdav-host:nas.home:9000~443~8443~8443:alice"},
+        {"host":"https://nas.home:8443","port":8443,"options":{"port":"9000"},"key":"webdav-host:nas.home:443~443~443~8443:alice"}
     ];
     /* dedup-webdav-scheme-cases:end */
 

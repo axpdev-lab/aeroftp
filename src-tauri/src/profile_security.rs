@@ -258,16 +258,18 @@ fn host_is_plain_http(host: &str) -> bool {
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
 }
 
-/// The WebDAV scheme a profile saves, under every spelling the loader reads:
-/// the value of the last spelling in key order, when it is a string, as the
-/// GUI's `loadedWebdavScheme` reads it before it hands the connect its
-/// `tls_mode`.
-pub fn loaded_webdav_scheme(options: &serde_json::Map<String, Value>) -> Option<&str> {
+/// The WebDAV scheme the GUI hands its connect as `tls_mode`: the value of
+/// the last of the rule's own spellings (its key and aliases, not every key
+/// that canonicalizes alike) in key order, when it is a string. Mirrors the TS
+/// `loadedWebdavScheme` that `connectTlsMode` reads; the storage-dedup key
+/// models the GUI with it.
+pub fn gui_webdav_scheme(options: &serde_json::Map<String, Value>) -> Option<&str> {
     let rule = rule(WEBDAV_SCHEME_KEY)?;
     let mut values: Vec<_> = options
         .iter()
         .filter(|(key, value)| {
-            rule.names(key) && matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+            (key.as_str() == rule.key || rule.aliases.iter().any(|alias| alias == key.as_str()))
+                && matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
         })
         .collect();
     values.sort_by_key(|(key, _)| *key);
@@ -275,7 +277,20 @@ pub fn loaded_webdav_scheme(options: &serde_json::Map<String, Value>) -> Option<
 }
 
 fn webdav_scheme_is_https(options: &serde_json::Map<String, Value>) -> bool {
-    loaded_webdav_scheme(options).is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
+    let Some(rule) = rule(WEBDAV_SCHEME_KEY) else {
+        return false;
+    };
+    let mut values: Vec<_> = options
+        .iter()
+        .filter(|(key, value)| {
+            rule.names(key) && matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+        })
+        .collect();
+    values.sort_by_key(|(key, _)| *key);
+    values
+        .last()
+        .and_then(|(_, value)| value.as_str())
+        .is_some_and(|scheme| scheme.trim().eq_ignore_ascii_case("https"))
 }
 
 /// One relaxing option the user chose to keep on an import: the profile's
