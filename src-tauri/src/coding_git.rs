@@ -2434,14 +2434,21 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit_with_options(
             // when a tag or another branch shares it.
             let branch_out =
                 run_isolated_git_output(root, &str_git_args(["symbolic-ref", "--quiet", "HEAD"]))?;
+            // A name that is not UTF-8 refuses: a lossy conversion could
+            // name another branch's tracking ref.
             if branch_out.status.success() {
-                String::from_utf8_lossy(&branch_out.stdout)
+                std::str::from_utf8(&branch_out.stdout)
+                    .map_err(|_| {
+                        "Refusing git push: the current branch name is not valid UTF-8.".to_string()
+                    })?
                     .trim_end_matches(['\r', '\n'])
                     .strip_prefix("refs/heads/")
                     .filter(|name| !name.is_empty())
                     .map(str::to_string)
-            } else {
+            } else if branch_out.status.code() == Some(1) {
                 None
+            } else {
+                return Err("Refusing git push: failed to read the current branch.".to_string());
             }
         }
     };
@@ -2740,11 +2747,12 @@ fn take_batch_blob<'a>(input: &mut &'a [u8], expected: &str) -> Result<&'a [u8],
     Ok(&body[..size])
 }
 
-const SENTINEL_FILTER_PREFIX: &str = "__aero_sentinel_";
-const SENTINEL_UNSET_FILTER: &str = "__aero_sentinel_unset__";
-const SENTINEL_UNSPECIFIED_FILTER: &str = "__aero_sentinel_unspecified__";
-/// Git ignores an attributes line of this many bytes or more (`attr.c`).
-const ATTR_MAX_LINE_LENGTH: usize = 2048;
+// Each sentinel has the length of the token it replaces (`unset`,
+// `unspecified`): the rewritten copy keeps every line's length and the file's
+// size, so Git keeps or drops exactly the lines and the files it keeps or
+// drops in the original (a line of 2048 bytes or more, a file of 100 MiB).
+const SENTINEL_UNSET_FILTER: &str = "#uns#";
+const SENTINEL_UNSPECIFIED_FILTER: &str = "#unspecif?#";
 
 fn os_bytes_to_pathbuf(bytes: &[u8]) -> Result<PathBuf, String> {
     #[cfg(unix)]
@@ -2784,10 +2792,13 @@ fn scratch_git_command(dir: &Path) -> Command {
 /// `url.<base>.insteadOf` and `url.<base>.pushInsteadOf`), for a remote
 /// configured in any scope. `git remote get-url` answers only for a remote
 /// configured in the repository, while `git push` also uses one from the
-/// system or global config: the effective `remote.*` and `url.*` entries,
-/// read in the repository (its conditional includes evaluated there), are
-/// written in Git's order to a scratch repository's own config, where Git
-/// resolves them. A bare entry among them refuses, as Git dies on it.
+/// system or global config. Only the entries that decide the URLs are taken
+/// from the effective config (read in the repository, its conditional
+/// includes evaluated there): this remote's `url` and `pushurl`, and the
+/// rewrite rules. They are written, escaped as Git reads them and in Git's
+/// order, to the config file of a private scratch repository, where Git
+/// resolves them; no value goes on a command line. One of them without a
+/// value refuses, as Git dies on it.
 pub(crate) fn effective_push_url_output(
     root: &Path,
     remote: &str,
@@ -2802,38 +2813,93 @@ pub(crate) fn effective_push_url_output(
             system_attributes: None,
         },
     )?;
+    let config = push_url_config(&list, remote)?;
     let scratch = init_scratch_repo()?;
     let config_file = scratch.path().join(".git").join("config");
-    for (key, value) in &list {
-        let lower = key.to_ascii_lowercase();
-        let in_scope = (lower.starts_with("remote.") || lower.starts_with("url."))
-            && lower.matches('.').count() >= 2;
-        if !in_scope {
-            continue;
-        }
-        let Some(value) = value else {
-            return Err("Refusing git push: a remote or URL rewrite key has no value.".to_string());
-        };
-        let mut add = scratch_git_command(scratch.path());
-        add.arg("config")
-            .arg("--file")
-            .arg(&config_file)
-            .arg("--add")
-            .arg(key)
-            .arg(os_bytes_to_pathbuf(value)?.into_os_string());
-        let out = add.output().map_err(map_git_spawn_error)?;
-        if !out.status.success() {
-            return Err(format!(
-                "Refusing git push: failed to read the remote configuration ({}).",
-                exit_code(&out.status)
-            ));
-        }
-    }
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&config_file)
+        .map_err(|e| format!("Failed to prepare the remote configuration: {e}"))?;
+    std::io::Write::write_all(&mut file, &config)
+        .map_err(|e| format!("Failed to prepare the remote configuration: {e}"))?;
+    drop(file);
     let mut get_url = scratch_git_command(scratch.path());
     get_url
         .args(["remote", "get-url", "--push", "--all", "--"])
         .arg(remote);
     get_url.output().map_err(map_git_spawn_error)
+}
+
+/// The config text that decides `remote`'s push URLs: its `url` and
+/// `pushurl`, and the `url.<base>.insteadOf` / `pushInsteadOf` rules, in the
+/// order Git read them. Nothing else is copied: another remote's URL, which
+/// can hold a credential, never leaves the repository's own config.
+fn push_url_config(list: &ConfigList, remote: &str) -> Result<Vec<u8>, String> {
+    let mut entries = Vec::new();
+    for (key, value) in list {
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let Some((subsection, variable)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let section = section.to_ascii_lowercase();
+        let variable = variable.to_ascii_lowercase();
+        let wanted = match section.as_str() {
+            "remote" => subsection == remote && matches!(variable.as_str(), "url" | "pushurl"),
+            "url" => matches!(variable.as_str(), "insteadof" | "pushinsteadof"),
+            _ => false,
+        };
+        if !wanted {
+            continue;
+        }
+        let Some(value) = value else {
+            return Err(
+                "Refusing git push: a remote URL or URL rewrite key has no value.".to_string(),
+            );
+        };
+        entries.push((section, subsection, variable, value.as_slice()));
+    }
+    push_url_config_text(&entries)
+}
+
+/// Config file text holding `entries` (section, subsection, variable, value)
+/// in order, one section per entry, quoted and escaped as Git's config parser
+/// reads them. A subsection or a value Git cannot hold (a newline in a
+/// subsection, a NUL anywhere) refuses.
+fn push_url_config_text(entries: &[(String, &str, String, &[u8])]) -> Result<Vec<u8>, String> {
+    let invalid =
+        || "Refusing git push: a remote URL or URL rewrite entry cannot be read.".to_string();
+    let mut out = Vec::new();
+    for (section, subsection, variable, value) in entries {
+        if subsection.contains(['\n', '\0']) || value.contains(&0) {
+            return Err(invalid());
+        }
+        out.extend_from_slice(b"\n[");
+        out.extend_from_slice(section.as_bytes());
+        out.extend_from_slice(b" \"");
+        for b in subsection.bytes() {
+            if b == b'"' || b == b'\\' {
+                out.push(b'\\');
+            }
+            out.push(b);
+        }
+        out.extend_from_slice(b"\"]\n\t");
+        out.extend_from_slice(variable.as_bytes());
+        out.extend_from_slice(b" = \"");
+        for &b in value.iter() {
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                b'\x08' => out.extend_from_slice(b"\\b"),
+                _ => out.push(b),
+            }
+        }
+        out.extend_from_slice(b"\"\n");
+    }
+    Ok(out)
 }
 
 /// An empty scratch repository, deleted when the returned directory drops.
@@ -3220,30 +3286,23 @@ fn committed_tree_paths_match_lfs_filter(
 /// `-filter`, `!filter`, patterns, quotes, and macro definitions intact so
 /// native `git check-attr` can distinguish driver selection from exemptions.
 ///
-/// The sentinels are longer than the tokens they replace, and Git ignores an
-/// attributes line of `ATTR_MAX_LINE_LENGTH` bytes or more. A rewritten line
-/// that would reach the limit is split into one line per state, each with the
-/// same pattern: Git reads matching lines last to first and the states of a
-/// line last to first, so the split lines are read exactly as the line was.
-/// A macro definition (`[attr]name`, which a second line would redefine) or a
-/// pattern too long to repeat with a sentinel refuses, as does a source that
-/// already names a sentinel driver (its answer could not be told apart).
+/// Each token is replaced byte for byte by a sentinel of the same length, so
+/// every line keeps its length and the file its size: a line or a file Git
+/// ignores in the original is ignored in the copy, and nothing it reads is
+/// lost or added. A source that already holds a sentinel name refuses (its
+/// answer could not be told apart).
 fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
-    if raw
-        .windows(SENTINEL_FILTER_PREFIX.len())
-        .any(|window| window == SENTINEL_FILTER_PREFIX.as_bytes())
-    {
-        return Err(format!(
-            "Refusing coding_git_stage: an attributes file names a filter starting with '{SENTINEL_FILTER_PREFIX}', reserved for this check. Stage from your terminal."
-        ));
+    for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
+        if raw
+            .windows(sentinel.len())
+            .any(|window| window == sentinel.as_bytes())
+        {
+            return Err(format!(
+                "Refusing coding_git_stage: an attributes file holds '{sentinel}', reserved for this check. Stage from your terminal."
+            ));
+        }
     }
-    let too_long = || {
-        Err(
-            "Refusing coding_git_stage: an attributes line naming filter=unset or filter=unspecified is too long to check. Stage from your terminal."
-                .to_string(),
-        )
-    };
-    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut out = Vec::with_capacity(raw.len());
     // Git skips a UTF-8 byte order mark at the start of the file; it is not
     // part of the first line's pattern or length.
     let raw = match raw.strip_prefix(b"\xEF\xBB\xBF".as_slice()) {
@@ -3297,10 +3356,7 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
             }
         }
 
-        let pattern = &body[..i];
-        let mut joined = pattern.to_vec();
-        let mut states: Vec<Vec<u8>> = Vec::new();
-        let mut rewritten = false;
+        let mut joined = body[..i].to_vec();
         let mut rest = &body[i..];
         while !rest.is_empty() {
             if rest[0].is_ascii_whitespace() {
@@ -3316,44 +3372,22 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
                     .position(|&b| b.is_ascii_whitespace())
                     .unwrap_or(rest.len());
                 let tok = &rest[..tok_end];
-                let state = if tok == b"filter=unset" {
-                    rewritten = true;
-                    format!("filter={SENTINEL_UNSET_FILTER}").into_bytes()
+                if tok == b"filter=unset" {
+                    joined.extend_from_slice(b"filter=");
+                    joined.extend_from_slice(SENTINEL_UNSET_FILTER.as_bytes());
                 } else if tok == b"filter=unspecified" {
-                    rewritten = true;
-                    format!("filter={SENTINEL_UNSPECIFIED_FILTER}").into_bytes()
+                    joined.extend_from_slice(b"filter=");
+                    joined.extend_from_slice(SENTINEL_UNSPECIFIED_FILTER.as_bytes());
                 } else {
-                    tok.to_vec()
-                };
-                joined.extend_from_slice(&state);
-                states.push(state);
+                    joined.extend_from_slice(tok);
+                }
                 rest = &rest[tok_end..];
             }
         }
 
-        // Git measures the line without its `\n` or `\r\n` end.
-        if !rewritten || joined.len() < ATTR_MAX_LINE_LENGTH {
-            out.extend_from_slice(&joined);
-            out.extend_from_slice(line_end);
-            continue;
-        }
-        if body[first_non_ws..].starts_with(b"[attr]") {
-            return too_long();
-        }
-        let split_end = if line_end.is_empty() {
-            &b"\n"[..]
-        } else {
-            line_end
-        };
-        for state in &states {
-            if pattern.len() + 1 + state.len() >= ATTR_MAX_LINE_LENGTH {
-                return too_long();
-            }
-            out.extend_from_slice(pattern);
-            out.push(b' ');
-            out.extend_from_slice(state);
-            out.extend_from_slice(split_end);
-        }
+        debug_assert_eq!(joined.len(), body.len());
+        out.extend_from_slice(&joined);
+        out.extend_from_slice(line_end);
     }
     Ok(out)
 }
@@ -5721,6 +5755,61 @@ UU conflict.txt
         }
     }
 
+    /// The scratch config that decides a remote's push URLs holds only that
+    /// remote's `url`/`pushurl` and the rewrite rules, and Git reads every
+    /// value back byte for byte (quotes, backslashes, tabs, `#`, `;`, a
+    /// newline, leading spaces); another remote's URL is never in it.
+    #[test]
+    fn push_url_config_keeps_values_and_only_this_remote() {
+        let tricky = "https://h/a \"q\" \\b\tc #d ;e\nf ";
+        let list: ConfigList = vec![
+            (
+                "remote.team/fo\"o.url".into(),
+                Some(tricky.as_bytes().to_vec()),
+            ),
+            ("remote.team/fo\"o.prune".into(), None),
+            (
+                "remote.other.url".into(),
+                Some(b"https://user:PLACEHOLDER@example.invalid/x.git".to_vec()),
+            ),
+            (
+                "url.https://github.com/.insteadof".into(),
+                Some(b"gh:".to_vec()),
+            ),
+            (
+                "remote.team/fo\"o.pushurl".into(),
+                Some(b"gh:acme/w.git".to_vec()),
+            ),
+        ];
+        let text = push_url_config(&list, "team/fo\"o").expect("config");
+        assert!(!String::from_utf8_lossy(&text).contains("PLACEHOLDER"));
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("config");
+        fs::write(&file, &text).expect("write");
+        let get = |key: &str| {
+            let out = test_git_cmd(dir.path())
+                .arg("config")
+                .arg("--file")
+                .arg(&file)
+                .args(["--null", "--get-all", key])
+                .output()
+                .expect("git config");
+            assert!(out.status.success(), "{key}");
+            out.stdout
+        };
+        assert_eq!(
+            get("remote.team/fo\"o.url"),
+            [tricky.as_bytes(), b"\0"].concat()
+        );
+        assert_eq!(
+            get("remote.team/fo\"o.pushurl"),
+            b"gh:acme/w.git\0".to_vec()
+        );
+        assert_eq!(get("url.https://github.com/.insteadof"), b"gh:\0".to_vec());
+        let bare: ConfigList = vec![("remote.o.url".into(), None)];
+        push_url_config(&bare, "o").expect_err("a bare url refuses");
+    }
+
     /// The outgoing scan takes its base from the current branch's full ref:
     /// with a tag and a branch named like it, the short name is `heads/main`,
     /// and a tracking ref under that name must not hide an outgoing pointer.
@@ -6576,13 +6665,12 @@ UU conflict.txt
         );
     }
 
-    /// The filter disambiguation rewrites `filter=unspecified` into a longer
-    /// sentinel: a line it would push to Git's attributes line limit (which Git
-    /// would then ignore) is still read, so a rule a plain `git add` applies is
-    /// never lost and unfiltered bytes never reach the index. A file the rule
-    /// does not name (its filter truly unspecified) stages, a short line
-    /// refuses on its driver as before, and a source naming the sentinel
-    /// itself refuses.
+    /// The filter disambiguation rewrites `filter=unspecified` into a sentinel
+    /// of the same length, so Git reads the copy exactly as it reads the
+    /// source: a long line it reads still refuses on its driver, a line it
+    /// drops (2048 bytes or more) stays dropped, its `!filter` included, and a
+    /// file it reads is not pushed past the 100 MiB it ignores. A file no rule
+    /// names stages, and a source holding a sentinel name refuses.
     #[test]
     fn filter_disambiguation_never_loses_a_rule_git_reads() {
         let _env = crate::test_env::lock();
@@ -6609,101 +6697,109 @@ UU conflict.txt
                 sources(&global_cfg, &system_cfg, Some(&system_attrs)),
             )
         };
+        let refuses = |what: &str| {
+            let err = stage("a.txt").expect_err(what);
+            assert!(err.contains("filter=unspecified"), "{what}: {err}");
+            assert!(index_lacks(repo.path(), "a.txt"), "{what}");
+        };
 
         // 2040 bytes: Git reads it and a plain `git add` would clean `a.txt`.
         let long = format!("a.txt {}filter=unspecified\n", "text ".repeat(403));
-        assert!(long.trim_end().len() < ATTR_MAX_LINE_LENGTH);
+        assert!(long.trim_end().len() < 2048);
         fs::write(&system_attrs, &long).expect("long rule");
-        let err = stage("a.txt").expect_err("the long rule is read and its driver refuses");
-        assert!(err.contains("filter=unspecified"), "{err}");
-        assert!(index_lacks(repo.path(), "a.txt"));
+        refuses("the long rule is read and its driver refuses");
         stage("plain.txt").expect("a file the long rule does not name stages");
         assert!(!index_lacks(repo.path(), "plain.txt"));
 
-        // The same rule on a short line refuses on its driver, as before.
-        fs::write(&system_attrs, "a.txt filter=unspecified\n").expect("short rule");
-        let err = stage("a.txt").expect_err("a configured driver refuses");
-        assert!(err.contains("filter=unspecified"), "{err}");
-        assert!(index_lacks(repo.path(), "a.txt"));
-
-        // A source naming the sentinel cannot be disambiguated.
+        // Git drops the second line (2048 bytes or more): its `!filter` must
+        // not hide the first line's driver.
         fs::write(
             &system_attrs,
-            format!("a.txt filter=unspecified\nb.txt filter={SENTINEL_UNSET_FILTER}\n"),
+            format!(
+                "a.txt filter=unspecified\na.txt {}filter=unspecified !filter\n",
+                "text ".repeat(410)
+            ),
         )
-        .expect("sentinel rule");
-        let err = stage("a.txt").expect_err("a sentinel name refuses");
-        assert!(err.contains(SENTINEL_FILTER_PREFIX), "{err}");
-        assert!(index_lacks(repo.path(), "a.txt"));
+        .expect("dropped line");
+        refuses("a line Git drops stays dropped");
+
+        // 216 lines of 2038 bytes (about 440 KB): the copy keeps its size, so
+        // Git still reads the first rule.
+        fs::write(
+            &system_attrs,
+            format!(
+                "a.txt filter=unspecified\n{}",
+                format!(
+                    "{}b.txt {}filter=unspecified\n",
+                    " ".repeat(1000),
+                    "x ".repeat(507)
+                )
+                .repeat(216)
+            ),
+        )
+        .expect("many long lines");
+        refuses("a large source keeps its size");
+
+        // The same rule on a short line refuses on its driver, as before.
+        fs::write(&system_attrs, "a.txt filter=unspecified\n").expect("short rule");
+        refuses("a configured driver refuses");
+
+        // A source naming a sentinel cannot be disambiguated.
+        for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
+            fs::write(
+                &system_attrs,
+                format!("a.txt filter=unspecified\nb.txt filter={sentinel}\n"),
+            )
+            .expect("sentinel rule");
+            let err = stage("a.txt").expect_err("a sentinel name refuses");
+            assert!(err.contains(sentinel), "{err}");
+            assert!(index_lacks(repo.path(), "a.txt"));
+        }
     }
 
-    /// The rewrite keeps every line under Git's limit, measured as Git does
-    /// (without the `\n` or `\r\n` end, and without a leading byte order
-    /// mark): one byte under it the line is rewritten in place; at it the line
-    /// is split into one line per state with the same pattern, and Git reads
-    /// the split exactly as the original line. A macro definition, or a
-    /// pattern too long to carry a sentinel, refuses.
+    /// The rewrite keeps every byte but the ambiguous tokens, every line's
+    /// length and the file's size, whatever the line end, a byte order mark,
+    /// a line Git drops, a macro, or quoted and escaped patterns.
     #[test]
-    fn filter_token_rewrite_keeps_lines_under_git_s_limit() {
-        let sentinel = format!("filter={SENTINEL_UNSPECIFIED_FILTER}");
-        let line = |len: usize, end: &str, bom: bool| {
-            let pad = len - "x text ".len() - sentinel.len();
-            let mut bytes = if bom {
-                b"\xEF\xBB\xBF".to_vec()
-            } else {
-                Vec::new()
-            };
-            bytes.extend(format!("x text{} filter=unspecified{end}", " ".repeat(pad)).into_bytes());
-            bytes
-        };
-        let measured_lines = |bytes: &[u8]| -> Vec<usize> {
-            let bytes = bytes
-                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
-                .unwrap_or(bytes);
-            bytes
-                .split(|&b| b == b'\n')
-                .map(|l| l.strip_suffix(b"\r").unwrap_or(l).len())
-                .filter(|&len| len > 0)
-                .collect()
-        };
-        for (end, bom) in [("\n", false), ("\r\n", false), ("\n", true), ("", false)] {
-            let under = rewrite_ambiguous_filter_tokens(&line(ATTR_MAX_LINE_LENGTH - 1, end, bom))
-                .expect("one byte under the limit");
-            assert_eq!(
-                measured_lines(&under),
-                vec![ATTR_MAX_LINE_LENGTH - 1],
-                "{end:?} {bom}"
+    fn filter_token_rewrite_keeps_every_line_and_the_file_size() {
+        assert_eq!(SENTINEL_UNSET_FILTER.len(), "unset".len());
+        assert_eq!(SENTINEL_UNSPECIFIED_FILTER.len(), "unspecified".len());
+        let long = format!("a.txt {}filter=unspecified !filter\n", "text ".repeat(410));
+        let source = [
+            "\u{FEFF}x filter=unset\r\n".to_string(),
+            "# filter=unset in a comment\n".to_string(),
+            "[attr]m filter=unspecified -text\n".to_string(),
+            "\"q\\\" p\" -filter !filter filter=lfs filter=unspecified\n".to_string(),
+            "e\\ x filter=unset\n".to_string(),
+            long.clone(),
+            "last filter=unspecified".to_string(),
+        ]
+        .concat();
+        let rewritten = rewrite_ambiguous_filter_tokens(source.as_bytes()).expect("rewrite");
+        assert_eq!(rewritten.len(), source.len());
+        let expected = source
+            .replace(
+                "x filter=unset\r",
+                &format!("x filter={SENTINEL_UNSET_FILTER}\r"),
+            )
+            .replace(
+                "e\\ x filter=unset",
+                &format!("e\\ x filter={SENTINEL_UNSET_FILTER}"),
+            )
+            .replace(
+                "filter=unspecified",
+                &format!("filter={SENTINEL_UNSPECIFIED_FILTER}"),
             );
-            let split = rewrite_ambiguous_filter_tokens(&line(ATTR_MAX_LINE_LENGTH, end, bom))
-                .expect("the limit splits");
-            assert_eq!(
-                String::from_utf8_lossy(
-                    split
-                        .strip_prefix(b"\xEF\xBB\xBF".as_slice())
-                        .unwrap_or(&split)
-                )
-                .replace('\r', ""),
-                format!("x text\nx {sentinel}\n"),
-                "{end:?} {bom}"
+        assert_eq!(String::from_utf8(rewritten).expect("utf8"), expected);
+        assert!(expected.contains("# filter=unset in a comment"));
+        assert!(expected.contains("-filter !filter filter=lfs"));
+        for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
+            assert!(
+                rewrite_ambiguous_filter_tokens(format!("x y{sentinel}\n").as_bytes())
+                    .expect_err("a sentinel in a source refuses")
+                    .contains(sentinel)
             );
-            assert_eq!(split.starts_with(b"\xEF\xBB\xBF"), bom);
         }
-        let macro_line = format!(
-            "[attr]m text{} filter=unspecified\n",
-            " ".repeat(ATTR_MAX_LINE_LENGTH)
-        );
-        assert!(rewrite_ambiguous_filter_tokens(macro_line.as_bytes())
-            .expect_err("a macro is not split")
-            .contains("too long"));
-        let long_pattern = format!("{} filter=unspecified\n", "p".repeat(2025));
-        assert!(rewrite_ambiguous_filter_tokens(long_pattern.as_bytes())
-            .expect_err("a pattern too long for the sentinel")
-            .contains("too long"));
-        let untouched = format!("x{} text\n", " ".repeat(ATTR_MAX_LINE_LENGTH));
-        assert_eq!(
-            rewrite_ambiguous_filter_tokens(untouched.as_bytes()).expect("untouched"),
-            untouched.as_bytes()
-        );
     }
 
     /// Attribute lookups are batched by command-line length as well as by

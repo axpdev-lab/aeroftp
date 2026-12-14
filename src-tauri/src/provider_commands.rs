@@ -16273,13 +16273,21 @@ async fn resolve_github_push_target(dir: &std::path::Path) -> Result<GitHubPushT
 /// The branch `HEAD` is on, from its full ref: `None` when `HEAD` is detached
 /// or points outside `refs/heads/`. The short form is not used: with a tag or
 /// another branch named like it, Git disambiguates it (`heads/main`), and the
-/// name would then select another branch's commit and config.
+/// name would then select another branch's commit and config. A name that is
+/// not UTF-8 refuses: a lossy conversion could name another branch.
 async fn current_local_branch(dir: &std::path::Path) -> Result<Option<String>, String> {
     let out = git_command_isolated(&["symbolic-ref", "--quiet", "HEAD"], dir).await?;
     if !out.status.success() {
-        return Ok(None);
+        // `--quiet` exits 1, silently, only when HEAD is not a symbolic ref.
+        if out.status.code() == Some(1) {
+            return Ok(None);
+        }
+        return Err("Refusing git push: failed to read the current branch.".to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let full = std::str::from_utf8(&out.stdout).map_err(|_| {
+        "Refusing git push: the current branch name is not valid UTF-8.".to_string()
+    })?;
+    Ok(full
         .trim_end_matches(['\r', '\n'])
         .strip_prefix("refs/heads/")
         .filter(|name| !name.is_empty())
@@ -16314,8 +16322,13 @@ async fn resolve_github_push_target_with_config(
         return Err("Cannot push: failed to resolve current branch commit ID.".to_string());
     }
 
-    let remote =
-        resolve_github_push_remote(dir, global_config_override, system_config_override).await?;
+    let remote = resolve_github_push_remote_for_branch(
+        dir,
+        Some(&local_branch),
+        global_config_override,
+        system_config_override,
+    )
+    .await?;
 
     // `push.default` as `git push` reads it: system, global and repository
     // scopes in Git's order, so a system-only `nothing` refuses and a
@@ -16462,6 +16475,18 @@ async fn resolve_github_push_target_with_config(
         }
     };
 
+    // The destination comes from config (`branch.<name>.merge`): Git must
+    // accept it as a branch ref, and it is never repeated in a message.
+    let ref_check = git_command_isolated(
+        &["check-ref-format", &format!("refs/heads/{remote_branch}")],
+        dir,
+    )
+    .await?;
+    if !ref_check.status.success() {
+        return Err(format!(
+            "Refusing git push: the destination configured for local branch '{local_branch}' is not a valid branch name. Push explicitly from your terminal."
+        ));
+    }
     let refspec = format!("{source_oid}^{{commit}}:refs/heads/{remote_branch}");
     Ok(GitHubPushTarget {
         remote,
@@ -16494,7 +16519,10 @@ async fn default_remote(
     if !out.status.success() {
         return Err("Refusing git push: failed to list the configured remotes.".to_string());
     }
-    let listed = String::from_utf8_lossy(&out.stdout);
+    // A name that is not UTF-8 refuses: a lossy conversion could name another.
+    let listed = std::str::from_utf8(&out.stdout).map_err(|_| {
+        "Refusing git push: a configured remote name is not valid UTF-8.".to_string()
+    })?;
     let remotes: Vec<&str> = listed.lines().filter(|name| !name.is_empty()).collect();
     Ok(match remotes.as_slice() {
         [only] => (*only).to_string(),
@@ -16547,9 +16575,9 @@ fn validate_push_target_matches_upload_branch(
     upload_branch: &str,
 ) -> Result<(), String> {
     if target.remote_branch != upload_branch {
+        // The pushed-to name comes from config and is not repeated.
         return Err(format!(
-            "Refusing git push: local branch pushes to '{}', which differs from the connected GitHub upload branch '{}'. Switch branches or push manually from your terminal.",
-            target.remote_branch, upload_branch
+            "Refusing git push: the local branch pushes to a different branch than the connected GitHub upload branch '{upload_branch}'. Switch branches or push manually from your terminal."
         ));
     }
     Ok(())
@@ -16714,20 +16742,39 @@ async fn read_push_config_value(
 /// `branch.<name>.pushRemote` -> `remote.pushDefault` -> `branch.<name>.remote`
 /// -> Git's default remote (`default_remote`: the only remote, else `origin`).
 /// Never derives the remote name by splitting a ref string on `/`, so remote
-/// names containing `/` (e.g. `team/fork`) are preserved intact.
+/// names containing `/` (e.g. `team/fork`) are preserved intact. Production
+/// callers read the branch once and use `resolve_github_push_remote_for_branch`.
+#[cfg(test)]
 async fn resolve_github_push_remote(
     dir: &std::path::Path,
     global_config_override: Option<&std::path::Path>,
     system_config_override: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    let branch = current_local_branch(dir).await.unwrap_or(None);
+    let branch = current_local_branch(dir).await?;
+    resolve_github_push_remote_for_branch(
+        dir,
+        branch.as_deref(),
+        global_config_override,
+        system_config_override,
+    )
+    .await
+}
 
+/// The push remote for `branch` (`None`: detached HEAD), so a caller that
+/// already read the branch selects its remote for that same branch, not for
+/// one HEAD moved to since.
+async fn resolve_github_push_remote_for_branch(
+    dir: &std::path::Path,
+    branch: Option<&str>,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<String, String> {
     let mut keys: Vec<String> = Vec::with_capacity(3);
-    if let Some(ref branch_name) = branch {
+    if let Some(branch_name) = branch {
         keys.push(format!("branch.{branch_name}.pushRemote"));
     }
     keys.push("remote.pushDefault".to_string());
-    if let Some(ref branch_name) = branch {
+    if let Some(branch_name) = branch {
         keys.push(format!("branch.{branch_name}.remote"));
     }
 
@@ -29529,6 +29576,156 @@ mod tests {
         assert!(restored.push_first_available);
     }
 
+    /// Only the entries that decide a remote's push URLs are taken from
+    /// config: a bare boolean Git accepts elsewhere (`remote.origin.prune`)
+    /// does not refuse, and another remote's credential-bearing URL is not
+    /// copied, while every push URL of this remote is still checked.
+    #[tokio::test]
+    async fn test_push_urls_ignore_unrelated_keys_and_other_remotes() {
+        let (dir, _) = push_fixture();
+        let global = dir.path().join(".git").join("global-prune.gitconfig");
+        std::fs::write(
+            &global,
+            "[remote \"origin\"]\n\tprune\n[remote \"unused\"]\n\turl = https://user:PLACEHOLDER_TOKEN@example.invalid/x.git\n",
+        )
+        .expect("write global");
+        let urls = resolve_effective_github_push_urls(dir.path(), "origin", Some(&global), None)
+            .await
+            .expect("a bare prune does not refuse");
+        assert_eq!(urls, vec!["https://github.com/acme/widget.git".to_string()]);
+        let eligible =
+            local_push_eligibility(dir.path(), "acme", "widget", "main", Some(&global), None).await;
+        assert!(eligible.push_first_available);
+        std::fs::write(&global, "[remote \"origin\"]\n\tpushurl\n").expect("bare pushurl");
+        resolve_effective_github_push_urls(dir.path(), "origin", Some(&global), None)
+            .await
+            .expect_err("a bare pushurl refuses, as Git dies on it");
+    }
+
+    /// The destination branch comes from config: a `branch.<name>.merge`
+    /// Git does not accept as a branch refuses, and neither that error nor
+    /// the binding's mismatch error repeats the configured value.
+    #[tokio::test]
+    async fn test_push_destination_from_config_is_checked_and_never_repeated() {
+        let (dir, global) = push_fixture();
+        let set = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        set(&["config", "push.default", "upstream"]);
+        set(&[
+            "config",
+            "branch.main.merge",
+            "https://user:PLACEHOLDER@example.invalid/test.git",
+        ]);
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("not a branch name");
+        assert!(!err.contains("PLACEHOLDER"), "{err}");
+        set(&[
+            "config",
+            "branch.main.merge",
+            "refs/heads/release-PLACEHOLDER",
+        ]);
+        let target = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect("a valid branch name");
+        assert_eq!(target.remote_branch, "release-PLACEHOLDER");
+        let err = verify_confirmed_push_binding(
+            &target,
+            "acme",
+            "widget",
+            "main",
+            Some("acme/widget"),
+            Some("main"),
+            Some(&target.source_oid),
+        )
+        .expect_err("pushes to another branch");
+        assert!(!err.contains("PLACEHOLDER"), "{err}");
+    }
+
+    /// The remote is chosen for the branch the caller read, not for the one
+    /// HEAD is on when the remote is looked up.
+    #[tokio::test]
+    async fn test_push_remote_is_chosen_for_the_branch_already_read() {
+        let (dir, global) = push_fixture();
+        let set = |args: &[&str]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        set(&[
+            "remote",
+            "add",
+            "fork",
+            "https://github.com/evil/widget.git",
+        ]);
+        set(&["branch", "second"]);
+        set(&["config", "branch.main.pushRemote", "fork"]);
+        set(&["config", "branch.second.pushRemote", "origin"]);
+        let for_second =
+            resolve_github_push_remote_for_branch(dir.path(), Some("second"), Some(&global), None)
+                .await
+                .expect("second");
+        assert_eq!(for_second, "origin");
+        let for_head = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect("head");
+        assert_eq!(for_head, "fork");
+    }
+
+    /// A branch name that is not UTF-8 refuses: a lossy conversion would
+    /// name `bad\u{FFFD}`, another branch at another commit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_push_target_refuses_a_branch_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, global) = push_fixture();
+        let git = |args: &[&std::ffi::OsStr]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let os = |s: &str| std::ffi::OsString::from(s);
+        git(&[&os("branch"), &os("bad\u{FFFD}")]);
+        std::fs::write(dir.path().join("b.txt"), "b\n").expect("write");
+        git(&[&os("add"), &os("b.txt")]);
+        git(&[&os("commit"), &os("-qm"), &os("b")]);
+        let raw = std::ffi::OsStr::from_bytes(b"refs/heads/bad\xff");
+        git(&[&os("update-ref"), raw, &os("HEAD")]);
+        git(&[&os("symbolic-ref"), &os("HEAD"), raw]);
+        git(&[&os("config"), &os("push.default"), &os("current")]);
+        let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
+            .await
+            .expect_err("not UTF-8");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let err = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect_err("the remote lookup refuses too");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        let err = crate::coding_git::reject_outgoing_lfs_push_for_commit(
+            dir.path(),
+            "origin",
+            None,
+            "HEAD",
+            crate::coding_git::PushHistoryBase::LocalTrackingIfEquivalent,
+        )
+        .expect_err("the LFS scan refuses too");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        // The only remote, named with the same bytes, is Git's default
+        // remote: it refuses rather than name `o\u{FFFD}`.
+        let (dir, global) = push_fixture();
+        let git = |args: &[&std::ffi::OsStr]| {
+            let out = test_git_cmd(dir.path()).args(args).output().expect("git");
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let only = std::ffi::OsStr::from_bytes(b"o\xff");
+        git(&[&os("remote"), &os("rename"), &os("origin"), only]);
+        git(&[&os("config"), &os("--unset"), &os("branch.main.remote")]);
+        let err = resolve_github_push_remote(dir.path(), Some(&global), None)
+            .await
+            .expect_err("a remote name that is not UTF-8");
+        assert!(err.contains("not valid UTF-8"), "{err}");
+    }
+
     /// `git push` also sends to a remote defined only in the global config,
     /// which `git remote get-url` alone refuses. Its push URLs are resolved as
     /// Git resolves them (an `insteadOf` rewrite included), Push First is
@@ -30348,7 +30545,11 @@ mod tests {
         // Mismatched upload branch (`main` vs `feature`) -> refused.
         let err = validate_push_target_matches_upload_branch(&feature_target, "main")
             .expect_err("mismatched push destination branch vs upload branch must be refused");
-        assert!(err.contains("feature") && err.contains("main"), "{err}");
+        // The pushed-to name comes from config and is not repeated.
+        assert!(
+            err.contains("different branch") && err.contains("'main'") && !err.contains("feature"),
+            "{err}"
+        );
 
         // Context drift between GUI confirmation and push execution -> refused.
         let repo_drift = verify_confirmed_push_binding(
