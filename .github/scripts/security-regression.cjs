@@ -300,6 +300,7 @@ function checkGitConfigIsolation() {
     '.env("GIT_CONFIG_NOSYSTEM", "1")',
     '.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)',
     '.env("GIT_NO_LAZY_FETCH", "1")',
+    '.env("GIT_NO_REPLACE_OBJECTS", "1")',
     '.env("GIT_PROTOCOL_FROM_USER", "0")',
     '("core.fsmonitor", "false")',
     '("core.hooksPath", NULL_DEVICE)',
@@ -316,9 +317,10 @@ function checkGitConfigIsolation() {
     'dotgit_resolves_to',
     'canonicalize_plain',
     'reject_disabled_filters_for_stage',
-    'reject_outgoing_lfs_push',
-    '--source=',
+    'reject_outgoing_lfs_push_for_commit',
+    'committed_tree_paths_match_lfs_filter',
     'reject_unsafe_repo_push_config',
+    'redact_git_config_key',
   ];
 
   for (const token of requiredCodingGitTokens) {
@@ -341,6 +343,9 @@ function checkGitConfigIsolation() {
       providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
       providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push_for_commit(') &&
       providerCmds.includes('resolve_github_push_target(') &&
+      providerCmds.includes('validate_push_target_matches_upload_branch(') &&
+      providerCmds.includes('validate_github_push_urls(') &&
+      providerCmds.includes('^{{commit}}:refs/heads/') &&
       providerCmds.includes('&push_refspec') &&
       providerCmds.includes('push_url_matches_github_repo(') &&
       providerCmds.includes('"protocol.allow=never"') &&

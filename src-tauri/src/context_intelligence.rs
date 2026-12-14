@@ -1215,4 +1215,35 @@ mod tests {
             .expect("sibling gitfile core.worktree escape must be rejected");
         assert!(err.contains("Not a valid git repository"), "{err}");
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_git_context_preserves_trailing_space_repository_root() {
+        let outer = tempfile::tempdir().expect("outer");
+        let repo_dir = outer.path().join("repo ");
+        fs::create_dir_all(&repo_dir).expect("mkdir trailing-space repo");
+        assert!(
+            !outer.path().join("repo").exists(),
+            "test requires no unspaced sibling directory"
+        );
+        run_git(&repo_dir, &["init", "-q"]);
+        run_git(&repo_dir, &["config", "user.name", "Aero Test"]);
+        run_git(&repo_dir, &["config", "user.email", "aero@example.test"]);
+        fs::write(repo_dir.join("README.md"), "hello\n").expect("write");
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-qm", "initial"]);
+
+        let canonical_repo = fs::canonicalize(&repo_dir).expect("canonicalize");
+        let resolved_root = crate::coding_git::validate_git_context_root(&canonical_repo, true)
+            .expect("trailing-space repository root must validate");
+        assert_eq!(
+            resolved_root, canonical_repo,
+            "trailing space in repository root must be preserved verbatim"
+        );
+
+        let ctx = collect_git_context_sync(&repo_dir.to_string_lossy())
+            .expect("git context collection must succeed for trailing-space repo root");
+        assert!(!ctx.branch.is_empty());
+        assert_eq!(ctx.recent_commits.len(), 1);
+    }
 }

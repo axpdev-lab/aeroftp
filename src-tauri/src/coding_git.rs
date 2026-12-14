@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::ai_core::local_tools::{is_dangerous_root, validate_path};
+use crate::ai_core::local_tools::{is_dangerous_root, validate_path, validate_path_native};
 
 const MAX_GIT_PATHS: usize = 100;
 const DEFAULT_DIFF_BYTES: usize = 64 * 1024;
@@ -88,7 +88,7 @@ const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge
 /// commands, hijack TLS/proxy transport, invoke remote helpers/submodules, or
 /// load conditional includes during a user-initiated `git push` where global
 /// user SSH/credential config is preserved.
-const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..*)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy|proxyauthmethod|vcs)$|^protocol(\..*)?\.allow$|^http(\..*)?\.(proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslkeytype|sslbackend|extraheader|cookiefile|savecookies|followredirects)$|^https\.|^gpg\.|^push\.(gpgsign|recursesubmodules)$|^submodule\.recurse$|^filter\..*\.(clean|smudge|process)$|^pager\.|^alias\.|^include\.path$|^includeif\..*\.path$";
+const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..*)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy|proxyauthmethod|vcs)$|^protocol(\..*)?\.allow$|^http(\..*)?\.(proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslkeytype|sslbackend|extraheader|cookiefile|savecookies|followredirects)$|^https\.|^gpg\.|^push\.(gpgsign|recursesubmodules)$|^submodule\.recurse$|^filter\..*\.(clean|smudge|process)$|^pager\.|^alias\.|^url\.|^include\.path$|^includeif\..*\.path$";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CodingGitFileStatus {
@@ -1121,7 +1121,7 @@ fn normalize_pathspec(workspace_root: &Path, raw: &str) -> Result<String, String
     } else {
         let rel = normalize_relative_path(path)?;
         let resolved = workspace_root.join(&rel);
-        validate_path(&path_to_string(&resolved), "paths[]")?;
+        validate_path_native(&resolved, "paths[]")?;
         rel
     };
 
@@ -1233,6 +1233,15 @@ fn build_isolated_git_command(
     args: &[OsString],
     extra_env: &[(&str, &str)],
 ) -> Result<Command, String> {
+    build_isolated_git_command_with_extra_config(root, args, extra_env, &[])
+}
+
+fn build_isolated_git_command_with_extra_config(
+    root: &Path,
+    args: &[OsString],
+    extra_env: &[(&str, &str)],
+    extra_config: &[(&str, &str)],
+) -> Result<Command, String> {
     let dynamic_overrides = collect_dynamic_config_overrides(root)?;
 
     let mut cmd = base_isolated_git_command(root);
@@ -1256,6 +1265,9 @@ fn build_isolated_git_command(
             cmd.arg("-c").arg(format!("{key}={value}"));
         }
     }
+    for (key, value) in extra_config {
+        cmd.arg("-c").arg(format!("{key}={value}"));
+    }
     cmd.args(args);
     Ok(cmd)
 }
@@ -1274,7 +1286,16 @@ fn run_isolated_git_output_with_stdin(
     args: &[OsString],
     stdin_bytes: &[u8],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = build_isolated_git_command(root, args, &[])?;
+    run_isolated_git_output_with_stdin_and_extra_config(root, args, stdin_bytes, &[])
+}
+
+fn run_isolated_git_output_with_stdin_and_extra_config(
+    root: &Path,
+    args: &[OsString],
+    stdin_bytes: &[u8],
+    extra_config: &[(&str, &str)],
+) -> Result<std::process::Output, String> {
+    let mut cmd = build_isolated_git_command_with_extra_config(root, args, &[], extra_config)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1313,6 +1334,7 @@ fn base_isolated_git_command(root: &Path) -> Command {
         .env("GIT_SSH_COMMAND", "false")
         .env("GIT_EXTERNAL_DIFF", "")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_PROTOCOL_FROM_USER", "0");
     cmd
 }
@@ -1393,12 +1415,21 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
 
 /// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
 /// selected by `paths` (including directory expansion, respecting `.gitignore`)
-/// carries an active git `filter` attribute (such as `filter=lfs`). Staging
-/// with filters disabled would silently write raw uncleaned bytes into the
-/// index instead of the expected filter output (e.g. an LFS pointer).
+/// carries an active git `filter` attribute (such as `filter=lfs`), including
+/// rules declared via the user's global `core.attributesFile` or a driver
+/// literally named `unset`. Staging with filters disabled would silently write
+/// raw uncleaned bytes into the index instead of the expected filter output.
 fn reject_disabled_filters_for_stage(
     workspace_root: &Path,
     paths: &[String],
+) -> Result<(), String> {
+    reject_disabled_filters_for_stage_with_global_config(workspace_root, paths, None)
+}
+
+fn reject_disabled_filters_for_stage_with_global_config(
+    workspace_root: &Path,
+    paths: &[String],
+    global_config_override: Option<&Path>,
 ) -> Result<(), String> {
     let mut ls_args = literal_git_args([
         "ls-files",
@@ -1443,10 +1474,22 @@ fn reject_disabled_filters_for_stage(
         stdin_buf.push(0);
     }
 
-    let attr_out = run_isolated_git_output_with_stdin(
+    // `git check-attr` is purely metadata-only and never executes filters, hooks,
+    // fsmonitor, or transports. Pass the user's effective global attributes file
+    // (if any) so globally configured clean filters are still detected and refused
+    // before `git add` touches the index.
+    let global_attr_file = resolve_global_attributes_file(workspace_root, global_config_override);
+    let global_attr_str = global_attr_file.as_ref().map(|p| path_to_string(p));
+    let mut extra_cfg: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref attr_path) = global_attr_str {
+        extra_cfg.push(("core.attributesFile", attr_path.as_str()));
+    }
+
+    let attr_out = run_isolated_git_output_with_stdin_and_extra_config(
         workspace_root,
         &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
         &stdin_buf,
+        &extra_cfg,
     )?;
     if !attr_out.status.success() {
         let stderr = String::from_utf8_lossy(&attr_out.stderr);
@@ -1457,6 +1500,8 @@ fn reject_disabled_filters_for_stage(
         ));
     }
 
+    let mut unset_driver_configured: Option<bool> = None;
+    let mut working_tree_attrs: Option<WorkingTreeAttrs> = None;
     let mut blocked: Vec<String> = Vec::new();
     let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
     for chunk in fields.chunks_exact(3) {
@@ -1466,12 +1511,37 @@ fn reject_disabled_filters_for_stage(
         if path_bytes.is_empty() || attr_bytes != b"filter" {
             continue;
         }
-        if value_bytes != b"unspecified" && value_bytes != b"unset" {
-            let path_str = String::from_utf8_lossy(path_bytes);
-            let filter_str = String::from_utf8_lossy(value_bytes);
-            if blocked.len() < 10 {
-                blocked.push(format!("{path_str} (filter={filter_str})"));
+        if value_bytes == b"unspecified" {
+            continue;
+        }
+        if value_bytes == b"unset" {
+            // `git check-attr` reports literal `unset` for both `-filter`
+            // (explicit exemption) and `filter=unset` (selecting a driver named
+            // `unset`). Disambiguate when a `[filter "unset"]` driver exists.
+            let has_driver = *unset_driver_configured.get_or_insert_with(|| {
+                has_configured_filter_driver(workspace_root, "unset", global_config_override)
+            });
+            if !has_driver {
+                continue;
             }
+            let path_str = String::from_utf8_lossy(path_bytes);
+            let (rules, macros) = working_tree_attrs.get_or_insert_with(|| {
+                load_working_tree_attr_rules(workspace_root, global_attr_file.as_deref())
+            });
+            match eval_filter_attr_for_path(rules, macros, &path_str) {
+                FilterAttr::Unset | FilterAttr::Unspecified => continue,
+                FilterAttr::Value(_) | FilterAttr::Set => {
+                    if blocked.len() < 10 {
+                        blocked.push(format!("{path_str} (filter=unset)"));
+                    }
+                    continue;
+                }
+            }
+        }
+        let path_str = String::from_utf8_lossy(path_bytes);
+        let filter_str = String::from_utf8_lossy(value_bytes);
+        if blocked.len() < 10 {
+            blocked.push(format!("{path_str} (filter={filter_str})"));
         }
     }
 
@@ -1489,16 +1559,21 @@ fn reject_disabled_filters_for_stage(
 /// Because `github_push_local` intentionally disables git hooks (`--no-verify`
 /// and `core.hooksPath=<NULL_DEVICE>`), `git-lfs pre-push` does not run and
 /// pushing LFS pointer commits would leave missing LFS objects on the remote.
-/// Evaluates `.gitattributes` against each outgoing commit's committed tree
-/// (`git check-attr --source=<commit>`) rather than the working tree so
-/// uncommitted `.gitattributes` edits cannot cause false positives.
+/// Evaluates `.gitattributes` strictly against each outgoing commit's committed
+/// tree (never working-tree `.gitattributes` or local `.git/info/attributes`).
 #[cfg(test)]
 fn reject_outgoing_lfs_push(
     root: &Path,
     push_remote: &str,
     remote_branch: Option<&str>,
 ) -> Result<(), String> {
-    reject_outgoing_lfs_push_for_commit(root, push_remote, remote_branch, "HEAD")
+    reject_outgoing_lfs_push_for_commit_with_global_config(
+        root,
+        push_remote,
+        remote_branch,
+        "HEAD",
+        None,
+    )
 }
 
 /// Same as `reject_outgoing_lfs_push`, but inspects the exact resolved
@@ -1509,6 +1584,22 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit(
     push_remote: &str,
     remote_branch: Option<&str>,
     source_commit: &str,
+) -> Result<(), String> {
+    reject_outgoing_lfs_push_for_commit_with_global_config(
+        root,
+        push_remote,
+        remote_branch,
+        source_commit,
+        None,
+    )
+}
+
+fn reject_outgoing_lfs_push_for_commit_with_global_config(
+    root: &Path,
+    push_remote: &str,
+    remote_branch: Option<&str>,
+    source_commit: &str,
+    global_config_override: Option<&Path>,
 ) -> Result<(), String> {
     let target_branch = match remote_branch {
         Some(name) if !name.is_empty() => Some(name.to_string()),
@@ -1532,45 +1623,14 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit(
         }
     };
 
-    // Only subtract fetch-side tracking refs when fetch and push URLs point to
-    // the same remote repository. If `remote.<name>.pushurl` differs from
-    // `remote.<name>.url`, fetch-side tracking refs do not prove the push
-    // destination already holds that history, so scan the full reachable range.
-    let fetch_and_push_urls_match = {
-        let fetch_out = run_isolated_git_output(
-            root,
-            &[
-                OsString::from("remote"),
-                OsString::from("get-url"),
-                OsString::from("--"),
-                OsString::from(push_remote),
-            ],
-        )?;
-        let push_out = run_isolated_git_output(
-            root,
-            &[
-                OsString::from("remote"),
-                OsString::from("get-url"),
-                OsString::from("--push"),
-                OsString::from("--all"),
-                OsString::from("--"),
-                OsString::from(push_remote),
-            ],
-        )?;
-        if fetch_out.status.success() && push_out.status.success() {
-            let fetch_url = String::from_utf8_lossy(&fetch_out.stdout)
-                .trim()
-                .to_string();
-            let push_urls: Vec<String> = String::from_utf8_lossy(&push_out.stdout)
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect();
-            !fetch_url.is_empty() && push_urls.len() == 1 && push_urls[0] == fetch_url
-        } else {
-            false
-        }
-    };
+    // Only subtract fetch-side tracking refs when fetch and push destinations
+    // resolve to the same canonical repository (including equivalent HTTPS/SSH
+    // GitHub URLs and user `insteadOf`/`pushInsteadOf` rewrites). If fetch and
+    // push point to different repositories (or push URLs are empty/multi),
+    // fetch-side tracking refs do not prove the push destination holds that
+    // history, so scan the full reachable range.
+    let fetch_and_push_urls_match =
+        remote_fetch_and_push_destinations_match(root, push_remote, global_config_override)?;
 
     let mut range_args: Vec<OsString> = vec![
         "log".into(),
@@ -1676,58 +1736,20 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit(
         return Ok(());
     }
 
-    // 1. Check whether any outgoing path is marked `filter=lfs` in the
-    // committed `.gitattributes` tree of the commit that introduced/modified it
-    // (`--source=<commit>` ignores uncommitted working-tree `.gitattributes`).
+    // 1. Check whether any outgoing path is marked `filter=lfs` strictly in the
+    // committed `.gitattributes` tree of `commit_oid`. Evaluating committed blobs
+    // directly ignores uncommitted working-tree `.gitattributes`, local
+    // `.git/info/attributes`, and global `core.attributesFile`, and works
+    // identically across all Git versions (including Git < 2.40).
     for (commit_oid, paths) in &outgoing_paths_by_commit {
         if paths.is_empty() {
             continue;
         }
-        let mut attr_stdin = Vec::new();
-        for path in paths {
-            attr_stdin.extend_from_slice(path);
-            attr_stdin.push(0);
-        }
-        let source_flag = format!("--source={commit_oid}");
-        let attr_out = run_isolated_git_output_with_stdin(
-            root,
-            &[
-                OsString::from("check-attr"),
-                OsString::from(&source_flag),
-                OsString::from("--stdin"),
-                OsString::from("-z"),
-                OsString::from("filter"),
-            ],
-            &attr_stdin,
-        )?;
-        if !attr_out.status.success() {
-            let stderr = String::from_utf8_lossy(&attr_out.stderr);
-            if stderr.contains("unknown option") && stderr.contains("source") {
-                // Git < 2.40 fallback: never inspect working-tree `.gitattributes`;
-                // inspect committed `.gitattributes` blobs in `commit_oid` instead
-                // and fail closed if any committed `.gitattributes` declares `filter=lfs`.
-                if committed_tree_declares_lfs_filter(root, commit_oid)? {
-                    return Err(
-                        "Refusing git push: outgoing commit(s) declare Git LFS attributes in committed .gitattributes, which is not supported while git hooks are disabled. Push manually from your terminal so Git LFS can upload its objects."
-                            .to_string(),
-                    );
-                }
-                continue;
-            }
-            return Err(format!(
-                "Refusing git push: failed to inspect gitattributes for Git LFS ({}): {}",
-                exit_code(&attr_out.status),
-                stderr.trim()
-            ));
-        }
-        let fields: Vec<&[u8]> = attr_out.stdout.split(|&b| b == 0).collect();
-        for chunk in fields.chunks_exact(3) {
-            if !chunk[0].is_empty() && chunk[1] == b"filter" && chunk[2] == b"lfs" {
-                return Err(
-                    "Refusing git push: outgoing commit(s) touch Git LFS path(s), which is not supported while git hooks are disabled. Push manually from your terminal so Git LFS can upload its objects."
-                        .to_string(),
-                );
-            }
+        if committed_tree_paths_match_lfs_filter(root, commit_oid, paths)? {
+            return Err(
+                "Refusing git push: outgoing commit(s) touch Git LFS path(s), which is not supported while git hooks are disabled. Push manually from your terminal so Git LFS can upload its objects."
+                    .to_string(),
+            );
         }
     }
 
@@ -1816,7 +1838,296 @@ pub(crate) fn reject_outgoing_lfs_push_for_commit(
     Ok(())
 }
 
-fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<bool, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FilterAttr {
+    Unspecified,
+    Set,
+    Unset,
+    Value(String),
+}
+
+#[derive(Clone, Debug)]
+struct AttrRule {
+    dir_prefix: String,
+    pattern: String,
+    tokens: Vec<String>,
+}
+
+type WorkingTreeAttrs = (Vec<AttrRule>, BTreeMap<String, Vec<String>>);
+
+fn parse_gitattributes_blob(
+    dir_prefix: &str,
+    text: &str,
+    allow_macros: bool,
+    macros: &mut BTreeMap<String, Vec<String>>,
+    rules: &mut Vec<AttrRule>,
+) {
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim_start();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((pattern, rest)) = split_gitattr_pattern(line) else {
+            continue;
+        };
+        if pattern.is_empty() || pattern.starts_with('!') {
+            continue;
+        }
+        let tokens: Vec<String> = rest.split_whitespace().map(|s| s.to_string()).collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        if let Some(macro_name) = pattern.strip_prefix("[attr]") {
+            if allow_macros && !macro_name.is_empty() {
+                macros.insert(macro_name.to_string(), tokens);
+            }
+            continue;
+        }
+        rules.push(AttrRule {
+            dir_prefix: dir_prefix.to_string(),
+            pattern,
+            tokens,
+        });
+    }
+}
+
+fn split_gitattr_pattern(line: &str) -> Option<(String, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'"' {
+        let mut pat = String::new();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let next_ch = line[i + 1..].chars().next()?;
+                pat.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+            } else if bytes[i] == b'"' {
+                return Some((pat, &line[i + 1..]));
+            } else {
+                let ch = line[i..].chars().next()?;
+                pat.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        return None;
+    }
+    let mut pat = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = line[i..].chars().next()?;
+        if ch == '\\' && i + 1 < bytes.len() {
+            let next_ch = line[i + 1..].chars().next()?;
+            pat.push(next_ch);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            return Some((pat, &line[i..]));
+        }
+        pat.push(ch);
+        i += ch.len_utf8();
+    }
+    Some((pat, ""))
+}
+
+fn git_attr_pattern_matches(dir_prefix: &str, pattern: &str, repo_rel_path: &str) -> bool {
+    if pattern.ends_with('/') {
+        return false;
+    }
+    let rel = if dir_prefix.is_empty() {
+        repo_rel_path
+    } else {
+        let Some(rest) = repo_rel_path.strip_prefix(dir_prefix) else {
+            return false;
+        };
+        let Some(stripped) = rest.strip_prefix('/') else {
+            return false;
+        };
+        stripped
+    };
+    if pattern.contains('/') {
+        let pat = pattern.strip_prefix('/').unwrap_or(pattern);
+        glob_match(pat, rel, true)
+    } else {
+        let basename = rel.rsplit('/').next().unwrap_or(rel);
+        glob_match(pattern, basename, false)
+    }
+}
+
+fn glob_match(pattern: &str, text: &str, slash_boundary: bool) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let m = pat.len();
+    let n = txt.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+
+    for i in (0..m).rev() {
+        for j in (0..=n).rev() {
+            let matched = match pat[i] {
+                '*' => {
+                    let is_double = i + 1 < m && pat[i + 1] == '*';
+                    if is_double {
+                        let skip_stars =
+                            dp[i + 2][j] || (i + 2 < m && pat[i + 2] == '/' && dp[i + 3][j]);
+                        let consume = j < n && dp[i][j + 1];
+                        skip_stars || consume
+                    } else {
+                        dp[i + 1][j]
+                            || (j < n && (!slash_boundary || txt[j] != '/') && dp[i][j + 1])
+                    }
+                }
+                '?' => j < n && (!slash_boundary || txt[j] != '/') && dp[i + 1][j + 1],
+                '\\' if i + 1 < m => j < n && txt[j] == pat[i + 1] && dp[i + 2][j + 1],
+                '[' => {
+                    if let Some((end_idx, ok)) =
+                        match_char_class(&pat, i, txt.get(j).copied(), slash_boundary)
+                    {
+                        ok && j < n && dp[end_idx + 1][j + 1]
+                    } else {
+                        j < n && txt[j] == '[' && dp[i + 1][j + 1]
+                    }
+                }
+                ch => j < n && txt[j] == ch && dp[i + 1][j + 1],
+            };
+            dp[i][j] = matched;
+        }
+    }
+    dp[0][0]
+}
+
+fn match_char_class(
+    pat: &[char],
+    start: usize,
+    ch: Option<char>,
+    slash_boundary: bool,
+) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negated = pat[i] == '!' || pat[i] == '^';
+    if negated {
+        i += 1;
+    }
+    let class_start = i;
+    while i < pat.len() {
+        if pat[i] == ']' && i > class_start {
+            let Some(c) = ch else {
+                return Some((i, false));
+            };
+            if slash_boundary && c == '/' {
+                return Some((i, false));
+            }
+            let mut found = false;
+            let mut k = class_start;
+            while k < i {
+                if k + 2 < i && pat[k + 1] == '-' {
+                    if c >= pat[k] && c <= pat[k + 2] {
+                        found = true;
+                        break;
+                    }
+                    k += 3;
+                } else {
+                    if c == pat[k] {
+                        found = true;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            return Some((i, if negated { !found } else { found }));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn apply_attr_tokens(
+    tokens: &[String],
+    macros: &BTreeMap<String, Vec<String>>,
+    current: &mut FilterAttr,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    for tok in tokens {
+        if let Some(val) = tok.strip_prefix("filter=") {
+            *current = FilterAttr::Value(val.to_string());
+        } else if tok == "-filter" {
+            *current = FilterAttr::Unset;
+        } else if tok == "!filter" {
+            *current = FilterAttr::Unspecified;
+        } else if tok == "filter" {
+            *current = FilterAttr::Set;
+        } else if let Some(negated) = tok.strip_prefix('-') {
+            if let Some(expanded) = macros.get(negated) {
+                let flipped: Vec<String> = expanded
+                    .iter()
+                    .map(|t| {
+                        if let Some(inner) = t.strip_prefix('-') {
+                            inner.to_string()
+                        } else if t.starts_with('!') {
+                            t.clone()
+                        } else if let Some((k, _)) = t.split_once('=') {
+                            format!("-{k}")
+                        } else {
+                            format!("-{t}")
+                        }
+                    })
+                    .collect();
+                apply_attr_tokens(&flipped, macros, current, depth + 1);
+            }
+        } else if let Some(unspec) = tok.strip_prefix('!') {
+            if let Some(expanded) = macros.get(unspec) {
+                let cleared: Vec<String> = expanded
+                    .iter()
+                    .map(|t| {
+                        let base = t
+                            .strip_prefix('-')
+                            .or_else(|| t.strip_prefix('!'))
+                            .unwrap_or(t);
+                        let key = base.split_once('=').map(|(k, _)| k).unwrap_or(base);
+                        format!("!{key}")
+                    })
+                    .collect();
+                apply_attr_tokens(&cleared, macros, current, depth + 1);
+            }
+        } else if !tok.contains('=') {
+            if let Some(expanded) = macros.get(tok) {
+                apply_attr_tokens(expanded, macros, current, depth + 1);
+            }
+        }
+    }
+}
+
+fn eval_filter_attr_for_path(
+    rules: &[AttrRule],
+    macros: &BTreeMap<String, Vec<String>>,
+    repo_rel_path: &str,
+) -> FilterAttr {
+    let mut result = FilterAttr::Unspecified;
+    for rule in rules {
+        if git_attr_pattern_matches(&rule.dir_prefix, &rule.pattern, repo_rel_path) {
+            apply_attr_tokens(&rule.tokens, macros, &mut result, 0);
+        }
+    }
+    result
+}
+
+/// Evaluate committed `.gitattributes` blobs inside `commit_oid` for the exact
+/// `paths` modified by that commit. Ignores working-tree `.gitattributes`,
+/// `.git/info/attributes`, and global `core.attributesFile`, and works
+/// identically across all Git versions (including Git < 2.40).
+fn committed_tree_paths_match_lfs_filter(
+    root: &Path,
+    commit_oid: &str,
+    paths: &BTreeSet<Vec<u8>>,
+) -> Result<bool, String> {
     let tree_out = run_isolated_git_output(
         root,
         &[
@@ -1835,13 +2146,14 @@ fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<b
         ));
     }
 
-    let mut attr_oids = String::new();
+    let mut attr_entries: Vec<(String, String)> = Vec::new();
     for entry in tree_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
             continue;
         };
-        let path = &entry[tab_pos + 1..];
-        let is_gitattributes = path == b".gitattributes" || path.ends_with(b"/.gitattributes");
+        let path_bytes = &entry[tab_pos + 1..];
+        let is_gitattributes =
+            path_bytes == b".gitattributes" || path_bytes.ends_with(b"/.gitattributes");
         if !is_gitattributes {
             continue;
         }
@@ -1855,13 +2167,37 @@ fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<b
             continue;
         };
         if kind == "blob" && !oid.is_empty() {
-            attr_oids.push_str(oid);
-            attr_oids.push('\n');
+            let path_str = String::from_utf8_lossy(path_bytes);
+            let dir_prefix = path_str
+                .strip_suffix("/.gitattributes")
+                .unwrap_or("")
+                .to_string();
+            attr_entries.push((dir_prefix, oid.to_string()));
         }
     }
 
-    if attr_oids.is_empty() {
+    if attr_entries.is_empty() {
         return Ok(false);
+    }
+
+    attr_entries.sort_by(|a, b| {
+        let depth_a = if a.0.is_empty() {
+            0
+        } else {
+            a.0.matches('/').count() + 1
+        };
+        let depth_b = if b.0.is_empty() {
+            0
+        } else {
+            b.0.matches('/').count() + 1
+        };
+        depth_a.cmp(&depth_b).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut attr_oids = String::new();
+    for (_, oid) in &attr_entries {
+        attr_oids.push_str(oid);
+        attr_oids.push('\n');
     }
 
     let batch_out = run_isolated_git_output_with_stdin(
@@ -1878,9 +2214,11 @@ fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<b
         ));
     }
 
+    let mut macros: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rules: Vec<AttrRule> = Vec::new();
     let raw = &batch_out.stdout;
     let mut cursor = 0usize;
-    while cursor < raw.len() {
+    for (dir_prefix, _) in &attr_entries {
         let Some(nl_rel) = raw[cursor..].iter().position(|&b| b == b'\n') else {
             break;
         };
@@ -1899,22 +2237,380 @@ fn committed_tree_declares_lfs_filter(root: &Path, commit_oid: &str) -> Result<b
         let content = &raw[cursor..cursor + size];
         cursor = (cursor + size + 1).min(raw.len());
         let text = String::from_utf8_lossy(content);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if trimmed
-                .split_whitespace()
-                .skip(1)
-                .any(|tok| tok == "filter=lfs")
-            {
-                return Ok(true);
-            }
+        parse_gitattributes_blob(
+            dir_prefix,
+            &text,
+            dir_prefix.is_empty(),
+            &mut macros,
+            &mut rules,
+        );
+    }
+
+    for path_bytes in paths {
+        let path_str = String::from_utf8_lossy(path_bytes);
+        if matches!(
+            eval_filter_attr_for_path(&rules, &macros, &path_str),
+            FilterAttr::Value(ref v) if v == "lfs"
+        ) {
+            return Ok(true);
         }
     }
 
     Ok(false)
+}
+
+fn load_working_tree_attr_rules(
+    workspace_root: &Path,
+    global_attr_file: Option<&Path>,
+) -> WorkingTreeAttrs {
+    let mut macros: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut rules: Vec<AttrRule> = Vec::new();
+
+    if let Some(global_path) = global_attr_file {
+        if let Ok(text) = std::fs::read_to_string(global_path) {
+            parse_gitattributes_blob("", &text, true, &mut macros, &mut rules);
+        }
+    }
+
+    if let Ok(ls_out) = run_isolated_git_output(
+        workspace_root,
+        &literal_git_args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ]),
+    ) {
+        if ls_out.status.success() {
+            let mut attr_paths: Vec<(String, String)> = Vec::new();
+            for raw in ls_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                if raw == b".gitattributes" || raw.ends_with(b"/.gitattributes") {
+                    let rel = String::from_utf8_lossy(raw).to_string();
+                    let dir_prefix = rel
+                        .strip_suffix("/.gitattributes")
+                        .unwrap_or("")
+                        .to_string();
+                    attr_paths.push((dir_prefix, rel));
+                }
+            }
+            attr_paths.sort_by(|a, b| {
+                let depth_a = if a.0.is_empty() {
+                    0
+                } else {
+                    a.0.matches('/').count() + 1
+                };
+                let depth_b = if b.0.is_empty() {
+                    0
+                } else {
+                    b.0.matches('/').count() + 1
+                };
+                depth_a.cmp(&depth_b).then_with(|| a.0.cmp(&b.0))
+            });
+            for (dir_prefix, rel) in attr_paths {
+                if let Ok(text) = std::fs::read_to_string(join_git_relative(workspace_root, &rel)) {
+                    parse_gitattributes_blob(
+                        &dir_prefix,
+                        &text,
+                        dir_prefix.is_empty(),
+                        &mut macros,
+                        &mut rules,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Ok(git_dir_raw) = run_git_stdout(
+        workspace_root,
+        &str_git_args(["rev-parse", "--absolute-git-dir"]),
+    ) {
+        let info_attr = PathBuf::from(git_dir_raw.trim_end_matches(&['\r', '\n'][..]))
+            .join("info")
+            .join("attributes");
+        if let Ok(text) = std::fs::read_to_string(&info_attr) {
+            parse_gitattributes_blob("", &text, true, &mut macros, &mut rules);
+        }
+    }
+
+    (rules, macros)
+}
+
+fn resolve_global_attributes_file(
+    root: &Path,
+    global_config_override: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(configured) =
+        read_git_config_path_value(root, "core.attributesFile", true, global_config_override)
+    {
+        let p = PathBuf::from(configured);
+        if p.is_file() {
+            return Some(p);
+        }
+        return None;
+    }
+    if global_config_override.is_some() {
+        return None;
+    }
+    let default_path =
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(xdg).join("git").join("attributes")
+        } else {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())?;
+            PathBuf::from(home)
+                .join(".config")
+                .join("git")
+                .join("attributes")
+        };
+    if default_path.is_file() {
+        Some(default_path)
+    } else {
+        None
+    }
+}
+
+fn has_configured_filter_driver(
+    root: &Path,
+    driver: &str,
+    global_config_override: Option<&Path>,
+) -> bool {
+    for suffix in ["clean", "smudge", "process", "required"] {
+        let key = format!("filter.{driver}.{suffix}");
+        if read_git_config_value(root, &key, false, None).is_some()
+            || read_git_config_value(root, &key, true, global_config_override).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Global/system `url.<base>.insteadOf` and `url.<base>.pushInsteadOf` rewrite
+/// rules read via pure config queries (no transport, no command execution).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GlobalUrlRewrites {
+    pub(crate) instead_of: Vec<(String, String)>,
+    pub(crate) push_instead_of: Vec<(String, String)>,
+}
+
+impl GlobalUrlRewrites {
+    fn apply_longest_prefix(rules: &[(String, String)], url: &str) -> Option<String> {
+        let mut best: Option<(&str, &str)> = None;
+        for (prefix, base) in rules {
+            if !prefix.is_empty() && url.starts_with(prefix.as_str()) {
+                let is_better =
+                    best.is_none_or(|(best_prefix, _)| prefix.len() > best_prefix.len());
+                if is_better {
+                    best = Some((prefix.as_str(), base.as_str()));
+                }
+            }
+        }
+        best.map(|(prefix, base)| format!("{base}{}", &url[prefix.len()..]))
+    }
+
+    pub(crate) fn resolve_fetch_url(&self, raw: &str) -> String {
+        Self::apply_longest_prefix(&self.instead_of, raw).unwrap_or_else(|| raw.to_string())
+    }
+
+    /// Resolve a push URL using Git's documented precedence: `pushInsteadOf`
+    /// applies only when the remote does NOT define an explicit `pushurl`,
+    /// falling back to `insteadOf` otherwise.
+    pub(crate) fn resolve_push_url(&self, raw: &str, has_explicit_pushurl: bool) -> String {
+        if !has_explicit_pushurl {
+            if let Some(rewritten) = Self::apply_longest_prefix(&self.push_instead_of, raw) {
+                return rewritten;
+            }
+        }
+        Self::apply_longest_prefix(&self.instead_of, raw).unwrap_or_else(|| raw.to_string())
+    }
+}
+
+pub(crate) fn read_user_url_rewrites(
+    root: &Path,
+    global_config_override: Option<&Path>,
+) -> GlobalUrlRewrites {
+    let mut rewrites = GlobalUrlRewrites::default();
+    let scopes: Vec<(&str, bool)> = if global_config_override.is_some() {
+        vec![("--global", true)]
+    } else {
+        vec![("--system", false), ("--global", true)]
+    };
+
+    for (scope_flag, is_global) in scopes {
+        let mut cmd = crate::hidden_command("git");
+        cmd.current_dir(root);
+        for var in STRIPPED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.env("LC_ALL", "C")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_PROTOCOL_FROM_USER", "0");
+        if is_global {
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+            if let Some(override_path) = global_config_override {
+                cmd.env("GIT_CONFIG_GLOBAL", override_path);
+            }
+        } else {
+            cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
+        }
+        cmd.args([
+            "--no-pager",
+            "-c",
+            "core.fsmonitor=false",
+            "config",
+            "--includes",
+            scope_flag,
+            "--null",
+            "--get-regexp",
+            r"^url\..*\.(insteadof|pushinsteadof)$",
+        ]);
+        let Ok(output) = cmd.output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        for entry in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            let Some(nl_pos) = entry.iter().position(|&b| b == b'\n') else {
+                continue;
+            };
+            let Ok(key) = std::str::from_utf8(&entry[..nl_pos]) else {
+                continue;
+            };
+            let Ok(val) = std::str::from_utf8(&entry[nl_pos + 1..]) else {
+                continue;
+            };
+            let Some(rest) = key.strip_prefix("url.") else {
+                continue;
+            };
+            let lower = rest.to_ascii_lowercase();
+            if lower.ends_with(".pushinsteadof") && rest.len() > ".pushinsteadof".len() {
+                let base = &rest[..rest.len() - ".pushinsteadof".len()];
+                rewrites
+                    .push_instead_of
+                    .push((val.to_string(), base.to_string()));
+            } else if lower.ends_with(".insteadof") && rest.len() > ".insteadof".len() {
+                let base = &rest[..rest.len() - ".insteadof".len()];
+                rewrites
+                    .instead_of
+                    .push((val.to_string(), base.to_string()));
+            }
+        }
+    }
+
+    rewrites
+}
+
+/// Normalize a Git remote URL to a canonical destination identity so equivalent
+/// fetch/push spellings for the same GitHub repository (e.g. HTTPS vs SSH, with
+/// or without `.git` suffix) compare equal, while distinct repositories stay
+/// distinct.
+pub(crate) fn canonical_git_destination(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let github_path = if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .or_else(|| lower.strip_prefix("ssh://"))
+    {
+        let after_at = rest.rsplit_once('@').map(|(_, host)| host).unwrap_or(rest);
+        after_at
+            .strip_prefix("github.com/")
+            .or_else(|| after_at.strip_prefix("github.com:22/"))
+            .or_else(|| after_at.strip_prefix("github.com:443/"))
+    } else {
+        lower.strip_prefix("git@github.com:")
+    };
+
+    if let Some(path) = github_path {
+        let stripped = path.trim_end_matches('/');
+        let norm = stripped.strip_suffix(".git").unwrap_or(stripped);
+        let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() == 2 {
+            return format!("github.com/{}/{}", parts[0], parts[1]);
+        }
+    }
+
+    let without_scheme = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    without_scheme
+        .strip_suffix(".git")
+        .unwrap_or(without_scheme)
+        .to_string()
+}
+
+fn remote_fetch_and_push_destinations_match(
+    root: &Path,
+    push_remote: &str,
+    global_config_override: Option<&Path>,
+) -> Result<bool, String> {
+    let fetch_out = run_isolated_git_output(
+        root,
+        &[
+            OsString::from("remote"),
+            OsString::from("get-url"),
+            OsString::from("--"),
+            OsString::from(push_remote),
+        ],
+    )?;
+    let push_out = run_isolated_git_output(
+        root,
+        &[
+            OsString::from("remote"),
+            OsString::from("get-url"),
+            OsString::from("--push"),
+            OsString::from("--all"),
+            OsString::from("--"),
+            OsString::from(push_remote),
+        ],
+    )?;
+    if !fetch_out.status.success() || !push_out.status.success() {
+        return Ok(false);
+    }
+
+    let fetch_raw = String::from_utf8_lossy(&fetch_out.stdout)
+        .trim()
+        .to_string();
+    let push_raws: Vec<String> = String::from_utf8_lossy(&push_out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if fetch_raw.is_empty() || push_raws.len() != 1 {
+        return Ok(false);
+    }
+
+    let pushurl_key = format!("remote.{push_remote}.pushurl");
+    let has_explicit_pushurl = read_git_config_value(root, &pushurl_key, false, None).is_some();
+    let rewrites = read_user_url_rewrites(root, global_config_override);
+
+    let effective_fetch = rewrites.resolve_fetch_url(&fetch_raw);
+    let effective_push = rewrites.resolve_push_url(&push_raws[0], has_explicit_pushurl);
+
+    let canon_fetch = canonical_git_destination(&effective_fetch);
+    let canon_push = canonical_git_destination(&effective_push);
+    Ok(!canon_fetch.is_empty() && canon_fetch == canon_push)
+}
+
+fn redact_git_config_key(key: &str) -> String {
+    if let Some(first_dot) = key.find('.') {
+        if let Some(last_dot) = key.rfind('.') {
+            if last_dot > first_dot {
+                return format!("{}.*.{}", &key[..first_dot], &key[last_dot + 1..]);
+            }
+        }
+    }
+    key.to_string()
 }
 
 fn is_git_lfs_pointer_bytes(content: &[u8]) -> bool {
@@ -1955,8 +2651,9 @@ pub(crate) fn reject_unsafe_repo_push_config(root: &Path) -> Result<(), String> 
                     "Refusing git push: repository config contains non-UTF-8 executable key"
                         .to_string()
                 })?;
-                if !keys.iter().any(|existing| existing == key) {
-                    keys.push(key.to_string());
+                let safe_key = redact_git_config_key(key);
+                if !keys.iter().any(|existing| existing == &safe_key) {
+                    keys.push(safe_key);
                 }
             }
             if keys.is_empty() {
@@ -1992,33 +2689,55 @@ fn resolve_commit_identity_env_with_env(
     env_lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Vec<(String, String)> {
     let mut env = Vec::new();
-    let mut ensure_field = |config_key: &str, author_var: &str, committer_var: &str| {
-        if env_lookup(author_var).is_some() && env_lookup(committer_var).is_some() {
+    let mut ensure_role_field = |role_key: &str, generic_key: &str, env_var: &str| {
+        if env_lookup(env_var).is_some() {
             return;
         }
-        if read_git_config_value(workspace_root, config_key, false, None).is_some() {
+        // Preserve repository-local role-specific config (e.g. `author.email`)
+        // or generic config (`user.email`) without overriding it via env vars.
+        if read_git_config_value(workspace_root, role_key, false, None).is_some()
+            || read_git_config_value(workspace_root, generic_key, false, None).is_some()
+        {
             return;
         }
         if let Some(global_val) =
-            read_git_config_value(workspace_root, config_key, true, global_config_override)
+            read_git_config_value(workspace_root, role_key, true, global_config_override).or_else(
+                || read_git_config_value(workspace_root, generic_key, true, global_config_override),
+            )
         {
-            if env_lookup(author_var).is_none() {
-                env.push((author_var.to_string(), global_val.clone()));
-            }
-            if env_lookup(committer_var).is_none() {
-                env.push((committer_var.to_string(), global_val));
-            }
+            env.push((env_var.to_string(), global_val));
         }
     };
 
-    ensure_field("user.name", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME");
-    ensure_field("user.email", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL");
+    ensure_role_field("author.name", "user.name", "GIT_AUTHOR_NAME");
+    ensure_role_field("author.email", "user.email", "GIT_AUTHOR_EMAIL");
+    ensure_role_field("committer.name", "user.name", "GIT_COMMITTER_NAME");
+    ensure_role_field("committer.email", "user.email", "GIT_COMMITTER_EMAIL");
     env
 }
 
 fn read_git_config_value(
     root: &Path,
     key: &str,
+    global: bool,
+    global_config_override: Option<&Path>,
+) -> Option<String> {
+    read_git_config_typed_value(root, key, None, global, global_config_override)
+}
+
+fn read_git_config_path_value(
+    root: &Path,
+    key: &str,
+    global: bool,
+    global_config_override: Option<&Path>,
+) -> Option<String> {
+    read_git_config_typed_value(root, key, Some("path"), global, global_config_override)
+}
+
+fn read_git_config_typed_value(
+    root: &Path,
+    key: &str,
+    value_type: Option<&str>,
     global: bool,
     global_config_override: Option<&Path>,
 ) -> Option<String> {
@@ -2032,6 +2751,7 @@ fn read_git_config_value(
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_PROTOCOL_FROM_USER", "0");
     if !global {
         cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE);
@@ -2048,6 +2768,9 @@ fn read_git_config_value(
     if global {
         cmd.arg("--global");
     }
+    if let Some(ty) = value_type {
+        cmd.args(["--type", ty]);
+    }
     cmd.args(["--get", key]);
     let output = cmd.output().ok()?;
     if !output.status.success() {
@@ -2061,8 +2784,12 @@ fn read_git_config_value(
     }
 }
 
-pub(crate) fn read_global_git_config_value(workspace_root: &Path, key: &str) -> Option<String> {
-    read_git_config_value(workspace_root, key, true, None)
+pub(crate) fn read_global_git_config_value(
+    workspace_root: &Path,
+    key: &str,
+    global_config_override: Option<&Path>,
+) -> Option<String> {
+    read_git_config_value(workspace_root, key, true, global_config_override)
 }
 
 fn map_git_spawn_error(e: std::io::Error) -> String {
@@ -2258,9 +2985,8 @@ mod tests {
                 dry_run: false,
             })
             .expect("stage the listed path");
-            let staged = Command::new("git")
+            let staged = test_git_cmd(dir.path())
                 .args(["diff", "--cached", "--name-only", "-z"])
-                .current_dir(dir.path())
                 .output()
                 .expect("git diff --cached");
             assert_eq!(
@@ -2274,13 +3000,7 @@ mod tests {
     /// git with arguments that may not be UTF-8, under the fixture's config.
     #[cfg(target_os = "linux")]
     fn run_os(repo: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
-        Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("run git")
+        test_git_cmd(repo).args(args).output().expect("run git")
     }
 
     /// A staged or conflicted path that is not UTF-8 is in no list, and the
@@ -2332,18 +3052,20 @@ mod tests {
         assert!(commit.message.contains("conflicted"), "{}", commit.message);
     }
 
+    fn test_git_cmd(repo: &Path) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(repo)
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        for var in STRIPPED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
     fn run(repo: &Path, args: &[&str]) {
-        // No user or system config reaches the fixture repository.
-        let output = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            )
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("run git");
+        // No user, system, or inherited repo-selector env reaches the fixture.
+        let output = test_git_cmd(repo).args(args).output().expect("run git");
         assert!(
             output.status.success(),
             "git {:?} failed: {}",
@@ -2468,8 +3190,7 @@ UU conflict.txt
         })
         .unwrap();
         assert!(result.staged);
-        let out = std::process::Command::new("git")
-            .current_dir(dir.path())
+        let out = test_git_cmd(dir.path())
             .args(["diff", "--cached", "--name-only", "-z"])
             .output()
             .unwrap();
@@ -2742,11 +3463,8 @@ UU conflict.txt
 
         // Craft a commit carrying a gpgsig header so git attempts signature verification
         // whenever `log.showSignature=true` is not neutralized.
-        let tree_out = Command::new("git")
+        let tree_out = test_git_cmd(dir.path())
             .args(["rev-parse", "HEAD^{tree}"])
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .output()
             .expect("tree");
         let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
@@ -2759,11 +3477,8 @@ UU conflict.txt
               -----END PGP SIGNATURE-----\n\n\
              signed commit\n"
         );
-        let mut child = Command::new("git")
+        let mut child = test_git_cmd(dir.path())
             .args(["hash-object", "-t", "commit", "-w", "--stdin"])
-            .current_dir(dir.path())
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2872,11 +3587,8 @@ UU conflict.txt
             &nested_repo,
             &["config", "core.worktree", &path_to_string(outer.path())],
         );
-        let empty_blob_out = Command::new("git")
+        let empty_blob_out = test_git_cmd(&nested_repo)
             .args(["hash-object", "-w", "--stdin"])
-            .current_dir(&nested_repo)
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .stdin(std::process::Stdio::null())
             .output()
             .expect("hash-object");
@@ -3133,11 +3845,8 @@ UU conflict.txt
         let repo_a = init_repo();
         let marker_a = marker_dir.path().join("promisor-vcs-ran");
         let head_tree = String::from_utf8_lossy(
-            &Command::new("git")
+            &test_git_cmd(repo_a.path())
                 .args(["rev-parse", "HEAD^{tree}"])
-                .current_dir(repo_a.path())
-                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("tree")
                 .stdout,
@@ -3201,11 +3910,8 @@ UU conflict.txt
         let repo_b = init_repo();
         let marker_b = marker_dir.path().join("promisor-uploadpack-ran");
         let head_tree_b = String::from_utf8_lossy(
-            &Command::new("git")
+            &test_git_cmd(repo_b.path())
                 .args(["rev-parse", "HEAD^{tree}"])
-                .current_dir(repo_b.path())
-                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("tree b")
                 .stdout,
@@ -3542,20 +4248,19 @@ UU conflict.txt
         // a false positive against the already-committed ordinary file.
         fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("write attrs");
         let head_oid = String::from_utf8_lossy(
-            &Command::new("git")
+            &test_git_cmd(repo.path())
                 .args(["rev-parse", "HEAD"])
-                .current_dir(repo.path())
-                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("rev-parse")
                 .stdout,
         )
         .trim()
         .to_string();
+        let model_set: BTreeSet<Vec<u8>> = [b"model.bin".to_vec()].into_iter().collect();
         assert!(
-            !committed_tree_declares_lfs_filter(repo.path(), &head_oid).expect("fallback check"),
-            "Git < 2.40 committed-tree fallback must ignore uncommitted .gitattributes"
+            !committed_tree_paths_match_lfs_filter(repo.path(), &head_oid, &model_set)
+                .expect("committed-tree check"),
+            "committed-tree evaluator must ignore uncommitted .gitattributes"
         );
         reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect("uncommitted .gitattributes must not cause a false positive");
@@ -3567,21 +4272,25 @@ UU conflict.txt
         run(repo.path(), &["add", ".gitattributes", "tracked.bin"]);
         run(repo.path(), &["commit", "-qm", "add lfs attr and file"]);
         let lfs_commit_oid = String::from_utf8_lossy(
-            &Command::new("git")
+            &test_git_cmd(repo.path())
                 .args(["rev-parse", "HEAD"])
-                .current_dir(repo.path())
-                .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output()
                 .expect("rev-parse lfs")
                 .stdout,
         )
         .trim()
         .to_string();
+        let tracked_set: BTreeSet<Vec<u8>> = [b"tracked.bin".to_vec()].into_iter().collect();
+        let readme_set: BTreeSet<Vec<u8>> = [b"README.txt".to_vec()].into_iter().collect();
         assert!(
-            committed_tree_declares_lfs_filter(repo.path(), &lfs_commit_oid)
-                .expect("fallback detects committed lfs"),
-            "Git < 2.40 committed-tree fallback must detect committed filter=lfs"
+            committed_tree_paths_match_lfs_filter(repo.path(), &lfs_commit_oid, &tracked_set)
+                .expect("detects committed lfs on matching path"),
+            "committed-tree evaluator must detect committed filter=lfs on tracked.bin"
+        );
+        assert!(
+            !committed_tree_paths_match_lfs_filter(repo.path(), &lfs_commit_oid, &readme_set)
+                .expect("ignores unrelated path"),
+            "committed-tree evaluator must allow unrelated README.txt even when *.bin has filter=lfs"
         );
         fs::remove_file(repo.path().join(".gitattributes")).expect("rm attrs");
         run(repo.path(), &["add", "-u", ".gitattributes"]);
@@ -3590,5 +4299,463 @@ UU conflict.txt
         let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
             .expect_err("outgoing commit with committed filter=lfs must still be refused");
         assert!(err.contains("Git LFS"), "{err}");
+    }
+
+    #[test]
+    fn git_stage_refuses_global_attributes_file_filter_and_keeps_index_clean() {
+        let repo = init_repo();
+        let global_dir = tempfile::tempdir().expect("global dir");
+        let global_attrs = global_dir.path().join("global-attributes");
+        fs::write(&global_attrs, "*.secret filter=customclean\n").expect("write global attrs");
+        let global_cfg = global_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n[filter \"customclean\"]\n\tclean = tr a-z A-Z\n",
+                path_to_string(&global_attrs).replace('\\', "/")
+            ),
+        )
+        .expect("write global cfg");
+
+        fs::write(repo.path().join("data.secret"), "hello\n").expect("write secret");
+        fs::write(repo.path().join("plain.txt"), "plain\n").expect("write plain");
+
+        let err = reject_disabled_filters_for_stage_with_global_config(
+            repo.path(),
+            &["data.secret".to_string()],
+            Some(&global_cfg),
+        )
+        .expect_err("global-only filter rule must refuse staging");
+        assert!(err.contains("customclean"), "{err}");
+
+        // Index must remain completely unchanged.
+        let staged = test_git_cmd(repo.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .expect("diff cached");
+        assert!(
+            String::from_utf8_lossy(&staged.stdout).trim().is_empty(),
+            "refused global-filtered path must leave index unchanged"
+        );
+
+        // Ordinary unfiltered file remains allowed.
+        reject_disabled_filters_for_stage_with_global_config(
+            repo.path(),
+            &["plain.txt".to_string()],
+            Some(&global_cfg),
+        )
+        .expect("unfiltered plain file must remain allowed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn literal_unix_backslash_parent_like_filename_round_trips_status_to_stage() {
+        let dir = init_repo();
+        let weird_name = r"draft\..\notes.txt";
+        fs::write(dir.path().join(weird_name), "hello\n").expect("write weird file");
+
+        let status = git_status(path_to_string(dir.path()), None).expect("git_status");
+        assert!(
+            status.untracked.iter().any(|p| p.path == weird_name),
+            "status must decode literal backslash name: {:?}",
+            status.untracked
+        );
+
+        let staged = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec![weird_name.to_string()],
+            dry_run: false,
+        })
+        .expect("literal Unix backslash filename must round-trip from status to stage");
+        assert!(staged.staged);
+
+        let index_out = test_git_cmd(dir.path())
+            .args(["diff", "--cached", "--name-only", "-z"])
+            .output()
+            .expect("diff cached");
+        let names: Vec<&[u8]> = index_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(names, vec![weird_name.as_bytes()]);
+
+        // Real parent traversal must still be rejected.
+        let traversal_err = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(dir.path()),
+            paths: vec!["../notes.txt".to_string()],
+            dry_run: true,
+        })
+        .expect_err("real parent traversal must be rejected");
+        assert!(traversal_err.contains(".."), "{traversal_err}");
+    }
+
+    #[test]
+    fn git_stage_distinguishes_unset_filter_driver_from_explicit_minus_filter() {
+        let repo = init_repo();
+        run(repo.path(), &["config", "filter.unset.clean", "tr a-z A-Z"]);
+        fs::write(
+            repo.path().join(".gitattributes"),
+            "*.drv filter=unset\n*.exempt -filter\n*.override filter=unset\nkeep.override -filter\n",
+        )
+        .expect("write attrs");
+        fs::write(repo.path().join("a.drv"), "hi\n").expect("write a.drv");
+        fs::write(repo.path().join("b.exempt"), "hi\n").expect("write b.exempt");
+        fs::write(repo.path().join("keep.override"), "hi\n").expect("write keep.override");
+
+        let err = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(repo.path()),
+            paths: vec!["a.drv".to_string()],
+            dry_run: false,
+        })
+        .expect_err("filter=unset with configured driver named unset must be refused");
+        assert!(err.contains("filter=unset"), "{err}");
+
+        let staged_after_refusal = test_git_cmd(repo.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .expect("diff cached");
+        assert!(
+            String::from_utf8_lossy(&staged_after_refusal.stdout)
+                .trim()
+                .is_empty(),
+            "refused filter=unset path must not mutate index"
+        );
+
+        let exempt_res = git_stage(CodingGitStageRequest {
+            workspace_root: path_to_string(repo.path()),
+            paths: vec!["b.exempt".to_string(), "keep.override".to_string()],
+            dry_run: false,
+        })
+        .expect("explicit -filter exemption must still be allowed even when driver unset exists");
+        assert!(exempt_res.staged);
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_ignores_info_attributes_overrides() {
+        let bare = tempfile::tempdir().expect("bare");
+        run(bare.path(), &["init", "--bare", "-q"]);
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        fs::write(repo.path().join("README.txt"), "hello world\n").expect("write readme");
+        run(repo.path(), &["add", "README.txt"]);
+        run(repo.path(), &["commit", "-qm", "ordinary readme"]);
+
+        // Local `.git/info/attributes` override must NOT trigger a false positive
+        // against the committed tree.
+        let info_dir = repo.path().join(".git").join("info");
+        fs::create_dir_all(&info_dir).expect("mkdir info");
+        fs::write(info_dir.join("attributes"), "*.txt filter=lfs\n").expect("write info attrs");
+
+        reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect("local info/attributes must not alter committed-tree LFS check");
+    }
+
+    #[test]
+    fn committed_tree_lfs_evaluator_matches_only_changed_paths() {
+        let bare = tempfile::tempdir().expect("bare");
+        run(bare.path(), &["init", "--bare", "-q"]);
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n").expect("write attrs");
+        run(repo.path(), &["add", ".gitattributes"]);
+        run(repo.path(), &["commit", "-qm", "commit lfs gitattributes"]);
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        // Commit changing ONLY README.txt in an LFS-enabled repo must pass.
+        fs::write(repo.path().join("README.txt"), "docs update\n").expect("write readme");
+        run(repo.path(), &["add", "README.txt"]);
+        run(repo.path(), &["commit", "-qm", "readme only"]);
+        reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect("README-only commit in an LFS-enabled repo must be allowed");
+
+        // Commit adding a matching `.bin` file must be refused.
+        fs::write(repo.path().join("weights.bin"), b"\x01\x02\x03").expect("write bin");
+        run(repo.path(), &["add", "weights.bin"]);
+        run(repo.path(), &["commit", "-qm", "add matching bin"]);
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None)
+            .expect_err("outgoing commit touching *.bin under filter=lfs must be refused");
+        assert!(err.contains("Git LFS"), "{err}");
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_does_not_trust_fetch_tracking_ref_when_pushurl_differs() {
+        let fetch_bare = tempfile::tempdir().expect("fetch bare");
+        let push_bare = tempfile::tempdir().expect("push bare");
+        run(fetch_bare.path(), &["init", "--bare", "-q"]);
+        run(push_bare.path(), &["init", "--bare", "-q"]);
+
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                &path_to_string(fetch_bare.path()),
+            ],
+        );
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 512\n"
+        );
+        fs::write(repo.path().join("asset.bin"), lfs_pointer).expect("write pointer");
+        run(repo.path(), &["add", "asset.bin"]);
+        run(repo.path(), &["commit", "-qm", "lfs pointer commit"]);
+        // Push the LFS commit to fetch_bare so refs/remotes/origin/<branch> == HEAD.
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        // Now point remote.origin.pushurl at a separate, empty push repository.
+        run(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                &path_to_string(push_bare.path()),
+            ],
+        );
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", None).expect_err(
+            "fetch-side tracking ref must NOT hide LFS history from a separate empty pushurl",
+        );
+        assert!(err.contains("Git LFS"), "{err}");
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_treats_equivalent_https_and_ssh_github_urls_as_same_destination() {
+        let repo = init_repo();
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 512\n"
+        );
+        fs::write(repo.path().join("asset.bin"), lfs_pointer).expect("write pointer");
+        run(repo.path(), &["add", "asset.bin"]);
+        run(repo.path(), &["commit", "-qm", "already pushed lfs"]);
+        let lfs_oid = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        let branch = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["symbolic-ref", "--short", "HEAD"])
+                .output()
+                .expect("branch")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Configure fetch=HTTPS, push=SSH for the exact same GitHub repository,
+        // and place the remote tracking ref at the already-pushed LFS commit.
+        run(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/axpdev-lab/aeroftp.git",
+            ],
+        );
+        run(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "git@github.com:axpdev-lab/aeroftp.git",
+            ],
+        );
+        run(
+            repo.path(),
+            &[
+                "update-ref",
+                &format!("refs/remotes/origin/{branch}"),
+                &lfs_oid,
+            ],
+        );
+
+        // Add a new plain commit on top of the already-pushed LFS commit.
+        fs::write(repo.path().join("notes.txt"), "plain followup\n").expect("write notes");
+        run(repo.path(), &["add", "notes.txt"]);
+        run(repo.path(), &["commit", "-qm", "plain after pushed lfs"]);
+
+        assert!(
+            remote_fetch_and_push_destinations_match(repo.path(), "origin", None)
+                .expect("match check"),
+            "HTTPS fetch and SSH push to the same GitHub repo must be recognized as equivalent"
+        );
+        reject_outgoing_lfs_push(repo.path(), "origin", Some(&branch))
+            .expect("plain commit after already-pushed LFS must pass on equivalent HTTPS/SSH URLs");
+
+        // Changing pushurl to a different GitHub repo must NOT be equivalent and must refuse.
+        run(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                "git@github.com:other-owner/other-repo.git",
+            ],
+        );
+        assert!(
+            !remote_fetch_and_push_destinations_match(repo.path(), "origin", None)
+                .expect("mismatch check"),
+            "different push destination must not qualify as equivalent"
+        );
+        let err = reject_outgoing_lfs_push(repo.path(), "origin", Some(&branch)).expect_err(
+            "different push destination must trigger full scan and refuse LFS ancestor",
+        );
+        assert!(err.contains("Git LFS"), "{err}");
+    }
+
+    #[test]
+    fn reject_outgoing_lfs_push_ignores_git_replace_objects() {
+        let bare = tempfile::tempdir().expect("bare");
+        run(bare.path(), &["init", "--bare", "-q"]);
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["remote", "add", "origin", &path_to_string(bare.path())],
+        );
+        run(repo.path(), &["push", "-q", "-u", "origin", "HEAD"]);
+
+        // Create a plain replacement commit on a side branch.
+        run(repo.path(), &["checkout", "-q", "-b", "decoy"]);
+        fs::write(repo.path().join("decoy.txt"), "plain\n").expect("write decoy");
+        run(repo.path(), &["add", "decoy.txt"]);
+        run(repo.path(), &["commit", "-qm", "plain decoy"]);
+        let decoy_oid = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("decoy oid")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Return to the original branch and commit an LFS pointer.
+        run(repo.path(), &["checkout", "-q", "-"]);
+        let lfs_pointer = concat!(
+            "version https://git-lfs.github.com/spec/v1\n",
+            "oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n",
+            "size 777\n"
+        );
+        fs::write(repo.path().join("secret.bin"), lfs_pointer).expect("write lfs");
+        run(repo.path(), &["add", "secret.bin"]);
+        run(repo.path(), &["commit", "-qm", "real lfs commit"]);
+        let lfs_oid = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .expect("lfs oid")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Forge `refs/replace/<lfs_oid>` pointing to the plain decoy commit.
+        run(
+            repo.path(),
+            &["update-ref", &format!("refs/replace/{lfs_oid}"), &decoy_oid],
+        );
+
+        let err = reject_outgoing_lfs_push_for_commit(repo.path(), "origin", None, &lfs_oid)
+            .expect_err("refs/replace must never hide an LFS commit from preflight");
+        assert!(err.contains("Git LFS"), "{err}");
+
+        // Ordinary plain commit without LFS must still pass.
+        reject_outgoing_lfs_push_for_commit(repo.path(), "origin", None, &decoy_oid)
+            .expect("ordinary plain commit must still pass");
+    }
+
+    #[test]
+    fn reject_unsafe_repo_push_config_redacts_credential_bearing_subsections() {
+        let repo = init_repo();
+        let secret_token = "SYNTHETIC_SECRET_TOKEN_987654321";
+        let key = format!("credential.https://user:{secret_token}@github.com.helper");
+        run(repo.path(), &["config", &key, "!echo pwn"]);
+
+        let err = reject_unsafe_repo_push_config(repo.path())
+            .expect_err("credential subsection helper must be refused");
+        assert!(
+            !err.contains(secret_token),
+            "credential-bearing subsection token must never appear in error: {err}"
+        );
+        assert!(
+            err.contains("credential.*.helper"),
+            "error should report redacted key category: {err}"
+        );
+    }
+
+    #[test]
+    fn git_commit_preserves_role_specific_local_identity_over_global_defaults() {
+        let repo = tempfile::tempdir().expect("repo");
+        run(repo.path(), &["init", "-q"]);
+        run(
+            repo.path(),
+            &["config", "author.email", "repo-author@example.test"],
+        );
+        fs::write(repo.path().join("note.txt"), "hello\n").expect("write note");
+        run(repo.path(), &["add", "note.txt"]);
+
+        let global_dir = tempfile::tempdir().expect("global");
+        let global_cfg = global_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            "[user]\n\tname = Global User\n\temail = global@example.test\n",
+        )
+        .expect("write global cfg");
+
+        let resolved_env =
+            resolve_commit_identity_env_with_env(repo.path(), Some(&global_cfg), |_| None);
+        let env_pairs: Vec<(&str, &str)> = resolved_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let out = run_isolated_git_output_with_env(
+            repo.path(),
+            &str_git_args(["commit", "--no-verify", "--no-gpg-sign", "-m", "role test"]),
+            &env_pairs,
+        )
+        .expect("run isolated commit");
+        assert!(
+            out.status.success(),
+            "commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let meta = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["show", "-s", "--format=%an|%ae|%cn|%ce", "HEAD"])
+                .output()
+                .expect("show head")
+                .stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            meta, "Global User|repo-author@example.test|Global User|global@example.test",
+            "local author.email must be preserved while missing committer/name fall back to global"
+        );
     }
 }

@@ -331,6 +331,45 @@ impl PathPolicy {
         }
         Ok(())
     }
+
+    /// Like [`Self::check`], but validates `..` traversal using native OS path
+    /// components so literal backslashes inside Unix filenames (e.g.
+    /// `draft\..\notes.txt`) are preserved while real parent traversal and
+    /// sensitive/system path denials remain strictly enforced.
+    pub(crate) fn check_native(&self, path: &std::path::Path, param: &str) -> Result<(), String> {
+        let raw = path.to_string_lossy();
+        if raw.len() > 4096 {
+            return Err(format!("{}: path exceeds 4096 characters", param));
+        }
+        if raw.contains('\0') {
+            return Err(format!("{}: path contains null bytes", param));
+        }
+        for component in path.components() {
+            if matches!(component, std::path::Component::ParentDir) {
+                return Err(format!("{}: path traversal ('..') not allowed", param));
+            }
+        }
+        let Some(canonical) = resolve_existing_prefix(path) else {
+            return Err(format!(
+                "{}: cannot resolve path for the sensitive-path check: {}",
+                param, raw
+            ));
+        };
+        let s = comparable_path(&canonical.to_string_lossy(), cfg!(windows));
+        let normalized = comparable_path(&raw, cfg!(windows));
+        for protected in &self.protected {
+            if protected.system {
+                if path_matches_prefix(&s, &protected.location) {
+                    return Err(format!("{}: access to system path denied: {}", param, s));
+                }
+            } else if path_matches_prefix(&s, &protected.location)
+                || path_matches_prefix(&normalized, &protected.location)
+            {
+                return Err(format!("{}: access to sensitive path denied: {}", param, s));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Why a move, rename or trash of `source` is refused, if it is: a root no
@@ -375,6 +414,10 @@ fn copy_folder_entered(folder: &std::path::Path) {
 
 pub(crate) fn validate_path(path: &str, param: &str) -> Result<(), String> {
     PathPolicy::current().check(path, param)
+}
+
+pub(crate) fn validate_path_native(path: &std::path::Path, param: &str) -> Result<(), String> {
+    PathPolicy::current().check_native(path, param)
 }
 
 /// One spelling for every path the denylist compares: the Windows verbatim
