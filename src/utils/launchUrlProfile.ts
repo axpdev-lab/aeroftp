@@ -86,7 +86,7 @@ const launchDefaultPort = (protocol: string) => connectionProtocol(protocol)?.de
 /** An S3 `?endpoint=` as compared: scheme and host in any case, no trailing
  *  slash. The path keeps its case: `/TenantA` and `/tenanta` are two
  *  endpoints to the S3 backend. */
-const normalizedEndpoint = (endpoint: string | undefined) => {
+export const normalizedEndpoint = (endpoint: string | undefined) => {
   const value = (endpoint || '').trim().replace(/\/+$/, '');
   const parts = value.match(/^([a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/i);
   return parts ? `${(parts[1] || '').toLowerCase()}${parts[2].toLowerCase()}${parts[3]}` : value;
@@ -257,7 +257,7 @@ const profileUsesHttpsWebdav = (profile: ServerProfile, effectivePort: number): 
  *  (for example an `http://` WebDAV link or a `tlsMode=none` FTP link matched
  *  against an HTTPS/TLS profile, which would otherwise send the saved password
  *  in cleartext). */
-const launchDowngradesProfileTransport = (
+export const launchDowngradesProfileTransport = (
   profile: ServerProfile,
   req: OpenRequest,
   protocol: string,

@@ -23,6 +23,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenRequest, ProviderType, ServerProfile } from '../types';
 import { connectionProtocol } from '../providers/connectionManifest';
+import { launchDowngradesProfileTransport, normalizedEndpoint } from './launchUrlProfile';
 import { readSavedServerProfilesForWrite } from './serverProfileStore';
 
 /** A stable id for the connection a launch URL names: saving the same URL
@@ -49,9 +50,11 @@ const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =
     Object.fromEntries(Object.entries(obj).filter(([, value]) => value !== undefined));
 
 /** Whether an existing saved profile still points at the same connection
- *  target as the incoming launch URL. Any target-identifying field present
- *  on the existing record must agree so an edited profile or a hash collision
- *  never merges its AeroCrypt overlay or stored credential onto another host. */
+ *  target as the incoming launch URL. Target-identifying fields agree on both
+ *  sides, including when one is absent, and a launch URL cannot downgrade the
+ *  saved transport: an edited profile or a hash collision never merges its
+ *  AeroCrypt overlay or stored credential onto another target or cleartext
+ *  transport. */
 const profileMatchesSaveTarget = (
     existing: ServerProfile,
     request: OpenRequest,
@@ -59,6 +62,7 @@ const profileMatchesSaveTarget = (
     resolvedPort: number,
 ): boolean => {
     if (existing.protocol !== undefined && existing.protocol !== protocol) return false;
+    if (launchDowngradesProfileTransport(existing, request, protocol, resolvedPort)) return false;
     if (existing.host !== undefined && existing.host.toLowerCase() !== (request.server ?? '').toLowerCase()) {
         return false;
     }
@@ -68,16 +72,8 @@ const profileMatchesSaveTarget = (
     if (existing.username !== undefined && existing.username !== (request.username ?? '')) {
         return false;
     }
-    if (
-        existing.options?.bucket !== undefined
-        && (existing.options.bucket || '') !== (request.options?.bucket || '')
-    ) {
-        return false;
-    }
-    if (
-        existing.options?.endpoint !== undefined
-        && (existing.options.endpoint || '') !== (request.options?.endpoint || '')
-    ) {
+    if ((existing.options?.bucket || '') !== (request.options?.bucket || '')) return false;
+    if (normalizedEndpoint(existing.options?.endpoint) !== normalizedEndpoint(request.options?.endpoint)) {
         return false;
     }
     return true;
@@ -90,12 +86,17 @@ const resolveSaveSlot = (
     protocol: ProviderType,
     resolvedPort: number,
 ): { id: string; existing: ServerProfile | undefined } => {
+    const family = profiles.filter((p) => {
+        if (p.id === baseId) return true;
+        if (!p.id.startsWith(`${baseId}_`)) return false;
+        return /^[1-9][0-9]*$/.test(p.id.slice(baseId.length + 1));
+    });
+    const compatible = family.find((p) => profileMatchesSaveTarget(p, request, protocol, resolvedPort));
+    if (compatible) return { id: compatible.id, existing: compatible };
     for (let suffix = 1; ; suffix++) {
         const candidateId = suffix === 1 ? baseId : `${baseId}_${suffix}`;
-        const existing = profiles.find((p) => p.id === candidateId);
-        if (!existing) return { id: candidateId, existing: undefined };
-        if (profileMatchesSaveTarget(existing, request, protocol, resolvedPort)) {
-            return { id: candidateId, existing };
+        if (!profiles.some((p) => p.id === candidateId)) {
+            return { id: candidateId, existing: undefined };
         }
     }
 };
@@ -131,6 +132,9 @@ export async function saveLaunchUrlProfile(
         ...((existing?.options ?? {}) as Record<string, unknown>),
         ...urlOptions,
     };
+    if (typeof existing?.options?.allowScpFallback === 'boolean') {
+        mergedOptions.allowScpFallback = existing.options.allowScpFallback;
+    }
     delete mergedOptions.launchSecret;
     const trimmedName = name.trim();
     const profile: ServerProfile = {

@@ -11,7 +11,8 @@ vi.mock('./serverProfileStore', () => ({
 }));
 
 import { saveLaunchUrlProfile } from './connectUrlSave';
-import type { OpenRequest } from '../types';
+import { savedProfileMatchesLaunch } from './launchUrlProfile';
+import type { OpenRequest, ServerProfile } from '../types';
 
 const baseRequest: OpenRequest = {
     kind: 'remoteUrl',
@@ -160,7 +161,7 @@ describe('saveLaunchUrlProfile', () => {
 
         // Re-save the same URL with no password and no initialPath.
         const saved = await saveLaunchUrlProfile(
-            { ...baseRequest, initialPath: undefined, options: { region: 'eu-west-1' } as OpenRequest['options'] },
+            { ...baseRequest, initialPath: undefined, options: { allowScpFallback: true, region: 'eu-west-1' } as OpenRequest['options'] },
             '',
             undefined,
         );
@@ -235,5 +236,104 @@ describe('saveLaunchUrlProfile', () => {
         const list = atomicCall().profiles as Array<{ id: string; host: string }>;
         expect(list).toHaveLength(2);
         expect(list[0]).toEqual(retargeted);
+    });
+});
+
+describe('R1 launch save regressions', () => {
+    it.each([
+        {
+            label: 'HTTPS WebDAV to HTTP',
+            protocol: 'webdav',
+            server: 'dav.example.com',
+            port: 443,
+            secureOptions: { webdavScheme: 'https' },
+            plainOptions: { webdavScheme: 'http' },
+        },
+        {
+            label: 'TLS FTP to plain FTP',
+            protocol: 'ftp',
+            server: 'ftp.example.com',
+            port: 21,
+            secureOptions: { tlsMode: 'explicit' },
+            plainOptions: { tlsMode: 'none' },
+        },
+    ])('isolates a credential and overlay when saving an $label downgrade', async ({ protocol, server, port, secureOptions, plainOptions }) => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const secureRequest = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol, server, port, username: 'alice', options: secureOptions,
+        } as OpenRequest;
+        const secure = await saveLaunchUrlProfile(secureRequest, 'Secure', 'saved-secret');
+        const existing = {
+            ...secure,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        const plainRequest = { ...secureRequest, options: plainOptions } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const plain = await saveLaunchUrlProfile(plainRequest, 'Plain', undefined);
+
+        expect(plain.id).not.toBe(secure.id);
+        expect(plain.hasStoredCredential).toBe(false);
+        expect(plain.aeroCryptOverlay).toBeUndefined();
+        expect(plain.hasStoredAeroCryptPassword).toBeUndefined();
+        expect(savedProfileMatchesLaunch(existing, plainRequest)).toBe(false);
+        expect(savedProfileMatchesLaunch(plain, plainRequest)).toBe(true);
+        expect(atomicCall().credentialAccount).toBeNull();
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === secure.id)).toEqual(existing);
+    });
+
+    it.each(['endpoint', 'bucket'] as const)('uses a new credential-free slot when the saved S3 profile removed its %s', async (field) => {
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', server: 's3.example.com', port: 443, username: 'AKID',
+            options: { bucket: 'b1', endpoint: 'https://minio.example.com' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(request, 'Old target', 'saved-secret');
+        const editedOptions = { ...(initial.options as Record<string, unknown>) };
+        delete editedOptions[field];
+        const edited = {
+            ...initial,
+            options: editedOptions,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [edited], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(request, 'Old target', undefined);
+
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === initial.id)).toEqual(edited);
+    });
+
+    it('updates a compatible suffixed slot when the base slot is absent', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Base', 'saved-secret');
+        const retargeted = { ...initial, host: 'different.example.com' } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+        const alternate = await saveLaunchUrlProfile(baseRequest, 'Alternate', undefined);
+        expect(alternate.id).toBe(`${initial.id}_2`);
+
+        const editedAlternate = { ...alternate, name: 'Edited alternate' };
+        readForWrite.mockResolvedValue({ profiles: [editedAlternate], userId: 1, revision: 'r3' });
+        const retry = await saveLaunchUrlProfile(baseRequest, '', undefined);
+
+        expect(retry.id).toBe(alternate.id);
+        expect(retry.name).toBe('Edited alternate');
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(1);
+        expect(list[0].id).toBe(alternate.id);
     });
 });
