@@ -6622,7 +6622,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn replacing_the_path_while_start_is_pending_uploads_the_opened_file() {
+    async fn replacing_the_path_while_start_is_pending_is_refused_before_finish() {
         let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble {
             stall_start: true,
             ..Default::default()
@@ -6666,10 +6666,15 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), release_start.wait())
             .await
             .expect("start released");
-        upload
+        let err = upload
             .await
             .expect("upload task")
-            .expect("upload of opened file succeeds");
+            .expect_err("replacing the source path must refuse commit");
+        assert!(
+            err.to_string()
+                .contains(super::super::upload_source::UPLOAD_SOURCE_CHANGED_MARKER),
+            "{err}"
+        );
         let guard = log.lock().unwrap();
         let declared_size = guard.start.as_ref().and_then(|v| v["total_size"].as_u64());
         assert_eq!(declared_size, Some(original_len));
@@ -6678,6 +6683,13 @@ mod tests {
             Some(expected_chunk1_hash.as_str()),
             "chunk 1 must come from the originally opened file, not the replacement"
         );
+        drop(guard);
+        let reqs = requests(&log);
+        assert!(
+            !reqs.iter().any(|r| r.contains("/finish")),
+            "path replacement must not reach finish: {reqs:?}"
+        );
+        assert!(cancelled(&log), "path replacement must cancel: {reqs:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7870,7 +7882,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replaced_path_between_chunks_is_not_what_is_sent() {
+    async fn a_replaced_path_between_chunks_is_refused_before_finish() {
         let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
         let total = KDRIVE_CHUNK_SIZE + 5;
         let file = sparse_file(total);
@@ -7884,7 +7896,7 @@ mod tests {
         }
         let replaced = dest.clone();
         let repl = other.path().to_path_buf();
-        provider
+        let err = provider
             .upload(
                 dest.to_str().unwrap(),
                 "/big.bin",
@@ -7896,12 +7908,23 @@ mod tests {
                 })),
             )
             .await
-            .expect("the open file, not the path replaced under it");
+            .expect_err("replacing the source path must refuse commit");
+        assert!(
+            err.to_string()
+                .contains(super::super::upload_source::UPLOAD_SOURCE_CHANGED_MARKER),
+            "{err}"
+        );
         let zeros = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&[0u8; 5]));
         let filled = kdrive_hex(xxhash_rust::xxh3::xxh3_64(&[0xFF; 5]));
         let second = log.lock().unwrap().chunks[1].2.clone();
         assert_eq!(second, zeros);
         assert_ne!(second, filled);
+        let reqs = requests(&log);
+        assert!(
+            !reqs.iter().any(|r| r.contains("/finish")),
+            "path replacement must not reach finish: {reqs:?}"
+        );
+        assert!(cancelled(&log), "path replacement must cancel: {reqs:?}");
     }
 
     /// The default test runtime is one thread. A blocking wait there never
