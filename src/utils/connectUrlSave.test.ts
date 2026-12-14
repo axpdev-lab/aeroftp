@@ -80,7 +80,7 @@ describe('saveLaunchUrlProfile', () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
         const first = await saveLaunchUrlProfile(baseRequest, 'Original', 'old-secret');
-        readForWrite.mockResolvedValue({ profiles: [{ id: first.id, name: 'Original', hasStoredCredential: true }], userId: 1, revision: 'r2' });
+        readForWrite.mockResolvedValue({ profiles: [{ ...first, name: 'Original', hasStoredCredential: true }], userId: 1, revision: 'r2' });
         const second = await saveLaunchUrlProfile(baseRequest, 'Renamed', 'new-secret');
         expect(second.id).toBe(first.id);
         const args = atomicCall();
@@ -335,5 +335,38 @@ describe('R1 launch save regressions', () => {
         const list = atomicCall().profiles as ServerProfile[];
         expect(list).toHaveLength(1);
         expect(list[0].id).toBe(alternate.id);
+    });
+});
+
+describe('R2 effective target identity', () => {
+    it.each([
+        { label: 'a missing protocol means FTP, not SFTP', requestPort: 22, missingProtocol: true },
+        { label: 'a zero port means the default, not the requested non-default port', requestPort: 2222, missingProtocol: false },
+    ])('isolates credentials and overlay when $label', async ({ requestPort, missingProtocol }) => {
+        const request = { ...baseRequest, port: requestPort } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(request, 'Original target', 'saved-secret');
+        const existing = {
+            ...initial,
+            protocol: missingProtocol ? undefined : initial.protocol,
+            port: missingProtocol ? 22 : 0,
+            hasStoredCredential: true,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        expect(savedProfileMatchesLaunch(existing, request)).toBe(false);
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(request, 'Requested target', undefined);
+
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        expect(savedProfileMatchesLaunch(saved, request)).toBe(true);
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === initial.id)).toEqual(existing);
     });
 });

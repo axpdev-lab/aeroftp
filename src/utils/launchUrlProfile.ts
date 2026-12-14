@@ -94,7 +94,7 @@ export const normalizedEndpoint = (endpoint: string | undefined) => {
 
 /** The user name a connection stores when the link names none: GitHub
  *  connects as `token` (App.tsx), every other protocol keeps it empty. */
-const effectiveUsername = (protocol: string, username: string | undefined) =>
+export const effectiveUsername = (protocol: string, username: string | undefined) =>
   username || (protocol === 'github' ? 'token' : '');
 
 /** The transport options a launch URL pins (`webdavScheme` from an

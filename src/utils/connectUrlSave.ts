@@ -23,7 +23,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { OpenRequest, ProviderType, ServerProfile } from '../types';
 import { connectionProtocol } from '../providers/connectionManifest';
-import { launchDowngradesProfileTransport, normalizedEndpoint } from './launchUrlProfile';
+import { effectiveUsername, launchDowngradesProfileTransport, normalizedEndpoint } from './launchUrlProfile';
 import { readSavedServerProfilesForWrite } from './serverProfileStore';
 
 /** A stable id for the connection a launch URL names: saving the same URL
@@ -61,15 +61,13 @@ const profileMatchesSaveTarget = (
     protocol: ProviderType,
     resolvedPort: number,
 ): boolean => {
-    if (existing.protocol !== undefined && existing.protocol !== protocol) return false;
-    if (launchDowngradesProfileTransport(existing, request, protocol, resolvedPort)) return false;
-    if (existing.host !== undefined && existing.host.toLowerCase() !== (request.server ?? '').toLowerCase()) {
-        return false;
-    }
-    if (existing.port !== undefined && existing.port > 0 && existing.port !== resolvedPort) {
-        return false;
-    }
-    if (existing.username !== undefined && existing.username !== (request.username ?? '')) {
+    const existingProtocol = (existing.protocol || 'ftp') as ProviderType;
+    if (existingProtocol !== protocol) return false;
+    const existingPort = existing.port || connectionProtocol(existingProtocol)?.defaultPort || 21;
+    if (existingPort !== resolvedPort) return false;
+    if (launchDowngradesProfileTransport(existing, request, protocol, existingPort)) return false;
+    if ((existing.host || '').toLowerCase() !== (request.server ?? '').toLowerCase()) return false;
+    if (effectiveUsername(existingProtocol, existing.username) !== effectiveUsername(protocol, request.username)) {
         return false;
     }
     if ((existing.options?.bucket || '') !== (request.options?.bucket || '')) return false;
@@ -112,7 +110,7 @@ export async function saveLaunchUrlProfile(
     const protocol = (request.protocol ?? 'ftp') as ProviderType;
     const baseId = profileIdForRequest(request, protocol);
     // Never port 0: a URL without a port saves the protocol's default.
-    const resolvedPort = request.port ?? connectionProtocol(protocol)?.defaultPort ?? 21;
+    const resolvedPort = request.port || connectionProtocol(protocol)?.defaultPort || 21;
     const { id, existing } = resolveSaveSlot(read.profiles, baseId, request, protocol, resolvedPort);
     // The masked field wins over an inline URL password only when the URL has
     // none: the backend already refused both. A launch handle (the parsed
