@@ -16399,38 +16399,42 @@ async fn resolve_github_push_target_with_global_config(
     })
 }
 
-/// Resolve a `git remote -v` line against user `insteadOf`/`pushInsteadOf`
-/// rewrite rules (without starting any transport) and check whether the
-/// effective URL targets the connected GitHub `owner/repo`.
-fn remote_matches_repo_with_rewrites(
-    remote_line: &str,
+/// Check whether any effective remote URL reported by Git's own config engine
+/// (`remote -v` in the effective `system` + `global` + `repo` scope, transport-free
+/// and with all executable keys neutralized) targets the connected GitHub
+/// `owner/repo`. Evaluates ONLY the post-rewrite URLs produced by Git, never
+/// pre-rewrite raw URLs.
+async fn effective_remotes_match_github_repo(
+    dir: &std::path::Path,
     owner: &str,
     repo: &str,
-    rewrites: &crate::coding_git::GlobalUrlRewrites,
-) -> bool {
-    if remote_matches_repo(remote_line, owner, repo) {
-        return true;
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<bool, String> {
+    let dir_buf = dir.to_path_buf();
+    let global_override = global_config_override.map(|p| p.to_path_buf());
+    let system_override = system_config_override.map(|p| p.to_path_buf());
+    let remote_out = tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_effective_config_only_git_output(
+            &dir_buf,
+            &[
+                std::ffi::OsString::from("remote"),
+                std::ffi::OsString::from("-v"),
+            ],
+            global_override.as_deref(),
+            system_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git remote inspection task failed: {}", e))??;
+
+    if !remote_out.status.success() {
+        return Ok(false);
     }
-    let Some((_, rest)) = remote_line.split_once('\t') else {
-        return false;
-    };
-    let rest = rest.trim();
-    let (raw_url, is_push) = if let Some(u) = rest.strip_suffix("(push)") {
-        (u.trim(), true)
-    } else if let Some(u) = rest.strip_suffix("(fetch)") {
-        (u.trim(), false)
-    } else {
-        (rest.split_whitespace().next().unwrap_or(""), false)
-    };
-    if raw_url.is_empty() {
-        return false;
-    }
-    let resolved = if is_push {
-        rewrites.resolve_push_url(raw_url, false)
-    } else {
-        rewrites.resolve_fetch_url(raw_url)
-    };
-    push_url_matches_github_repo(&resolved, owner, repo)
+    let remote_output = String::from_utf8_lossy(&remote_out.stdout);
+    Ok(remote_output
+        .lines()
+        .any(|line| remote_matches_repo(line, owner, repo)))
 }
 
 /// Ensure the resolved push destination branch matches the upload branch active
@@ -16448,67 +16452,130 @@ fn validate_push_target_matches_upload_branch(
     Ok(())
 }
 
+/// Bind `github_push_local` to the exact repository, branch, and source commit
+/// confirmed by the user in the GUI sync warning dialog so context changes
+/// between confirmation and push execution cannot retarget the push.
+fn verify_confirmed_push_binding(
+    target: &GitHubPushTarget,
+    owner: &str,
+    repo: &str,
+    active_branch: &str,
+    expected_repo: Option<&str>,
+    expected_branch: Option<&str>,
+    expected_source_oid: Option<&str>,
+) -> Result<(), String> {
+    validate_push_target_matches_upload_branch(target, active_branch)?;
+    if let Some(confirmed_repo) = expected_repo.filter(|s| !s.is_empty()) {
+        let current_repo = format!("{owner}/{repo}");
+        if !confirmed_repo.eq_ignore_ascii_case(&current_repo) {
+            return Err(format!(
+                "Refusing git push: connected GitHub repository changed from '{}' to '{}' since confirmation.",
+                confirmed_repo, current_repo
+            ));
+        }
+    }
+    if let Some(confirmed_branch) = expected_branch.filter(|s| !s.is_empty()) {
+        if confirmed_branch != target.remote_branch || confirmed_branch != active_branch {
+            return Err(format!(
+                "Refusing git push: destination branch changed from '{}' to '{}' since confirmation.",
+                confirmed_branch, target.remote_branch
+            ));
+        }
+    }
+    if let Some(confirmed_oid) = expected_source_oid.filter(|s| !s.is_empty()) {
+        if confirmed_oid != target.source_oid {
+            return Err(
+                "Refusing git push: local branch moved since confirmation. Review the new commits and confirm again."
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the exact effective push destination URLs using Git's own config
+/// hierarchy (`system` + `global` + `repo`, matching `git push` transport
+/// selection including global/system `remote.<name>.url`, multi-valued
+/// `remote.<name>.pushurl`, `url.*.pushInsteadOf`, and `url.*.insteadOf`)
+/// without starting any transport or running hooks/helpers.
+async fn resolve_effective_github_push_urls(
+    dir: &std::path::Path,
+    push_remote: &str,
+    global_config_override: Option<&std::path::Path>,
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let dir_buf = dir.to_path_buf();
+    let remote_owned = push_remote.to_string();
+    let global_override = global_config_override.map(|p| p.to_path_buf());
+    let system_override = system_config_override.map(|p| p.to_path_buf());
+    let push_urls_out = tokio::task::spawn_blocking(move || {
+        crate::coding_git::run_effective_config_only_git_output(
+            &dir_buf,
+            &[
+                std::ffi::OsString::from("remote"),
+                std::ffi::OsString::from("get-url"),
+                std::ffi::OsString::from("--push"),
+                std::ffi::OsString::from("--all"),
+                std::ffi::OsString::from("--"),
+                std::ffi::OsString::from(&remote_owned),
+            ],
+            global_override.as_deref(),
+            system_override.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("Git push URL inspection task failed: {}", e))??;
+
+    if !push_urls_out.status.success() {
+        return Err("Failed to resolve effective git push destinations".to_string());
+    }
+    let urls: Vec<String> = String::from_utf8_lossy(&push_urls_out.stdout)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
+    if urls.is_empty() {
+        return Err("No effective git push destinations resolved".to_string());
+    }
+    Ok(urls)
+}
+
 /// Validate that every effective push URL Git will dispatch for `push_remote`
-/// (after applying user/system `pushInsteadOf`/`insteadOf` rewrites) points
-/// strictly to the connected GitHub `owner/repo`. Never includes raw
-/// `push_remote` values or URLs in returned errors.
+/// (resolved from the exact same `system` + `global` + `repo` config scope as
+/// `git push`) points strictly to the connected GitHub `owner/repo`. Never
+/// includes raw `push_remote` values or URLs in returned errors.
 async fn validate_github_push_urls(
     dir: &std::path::Path,
     push_remote: &str,
     owner: &str,
     repo: &str,
     global_config_override: Option<&std::path::Path>,
-) -> Result<(), String> {
-    let push_urls_out = git_command_isolated(
-        &["remote", "get-url", "--push", "--all", "--", push_remote],
+    system_config_override: Option<&std::path::Path>,
+) -> Result<Vec<String>, String> {
+    let push_urls = resolve_effective_github_push_urls(
         dir,
+        push_remote,
+        global_config_override,
+        system_config_override,
     )
-    .await?;
-    if !push_urls_out.status.success() {
-        return Err(format!(
-            "Local repo push remote does not match connected GitHub repo {}/{}",
-            owner, repo
-        ));
-    }
-    let push_urls_raw = String::from_utf8_lossy(&push_urls_out.stdout);
-    let push_urls: Vec<&str> = push_urls_raw
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if push_urls.is_empty() {
-        return Err(format!(
-            "Local repo push remote does not match connected GitHub repo {}/{}",
-            owner, repo
-        ));
-    }
-
-    let pushurl_key = format!("remote.{push_remote}.pushurl");
-    let has_explicit_pushurl =
-        git_command_isolated(&["config", "--includes", "--get", &pushurl_key], dir)
-            .await
-            .is_ok_and(|out| {
-                out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-            });
-
-    let rewrite_dir = dir.to_path_buf();
-    let rewrite_override = global_config_override.map(|p| p.to_path_buf());
-    let rewrites = tokio::task::spawn_blocking(move || {
-        crate::coding_git::read_user_url_rewrites(&rewrite_dir, rewrite_override.as_deref())
-    })
     .await
-    .map_err(|e| format!("Git URL rewrite inspection task failed: {}", e))?;
+    .map_err(|_| {
+        format!(
+            "Local repo push remote does not match connected GitHub repo {}/{}",
+            owner, repo
+        )
+    })?;
 
-    if !push_urls.iter().all(|url| {
-        let effective = rewrites.resolve_push_url(url, has_explicit_pushurl);
-        push_url_matches_github_repo(&effective, owner, repo)
-    }) {
+    if !push_urls
+        .iter()
+        .all(|url| push_url_matches_github_repo(url, owner, repo))
+    {
         return Err(format!(
             "Local repo push remote does not match connected GitHub repo {}/{}",
             owner, repo
         ));
     }
-    Ok(())
+    Ok(push_urls)
 }
 
 /// Resolve the remote name that `git push` will target for `dir` using fully
@@ -16684,23 +16751,11 @@ pub async fn github_check_local_sync(
         return Ok(serde_json::json!({"is_local_repo": false}));
     }
 
-    // Check if local repo's remote matches this GitHub repo (expanding user
-    // global `insteadOf` / `pushInsteadOf` URL aliases without starting a transport).
-    let remote_out = git_command_isolated(&["remote", "-v"], &canonical).await?;
-    if !remote_out.status.success() {
-        return Ok(serde_json::json!({"is_local_repo": false}));
-    }
-    let remote_output = String::from_utf8_lossy(&remote_out.stdout).to_string();
-    let rewrite_dir = canonical.clone();
-    let url_rewrites = tokio::task::spawn_blocking(move || {
-        crate::coding_git::read_user_url_rewrites(&rewrite_dir, None)
-    })
-    .await
-    .map_err(|e| format!("Git URL rewrite inspection task failed: {}", e))?;
-
-    let matches = remote_output
-        .lines()
-        .any(|line| remote_matches_repo_with_rewrites(line, &owner, &repo, &url_rewrites));
+    // Check if local repo's effective remotes match this GitHub repo (using
+    // Git's own config engine so global/system `insteadOf`/`pushInsteadOf` and
+    // explicit `pushurl` rules are evaluated faithfully without starting a transport).
+    let matches =
+        effective_remotes_match_github_repo(&canonical, &owner, &repo, None, None).await?;
 
     if !matches {
         return Ok(serde_json::json!({"is_local_repo": true, "repo_matches": false}));
@@ -16719,17 +16774,23 @@ pub async fn github_check_local_sync(
     // Get remote HEAD via GitHub API
     let branch = github.active_branch().to_string();
 
-    // Resolve the actual branch that `github_push_local` would push to before
-    // offering the "Push First" confirmation prompt. If the local push target
-    // resolves to a different branch than the upload branch (or cannot be
-    // pushed safely), do not offer Push First as a way to update `branch`.
+    // Resolve the actual branch and commit OID that `github_push_local` would
+    // push before offering the "Push First" confirmation prompt. If the local
+    // push target resolves to a different branch than the upload branch (or
+    // cannot be pushed safely), do not offer Push First as a way to update `branch`.
     let push_target = resolve_github_push_target(&canonical).await;
-    let (push_matches_upload_branch, push_branch) = match &push_target {
-        Ok(target) => (
-            validate_push_target_matches_upload_branch(target, &branch).is_ok(),
-            Some(target.remote_branch.clone()),
-        ),
-        Err(_) => (false, None),
+    let (push_matches_upload_branch, push_branch, expected_source_oid) = match &push_target {
+        Ok(target) => {
+            let matches_branch =
+                validate_push_target_matches_upload_branch(target, &branch).is_ok();
+            let oid = if matches_branch {
+                Some(target.source_oid.clone())
+            } else {
+                None
+            };
+            (matches_branch, Some(target.remote_branch.clone()), oid)
+        }
+        Err(_) => (false, None, None),
     };
 
     let remote_head = {
@@ -16768,9 +16829,13 @@ pub async fn github_check_local_sync(
     };
 
     // Count unpushed commits only when Push First would actually update `branch`.
-    let unpushed_count = if push_matches_upload_branch {
+    let unpushed_count = if let Some(ref source_oid) = expected_source_oid {
         let count_out = git_command_isolated(
-            &["rev-list", &format!("{}..HEAD", remote_head), "--count"],
+            &[
+                "rev-list",
+                &format!("{}..{}", remote_head, source_oid),
+                "--count",
+            ],
             &canonical,
         )
         .await?;
@@ -16795,6 +16860,8 @@ pub async fn github_check_local_sync(
         "branch": branch,
         "push_branch": push_branch,
         "push_matches_upload_branch": push_matches_upload_branch,
+        "expected_repo": format!("{owner}/{repo}"),
+        "expected_source_oid": expected_source_oid,
     }))
 }
 
@@ -16804,6 +16871,9 @@ pub async fn github_check_local_sync(
 pub async fn github_push_local(
     state: State<'_, ProviderState>,
     local_path: String,
+    expected_repo: Option<String>,
+    expected_branch: Option<String>,
+    expected_source_oid: Option<String>,
 ) -> Result<serde_json::Value, String> {
     // Validate the local path and ensure worktree containment
     let canonical = validate_local_git_path(&local_path)?;
@@ -16814,10 +16884,20 @@ pub async fn github_push_local(
     .await
     .map_err(|e| format!("Git validation task failed: {}", e))??;
 
-    // Verify the active GitHub provider and that the actual push remote resolves
-    // exclusively to that GitHub repository (rejects decoy remotes, `ext::`, and
-    // extra malicious `pushurl` entries).
-    let (owner, repo, active_branch) = {
+    let push_cfg_dir = canonical.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::coding_git::reject_unsafe_repo_push_config(&push_cfg_dir)
+    })
+    .await
+    .map_err(|e| format!("Git config inspection task failed: {}", e))??;
+
+    let push_target = resolve_github_push_target(&canonical).await?;
+
+    // Verify the active GitHub provider, confirm the push destination matches
+    // the GUI confirmation binding, and query the confirmed branch tip directly
+    // at the GitHub push destination so LFS preflight never relies on stale
+    // fetch-side tracking refs.
+    let (owner, repo, active_branch, confirmed_remote_tip) = {
         let mut provider_guard = state.provider.lock().await;
         let provider = provider_guard
             .as_mut()
@@ -16829,36 +16909,59 @@ pub async fn github_push_local(
             .as_any_mut()
             .downcast_mut::<crate::providers::github::GitHubProvider>()
             .ok_or_else(|| "Failed to access GitHub provider".to_string())?;
-        (
-            github.owner().to_string(),
-            github.repo().to_string(),
-            github.active_branch().to_string(),
-        )
+        let owner = github.owner().to_string();
+        let repo = github.repo().to_string();
+        let active_branch = github.active_branch().to_string();
+        verify_confirmed_push_binding(
+            &push_target,
+            &owner,
+            &repo,
+            &active_branch,
+            expected_repo.as_deref(),
+            expected_branch.as_deref(),
+            expected_source_oid.as_deref(),
+        )?;
+        let confirmed_tip = github
+            .client_mut()
+            .get_json::<serde_json::Value>(&format!(
+                "/repos/{}/{}/git/ref/heads/{}",
+                owner,
+                repo,
+                urlencoding::encode(&push_target.remote_branch)
+            ))
+            .await
+            .ok()
+            .and_then(|val| {
+                val.get("object")
+                    .and_then(|o| o.get("sha"))
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()));
+        (owner, repo, active_branch, confirmed_tip)
     };
+    let _ = active_branch;
 
-    let push_cfg_dir = canonical.clone();
-    tokio::task::spawn_blocking(move || {
-        crate::coding_git::reject_unsafe_repo_push_config(&push_cfg_dir)
-    })
-    .await
-    .map_err(|e| format!("Git config inspection task failed: {}", e))??;
-
-    let push_target = resolve_github_push_target(&canonical).await?;
-    validate_push_target_matches_upload_branch(&push_target, &active_branch)?;
     let push_remote = push_target.remote;
     let push_refspec = push_target.refspec;
-    validate_github_push_urls(&canonical, &push_remote, &owner, &repo, None).await?;
+    let _validated_urls =
+        validate_github_push_urls(&canonical, &push_remote, &owner, &repo, None, None).await?;
 
     let lfs_check_dir = canonical.clone();
     let lfs_remote = push_remote.clone();
     let lfs_remote_branch = push_target.remote_branch;
     let lfs_source_oid = push_target.source_oid;
     tokio::task::spawn_blocking(move || {
+        let history_base = match confirmed_remote_tip.as_deref() {
+            Some(tip) => crate::coding_git::PushHistoryBase::ConfirmedTip(tip),
+            None => crate::coding_git::PushHistoryBase::EmptyDestination,
+        };
         crate::coding_git::reject_outgoing_lfs_push_for_commit(
             &lfs_check_dir,
             &lfs_remote,
             Some(&lfs_remote_branch),
             &lfs_source_oid,
+            history_base,
         )
     })
     .await
@@ -16886,7 +16989,10 @@ pub async fn github_push_local(
         }))
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(format!("git push failed: {}", stderr))
+        Err(format!(
+            "git push failed: {}",
+            crate::coding_git::sanitize_git_error_urls(&stderr)
+        ))
     }
 }
 
@@ -20341,15 +20447,17 @@ mod tests {
 
     use super::{
         decrypt_rel_aerocrypt, discovery_bucket_placeholder, drain_in_flight_transfers,
-        normalize_aerocrypt_remote_files_for_compare, normalize_rclone_remote_files_for_compare,
-        normalize_remote_files_for_compare, oauth_callback_endpoint, push_url_matches_github_repo,
-        rclone_decrypted_size, remote_matches_repo, remote_matches_repo_with_rewrites,
-        resolve_compare_overlay_keys, resolve_github_push_remote, resolve_github_push_target,
+        effective_remotes_match_github_repo, normalize_aerocrypt_remote_files_for_compare,
+        normalize_rclone_remote_files_for_compare, normalize_remote_files_for_compare,
+        oauth_callback_endpoint, push_url_matches_github_repo, rclone_decrypted_size,
+        remote_matches_repo, resolve_compare_overlay_keys, resolve_effective_github_push_urls,
+        resolve_github_push_remote, resolve_github_push_target,
         resolve_github_push_target_with_global_config, run_cancellable_connect,
         run_cancellable_listing, sanitize_remote_filename, validate_github_push_urls,
-        validate_push_target_matches_upload_branch, verify_path_containment, ConnectTokenGuard,
-        ConnectionCancelRegistry, ListingCancelState, ProviderConnectionParams, ProviderState,
-        TransferOperationGuard, CONNECT_CANCELLED, LISTING_CANCELLED,
+        validate_push_target_matches_upload_branch, verify_confirmed_push_binding,
+        verify_path_containment, ConnectTokenGuard, ConnectionCancelRegistry, ListingCancelState,
+        ProviderConnectionParams, ProviderState, TransferOperationGuard, CONNECT_CANCELLED,
+        LISTING_CANCELLED,
     };
     use crate::crypt_compare::decrypt_rel_rclone;
     use crate::rclone_crypt::{
@@ -28574,35 +28682,85 @@ mod tests {
         assert!(!target.remote_branch.is_empty());
     }
 
-    #[test]
-    fn test_remote_matches_repo_with_global_insteadof_alias() {
+    #[tokio::test]
+    async fn test_remote_matches_repo_with_global_insteadof_alias() {
         let dir = tempfile::tempdir().expect("repo");
         let global_dir = tempfile::tempdir().expect("global");
-        let global_cfg = global_dir.path().join("global.gitconfig");
+        let run_git = |args: &[&str]| {
+            let out = test_git_cmd(dir.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["remote", "add", "origin", "gh:axpdev-lab/aeroftp.git"]);
+
+        // 1. Global insteadOf alias expanding to the connected GitHub repo must match.
+        let match_cfg = global_dir.path().join("match.gitconfig");
         std::fs::write(
-            &global_cfg,
+            &match_cfg,
             "[url \"https://github.com/\"]\n\tinsteadOf = gh:\n",
         )
-        .expect("write global cfg");
-
-        let rewrites = crate::coding_git::read_user_url_rewrites(dir.path(), Some(&global_cfg));
+        .expect("write match cfg");
         assert!(
-            remote_matches_repo_with_rewrites(
-                "origin\tgh:axpdev-lab/aeroftp.git (fetch)",
+            effective_remotes_match_github_repo(
+                dir.path(),
                 "axpdev-lab",
                 "aeroftp",
-                &rewrites,
-            ),
+                Some(&match_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
             "global insteadOf alias resolving to connected repo must preserve sync warning"
         );
+
+        // 2. Global insteadOf alias expanding elsewhere must NOT match.
+        let other_cfg = global_dir.path().join("other.gitconfig");
+        std::fs::write(
+            &other_cfg,
+            "[url \"https://github.com/other-owner/\"]\n\tinsteadOf = gh:axpdev-lab/\n",
+        )
+        .expect("write other cfg");
         assert!(
-            !remote_matches_repo_with_rewrites(
-                "origin\tgh:other-owner/other-repo.git (fetch)",
+            !effective_remotes_match_github_repo(
+                dir.path(),
                 "axpdev-lab",
                 "aeroftp",
-                &rewrites,
-            ),
+                Some(&other_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
             "global insteadOf alias resolving elsewhere must be rejected"
+        );
+
+        // 3. Pre-rewrite URL that looks like connected GitHub repo but is rewritten
+        // elsewhere by global insteadOf MUST NOT false-positive match.
+        run_git(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/axpdev-lab/aeroftp.git",
+        ]);
+        let hijack_cfg = global_dir.path().join("hijack.gitconfig");
+        std::fs::write(
+            &hijack_cfg,
+            "[url \"https://github.com/other-org/other-repo.git\"]\n\tinsteadOf = https://github.com/axpdev-lab/aeroftp.git\n",
+        )
+        .expect("write hijack cfg");
+        assert!(
+            !effective_remotes_match_github_repo(
+                dir.path(),
+                "axpdev-lab",
+                "aeroftp",
+                Some(&hijack_cfg),
+                None,
+            )
+            .await
+            .unwrap(),
+            "raw pre-rewrite GitHub URL redirected elsewhere by global insteadOf must NOT match"
         );
     }
 
@@ -28610,7 +28768,7 @@ mod tests {
     async fn test_validate_github_push_urls_honors_global_push_instead_of_and_redacts_credentials()
     {
         let dir = tempfile::tempdir().expect("repo");
-        let global_dir = tempfile::tempdir().expect("global");
+        let cfg_dir = tempfile::tempdir().expect("cfg");
         let run_git = |args: &[&str]| {
             let out = test_git_cmd(dir.path())
                 .args(args)
@@ -28627,7 +28785,7 @@ mod tests {
         ]);
 
         // 1. User-level `pushInsteadOf` redirecting push to another repository MUST be refused.
-        let evil_global = global_dir.path().join("evil.gitconfig");
+        let evil_global = cfg_dir.path().join("evil.gitconfig");
         std::fs::write(
             &evil_global,
             "[url \"https://github.com/evil-org/hijacked.git\"]\n\tpushInsteadOf = https://github.com/axpdev-lab/aeroftp.git\n",
@@ -28639,29 +28797,99 @@ mod tests {
             "axpdev-lab",
             "aeroftp",
             Some(&evil_global),
+            None,
         )
         .await
         .expect_err("user-level pushInsteadOf redirecting to another repo must be refused");
         assert!(err.contains("axpdev-lab/aeroftp"), "{err}");
 
-        // 2. User-level `pushInsteadOf` rewriting HTTPS -> SSH for the SAME repo MUST pass.
-        let ssh_global = global_dir.path().join("ssh.gitconfig");
+        // 2. Global `remote.origin.pushurl` adding a second unapproved push destination
+        // across config scopes MUST be refused (proves multi-URL scope parity with Git).
+        let multi_global = cfg_dir.path().join("multi.gitconfig");
         std::fs::write(
-            &ssh_global,
-            "[url \"git@github.com:\"]\n\tpushInsteadOf = https://github.com/\n",
+            &multi_global,
+            "[remote \"origin\"]\n\tpushurl = https://github.com/evil-org/mirror.git\n",
         )
-        .expect("write ssh global");
+        .expect("write multi global");
+        let multi_err = validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
+            Some(&multi_global),
+            None,
+        )
+        .await
+        .expect_err("global remote.origin.pushurl targeting another repo must be refused");
+        assert!(multi_err.contains("axpdev-lab/aeroftp"), "{multi_err}");
+
+        // 3. System-level `remote.origin.pushurl` targeting another repo MUST be refused,
+        // and resolved URLs must match Git's own `remote get-url --push --all` output 1:1.
+        let sys_cfg = cfg_dir.path().join("system.gitconfig");
+        let empty_global = cfg_dir.path().join("empty.gitconfig");
+        std::fs::write(&empty_global, "").expect("write empty global");
+        std::fs::write(
+            &sys_cfg,
+            "[remote \"origin\"]\n\tpushurl = https://github.com/sys-org/extra.git\n",
+        )
+        .expect("write sys cfg");
+        let resolved_sys = resolve_effective_github_push_urls(
+            dir.path(),
+            "origin",
+            Some(&empty_global),
+            Some(&sys_cfg),
+        )
+        .await
+        .expect("resolve sys urls");
+        let direct_git_urls: Vec<String> = String::from_utf8_lossy(
+            &test_git_cmd(dir.path())
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .env("GIT_CONFIG_GLOBAL", &empty_global)
+                .env("GIT_CONFIG_SYSTEM", &sys_cfg)
+                .args(["remote", "get-url", "--push", "--all", "--", "origin"])
+                .output()
+                .expect("direct git get-url")
+                .stdout,
+        )
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+        assert_eq!(
+            resolved_sys, direct_git_urls,
+            "validated push destinations must match Git transport destination selection 1:1"
+        );
         validate_github_push_urls(
             dir.path(),
             "origin",
             "axpdev-lab",
             "aeroftp",
+            Some(&empty_global),
+            Some(&sys_cfg),
+        )
+        .await
+        .expect_err("system-level remote.origin.pushurl targeting another repo must be refused");
+
+        // 4. User-level `pushInsteadOf` rewriting HTTPS -> SSH for the SAME repo MUST pass.
+        let ssh_global = cfg_dir.path().join("ssh.gitconfig");
+        std::fs::write(
+            &ssh_global,
+            "[url \"git@github.com:\"]\n\tpushInsteadOf = https://github.com/\n",
+        )
+        .expect("write ssh global");
+        let validated_ssh = validate_github_push_urls(
+            dir.path(),
+            "origin",
+            "axpdev-lab",
+            "aeroftp",
             Some(&ssh_global),
+            None,
         )
         .await
         .expect("HTTPS->SSH pushInsteadOf targeting the exact same GitHub repo must be allowed");
+        assert_eq!(validated_ssh, vec!["git@github.com:axpdev-lab/aeroftp.git"]);
 
-        // 3. Credential-bearing raw pushRemote value must NEVER leak into the mismatch error.
+        // 5. Credential-bearing raw pushRemote value must NEVER leak into the mismatch error.
         let synth_secret = "SYNTHETIC_PUSH_SECRET_12345";
         let raw_cred_remote = format!("https://user:{synth_secret}@github.com/other/repo.git");
         let cred_err = validate_github_push_urls(
@@ -28670,6 +28898,7 @@ mod tests {
             "axpdev-lab",
             "aeroftp",
             Some(&ssh_global),
+            None,
         )
         .await
         .expect_err("non-matching credential URL remote must fail");
@@ -28701,14 +28930,62 @@ mod tests {
         let feature_target = resolve_github_push_target(dir.path()).await.unwrap();
         assert_eq!(feature_target.remote_branch, "feature");
 
-        // Same-branch case: upload branch == push destination branch -> allowed.
-        validate_push_target_matches_upload_branch(&feature_target, "feature")
-            .expect("matching push and upload branches must be allowed");
+        // Same-branch + unchanged confirmation binding -> allowed.
+        verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some(&feature_target.source_oid),
+        )
+        .expect("matching push, upload branch, repo, and source OID must be allowed");
 
-        // Mismatched-branch case: panel is on `main` while local checkout pushes to `feature` -> refused.
+        // Mismatched upload branch (`main` vs `feature`) -> refused.
         let err = validate_push_target_matches_upload_branch(&feature_target, "main")
             .expect_err("mismatched push destination branch vs upload branch must be refused");
         assert!(err.contains("feature") && err.contains("main"), "{err}");
+
+        // Context drift between GUI confirmation and push execution -> refused.
+        let repo_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "other-org",
+            "other-repo",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some(&feature_target.source_oid),
+        )
+        .expect_err("connected repo change after confirmation must be refused");
+        assert!(repo_drift.contains("axpdev-lab/aeroftp"), "{repo_drift}");
+
+        let branch_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("main"),
+            Some(&feature_target.source_oid),
+        )
+        .expect_err("destination branch change after confirmation must be refused");
+        assert!(branch_drift.contains("main"), "{branch_drift}");
+
+        let oid_drift = verify_confirmed_push_binding(
+            &feature_target,
+            "axpdev-lab",
+            "aeroftp",
+            "feature",
+            Some("axpdev-lab/aeroftp"),
+            Some("feature"),
+            Some("0000000000000000000000000000000000000000"),
+        )
+        .expect_err("branch advancement after confirmation must be refused");
+        assert!(
+            oid_drift.contains("moved since confirmation"),
+            "{oid_drift}"
+        );
     }
 
     // ============ Issue #233: in-flight transfer drain ============

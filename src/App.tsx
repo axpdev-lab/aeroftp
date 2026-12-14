@@ -16191,12 +16191,22 @@ const App: React.FC = () => {
               repo_matches?: boolean;
               unpushed_count?: number;
               branch?: string;
+              push_branch?: string | null;
+              push_matches_upload_branch?: boolean;
+              expected_repo?: string;
+              expected_source_oid?: string | null;
             }>('github_check_local_sync', { localPath: panel.currentPath });
-            if (syncStatus.is_local_repo && syncStatus.repo_matches && (syncStatus.unpushed_count || 0) > 0) {
+            if (
+              syncStatus.is_local_repo &&
+              syncStatus.repo_matches &&
+              syncStatus.push_matches_upload_branch !== false &&
+              (syncStatus.unpushed_count || 0) > 0
+            ) {
+              const confirmedBranch = syncStatus.push_branch || syncStatus.branch || 'main';
               const action = await new Promise<'push' | 'continue' | 'cancel'>((resolve) => {
                 setGitHubSyncWarning({
                   unpushedCount: syncStatus.unpushed_count!,
-                  branch: syncStatus.branch || 'main',
+                  branch: confirmedBranch,
                   resolve,
                 });
               });
@@ -16204,7 +16214,12 @@ const App: React.FC = () => {
               if (action === 'cancel') return;
               if (action === 'push') {
                 try {
-                  await invoke('github_push_local', { localPath: panel.currentPath });
+                  await invoke('github_push_local', {
+                    localPath: panel.currentPath,
+                    expectedRepo: syncStatus.expected_repo ?? null,
+                    expectedBranch: confirmedBranch,
+                    expectedSourceOid: syncStatus.expected_source_oid ?? null,
+                  });
                   notify.success('Local commits pushed to GitHub');
                 } catch (e) {
                   notify.error('Push failed', String(e));

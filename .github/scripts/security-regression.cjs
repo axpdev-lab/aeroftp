@@ -319,8 +319,10 @@ function checkGitConfigIsolation() {
     'reject_disabled_filters_for_stage',
     'reject_outgoing_lfs_push_for_commit',
     'committed_tree_paths_match_lfs_filter',
+    'run_effective_config_only_git_output',
     'reject_unsafe_repo_push_config',
     'redact_git_config_key',
+    'sanitize_git_error_urls',
   ];
 
   for (const token of requiredCodingGitTokens) {
@@ -343,8 +345,10 @@ function checkGitConfigIsolation() {
       providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
       providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push_for_commit(') &&
       providerCmds.includes('resolve_github_push_target(') &&
+      providerCmds.includes('verify_confirmed_push_binding(') &&
       providerCmds.includes('validate_push_target_matches_upload_branch(') &&
       providerCmds.includes('validate_github_push_urls(') &&
+      providerCmds.includes('sanitize_git_error_urls(') &&
       providerCmds.includes('^{{commit}}:refs/heads/') &&
       providerCmds.includes('&push_refspec') &&
       providerCmds.includes('push_url_matches_github_repo(') &&
