@@ -3329,55 +3329,43 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
             (line, &b""[..])
         };
 
-        let first_non_ws = body
+        // Git's `parse_attr_line`: blanks are only ` \t\r\n`; a pattern
+        // starting with `"` is C-unquoted when that succeeds, else (an
+        // unclosed quote, an unknown escape) it is read literally up to the
+        // first blank like any other; states end at a blank.
+        let first = body
             .iter()
-            .position(|&b| !b.is_ascii_whitespace())
+            .position(|&b| !is_attr_blank(b))
             .unwrap_or(body.len());
-        if first_non_ws >= body.len() || body[first_non_ws] == b'#' {
+        if first >= body.len() || body[first] == b'#' {
             out.extend_from_slice(line);
             continue;
         }
+        let pattern_end = (body[first] == b'"')
+            .then(|| c_quoted_len(&body[first..]))
+            .flatten()
+            .map(|len| first + len)
+            .unwrap_or_else(|| {
+                body[first..]
+                    .iter()
+                    .position(|&b| is_attr_blank(b))
+                    .map_or(body.len(), |len| first + len)
+            });
 
-        // Advance past the pattern (handling C-quoted `"..."` and `\ ` escapes).
-        let mut i = first_non_ws;
-        if body[i] == b'"' {
-            i += 1;
-            while i < body.len() {
-                if body[i] == b'\\' && i + 1 < body.len() {
-                    i += 2;
-                } else if body[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-        } else {
-            while i < body.len() {
-                if body[i] == b'\\' && i + 1 < body.len() {
-                    i += 2;
-                } else if body[i].is_ascii_whitespace() {
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-        }
-
-        let mut joined = body[..i].to_vec();
-        let mut rest = &body[i..];
+        let mut joined = body[..pattern_end].to_vec();
+        let mut rest = &body[pattern_end..];
         while !rest.is_empty() {
-            if rest[0].is_ascii_whitespace() {
+            if is_attr_blank(rest[0]) {
                 let ws_end = rest
                     .iter()
-                    .position(|&b| !b.is_ascii_whitespace())
+                    .position(|&b| !is_attr_blank(b))
                     .unwrap_or(rest.len());
                 joined.extend_from_slice(&rest[..ws_end]);
                 rest = &rest[ws_end..];
             } else {
                 let tok_end = rest
                     .iter()
-                    .position(|&b| b.is_ascii_whitespace())
+                    .position(|&b| is_attr_blank(b))
                     .unwrap_or(rest.len());
                 let tok = &rest[..tok_end];
                 if tok == b"filter=unset" {
@@ -3398,6 +3386,37 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(line_end);
     }
     Ok(out)
+}
+
+/// A blank in an attributes line, as Git's `attr.c` defines it.
+fn is_attr_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+/// The length of a C-quoted string at the start of `s` (opening and closing
+/// quotes included) when Git's `unquote_c_style` accepts it: the escapes
+/// `\a \b \f \n \r \t \v \\ \"` and three octal digits starting `0`-`3`.
+/// `None` for an unclosed quote or any other escape, which Git then reads as
+/// an unquoted pattern.
+fn c_quoted_len(s: &[u8]) -> Option<usize> {
+    let mut i = 1;
+    loop {
+        match *s.get(i)? {
+            b'"' => return Some(i + 1),
+            b'\\' => match *s.get(i + 1)? {
+                b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' | b'"' => i += 2,
+                b'0'..=b'3' => {
+                    let octal = |k: usize| matches!(s.get(k), Some(b'0'..=b'7'));
+                    if !(octal(i + 2) && octal(i + 3)) {
+                        return None;
+                    }
+                    i += 4;
+                }
+                _ => return None,
+            },
+            _ => i += 1,
+        }
+    }
 }
 
 /// Disambiguate `filter=unset` vs `-filter` and `filter=unspecified` vs
@@ -6752,6 +6771,25 @@ UU conflict.txt
         fs::write(&system_attrs, "a.txt filter=unspecified\n").expect("short rule");
         refuses("a configured driver refuses");
 
+        // Patterns are read as Git reads them: an unclosed quote is a literal
+        // character of the pattern (the states after it still apply), and a
+        // valid quoted pattern, with a space or an octal escape, is unquoted.
+        #[cfg(unix)]
+        {
+            fs::write(repo.path().join("\"a.txt"), "abc\n").expect("write quoted");
+            fs::write(&system_attrs, "\"a.txt filter=unspecified\n").expect("unclosed quote");
+            let err = stage("\"a.txt").expect_err("an unclosed quote is read literally");
+            assert!(err.contains("filter=unspecified"), "{err}");
+            assert!(index_lacks(repo.path(), "\"a.txt"));
+        }
+        fs::write(repo.path().join("a b.txt"), "abc\n").expect("write spaced");
+        fs::write(&system_attrs, "\"a b.txt\" filter=unspecified\n").expect("quoted");
+        let err = stage("a b.txt").expect_err("a quoted pattern with a space");
+        assert!(err.contains("filter=unspecified"), "{err}");
+        assert!(index_lacks(repo.path(), "a b.txt"));
+        fs::write(&system_attrs, "\"\\141.txt\" filter=unspecified\n").expect("octal");
+        refuses("an octal escape names a.txt");
+
         // Git reads a line only up to a NUL: the driver before it still
         // applies, on the first line or a later one.
         for source in [
@@ -6775,6 +6813,128 @@ UU conflict.txt
             assert!(err.contains(sentinel), "{err}");
             assert!(index_lacks(repo.path(), "a.txt"));
         }
+    }
+
+    /// For every path, Git reads the rewritten copy exactly as the source,
+    /// with only the ambiguous values renamed: the line parser follows Git's
+    /// (blanks, quoted and unquoted patterns, unclosed quotes, unknown and
+    /// octal escapes, a form feed inside a pattern or a value, macros).
+    #[test]
+    fn filter_token_rewrite_is_read_by_git_as_the_source() {
+        let source: &[u8] = b"\"q.txt filter=unspecified\n\
+            a\\ filter=unset\n\
+            \"r\\q.txt\" filter=unspecified\n\
+            f.txt\x0cfilter=unspecified\n\
+            g.txt filter=unspecified\x0cz\n\
+            \"s p.txt\"filter=unspecified\n\
+            \x0ch.txt filter=unset\n\
+            \"\\150.txt\" filter=unspecified\n\
+            \"\\9.txt\" filter=unset\n\
+            [attr]m filter=unspecified\n\
+            m.txt m\n\
+            \tt.txt\tfilter=unset\r\n\
+            u.txt filter=unspecified -filter !filter filter=unset\n\
+            \"w\\9 filter=unset k=\"\n\
+            \"o\\1x filter=unspecified k=\"\n";
+        let rewritten = rewrite_ambiguous_filter_tokens(source).expect("rewrite");
+        assert_eq!(rewritten.len(), source.len());
+        let paths: &[&[u8]] = &[
+            b"\"q.txt",
+            b"q.txt",
+            b"a\\",
+            b"a",
+            b"\"rq.txt\"",
+            b"rq.txt",
+            b"f.txt",
+            b"g.txt",
+            b"s p.txt",
+            b"h.txt",
+            b"\x0ch.txt",
+            b"\"9.txt\"",
+            b"9.txt",
+            b"m.txt",
+            b"t.txt",
+            b"u.txt",
+            b"\"w9",
+            b"\"o1x",
+        ];
+        let read = |attrs: &[u8]| {
+            let dir = tempfile::tempdir().expect("dir");
+            run(dir.path(), &["init", "-q"]);
+            fs::write(dir.path().join(".gitattributes"), attrs).expect("attrs");
+            let mut child = test_git_cmd(dir.path())
+                .args(["check-attr", "-z", "--stdin", "filter"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("check-attr");
+            let mut input = Vec::new();
+            for path in paths {
+                input.extend_from_slice(path);
+                input.push(0);
+            }
+            std::io::Write::write_all(child.stdin.as_mut().expect("stdin"), &input).expect("write");
+            let out = child.wait_with_output().expect("output");
+            assert!(out.status.success());
+            out.stdout
+        };
+        let original = read(source);
+        let copy = read(&rewritten);
+        let renamed = copy
+            .split(|&b| b == 0)
+            .map(|field| match field {
+                f if f == SENTINEL_UNSET_FILTER.as_bytes() => b"unset".as_slice(),
+                f if f == SENTINEL_UNSPECIFIED_FILTER.as_bytes() => b"unspecified".as_slice(),
+                f => f,
+            })
+            .collect::<Vec<_>>()
+            .join(&0u8);
+        assert_eq!(
+            String::from_utf8_lossy(&renamed),
+            String::from_utf8_lossy(&original)
+        );
+        // Every literal token Git reads is renamed in the copy, so a value
+        // left `unset` or `unspecified` there is a real state.
+        let answers: Vec<(String, String)> = copy
+            .split(|&b| b == 0)
+            .collect::<Vec<_>>()
+            .chunks(3)
+            .filter(|chunk| chunk.len() == 3)
+            .map(|chunk| {
+                (
+                    String::from_utf8_lossy(chunk[0]).into_owned(),
+                    String::from_utf8_lossy(chunk[2]).into_owned(),
+                )
+            })
+            .collect();
+        let (u, s) = (SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER);
+        let expected: Vec<(&str, &str)> = vec![
+            ("\"q.txt", s),
+            ("q.txt", "unspecified"),
+            ("a\\", "unspecified"),
+            ("a", "unspecified"),
+            ("\"rq.txt\"", s),
+            ("rq.txt", "unspecified"),
+            ("f.txt", "unspecified"),
+            ("g.txt", "unspecified\x0cz"),
+            ("s p.txt", s),
+            ("h.txt", s),
+            ("\x0ch.txt", u),
+            ("\"9.txt\"", u),
+            ("9.txt", "unspecified"),
+            ("m.txt", s),
+            ("t.txt", u),
+            ("u.txt", u),
+            ("\"w9", u),
+            ("\"o1x", s),
+        ];
+        assert_eq!(
+            answers,
+            expected
+                .iter()
+                .map(|(p, v)| (p.to_string(), v.to_string()))
+                .collect::<Vec<_>>()
+        );
     }
 
     /// The rewrite keeps every byte but the ambiguous tokens, every line's
