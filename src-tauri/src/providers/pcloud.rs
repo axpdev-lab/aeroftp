@@ -209,7 +209,10 @@ fn error_with_note(error: ProviderError, note: &str) -> ProviderError {
         | ProviderError::NotConnected
         | ProviderError::Cancelled
         | ProviderError::Timeout
-        | ProviderError::RestrictedChar { .. }) => other,
+        | ProviderError::RestrictedChar { .. }) => {
+            tracing::warn!(target: "pcloud", error = %other, "{note}");
+            other
+        }
     }
 }
 
@@ -4750,6 +4753,45 @@ mod tests {
         assert!(
             matches!(&annotated, ProviderError::QuotaExceeded(m) if m.contains(note)),
             "QuotaExceeded must keep its variant and carry the note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn error_with_note_logs_note_and_preserves_timeout_variant() {
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CaptureWriter(sink.clone()))
+            .finish();
+        let note = "cleanup could not remove staging folder";
+        let annotated = tracing::subscriber::with_default(subscriber, || {
+            super::error_with_note(ProviderError::Timeout, note)
+        });
+        assert!(
+            matches!(annotated, ProviderError::Timeout),
+            "Timeout variant must be preserved: {annotated:?}"
+        );
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains(note),
+            "non-message variant note must be logged: {logged:?}"
+        );
+        assert!(
+            logged.contains("Timeout"),
+            "logged warning must name the error: {logged:?}"
         );
     }
 }
