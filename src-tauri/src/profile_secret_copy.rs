@@ -28,17 +28,36 @@ pub fn read_vault_secret(
 /// ([`crate::user_partitions::filen_api_key_awaits_alignment`]) is an error,
 /// not an absent secret: the duplicate would be saved without the key, and no
 /// later pass gives one to its new id.
+///
+/// The check comes before the read: it opens the partitions, which may run the
+/// alignment, so a key that pass moves is read from the account's row rather
+/// than taken for absent.
 pub fn read_owner_aware_secret(
     store: &CredentialStore,
     user: i64,
     key: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
+    let awaits = crate::user_partitions::filen_api_key_awaits_alignment(store, user, key)?;
+    #[cfg(test)]
+    if let Some(between) = BETWEEN_ALIGNMENT_CHECK_AND_READ.with(std::cell::Cell::get) {
+        between(store, user, key);
+    }
     let value = crate::user_partitions::resolve_credential_for_user_owner_aware(store, user, key)?;
-    if value.is_none() && crate::user_partitions::filen_api_key_awaits_alignment(store, user, key)?
-    {
+    if value.is_none() && awaits {
         return Err(FILEN_KEY_AWAITS_ALIGNMENT.to_string());
     }
     Ok(value)
+}
+
+/// A writer that runs between [`read_owner_aware_secret`]'s alignment check
+/// and its read (test only): an alignment that completes in between.
+#[cfg(test)]
+pub(crate) type BetweenCheckAndRead = fn(&CredentialStore, i64, &str);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BETWEEN_ALIGNMENT_CHECK_AND_READ: std::cell::Cell<Option<BetweenCheckAndRead>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Why a duplicate whose source Filen API key still waits for its account's

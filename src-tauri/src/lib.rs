@@ -29865,6 +29865,79 @@ mod copy_profile_secrets_for_tests {
         );
     }
 
+    /// CodeRabbit on e387d05e5: the alignment check of a duplicate's source
+    /// Filen key may itself complete the account's alignment. A key moved
+    /// into the account's partition between that check and the read is
+    /// copied, not taken for absent nor refused. Red if the read comes
+    /// before the check.
+    #[test]
+    fn a_filen_key_aligned_between_the_check_and_the_read_is_copied() {
+        // Runs for every source key the copy reads: only the Filen key moves.
+        fn complete_alignment(store: &CredentialStore, user: i64, key: &str) {
+            if !key.starts_with("filen_api_key_") {
+                return;
+            }
+            user_partitions::open_or_init_cli()
+                .unwrap()
+                .execute_batch(&format!(
+                    "DELETE FROM global_state WHERE key LIKE 'profile_tags_pending_%';
+                     INSERT OR REPLACE INTO global_state(key, value, updated_at)
+                     VALUES ('filen_api_keys_aligned_{user}', '1', 0);"
+                ))
+                .unwrap();
+            user_partitions::store_signed_in_credential_for_user_typed_dual(
+                store,
+                user,
+                key,
+                "filen_api_key",
+                "PRE-UPGRADE-KEY",
+            )
+            .unwrap();
+            // A pass the write itself ran may have removed it already.
+            let _ = store.delete(key);
+            assert!(store.get(key).is_err(), "the vault let go of the key");
+        }
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ
+            .with(|between| between.set(Some(complete_alignment)));
+        let copied = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        );
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ.with(|between| between.set(None));
+        assert_eq!(copied.unwrap().get("filen_api_key"), Some(&true));
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_pre_copy"
+            )
+            .unwrap()
+            .map(|value| value.to_string())
+            .as_deref(),
+            Some("PRE-UPGRADE-KEY")
+        );
+        assert!(
+            env.store.get("filen_api_key_srv_pre_copy").is_err(),
+            "the copy stays out of the shared vault"
+        );
+    }
+
     #[test]
     fn a_duplicated_oauth_token_stays_private_to_its_account() {
         let env = Accounts::new();
