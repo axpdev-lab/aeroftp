@@ -10,11 +10,30 @@
 # starve until GitHub reports "lost communication" and discards the log.
 #
 # Usage: ci-resource-guard.sh &   (from the step that does the heavy work)
+# Sourcing it only defines the functions (the tests do that).
 set -u
 INTERVAL=${GUARD_INTERVAL:-15}
 FLOOR_MB=${GUARD_FLOOR_MB:-1200}
 
 meminfo() { awk -v k="$1" '$1==k":"{print int($2/1024)}' /proc/meminfo; }
+
+# Send SIGKILL to the chosen process and report what actually happened: the
+# process may have exited between the choice and the signal, and a log that
+# claims a kill that did not happen would name the wrong cause.
+signal_victim() {
+  local pid=$1 cmd
+  cmd=$(tr '\0' ' ' < /proc/"$pid"/cmdline 2>/dev/null | cut -c1-200)
+  if kill -9 "$pid" 2>/dev/null; then
+    echo "::error::GUARD sent SIGKILL to pid ${pid} (${cmd:-command line unreadable}) to keep the runner alive"
+  else
+    echo "::warning::GUARD could not signal pid ${pid} (${cmd:-command line unreadable}): kill failed, the process had exited or is not ours"
+    return 1
+  fi
+}
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+  return 0
+fi
 
 # One line about the machine, so a slow or small runner can be told apart
 # from a regression when two runs of the same commit differ.
@@ -33,8 +52,7 @@ while true; do
     if [ -n "$victim" ]; then
       echo "GUARD threads of pid ${victim}:"
       for t in /proc/"$victim"/task/*/comm; do cat "$t" 2>/dev/null; done | sort | uniq -c | sort -rn | head -40 | sed 's/^/GUARD   /'
-      echo "::error::GUARD killed pid ${victim} ($(tr '\0' ' ' < /proc/"$victim"/cmdline 2>/dev/null | cut -c1-200)) to keep the runner alive"
-      kill -9 "$victim" 2>/dev/null
+      signal_victim "$victim"
     fi
   fi
   sleep "$INTERVAL"
