@@ -6097,4 +6097,67 @@ mod tests {
             "QuotaExceeded must keep its variant and carry the partial copy note: {annotated:?}"
         );
     }
+
+    #[test]
+    fn with_partial_copy_note_keeps_ftp_refused_code_message_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::FtpRefused {
+                code: 550,
+                during: "upload refused".to_string(),
+            },
+            "destination holds a partial copy",
+        );
+        match annotated {
+            ProviderError::FtpRefused { code, during } => {
+                assert_eq!(code, 550);
+                assert_eq!(during, "upload refused. destination holds a partial copy");
+            }
+            other => panic!("FtpRefused variant was not preserved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_parallel_refused_variant_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::ParallelRefused("parallel copy refused".to_string()),
+            "destination holds a partial copy",
+        );
+        assert!(
+            matches!(&annotated, ProviderError::ParallelRefused(m) if m == "parallel copy refused. destination holds a partial copy"),
+            "ParallelRefused must keep its variant, message and note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_pin_refused_variant_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::PinRefused("pinned copy refused".to_string()),
+            "destination holds a partial copy",
+        );
+        assert!(
+            matches!(&annotated, ProviderError::PinRefused(m) if m == "pinned copy refused. destination holds a partial copy"),
+            "PinRefused must keep its variant, message and note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_io_error_kind_message_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source read failed",
+            )),
+            "destination holds a partial copy",
+        );
+        match annotated {
+            ProviderError::IoError(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.to_string(),
+                    "source read failed. destination holds a partial copy"
+                );
+            }
+            other => panic!("IoError variant was not preserved: {other:?}"),
+        }
+    }
 }

@@ -7927,6 +7927,55 @@ mod tests {
         assert!(cancelled(&log), "path replacement must cancel: {reqs:?}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fifo_replacing_the_source_between_chunks_is_refused_before_finish() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (mut provider, log) = provider_on_kdrive_sessions(SessionDouble::default()).await;
+        let file = sparse_file(KDRIVE_CHUNK_SIZE + 5);
+        let dest = file.path().to_path_buf();
+        let replaced = dest.clone();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.upload(
+                dest.to_str().unwrap(),
+                "/big.bin",
+                Some(Box::new(move |sent, _| {
+                    if sent == KDRIVE_CHUNK_SIZE {
+                        std::fs::remove_file(&replaced).unwrap();
+                        let path = std::ffi::CString::new(replaced.as_os_str().as_bytes()).unwrap();
+                        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+                    }
+                })),
+            ),
+        )
+        .await;
+        let err = match outcome {
+            Ok(Ok(())) => panic!("a FIFO replacement must not finish the upload"),
+            Ok(Err(error)) => error,
+            Err(_) => {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&dest);
+                panic!("the final source check waited for a writer on the FIFO");
+            }
+        };
+        assert!(
+            err.to_string()
+                .contains(super::super::upload_source::UPLOAD_SOURCE_CHANGED_MARKER),
+            "{err}"
+        );
+        let reqs = requests(&log);
+        assert!(
+            !reqs.iter().any(|r| r.contains("/finish")),
+            "FIFO replacement must not reach finish: {reqs:?}"
+        );
+        assert!(cancelled(&log), "FIFO replacement must cancel: {reqs:?}");
+    }
+
     /// The default test runtime is one thread. A blocking wait there never
     /// reaches the spawned upload, so this test keeps a second worker.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

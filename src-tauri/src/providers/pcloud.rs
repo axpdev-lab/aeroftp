@@ -860,7 +860,8 @@ impl PCloudProvider {
 
     /// Remove the staging folder after a failure that certainly left it in
     /// place, folding a failed cleanup into the error: the operation's own
-    /// message stays first and the note says what may remain.
+    /// message stays first and the note says what may remain, without
+    /// reflecting provider-supplied cleanup text that may contain credentials.
     async fn remove_staging_or_note(
         &self,
         staging_id: u64,
@@ -872,11 +873,9 @@ impl PCloudProvider {
             .await
         {
             Ok(()) => error,
-            Err(cleanup_error) => error_with_note(
+            Err(_) => error_with_note(
                 error,
-                &format!(
-                    "removing the partial copy at '{staging_path}' failed too ({cleanup_error}), it may remain"
-                ),
+                &format!("removing the partial copy at '{staging_path}' failed too, it may remain"),
             ),
         }
     }
@@ -4792,6 +4791,57 @@ mod tests {
         assert!(
             logged.contains("Timeout"),
             "logged warning must name the error: {logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cleanup_warning_excludes_provider_reflected_credentials() {
+        struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (provider, _calls) = provider_on_pcloud_tree_full(
+            &["/src"],
+            r#"{"result":0}"#,
+            None,
+            &[(
+                "/deletefolderrecursive",
+                200,
+                r#"{"result":5000,"error":"delete failed for https://eapi.pcloud.com/deletefolderrecursive?access_token=SYNTHETIC-PCLOUD-TOKEN-42"}"#,
+            )],
+        )
+        .await;
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || CaptureWriter(sink.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let outcome = provider
+            .remove_staging_or_note(4, "/staging/.aeroftp-test", ProviderError::Timeout)
+            .await;
+        assert!(matches!(outcome, ProviderError::Timeout), "{outcome:?}");
+        let logged = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("removing the partial copy at '/staging/.aeroftp-test' failed too"),
+            "cleanup warning must retain the staging path: {logged:?}"
+        );
+        assert!(
+            !logged.contains("SYNTHETIC-PCLOUD-TOKEN-42"),
+            "provider-reflected token reached the warning: {logged:?}"
+        );
+        assert!(
+            !logged.contains("delete failed"),
+            "provider-supplied cleanup text must stay out of the warning: {logged:?}"
         );
     }
 }
