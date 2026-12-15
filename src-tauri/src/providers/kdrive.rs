@@ -7945,6 +7945,7 @@ mod tests {
                     if sent == KDRIVE_CHUNK_SIZE {
                         std::fs::remove_file(&replaced).unwrap();
                         let path = std::ffi::CString::new(replaced.as_os_str().as_bytes()).unwrap();
+                        // SAFETY: the path is NUL-terminated and lives for the call.
                         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
                     }
                 })),
