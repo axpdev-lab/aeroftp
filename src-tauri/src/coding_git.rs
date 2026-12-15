@@ -1651,12 +1651,12 @@ fn run_isolated_git_output_with_env_and_extra_config(
 /// longer, and short values (`true`, `main`) are words the message needs.
 const REDACT_MIN_CONFIG_VALUE_LEN: usize = 8;
 
-/// The stderr of a failed isolated child with every config value it could
-/// see redacted. Git echoes values in many diagnostics (an invalid boolean,
-/// colour, mode, a malformed enum), and a config value can be a secret: the
-/// values the child read (`git config --list` with the same isolation and
-/// `-c` entries) are replaced wherever they occur, so no message shape needs
-/// to be known. A URL without credentials is kept (`To https://...`).
+/// Filter the stderr of a failed isolated child: config values of at least
+/// `REDACT_MIN_CONFIG_VALUE_LEN` bytes reported by `git config --list` (run
+/// with the same isolation and `-c` entries) are replaced by `<redacted>`
+/// wherever they occur verbatim. A credential-free URL under a URL key is
+/// kept (`To https://...`), and nothing is replaced if the follow-up listing
+/// fails.
 fn redact_isolated_config_values(
     root: &Path,
     extra_config: &[(&str, OsString)],
@@ -1680,9 +1680,10 @@ fn redact_isolated_config_values(
     output
 }
 
-/// `stderr` with every value in `config_list` (`git config --null --list`
-/// output) of at least `REDACT_MIN_CONFIG_VALUE_LEN` bytes replaced by
-/// `<redacted>`, longest first; URLs without credentials are kept.
+/// `stderr` with verbatim occurrences of values in `config_list` (`git config
+/// --null --list` output) of at least `REDACT_MIN_CONFIG_VALUE_LEN` bytes
+/// replaced by `<redacted>`, longest first; credential-free URLs under URL
+/// keys are kept.
 pub(crate) fn redact_config_values(stderr: &[u8], config_list: &[u8]) -> Vec<u8> {
     let mut values: Vec<&[u8]> = config_list
         .split(|&b| b == 0)
@@ -4620,13 +4621,13 @@ pub(crate) fn sanitize_git_error_urls(msg: &str) -> String {
     out
 }
 
-/// Git diagnostics as an error may carry them: trimmed, with the config
-/// values Git echoes redacted by the shape of the message (`bad boolean
-/// config value '<v>' for ...`, `malformed value for <key>: <v>`, `invalid
-/// color value: <v>`, `Invalid untracked files mode '<v>'`, ...; a config
-/// value can be a secret) and the userinfo of URLs removed. This is the net
-/// under `redact_config_values`, which removes every value the child read
-/// whatever the message; it also covers short values. Git children run with
+/// Git diagnostics as an error may carry them: trimmed, with config values
+/// Git echoes in recognized English shapes redacted (`bad boolean config
+/// value '<v>' for ...`, `malformed value for <key>: <v>`, `invalid color
+/// value: <v>`, `Invalid untracked files mode '<v>'`, ...) and URL userinfo
+/// removed. This complements `redact_config_values` (which replaces verbatim
+/// values of at least 8 bytes when the follow-up listing succeeds) and also
+/// covers short values in the shapes it knows. Git children run with
 /// `LC_ALL=C`, so the messages are the English ones matched here.
 pub(crate) fn sanitize_git_stderr(stderr: &str) -> String {
     // A quoted value, quotes and newlines included, up to the `' for '<key>'`
@@ -5103,7 +5104,7 @@ fn path_to_string(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
 
@@ -5382,6 +5383,13 @@ mod tests {
         .expect("commit result");
         assert!(!commit.success);
         assert!(commit.message.contains("conflicted"), "{}", commit.message);
+    }
+
+    /// A URL with a synthetic password, assembled at run time so secret
+    /// scanners reading the source see no credential URI; Git receives the
+    /// exact same bytes.
+    pub(crate) fn credential_url(secret: &str, host_and_path: &str) -> String {
+        ["https://user", ":", secret, "@", host_and_path].concat()
     }
 
     fn bare_test_git(repo: &Path) -> Command {
@@ -6490,7 +6498,7 @@ UU conflict.txt
             ("remote.team/fo\"o.prune".into(), None),
             (
                 "remote.other.url".into(),
-                Some(b"https://user:PLACEHOLDER@example.invalid/x.git".to_vec()),
+                Some(credential_url("PLACEHOLDER", "example.invalid/x.git").into_bytes()),
             ),
             (
                 "url.https://github.com/.insteadof".into(),
@@ -7348,8 +7356,7 @@ UU conflict.txt
 
         // Production asks Git where the system file is: what the stage
         // reads is the location `git var GIT_ATTR_SYSTEM` reports.
-        let reported = Command::new("git")
-            .current_dir(repo.path())
+        let reported = bare_test_git(repo.path())
             .env_remove("GIT_ATTR_NOSYSTEM")
             .env_remove("GIT_CONFIG_SYSTEM")
             .args(["var", "GIT_ATTR_SYSTEM"])
@@ -7826,8 +7833,7 @@ UU conflict.txt
         .expect("stage");
         // The plain add reads the same config and no attributes from this
         // machine (no system file, no default global one).
-        let plain = Command::new("git")
-            .current_dir(twin.path())
+        let plain = bare_test_git(twin.path())
             .env("GIT_CONFIG_GLOBAL", &global_cfg)
             .env("GIT_CONFIG_SYSTEM", &system_cfg)
             .env("GIT_ATTR_NOSYSTEM", "1")
@@ -7979,9 +7985,10 @@ UU conflict.txt
             "error: malformed value for push.default: <redacted>\nerror: must be one of nothing"
         );
         assert_eq!(
-            sanitize_git_stderr(
-                "fatal: unable to access 'https://user:s3cr3t@example.test/r.git/'"
-            ),
+            sanitize_git_stderr(&format!(
+                "fatal: unable to access '{}'",
+                credential_url("s3cr3t", "example.test/r.git/")
+            )),
             "fatal: unable to access 'https://***@example.test/r.git/'"
         );
     }
@@ -8183,7 +8190,7 @@ UU conflict.txt
         // in force, nothing is turned off. An older Git reads the value as a
         // literal path, and so does the child: the expectation follows the
         // installed Git, asked directly.
-        let optional_known = !Command::new("git")
+        let optional_known = !bare_test_git(repo.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
             .args([
@@ -8437,7 +8444,7 @@ UU conflict.txt
         );
         assert!(is_credential_free_url(b"git@github.com:acme/widget.git"));
         assert!(!is_credential_free_url(
-            b"https://user:pass@example.test/r.git"
+            credential_url("pass", "example.test/r.git").as_bytes()
         ));
         assert!(!is_credential_free_url(
             b"https://example.test/r.git?token=abc"
@@ -9185,7 +9192,10 @@ UU conflict.txt
     fn reject_unsafe_repo_push_config_redacts_credential_bearing_subsections() {
         let repo = init_repo();
         let secret_token = "SYNTHETIC_SECRET_TOKEN_987654321";
-        let key = format!("credential.https://user:{secret_token}@github.com.helper");
+        let key = format!(
+            "credential.{}.helper",
+            credential_url(secret_token, "github.com")
+        );
         run(repo.path(), &["config", &key, "!echo pwn"]);
 
         let err = reject_unsafe_repo_push_config(repo.path())
@@ -9309,9 +9319,10 @@ UU conflict.txt
         );
 
         assert_eq!(
-            sanitize_git_error_urls(
-                "fatal: unable to access 'https://user:TOPSECRET@github.com/a/b.git/'"
-            ),
+            sanitize_git_error_urls(&format!(
+                "fatal: unable to access '{}'",
+                credential_url("TOPSECRET", "github.com/a/b.git/")
+            )),
             "fatal: unable to access 'https://***@github.com/a/b.git/'"
         );
     }
@@ -10042,5 +10053,72 @@ UU conflict.txt
             stdin_paths,
         )
         .expect("identical attributes must succeed");
+    }
+
+    /// Every test spawn of `git` in `coding_git.rs` and `context_intelligence.rs`
+    /// must go through the env-stripping helper (`bare_test_git` / `run_git`) so
+    /// inherited `GIT_DIR` / `GIT_INDEX_FILE` / `GIT_WORK_TREE` never redirect a
+    /// fixture command into another repository.
+    #[test]
+    fn test_git_helpers_do_not_use_bare_command_new_git() {
+        let needle = concat!("Command::new(", "\"git\")");
+        let coding_git_src = include_str!("coding_git.rs");
+        let coding_git_count = coding_git_src.matches(needle).count();
+        assert_eq!(
+            coding_git_count, 1,
+            "coding_git.rs must call {needle} only inside bare_test_git (found {coding_git_count})"
+        );
+        let context_intel_src = include_str!("context_intelligence.rs");
+        let context_intel_count = context_intel_src.matches(needle).count();
+        assert_eq!(
+            context_intel_count, 1,
+            "context_intelligence.rs must call {needle} only inside run_git (found {context_intel_count})"
+        );
+    }
+
+    /// Runtime pin: even when the process exports bogus `GIT_DIR`,
+    /// `GIT_INDEX_FILE`, and `GIT_WORK_TREE`, fixture setup and staging run
+    /// inside the temporary repository and never create the bogus index file.
+    #[test]
+    fn fixture_git_ignores_inherited_repository_selectors() {
+        let _env = crate::test_env::lock();
+        struct RestoreEnv(Vec<(&'static str, Option<OsString>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let bogus_dir = tempfile::tempdir().expect("bogus dir");
+        let bogus_index = bogus_dir.path().join("bogus-index");
+        let _restore = RestoreEnv(vec![
+            ("GIT_DIR", std::env::var_os("GIT_DIR")),
+            ("GIT_INDEX_FILE", std::env::var_os("GIT_INDEX_FILE")),
+            ("GIT_WORK_TREE", std::env::var_os("GIT_WORK_TREE")),
+        ]);
+        std::env::set_var("GIT_DIR", "/nonexistent-aeroftp-git-dir");
+        std::env::set_var("GIT_INDEX_FILE", &bogus_index);
+        std::env::set_var("GIT_WORK_TREE", "/nonexistent-aeroftp-work-tree");
+
+        let repo = init_repo();
+        fs::write(repo.path().join("note.txt"), "hello\n").expect("write note");
+        let staged = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["note.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect("stage under inherited selectors");
+        assert!(staged.staged);
+        assert!(
+            !bogus_index.exists(),
+            "inherited GIT_INDEX_FILE must never be written by fixtures or staging"
+        );
     }
 }

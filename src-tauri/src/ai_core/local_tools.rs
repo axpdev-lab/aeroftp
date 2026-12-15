@@ -116,21 +116,6 @@ const HOME_DENIED: [&str; 8] = [
     ".vault-token",
 ];
 
-/// The user's home as given and as resolved, in comparable form: HOME can
-/// sit behind a symlink (`/home -> /var/home`), and a canonical path would
-/// then never match the spelling HOME gives. `home_dir_string` falls back to
-/// USERPROFILE: on Windows HOME is usually unset. Empty without a home.
-fn home_spellings() -> Vec<String> {
-    let mut homes: Vec<String> = Vec::new();
-    for home in native_home_spellings(home_dir_string().as_deref()) {
-        let home = comparable_path(&home, cfg!(windows));
-        if !homes.contains(&home) {
-            homes.push(home);
-        }
-    }
-    homes
-}
-
 /// `home` as given (trailing separators dropped) and as resolved, in native
 /// spelling: on Unix a backslash in the home's name stays a filename byte, so
 /// the protected entries built from it match the native candidates.
@@ -159,19 +144,34 @@ fn canonical_comparable(path: &str) -> Option<String> {
         .map(|real| comparable_path(&real.to_string_lossy(), cfg!(windows)))
 }
 
+/// The canonical, native-comparable form of `path`: on Windows identical to
+/// `canonical_comparable`; on Unix backslashes stay literal filename bytes so
+/// containment, existence, and relative remainders agree on the exact path.
+fn canonical_native(path: &str) -> Option<String> {
+    resolve_existing_prefix(std::path::Path::new(path)).map(|real| native_comparable_path(&real))
+}
+
 /// Whether `path` is one no recursive delete, trash, move or rename may take:
 /// the filesystem root, the user's home or one of its ancestors, compared on
 /// the real path. A spelling check let `$HOME/.` through (deep scan item 23).
 pub(crate) fn is_dangerous_root(path: &str) -> bool {
-    let Some(real) = canonical_comparable(path) else {
+    is_dangerous_root_for(home_dir_string().as_deref(), path)
+}
+
+fn is_dangerous_root_for(home: Option<&str>, path: &str) -> bool {
+    let Some(real_comparable) = canonical_comparable(path) else {
         return true;
     };
-    if is_filesystem_root(&real) {
+    if is_filesystem_root(&real_comparable) {
         return true;
     }
-    home_spellings()
+    let Some(real_native) = canonical_native(path) else {
+        return true;
+    };
+    native_home_spellings(home)
         .iter()
-        .any(|home| path_matches_prefix(home, &real))
+        .map(|h| native_comparable_path(std::path::Path::new(h)))
+        .any(|h| path_matches_prefix(&h, &real_native))
 }
 
 /// Whether a path in `comparable_path` form is the root of a filesystem: `/`,
@@ -212,24 +212,24 @@ fn protected_location_below(root: &str, existing_only: bool) -> Option<String> {
     protected_location_below_in(&PathPolicy::current(), root, existing_only)
 }
 
-/// `protected_location_below` against `policy`. Whether a location exists is
-/// asked of its native spelling: on Unix the comparable one turns a
-/// backslash in the home's name into `/`, which names no file.
+/// `protected_location_below` against `policy`. Both containment and
+/// existence use the native spelling so on Unix a backslash in a folder name
+/// stays literal instead of colliding with an unrelated slash-separated path.
 fn protected_location_below_in(
     policy: &PathPolicy,
     root: &str,
     existing_only: bool,
 ) -> Option<String> {
-    let real = canonical_comparable(root)?;
+    let real = canonical_native(root)?;
     policy
         .protected
         .iter()
         .find(|protected| {
-            protected.location != real
-                && path_matches_prefix(&protected.location, &real)
+            protected.native != real
+                && path_matches_prefix(&protected.native, &real)
                 && (!existing_only || may_exist(std::path::Path::new(&protected.native)))
         })
-        .map(|protected| protected.location.clone())
+        .map(|protected| protected.native.clone())
 }
 
 /// Whether `path` exists, or could not be inspected: a folder that refuses
@@ -247,16 +247,20 @@ fn may_exist(path: &std::path::Path) -> bool {
 /// destination passing the policy says nothing of the children it carries
 /// (`staging/.config/aeroftp` moved into a home without `~/.config`).
 fn carried_into_protected(source: &str, dest: &str) -> Option<String> {
-    let dest_real = canonical_comparable(dest)?;
-    PathPolicy::current()
+    carried_into_protected_in(&PathPolicy::current(), source, dest)
+}
+
+fn carried_into_protected_in(policy: &PathPolicy, source: &str, dest: &str) -> Option<String> {
+    let dest_real = canonical_native(dest)?;
+    policy
         .protected
-        .into_iter()
-        .map(|protected| protected.location)
-        .find(|location| {
-            path_below(location, &dest_real)
+        .iter()
+        .find(|protected| {
+            path_below(&protected.native, &dest_real)
                 .filter(|rel| !rel.is_empty())
                 .is_some_and(|rel| may_exist(&std::path::Path::new(source).join(rel)))
         })
+        .map(|protected| protected.native.clone())
 }
 
 /// Why a move or rename of `source` to `dest` is refused, if it is: what
@@ -2339,9 +2343,73 @@ mod tests {
             .expect_err("a symlink into .ssh must be refused");
         assert!(via_link.contains("sensitive path"), "{via_link}");
 
+        // A separate `user/name` beside the real home `user\name` holds nothing
+        // protected, while the home's real ancestor is still refused.
+        let home_str = home_path.to_string_lossy().into_owned();
+        std::fs::create_dir_all(root.path().join("user").join("name")).expect("mkdir user/name");
+        let lookalike = root
+            .path()
+            .join("user")
+            .join("name")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            super::protected_location_below_in(&policy, &lookalike, true),
+            None,
+            "unrelated user/name must not match protected path under user\\name"
+        );
+        assert!(
+            super::protected_location_below_in(&policy, &root.path().to_string_lossy(), true)
+                .is_some(),
+            "real ancestor of user\\name/.ssh must still be refused"
+        );
+        assert!(
+            !super::is_dangerous_root_for(Some(&home_str), &lookalike),
+            "unrelated user/name must not be treated as dangerous root for home user\\name"
+        );
+        assert!(
+            super::is_dangerous_root_for(Some(&home_str), &home_str),
+            "the home user\\name itself must stay dangerous"
+        );
+        assert!(
+            super::is_dangerous_root_for(Some(&home_str), &root.path().to_string_lossy()),
+            "an ancestor of home user\\name must stay dangerous"
+        );
+
+        // Move guard uses native path remainders too: moving `S` holding
+        // `x\y/.ssh` into `D` would create protected `D/x\y/.ssh` (refused),
+        // while `S` holding only `x/y/.ssh` would not (allowed).
+        let move_root = tempfile::tempdir().expect("move_root");
+        let dest_d = move_root.path().join("D");
+        std::fs::create_dir_all(&dest_d).expect("mkdir D");
+        let move_home = dest_d.join(r"x\y");
+        let move_policy = super::PathPolicy::for_home(Some(&move_home.to_string_lossy()));
+        let src_real = move_root.path().join("S_real");
+        std::fs::create_dir_all(src_real.join(r"x\y").join(".ssh")).expect("mkdir S_real");
+        assert!(
+            super::carried_into_protected_in(
+                &move_policy,
+                &src_real.to_string_lossy(),
+                &dest_d.to_string_lossy(),
+            )
+            .is_some(),
+            "moving x\\y/.ssh into D must be refused"
+        );
+        let src_lookalike = move_root.path().join("S_lookalike");
+        std::fs::create_dir_all(src_lookalike.join("x").join("y").join(".ssh"))
+            .expect("mkdir S_lookalike");
+        assert_eq!(
+            super::carried_into_protected_in(
+                &move_policy,
+                &src_lookalike.to_string_lossy(),
+                &dest_d.to_string_lossy(),
+            ),
+            None,
+            "moving unrelated x/y/.ssh into D must be allowed"
+        );
+
         // The delete and move guard sees what exists below the home through
         // the native spelling too: `~/.ssh` exists, `~/.config/aeroftp` not.
-        let home_str = home_path.to_string_lossy().into_owned();
         let found = super::protected_location_below_in(&policy, &home_str, true)
             .expect("an existing protected location below the home");
         assert!(found.ends_with("/.ssh"), "{found}");

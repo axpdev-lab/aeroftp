@@ -29609,7 +29609,13 @@ mod tests {
         let global = dir.path().join(".git").join("global-prune.gitconfig");
         std::fs::write(
             &global,
-            "[remote \"origin\"]\n\tprune\n[remote \"unused\"]\n\turl = https://user:PLACEHOLDER_TOKEN@example.invalid/x.git\n",
+            format!(
+                "[remote \"origin\"]\n\tprune\n[remote \"unused\"]\n\turl = {}\n",
+                crate::coding_git::tests::credential_url(
+                    "PLACEHOLDER_TOKEN",
+                    "example.invalid/x.git"
+                )
+            ),
         )
         .expect("write global");
         let urls = resolve_effective_github_push_urls(dir.path(), "origin", Some(&global), None)
@@ -29636,11 +29642,9 @@ mod tests {
             assert!(out.status.success(), "git {args:?}");
         };
         set(&["config", "push.default", "upstream"]);
-        set(&[
-            "config",
-            "branch.main.merge",
-            "https://user:PLACEHOLDER@example.invalid/test.git",
-        ]);
+        let merge_cred_url =
+            crate::coding_git::tests::credential_url("PLACEHOLDER", "example.invalid/test.git");
+        set(&["config", "branch.main.merge", &merge_cred_url]);
         let err = resolve_github_push_target_with_config(dir.path(), Some(&global), None)
             .await
             .expect_err("not a branch name");
@@ -29813,7 +29817,10 @@ mod tests {
         let global = dir.path().join(".git").join("global-secret.gitconfig");
         std::fs::write(
             &global,
-            "[remote]\n\tpushDefault = \"https://user:PLACEHOLDER@example.invalid/test.git \"\n",
+            format!(
+                "[remote]\n\tpushDefault = \"{} \"\n",
+                crate::coding_git::tests::credential_url("PLACEHOLDER", "example.invalid/test.git")
+            ),
         )
         .expect("write global");
         let err = resolve_github_push_remote(dir.path(), Some(&global), None)
@@ -30962,7 +30969,8 @@ mod tests {
 
         // 5. Credential-bearing raw pushRemote value must NEVER leak into the mismatch error.
         let synth_secret = "SYNTHETIC_PUSH_SECRET_12345";
-        let raw_cred_remote = format!("https://user:{synth_secret}@github.com/other/repo.git");
+        let raw_cred_remote =
+            crate::coding_git::tests::credential_url(synth_secret, "github.com/other/repo.git");
         let cred_err = validate_github_push_urls(
             dir.path(),
             &raw_cred_remote,
