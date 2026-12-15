@@ -22369,6 +22369,7 @@ const App: React.FC = () => {
               isAeroCloudConnected={isCloudActive}
               isAeroCloudPaused={isCloudPaused}
               onAeroFile={handleToggleAeroFile}
+              onConnectToUrl={() => setShowConnectUrlModal(true)}
               onOpenCrossProfile={(opts) => setShowCrossProfilePanel(opts ?? {})}
               onOpenMountManager={() => setShowMountManager({})}
               onSavedServerConnect={asConnectPhase(async (params, initialPath, localInitialPath, signInMark, connectScope = new ConnectScope()) => {
