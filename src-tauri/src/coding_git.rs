@@ -2125,6 +2125,37 @@ fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// The outside attributes snapshot: the sources joined in order, with a
+/// newline after one that lacks it. Git drops one byte order mark at the
+/// start of the file it reads, so when the joined sources still begin with
+/// one (a second mark in the first source, part of its first pattern) the
+/// snapshot opens with one more and Git reads them verbatim; otherwise
+/// nothing is added and the snapshot has their size. A snapshot Git would
+/// skip for its size refuses.
+fn attributes_snapshot_bytes(sources: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for source in sources {
+        if bytes.is_empty() {
+            bytes = source;
+            continue;
+        }
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        bytes.extend(source);
+    }
+    if bytes.starts_with(UTF8_BOM) {
+        bytes.splice(0..0, UTF8_BOM.iter().copied());
+    }
+    if bytes.len() as u64 >= GIT_ATTR_MAX_FILE_SIZE {
+        return Err(
+            "Refusing the Git operation: the gitattributes files are larger than Git reads."
+                .to_string(),
+        );
+    }
+    Ok(bytes)
+}
+
 /// Resolve what a plain Git command reads from outside the repository (see
 /// `OutsideSources`). A global or system `attr.tree` (Git 2.40+) moves where
 /// attributes are read from: a read passes it on, a stage refuses it because
@@ -2178,23 +2209,7 @@ fn resolve_outside_sources(
     let (attributes_file, snapshot) = if sources.is_empty() {
         (None, None)
     } else {
-        // Git drops one byte order mark at the start of the file it reads, so
-        // the snapshot opens with one: what follows is read verbatim, a second
-        // mark the first source still begins with included (part of its
-        // first pattern, as Git reads it in the original file).
-        let mut bytes = UTF8_BOM.to_vec();
-        for source in sources {
-            if bytes.len() > UTF8_BOM.len() && !bytes.ends_with(b"\n") {
-                bytes.push(b'\n');
-            }
-            bytes.extend(source);
-        }
-        if bytes.len() as u64 >= GIT_ATTR_MAX_FILE_SIZE {
-            return Err(
-                "Refusing the Git operation: the gitattributes files are larger than Git reads."
-                    .to_string(),
-            );
-        }
+        let bytes = attributes_snapshot_bytes(sources)?;
         let write_failed = |e: std::io::Error| {
             format!("Refusing the Git operation: failed to prepare the gitattributes snapshot: {e}")
         };
@@ -7769,8 +7784,9 @@ UU conflict.txt
     }
 
     /// Git skips an attributes file of `ATTR_MAX_FILE_SIZE` bytes or more,
-    /// so such a source refuses; one byte less is read. Sparse files keep the
-    /// check cheap: the size refuses before anything is read.
+    /// so such a source refuses, and so does a snapshot of that size; one
+    /// byte less is read. A sparse file keeps the source check cheap: the
+    /// size refuses before anything is read.
     #[test]
     fn attributes_sources_refuse_at_git_s_size_limit() {
         let dir = tempfile::tempdir().expect("dir");
@@ -7780,6 +7796,23 @@ UU conflict.txt
             .expect("sparse file");
         let err = read_attributes_source(&at_limit).expect_err("the limit itself refuses");
         assert!(!err.is_empty());
+        // The snapshot adds a byte order mark only to sources that still
+        // begin with one, so a source one byte under the limit is read (as
+        // Git reads it) and joined sources at the limit refuse.
+        let under = GIT_ATTR_MAX_FILE_SIZE as usize - 1;
+        let snapshot = attributes_snapshot_bytes(vec![Vec::new(), vec![b'#'; under]])
+            .expect("one byte under the limit");
+        assert_eq!(snapshot.len(), under);
+        assert!(attributes_snapshot_bytes(vec![b"#\n".to_vec(), vec![b'#'; under - 1]]).is_err());
+        assert_eq!(
+            attributes_snapshot_bytes(vec![b"a x".to_vec(), b"b y\n".to_vec()]).expect("join"),
+            b"a x\nb y\n"
+        );
+        assert_eq!(
+            attributes_snapshot_bytes(vec![Vec::new(), b"\xEF\xBB\xBFb y\n".to_vec()])
+                .expect("mark"),
+            b"\xEF\xBB\xBF\xEF\xBB\xBFb y\n"
+        );
         let small = dir.path().join("small");
         fs::write(&small, "*.bin -text\n").expect("small");
         assert_eq!(
