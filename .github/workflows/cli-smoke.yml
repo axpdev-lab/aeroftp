@@ -407,7 +407,7 @@ jobs:
           cargo llvm-cov --no-report --all-targets -- --list > /dev/null
           echo "::endgroup::"
           echo "GUARD build finished $(date -u +%H:%M:%S)"
-          cargo llvm-cov --no-report --no-clean --all-targets -- \
+          cargo llvm-cov --no-report --all-targets -- \
             --skip batch_dag_respects_file_slot_concurrency \
             --skip batch_dag_independent_file_overlap_for_enabled_executor \
             --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool
