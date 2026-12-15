@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { describe, expect, it } from 'vitest';
-import { connectLogHost } from './connectLogHost';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './connectLogHost';
 
 const fallback = () => 'localhost';
 
@@ -24,5 +24,100 @@ describe('connectLogHost', () => {
 
     it('leaves other protocols to the provider fallback', () => {
         expect(connectLogHost('webdav', '', {}, () => 'dav.jianguoyun.com')).toBe('dav.jianguoyun.com');
+    });
+});
+
+describe('dnsLogHostname', () => {
+    it.each([
+        ['https://webdav.cloudme.com/path/', 'webdav.cloudme.com'],
+        ['https://0123abcd.r2.cloudflarestorage.com', '0123abcd.r2.cloudflarestorage.com'],
+        ['nas.example.net/user/dav', 'nas.example.net'],
+        ['minio.lan:9000', 'minio.lan'],
+        ['localhost:9000', 'localhost'],
+        ['s3.example.com?X-Amz-Credential=secret', 's3.example.com'],
+        ['s3.example.com:9000/b?x=1#f', 's3.example.com'],
+        ['https://s3.example.com/b?X-Amz-Credential=secret', 's3.example.com'],
+        ['[::1]:7480', '::1'],
+        ['[::1]', '::1'],
+        ['http://[2001:db8::5]:9000/bucket', '2001:db8::5'],
+        ['2001:db8::1', '2001:db8::1'],
+        ['ftp.example.org', 'ftp.example.org'],
+        // Credentials before the host never reach the DNS row, cut at the last `@`.
+        ['alice:p@ss@minio.lan:9000', 'minio.lan'],
+        ['alice:p/ss@minio.lan:9000/bucket', 'minio.lan'],
+        ['https://alice:p@ss@minio.lan/bucket', 'minio.lan'],
+        ['alice@[::1]:7480', '::1'],
+        // A query or fragment always ends the host, `@` in it included.
+        ['minio.lan?token=public@private-token.example', 'minio.lan'],
+        ['minio.lan#a@b.example', 'minio.lan'],
+        ['https://alice:s3cr3t@minio.lan/b?X-Amz-Signature=deadbeef', 'minio.lan'],
+        ['bücher.example', 'bücher.example'],
+        // An `@` in the path is path: the host ends at the first `/`.
+        ['nas.example.net/user/dav@ftp.example.org', 'nas.example.net'],
+        ['minio.lan:9000/a@b', 'minio.lan'],
+        // A full URL with credentials, an IPv6 host, a port and a token query.
+        ['https://user:pw@[2001:db8::1]:8443/dav?access_token=private-value', '2001:db8::1'],
+        // What is left is not a host: no host is named rather than a fragment.
+        ['alice:p?ss@minio.lan', null],
+        ['not a host', null],
+        ['', null],
+    ])('%s -> %s', (server, hostname) => {
+        expect(dnsLogHostname(server)).toBe(hostname);
+    });
+});
+
+describe('settleDnsLookup', () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('answers with the address the lookup gives', async () => {
+        expect(await settleDnsLookup(Promise.resolve('203.0.113.7'), () => false)).toEqual({ kind: 'resolved', ip: '203.0.113.7' });
+    });
+
+    it('answers with the lookup error', async () => {
+        expect(await settleDnsLookup(Promise.reject(new Error('DNS resolution failed')), () => false))
+            .toEqual({ kind: 'failed', error: 'Error: DNS resolution failed' });
+    });
+
+    it('stops waiting after the timeout when the lookup never answers', async () => {
+        vi.useFakeTimers();
+        let outcome: unknown;
+        void settleDnsLookup(new Promise<string>(() => {}), () => false).then((o) => { outcome = o; });
+        await vi.advanceTimersByTimeAsync(DNS_LOG_TIMEOUT_MS - 1);
+        expect(outcome).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(outcome).toEqual({ kind: 'timed_out' });
+    });
+
+    it('stops waiting as soon as the connect is cancelled', async () => {
+        vi.useFakeTimers();
+        let cancelled = false;
+        let outcome: unknown;
+        void settleDnsLookup(new Promise<string>(() => {}), () => cancelled).then((o) => { outcome = o; });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(outcome).toBeUndefined();
+        cancelled = true;
+        await vi.advanceTimersByTimeAsync(100);
+        expect(outcome).toEqual({ kind: 'stopped' });
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('does not wait at all for a connect already cancelled', async () => {
+        expect(await settleDnsLookup(new Promise<string>(() => {}), () => true)).toEqual({ kind: 'stopped' });
+    });
+
+    it('handles a lookup that rejects after a cancel stopped the wait', async () => {
+        const unhandled: unknown[] = [];
+        const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+        process.on('unhandledRejection', onUnhandled);
+        try {
+            let reject!: (error: Error) => void;
+            const lookup = new Promise<string>((_, fail) => { reject = fail; });
+            expect(await settleDnsLookup(lookup, () => true)).toEqual({ kind: 'stopped' });
+            reject(new Error('DNS resolution failed'));
+            await new Promise((r) => setTimeout(r, 20));
+            expect(unhandled).toEqual([]);
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+        }
     });
 });
