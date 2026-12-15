@@ -327,6 +327,28 @@ jobs:
             exit 1
           fi
 
+  runner-lifetime-probe:
+    # TEMPORARY diagnostic, removed before merge: do ubuntu-latest runners
+    # die about 56 minutes after job start whatever the job does?
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [idle-1, idle-2, idle-3, cpu-1, cpu-2, cpu-3]
+    steps:
+      - name: Stay alive for 70 minutes
+        run: |
+          nproc; free -m
+          if [[ "${{ matrix.load }}" == cpu-* ]]; then
+            for i in $(seq "$(nproc)"); do (while :; do :; done) & done
+          fi
+          end=$((SECONDS + 4200))
+          while [ "$SECONDS" -lt "$end" ]; do
+            echo "alive $(date -u +%H:%M:%S) load=$(cut -d' ' -f1 /proc/loadavg)"
+            sleep 60
+          done
+
   coverage:
     # The same ~5000 tests already run uninstrumented in build.yml on every
     # pull request; under llvm-cov instrumentation they took 41 minutes and,
