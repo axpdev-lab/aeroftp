@@ -348,8 +348,13 @@ function checkGitConfigIsolation() {
       providerCmds.includes('verify_confirmed_push_binding(') &&
       providerCmds.includes('validate_push_target_matches_upload_branch(') &&
       providerCmds.includes('validate_github_push_urls(') &&
-      providerCmds.includes('crate::coding_git::sanitize_git_stderr(') &&
-      providerCmds.includes('crate::coding_git::redact_config_values(') &&
+      providerCmds.includes('dispatch_github_push(') &&
+      providerCmds.includes('github_push_failure_message(') &&
+      providerCmds.includes('fn test_push_failure_error_never_repeats_a_config_value') &&
+      providerCmds.includes('fn test_push_failure_message_never_carries_stderr') &&
+      providerCmds.includes('GIT_CONFIG_COUNT') &&
+      providerCmds.includes('aeroftp-push/') &&
+      codingGit.includes('fn redact_config_values(') &&
       /pub\(crate\) fn sanitize_git_stderr\([^\n]*\n(?:(?!\n\}\n)[\s\S])*?sanitize_git_error_urls\(/.test(codingGit) &&
       providerCmds.includes('^{{commit}}:refs/heads/') &&
       providerCmds.includes('&push_refspec') &&
