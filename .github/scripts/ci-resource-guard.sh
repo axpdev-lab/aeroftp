@@ -10,7 +10,8 @@
 # starve until GitHub reports "lost communication" and discards the log.
 #
 # Usage: ci-resource-guard.sh &   (from the step that does the heavy work)
-# Sourcing it only defines the functions (the tests do that).
+# Sourcing it skips the monitor loop (the tests do that); it still turns on
+# set -u and reads GUARD_INTERVAL and GUARD_FLOOR_MB in the calling shell.
 set -u
 INTERVAL=${GUARD_INTERVAL:-15}
 FLOOR_MB=${GUARD_FLOOR_MB:-1200}
