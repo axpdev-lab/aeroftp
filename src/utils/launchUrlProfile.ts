@@ -241,9 +241,12 @@ export const s3EffectiveRegionsMatch = (
 
 /** Whether an open session already is the one a launch URL names, so a
  *  second launch switches to it instead of opening a duplicate tab. Another
- *  bucket, S3 endpoint or branch on the same server is another session. */
-export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequest): boolean => {
+ *  bucket, S3 endpoint or branch on the same server is another session.
+ *  `effectiveBranch` is the branch the connection will actually use (the
+ *  saved profile's when the link names none), overriding the link's own. */
+export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequest, effectiveBranch?: string): boolean => {
   const target = launchEndpoint(req);
+  if (effectiveBranch !== undefined) target.branch = effectiveBranch;
   const protocol = params.protocol || 'ftp';
   const side = sideHostPort(protocol, { host: params.server, port: params.port, options: params.options });
   const targetSide = sideHostPort(target.protocol, { host: req.server, port: req.port, options: req.options });

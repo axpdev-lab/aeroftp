@@ -112,6 +112,13 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(openSessionMatchesLaunch(repo({ username: '' }), link({}))).toBe(true);
     expect(openSessionMatchesLaunch(repo({ username: '' }), req({ protocol: 'github', server: 'owner/repo', username: 'token', options: {} }))).toBe(true);
     expect(openSessionMatchesLaunch(repo({ username: 'bot' }), link({}))).toBe(false);
+
+    // Once the saved profile supplies the effective branch, an omitted or empty
+    // URL branch reuses that exact session, never one on another branch.
+    const main = repo({ options: { githubBranch: 'main' } });
+    expect(openSessionMatchesLaunch(main, link({ githubBranch: '' }), 'main')).toBe(true);
+    expect(openSessionMatchesLaunch(main, link({}), 'main')).toBe(true);
+    expect(openSessionMatchesLaunch(main, link({ githubBranch: '' }), 'dev')).toBe(false);
   });
 
   it('keeps the case of an S3 endpoint path, not of its scheme and host', () => {
@@ -415,6 +422,14 @@ describe('launchFolderToOpen', () => {
     expect(remote).toMatch(/const match = all\.find\(s => savedProfileMatchesLaunch\(s, req\)\);\s*matchedProfile = match;/);
     expect(remote).not.toMatch(/req\.initialPath \|\| '\/'/);
     expect(saved + remote).not.toMatch(/!== '\/'/);
+    // An empty ?branch= is omitted on a fresh connect too: it must not clear
+    // the matched profile's pinned branch while its credential is reused.
+    expect(remote).toContain('const launchOptions = { ...req.options };');
+    expect(remote).toContain("if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;");
+    expect(remote).toContain('options: launchOptions,');
+    expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
+    expect(remote).toContain('openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch)');
+    expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');
   });

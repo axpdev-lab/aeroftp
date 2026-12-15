@@ -33,8 +33,8 @@ const definedEntries = (obj: Record<string, unknown>): Record<string, unknown> =
  *  target as the incoming launch URL. Target-identifying fields agree on both
  *  sides, including when one is absent. A link folder must name the same
  *  normalized start folder, and a launch URL cannot downgrade the saved
- *  transport: an edited profile or a hash collision never merges its
- *  AeroCrypt overlay or stored credential onto another target or cleartext
+ *  transport: an edited profile never merges its AeroCrypt overlay or stored
+ *  credential onto another target or cleartext
  *  transport. */
 const profileMatchesSaveTarget = (
     existing: ServerProfile,
@@ -110,6 +110,7 @@ export async function saveLaunchUrlProfile(
     // previously saved options for the same target.
     const { launchSecret: _handle, ...rawProfileOptions } = (request.options ?? {}) as Record<string, unknown>;
     const urlOptions = definedEntries(rawProfileOptions);
+    if (urlOptions.githubBranch === '') delete urlOptions.githubBranch;
     const mergedOptions = {
         ...((existing?.options ?? {}) as Record<string, unknown>),
         ...urlOptions,

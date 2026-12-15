@@ -543,6 +543,11 @@ describe('CodeRabbit review regressions', () => {
         expect(unspecified.id).toBe(existing.id);
         expect(unspecified.options?.githubBranch).toBe('main');
 
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r3-empty' });
+        const empty = await saveLaunchUrlProfile({ ...request, options: { githubBranch: '' } }, '', undefined);
+        expect(empty.id).toBe(existing.id);
+        expect(empty.options?.githubBranch).toBe('main');
+
         const defaultBranch = { ...existing, id: `srv_${protocol}_default`, options: {} } as ServerProfile;
         readForWrite.mockResolvedValue({ profiles: [defaultBranch], userId: 1, revision: 'r4' });
         const explicit = await saveLaunchUrlProfile(request, 'Explicit branch', undefined);
