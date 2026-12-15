@@ -670,16 +670,26 @@ pub async fn stop_all() -> Result<(), Vec<String>> {
     }
 }
 
+/// Request the SIGTERM for a vault mount child through `send`, only when `pid`
+/// names one single process: 0 and anything an `as` cast would wrap into a
+/// process group never reach it.
+#[cfg(unix)]
+fn request_vault_mount_sigterm(pid: u32, send: impl FnOnce(libc::pid_t)) {
+    if let Some(raw_pid) = crate::util::pid::single_process_pid(pid) {
+        send(raw_pid);
+    }
+}
+
 /// SIGTERM the child, wait up to 5s for a graceful FUSE unmount, then force-kill.
 /// Returns `true` only when the child has actually exited.
 async fn terminate(entry: &mut ActiveVaultMount) -> bool {
     #[cfg(unix)]
-    // SAFETY: entry.pid is checked > 0, SIGTERM is a valid signal number, and kill takes no pointers.
-    unsafe {
-        if entry.pid > 0 {
-            libc::kill(entry.pid as i32, libc::SIGTERM);
+    request_vault_mount_sigterm(entry.pid, |raw_pid| {
+        // SAFETY: request_vault_mount_sigterm passes only a pid in 1..=pid_t::MAX, so SIGTERM targets that one process, never a group; kill takes no pointers.
+        unsafe {
+            libc::kill(raw_pid, libc::SIGTERM);
         }
-    }
+    });
     #[cfg(not(unix))]
     {
         let _ = entry.child.start_kill();
@@ -728,6 +738,36 @@ pub async fn open_in_file_manager(key: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pids `request_vault_mount_sigterm` asks to signal, recorded instead of sent.
+    #[cfg(unix)]
+    fn vault_mount_sigterm_requests(pid: u32) -> Vec<libc::pid_t> {
+        let mut sent = Vec::new();
+        request_vault_mount_sigterm(pid, |raw_pid| sent.push(raw_pid));
+        sent
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_mount_stop_requests_sigterm_only_for_a_single_process_pid() {
+        assert_eq!(vault_mount_sigterm_requests(4242), vec![4242]);
+        assert_eq!(
+            vault_mount_sigterm_requests(libc::pid_t::MAX as u32),
+            vec![libc::pid_t::MAX]
+        );
+        assert!(
+            vault_mount_sigterm_requests(0).is_empty(),
+            "0 is our own group"
+        );
+        assert!(
+            vault_mount_sigterm_requests(libc::pid_t::MAX as u32 + 1).is_empty(),
+            "pid_t::MAX + 1 would wrap to a negative group id"
+        );
+        assert!(
+            vault_mount_sigterm_requests(u32::MAX).is_empty(),
+            "u32::MAX would wrap to -1, every signalable process"
+        );
+    }
 
     /// stop_all runs terminate inside block_on on the main thread during
     /// exit_app: a child that survives SIGKILL must not hang the quit. Every

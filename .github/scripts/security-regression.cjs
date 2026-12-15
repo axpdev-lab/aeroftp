@@ -287,6 +287,88 @@ function checkCurve25519LockGuard() {
   }
 }
 
+function checkGitConfigIsolation() {
+  const codingGitFile = 'src-tauri/src/coding_git.rs';
+  const contextIntelFile = 'src-tauri/src/context_intelligence.rs';
+  const providerCmdsFile = 'src-tauri/src/provider_commands.rs';
+
+  const codingGit = read(codingGitFile);
+  const contextIntel = read(contextIntelFile);
+  const providerCmds = read(providerCmdsFile);
+
+  const requiredCodingGitTokens = [
+    '.env("GIT_CONFIG_NOSYSTEM", "1")',
+    '.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)',
+    '.env("GIT_NO_LAZY_FETCH", "1")',
+    '.env("GIT_NO_REPLACE_OBJECTS", "1")',
+    '.env("GIT_PROTOCOL_FROM_USER", "0")',
+    '("core.fsmonitor", "false")',
+    '("core.hooksPath", NULL_DEVICE)',
+    '("log.showSignature", "false")',
+    '("protocol.allow", "never")',
+    '("protocol.ext.allow", "never")',
+    '"--no-textconv"',
+    '"--no-ext-diff"',
+    '"--no-show-signature"',
+    '"--ignore-submodules=dirty"',
+    'if !repo_root.starts_with(&workspace_root)',
+    'collect_dynamic_config_overrides',
+    'has_intermediate_dotgit',
+    'dotgit_resolves_to',
+    'canonicalize_plain',
+    'reject_disabled_filters_for_stage',
+    'reject_outgoing_lfs_push_for_commit',
+    'committed_tree_paths_match_lfs_filter',
+    'run_effective_config_only_git_output',
+    'reject_unsafe_repo_push_config',
+    'redact_git_config_key',
+    'sanitize_git_error_urls',
+  ];
+
+  for (const token of requiredCodingGitTokens) {
+    assert(
+      codingGit.includes(token),
+      `git config isolation regression: missing token in ${codingGitFile}: ${token}`
+    );
+  }
+
+  assert(
+    contextIntel.includes('crate::coding_git::validate_git_context_root(') &&
+      contextIntel.includes('crate::coding_git::run_isolated_git_output(') &&
+      !contextIntel.includes('std::process::Command::new("git")'),
+    `git config isolation regression: ${contextIntelFile} must use shared isolated git helpers`
+  );
+
+  assert(
+    providerCmds.includes('crate::coding_git::run_isolated_git_output(') &&
+      providerCmds.includes('crate::coding_git::validate_git_context_root(') &&
+      providerCmds.includes('crate::coding_git::reject_unsafe_repo_push_config(') &&
+      providerCmds.includes('crate::coding_git::reject_outgoing_lfs_push_for_commit(') &&
+      providerCmds.includes('resolve_github_push_target(') &&
+      providerCmds.includes('verify_confirmed_push_binding(') &&
+      providerCmds.includes('validate_push_target_matches_upload_branch(') &&
+      providerCmds.includes('validate_github_push_urls(') &&
+      providerCmds.includes('dispatch_github_push(') &&
+      providerCmds.includes('github_push_failure_message(') &&
+      providerCmds.includes('fn test_push_failure_error_never_repeats_a_config_value') &&
+      providerCmds.includes('fn test_push_failure_message_never_carries_stderr') &&
+      providerCmds.includes('GIT_CONFIG_COUNT') &&
+      providerCmds.includes('aeroftp-push-') &&
+      codingGit.includes('fn redact_config_values(') &&
+      /pub\(crate\) fn sanitize_git_stderr\([^\n]*\n(?:(?!\n\}\n)[\s\S])*?sanitize_git_error_urls\(/.test(codingGit) &&
+      providerCmds.includes('^{{commit}}:refs/heads/') &&
+      providerCmds.includes('&push_refspec') &&
+      providerCmds.includes('push_url_matches_github_repo(') &&
+      providerCmds.includes('"protocol.allow=never"') &&
+      providerCmds.includes('"protocol.ext.allow=never"') &&
+      providerCmds.includes('"--no-verify"') &&
+      providerCmds.includes('"--no-signed"') &&
+      providerCmds.includes('"--no-follow-tags"') &&
+      providerCmds.includes('"--recurse-submodules=no"'),
+    `git config isolation regression: ${providerCmdsFile} must isolate read-only git inspection and harden github_push_local`
+  );
+}
+
 function run() {
   const checks = [
     ['curve25519-dalek lock guard (RUSTSEC-2026-0620)', checkCurve25519LockGuard],
@@ -295,6 +377,7 @@ function run() {
     ['OAuth/settings leak guard', checkOauthSettingsLeakGuard],
     ['Settings vault migration', checkSettingsVaultMigration],
     ['Plugin sandbox constraints', checkPluginSandboxConstraints],
+    ['Git config isolation', checkGitConfigIsolation],
   ];
 
   console.log('=== Security Regression Suite (MVP) ===');

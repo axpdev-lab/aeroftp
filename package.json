@@ -56,7 +56,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "react-markdown": "^10.1.0",
-    "react-virtuoso": "^4.18.22",
+    "react-virtuoso": "^4.18.26",
     "remark-gfm": "^4.0.1"
   },
   "devDependencies": {
@@ -68,13 +68,13 @@
     "@vitejs/plugin-react": "^6.2.1",
     "autoprefixer": "^10.7.1",
     "cross-env": "^10.1.0",
-    "jsdom": "31.0.1",
+    "jsdom": "31.2.0",
     "patch-package": "^8.0.1",
     "postcss": "^8.5.34",
     "tailwindcss": "^3.4.1",
     "tsx": "4.23.15",
     "typescript": "^7.0.2",
-    "vite": "^8.4.0",
+    "vite": "^8.4.2",
     "vitest": "^5.1.2",
     "yaml": "^2.9.0"
   },

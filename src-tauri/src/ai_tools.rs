@@ -2655,8 +2655,10 @@ async fn execute_ai_tool_of_turn(
         // The cancel point inside the tool ends a loop between two items; a
         // tool waiting on one request (a large remote read) ends here, the
         // way a cancelled `ai_chat` ends: the request is dropped, and what
-        // the tool had done stays done. A blocking step that has started
-        // runs to its end on the blocking pool, and its result is discarded.
+        // the tool had done stays done. A queued blocking step that has not
+        // started checks the token at closure entry and does not start; one
+        // that has already started runs to its end on the blocking pool, and
+        // its result is discarded.
         Some(token) => tokio::select! {
             _ = token.cancelled() => Err(crate::ai_core::tools::CANCELLED.to_string()),
             res = dispatch => res.map_err(|e| e.to_string()),

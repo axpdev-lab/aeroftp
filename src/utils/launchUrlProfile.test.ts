@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchFolderMatchesProfile, launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -112,6 +112,13 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(openSessionMatchesLaunch(repo({ username: '' }), link({}))).toBe(true);
     expect(openSessionMatchesLaunch(repo({ username: '' }), req({ protocol: 'github', server: 'owner/repo', username: 'token', options: {} }))).toBe(true);
     expect(openSessionMatchesLaunch(repo({ username: 'bot' }), link({}))).toBe(false);
+
+    // Once the saved profile supplies the effective branch, an omitted or empty
+    // URL branch reuses that exact session, never one on another branch.
+    const main = repo({ options: { githubBranch: 'main' } });
+    expect(openSessionMatchesLaunch(main, link({ githubBranch: '' }), 'main')).toBe(true);
+    expect(openSessionMatchesLaunch(main, link({}), 'main')).toBe(true);
+    expect(openSessionMatchesLaunch(main, link({ githubBranch: '' }), 'dev')).toBe(false);
   });
 
   it('keeps the case of an S3 endpoint path, not of its scheme and host', () => {
@@ -147,6 +154,129 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
     expect(savedProfileMatchesLaunch(minio, req({}))).toBe(true);
     expect(savedProfileMatchesLaunch(minio, req({ options: { bucket: 'b1', endpoint: 'https://MINIO.example.com/' } }))).toBe(true);
     expect(savedProfileMatchesLaunch(minio, req({ options: { bucket: 'b1', endpoint: 'https://other.example.com' } }))).toBe(false);
+  });
+
+  it('refuses to match a saved HTTPS WebDAV or TLS FTP profile when the launch link downgrades to cleartext', () => {
+    const httpsDav = {
+      id: 'dav-https',
+      name: 'DAV HTTPS',
+      protocol: 'webdav',
+      host: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'https' },
+    } as ServerProfile;
+    const autoDav443 = {
+      ...httpsDav,
+      id: 'dav-auto',
+      options: { webdavScheme: 'auto' },
+    } as ServerProfile;
+    const implicitDav443 = {
+      ...httpsDav,
+      id: 'dav-default',
+      options: undefined,
+    } as ServerProfile;
+    const httpLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'http' },
+    });
+    const httpsLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: { webdavScheme: 'https' },
+    });
+    const bareWebdavLink = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 443,
+      username: 'alice',
+      options: {},
+    });
+
+    expect(savedProfileMatchesLaunch(httpsDav, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(autoDav443, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(implicitDav443, httpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch(httpsDav, httpsLink)).toBe(true);
+    expect(savedProfileMatchesLaunch(httpsDav, bareWebdavLink)).toBe(true);
+
+    // An explicitly plain HTTP profile still matches an http:// link.
+    const plainDav = {
+      ...httpsDav,
+      id: 'dav-http',
+      port: 80,
+      options: { webdavScheme: 'http' },
+    } as ServerProfile;
+    const http80Link = req({
+      protocol: 'webdav',
+      server: 'dav.example.com',
+      port: 80,
+      username: 'alice',
+      options: { webdavScheme: 'http' },
+    });
+    expect(savedProfileMatchesLaunch(plainDav, http80Link)).toBe(true);
+
+    // TLS FTP profile must not match a cleartext tlsMode=none link.
+    const ftpesProfile = {
+      id: 'ftp-tls',
+      name: 'FTPES',
+      protocol: 'ftp',
+      host: 'ftp.example.com',
+      port: 21,
+      username: 'alice',
+      options: { tlsMode: 'explicit' },
+    } as ServerProfile;
+    const plainFtpLink = req({
+      protocol: 'ftp',
+      server: 'ftp.example.com',
+      port: 21,
+      username: 'alice',
+      options: { tlsMode: 'none' },
+    });
+    expect(savedProfileMatchesLaunch(ftpesProfile, plainFtpLink)).toBe(false);
+    // A legacy profile with no stored mode uses explicit TLS, just like the
+    // connection defaults. Only an explicitly plain profile may match.
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: undefined }, plainFtpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: { tlsMode: '' } as unknown as ServerProfile['options'] }, plainFtpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: { tlsMode: 'none' } }, plainFtpLink)).toBe(true);
+  });
+
+  it('uses the backend automatic HTTP rule for local WebDAV hosts on nonstandard ports', () => {
+    const local = {
+      id: 'dav-local', name: 'Local DAV', protocol: 'webdav', host: 'localhost', port: 1900,
+      username: 'alice', options: { webdavScheme: 'auto' },
+    } as ServerProfile;
+    const link = req({
+      protocol: 'webdav', server: 'localhost', port: 1900, username: 'alice', options: { webdavScheme: 'http' },
+    });
+
+    expect(savedProfileMatchesLaunch(local, link)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...local, options: undefined }, link)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...local, options: { webdavScheme: 'https' } }, link)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...local, port: 443 }, { ...link, port: 443 })).toBe(false);
+  });
+
+  it('normalizes the saved start folder for save matching without blocking launch deep links', () => {
+    const saved = {
+      id: 'dav-folder', name: 'DAV folder', protocol: 'webdav', host: 'dav.example.com', port: 443,
+      username: 'alice', initialPath: '/home/{username}/', options: { webdavScheme: 'https' },
+    } as ServerProfile;
+    const same = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/home/alice/', options: { webdavScheme: 'https' } });
+    const other = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/other', options: { webdavScheme: 'https' } });
+    const absent = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: undefined, options: { webdavScheme: 'https' } });
+
+    expect(savedProfileMatchesLaunch(saved, same)).toBe(true);
+    expect(savedProfileMatchesLaunch(saved, other)).toBe(true);
+    expect(savedProfileMatchesLaunch(saved, absent)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: '/Home/alice' }, same)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: undefined }, other)).toBe(true);
+    expect(savedProfileMatchesLaunch({ ...saved, initialPath: '/' }, { ...other, initialPath: '/reports' })).toBe(true);
+    const literalTemplate = req({ protocol: 'webdav', server: 'dav.example.com', port: 443, username: 'alice', initialPath: '/home/{username}', options: { webdavScheme: 'https' } });
+    expect(launchFolderMatchesProfile(saved, literalTemplate)).toBe(true);
   });
 });
 
@@ -297,6 +427,14 @@ describe('launchFolderToOpen', () => {
     expect(remote).toMatch(/const match = all\.find\(s => savedProfileMatchesLaunch\(s, req\)\);\s*matchedProfile = match;/);
     expect(remote).not.toMatch(/req\.initialPath \|\| '\/'/);
     expect(saved + remote).not.toMatch(/!== '\/'/);
+    // An empty ?branch= is omitted on a fresh connect too: it must not clear
+    // the matched profile's pinned branch while its credential is reused.
+    expect(remote).toContain('const launchOptions = { ...req.options };');
+    expect(remote).toContain("if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;");
+    expect(remote).toContain('options: launchOptions,');
+    expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
+    expect(remote).toContain('openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch)');
+    expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');
   });

@@ -257,15 +257,19 @@ mod win {
     }
 
     /// The current process token's user SID, kept alive by the buffer it
-    /// points into.
+    /// points into. Backed by `Vec<u64>` so the buffer is 8-byte aligned
+    /// (`align_of::<u64>() >= align_of::<TOKEN_USER>()`), matching the
+    /// `FILE_RENAME_INFO` precedent in `bridge_shared.rs`.
     struct TokenUserSid {
-        buffer: Vec<u8>,
+        buffer: Vec<u64>,
     }
+
+    const _: () = assert!(core::mem::align_of::<u64>() >= core::mem::align_of::<TOKEN_USER>());
 
     impl TokenUserSid {
         fn query() -> Result<Self, String> {
             // SAFETY: raw is a live out-parameter for the current process token;
-            // needed is checked before sizing the buffer for the second call.
+            // needed is checked before sizing the aligned u64 buffer for the second call.
             unsafe {
                 let mut raw = HANDLE(core::ptr::null_mut());
                 OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)
@@ -282,7 +286,8 @@ mod win {
                     ));
                 }
 
-                let mut buffer = vec![0u8; needed as usize];
+                let words = (needed as usize).div_ceil(core::mem::size_of::<u64>());
+                let mut buffer = vec![0u64; words];
                 GetTokenInformation(
                     token.0,
                     TokenUser,
@@ -298,24 +303,28 @@ mod win {
 
         /// SID pointer into the owned buffer; valid as long as `self` is.
         fn psid(&self) -> PSID {
-            // SAFETY: the buffer was filled by GetTokenInformation(TokenUser)
-            // and its size checked, so it starts with a TOKEN_USER whose Sid
-            // points inside it.
+            // SAFETY: `self.buffer` is `Vec<u64>` (alignment >= align_of::<TOKEN_USER>(),
+            // checked at compile time above), filled by GetTokenInformation(TokenUser),
+            // and its byte length was verified >= size_of::<TOKEN_USER>(), so it starts
+            // with a properly aligned TOKEN_USER whose Sid points inside the buffer.
             unsafe { (*(self.buffer.as_ptr() as *const TOKEN_USER)).User.Sid }
         }
     }
 
-    /// A well-known SID (SYSTEM, Administrators) materialised in a local buffer.
+    /// A well-known SID (SYSTEM, Administrators) materialised in a local
+    /// 8-byte-aligned buffer (Windows SIDs require at least DWORD alignment).
     struct WellKnownSid {
-        buffer: Vec<u8>,
+        buffer: Vec<u64>,
     }
 
     impl WellKnownSid {
         fn new(kind: WELL_KNOWN_SID_TYPE) -> Result<Self, String> {
-            let mut buffer = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+            let words = (SECURITY_MAX_SID_SIZE as usize).div_ceil(core::mem::size_of::<u64>());
+            let mut buffer = vec![0u64; words];
             let mut size = SECURITY_MAX_SID_SIZE;
-            // SAFETY: buffer has SECURITY_MAX_SID_SIZE bytes, size starts at
-            // that capacity, and its pointer is writable for this call.
+            // SAFETY: buffer holds at least SECURITY_MAX_SID_SIZE bytes with
+            // 8-byte alignment, size starts at SECURITY_MAX_SID_SIZE, and its
+            // pointer is writable for this call.
             unsafe {
                 CreateWellKnownSid(
                     kind,
@@ -325,7 +334,7 @@ mod win {
                 )
                 .map_err(|e| format!("CreateWellKnownSid({}) failed: {e}", kind.0))?;
             }
-            buffer.truncate(size as usize);
+            buffer.truncate((size as usize).div_ceil(core::mem::size_of::<u64>()));
             Ok(Self { buffer })
         }
 
@@ -697,6 +706,38 @@ mod win {
         match probe {
             Ok(()) => true,
             Err(e) => e.raw_os_error() != Some(ERROR_ACCESS_DENIED.0 as i32),
+        }
+    }
+
+    #[cfg(test)]
+    mod sid_buffer_tests {
+        use super::*;
+
+        /// Alignment the allocator must honour for a buffer: its element
+        /// type's, which a pointer that happens to be aligned cannot prove.
+        fn element_align<T>(_: &[T]) -> usize {
+            core::mem::align_of::<T>()
+        }
+
+        #[test]
+        fn the_token_user_buffer_element_is_aligned_for_token_user() {
+            let sid = TokenUserSid::query().expect("query the current token's user");
+            assert!(
+                element_align(&sid.buffer) >= core::mem::align_of::<TOKEN_USER>(),
+                "TokenUserSid is read as a TOKEN_USER, so its storage must carry that alignment"
+            );
+            assert!(!sid.psid().0.is_null());
+        }
+
+        #[test]
+        fn the_well_known_sid_buffer_element_is_at_least_dword_aligned() {
+            for kind in [WinLocalSystemSid, WinBuiltinAdministratorsSid] {
+                let sid = WellKnownSid::new(kind).expect("create a well-known SID");
+                assert!(
+                    element_align(&sid.buffer) >= core::mem::align_of::<u32>(),
+                    "a SID needs DWORD alignment, so its storage must carry it"
+                );
+            }
         }
     }
 }

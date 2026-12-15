@@ -1754,6 +1754,7 @@ const App: React.FC = () => {
   const [gitHubSyncWarning, setGitHubSyncWarning] = useState<{
     unpushedCount: number;
     branch: string;
+    canPushFirst: boolean;
     resolve: (action: 'push' | 'continue' | 'cancel') => void;
   } | null>(null);
   // SEC-P1-06: TOFU host key dialog state
@@ -16191,20 +16192,45 @@ const App: React.FC = () => {
               repo_matches?: boolean;
               unpushed_count?: number;
               branch?: string;
+              push_branch?: string | null;
+              push_matches_upload_branch?: boolean;
+              expected_repo?: string;
+              expected_source_oid?: string | null;
             }>('github_check_local_sync', { localPath: panel.currentPath });
-            if (syncStatus.is_local_repo && syncStatus.repo_matches && (syncStatus.unpushed_count || 0) > 0) {
+            if (
+              syncStatus.is_local_repo &&
+              syncStatus.repo_matches &&
+              (syncStatus.unpushed_count || 0) > 0
+            ) {
+              // The warning (Continue / Cancel) shows whenever local commits are
+              // missing from the connected branch; Push First only when the push
+              // is bound to that branch, repository and commit.
+              const confirmedBranch =
+                syncStatus.push_matches_upload_branch === true &&
+                syncStatus.push_branch &&
+                syncStatus.push_branch === syncStatus.branch &&
+                syncStatus.expected_repo &&
+                syncStatus.expected_source_oid
+                  ? syncStatus.push_branch
+                  : null;
               const action = await new Promise<'push' | 'continue' | 'cancel'>((resolve) => {
                 setGitHubSyncWarning({
                   unpushedCount: syncStatus.unpushed_count!,
-                  branch: syncStatus.branch || 'main',
+                  branch: confirmedBranch ?? syncStatus.branch ?? '',
+                  canPushFirst: confirmedBranch !== null,
                   resolve,
                 });
               });
               setGitHubSyncWarning(null);
               if (action === 'cancel') return;
-              if (action === 'push') {
+              if (action === 'push' && confirmedBranch !== null) {
                 try {
-                  await invoke('github_push_local', { localPath: panel.currentPath });
+                  await invoke('github_push_local', {
+                    localPath: panel.currentPath,
+                    expectedRepo: syncStatus.expected_repo,
+                    expectedBranch: confirmedBranch,
+                    expectedSourceOid: syncStatus.expected_source_oid,
+                  });
                   notify.success('Local commits pushed to GitHub');
                 } catch (e) {
                   notify.error('Push failed', String(e));
@@ -20308,19 +20334,10 @@ const App: React.FC = () => {
     const defaultPort = manifestDefaultPort(targetProtocol);
     const targetPort = req.port || defaultPort;
     const targetUser = req.username || '';
+    const launchPhase = remoteConnectPhaseVersionRef.current;
 
-    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req));
-
-    if (existingSession) {
-      setShowConnectionScreen(false);
-      setShowRemotePanel(true);
-      setShowLocalPreview(false);
-      if (!await switchSession(existingSession.id)) return;
-      const folder = launchFolderToOpen(req.initialPath);
-      if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
-      return;
-    }
-
+    const launchOptions = { ...req.options };
+    if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;
     const params: ConnectionParams = {
       server: req.server,
       username: targetUser,
@@ -20329,13 +20346,14 @@ const App: React.FC = () => {
       port: targetPort,
       displayName: req.server,
       providerId: req.providerId,
-      options: { ...req.options },
+      options: launchOptions,
     };
 
     // A link whose secret came from the environment has no password here by
     // design: provider_connect reads it in Rust through the handle, so no
     // saved profile's secret stands in for it.
     let matchedProfile: ServerProfile | undefined;
+    let needsSavedPassword = false;
     if (!params.password && !req.options?.launchSecret) {
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
       const match = all.find(s => savedProfileMatchesLaunch(s, req));
@@ -20347,7 +20365,7 @@ const App: React.FC = () => {
         params.providerId = match.providerId ?? req.providerId;
         params.options = {
           ...match.options,
-          ...req.options,
+          ...launchOptions,
           allowScpFallback: match.options?.allowScpFallback ?? req.options?.allowScpFallback,
         };
         // A connect whose saved password stays in Rust asks provider_connect
@@ -20356,16 +20374,32 @@ const App: React.FC = () => {
           params.password = '';
           params.useSavedCredential = true;
         } else {
-          try {
-            const stored = await getCredentialWithRetry(`server_${match.id}`, 2);
-            if (stored) params.password = stored;
-          } catch {
-            // Vault lookup failed or no stored password
-          }
+          needsSavedPassword = true;
         }
       }
     }
 
+    if (launchPhase !== remoteConnectPhaseVersionRef.current) return;
+    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch));
+
+    if (existingSession) {
+      setShowConnectionScreen(false);
+      setShowRemotePanel(true);
+      setShowLocalPreview(false);
+      if (!await switchSession(existingSession.id)) return;
+      const folder = launchFolderToOpen(req.initialPath);
+      if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
+      return;
+    }
+
+    if (needsSavedPassword && matchedProfile) {
+      try {
+        const stored = await getCredentialWithRetry(`server_${matchedProfile.id}`, 2);
+        if (stored) params.password = stored;
+      } catch {
+        // Vault lookup failed or no stored password
+      }
+    }
     await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });
   };
 
@@ -21247,7 +21281,7 @@ const App: React.FC = () => {
           <GitHubLocalSyncWarning
             unpushedCount={gitHubSyncWarning.unpushedCount}
             branch={gitHubSyncWarning.branch}
-            onPushFirst={() => gitHubSyncWarning.resolve('push')}
+            onPushFirst={gitHubSyncWarning.canPushFirst ? () => gitHubSyncWarning.resolve('push') : undefined}
             onContinue={() => gitHubSyncWarning.resolve('continue')}
             onCancel={() => gitHubSyncWarning.resolve('cancel')}
           />
