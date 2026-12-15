@@ -458,4 +458,81 @@ describe('ConnectUrlModal', () => {
         const fi = JSON.parse(readFileSync(resolve(__dirname, '../i18n/locales/fi.json'), 'utf8'));
         expect(fi.translations.connectUrl.saveToServers).toBe('Tallenna Omiin palvelimiin');
     });
+
+    it('keeps suggestions closed on empty input, opens while typing or on demand, and hides once a scheme is complete', async () => {
+        await render(() => {});
+        const el = input();
+        // Closed on mount and on focus while empty.
+        expect(host.querySelector('ul')).toBeNull();
+        await act(async () => { el.focus(); });
+        expect(host.querySelector('ul')).toBeNull();
+
+        // Typing a fragment opens filtered suggestions.
+        await typeInto(el, 'sf');
+        expect(host.querySelector('ul')).not.toBeNull();
+        expect(host.querySelectorAll('ul li').length).toBeGreaterThan(0);
+
+        // Once a full scheme:// is present, suggestions and chevron disappear.
+        await typeInto(el, 'sftp://bob@example.com');
+        expect(host.querySelector('ul')).toBeNull();
+        expect(host.querySelector('button[aria-expanded]')).toBeNull();
+
+        // Clearing back to empty keeps the list closed until explicitly opened.
+        await typeInto(el, '');
+        expect(host.querySelector('ul')).toBeNull();
+        await key(el, 'ArrowDown');
+        expect(host.querySelectorAll('ul li').length).toBeGreaterThan(20);
+
+        // Clicking the chevron toggles the list closed and open again.
+        const toggle = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+        await act(async () => {
+            toggle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        });
+        expect(host.querySelector('ul')).toBeNull();
+    });
+
+    it('Escape closes an open suggestion list before dismissing the modal', async () => {
+        const onClose = vi.fn();
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sf');
+        expect(host.querySelector('ul')).not.toBeNull();
+
+        await key(el, 'Escape');
+        expect(host.querySelector('ul')).toBeNull();
+        expect(onClose).not.toHaveBeenCalled();
+
+        await key(el, 'Escape');
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not close or reset when clicking the backdrop, and keeps the panel draggable without clipping the dropdown', async () => {
+        const onClose = vi.fn();
+        await render(onClose);
+        const el = input();
+        await typeInto(el, 'sftp://bob@example.com');
+
+        const backdrop = host.querySelector('[role="dialog"]') as HTMLDivElement;
+        await act(async () => { backdrop.click(); });
+        expect(onClose).not.toHaveBeenCalled();
+        expect(el.value).toBe('sftp://bob@example.com');
+
+        const panel = host.querySelector('[data-draggable-modal-panel]') as HTMLDivElement;
+        expect(panel).not.toBeNull();
+        expect(panel.className).not.toContain('overflow-hidden');
+    });
+
+    it('wires the My Servers toolbar Connect to URL button to ConnectUrlModal', () => {
+        const toolbar = readFileSync(resolve(__dirname, './IntroHub/MyServersToolbar.tsx'), 'utf8');
+        const panel = readFileSync(resolve(__dirname, './IntroHub/MyServersPanel.tsx'), 'utf8');
+        const hub = readFileSync(resolve(__dirname, './IntroHub/IntroHub.tsx'), 'utf8');
+        const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+        expect(toolbar).toContain('onConnectToUrl');
+        expect(toolbar).toContain('<Link2 size={15} />');
+        expect(toolbar).toContain("t('connectUrl.title')");
+        expect(panel).toContain('onConnectToUrl={onConnectToUrl}');
+        expect(hub).toContain('onConnectToUrl={onConnectToUrl}');
+        expect(app).toContain('onConnectToUrl={() => setShowConnectUrlModal(true)}');
+    });
 });

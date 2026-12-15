@@ -4,11 +4,13 @@
 import * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Link2, Loader2, X, AlertTriangle } from 'lucide-react';
+import { Link2, Loader2, X, AlertTriangle, ChevronDown } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useGuardedClose } from '../hooks/useGuardedClose';
+import { useDraggableModal } from '../hooks/useDraggableModal';
 import type { OpenRequest } from '../types';
 import {
+    URL_SCHEME_SUGGESTIONS,
     applyTemplate,
     filterSuggestions,
     hasInlinePassword,
@@ -42,6 +44,7 @@ interface ConnectUrlModalProps {
  */
 export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
     const t = useTranslation();
+    const modalDrag = useDraggableModal();
     const [value, setValue] = useState('');
     const [password, setPassword] = useState('');
     const [saveToServers, setSaveToServers] = useState(false);
@@ -50,8 +53,9 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
     const [error, setError] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
     const [active, setActive] = useState(0);
-    const [listVisible, setListVisible] = useState(true);
+    const [listVisible, setListVisible] = useState(false);
     const inputRef = useRef<HTMLInputElement>(null);
+    const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
     // Set when the modal closes or unmounts: a submit still in flight must
     // not save a profile or open a connection after the dialog is gone.
     const cancelledRef = useRef(false);
@@ -95,18 +99,27 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
         return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
     }, []);
-    const { requestClose, onBackdropClick } = useGuardedClose({ guard: null, onClose: close, escape: true });
-
-    const suggestions = filterSuggestions(value);
+    const hasScheme = schemeOfValue(value) !== null;
+    const suggestions = hasScheme
+        ? []
+        : filterSuggestions(value, value.trim() ? 8 : URL_SCHEME_SUGGESTIONS.length);
+    const showList = listVisible && suggestions.length > 0;
+    const { requestClose, onBackdropClick } = useGuardedClose({ guard: null, onClose: close, backdrop: 'never', escape: true, escapeSuspended: showList });
     const suggestion = suggestionForValue(value);
     const signIn = suggestion?.signIn === true;
     const showPassword = suggestion != null && !signIn;
     const inlinePassword = hasInlinePassword(value);
 
+    useEffect(() => {
+        if (!showList) return;
+        itemRefs.current[active]?.scrollIntoView?.({ block: 'nearest' });
+    }, [active, showList]);
+
     const applySuggestion = (item: UrlSchemeSuggestion) => {
         const applied = applyTemplate(item.template);
         setValue(applied.value);
         setActive(0);
+        setListVisible(false);
         if (!nameEdited) setProfileName(suggestProfileName(applied.value));
         // The selection applies to the committed value, after React flushes it.
         requestAnimationFrame(() => {
@@ -118,6 +131,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
     const submit = async () => {
         const url = value.trim();
         if (!url || submitting) return;
+        setListVisible(false);
         setSubmitting(true);
         setError(null);
         try {
@@ -154,11 +168,18 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         const input = inputRef.current;
         if (!input) return;
         if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-            if (listVisible && suggestions.length > 0) {
+            if (showList) {
                 e.preventDefault();
                 const delta = e.key === 'ArrowDown' ? 1 : -1;
                 setActive((prev) => (prev + delta + suggestions.length) % suggestions.length);
+            } else if (e.key === 'ArrowDown' && suggestions.length > 0) {
+                e.preventDefault();
+                setActive(0);
+                setListVisible(true);
             }
+        } else if (e.key === 'Escape' && showList) {
+            e.preventDefault();
+            setListVisible(false);
         } else if (e.key === 'Tab') {
             // Shift+Tab always moves focus backwards; Tab is captured only
             // when it actually applies a placeholder jump or a completion,
@@ -200,10 +221,14 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
             onClick={onBackdropClick}
         >
             <div
-                className="w-full max-w-lg bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 overflow-hidden animate-scale-in"
+                {...modalDrag.panelProps}
+                className="w-full max-w-lg bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 animate-scale-in"
                 onClick={(e) => e.stopPropagation()}
             >
-                <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-700">
+                <div
+                    {...modalDrag.dragHandleProps}
+                    className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-700 rounded-t-lg cursor-grab active:cursor-grabbing select-none"
+                >
                     <div className="flex items-center gap-3 min-w-0">
                         <div className="p-2 bg-blue-100 dark:bg-blue-900/40 rounded-lg shrink-0">
                             <Link2 size={18} className="text-blue-600 dark:text-blue-400" />
@@ -214,14 +239,21 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                     </div>
                     <button
                         onClick={requestClose}
-                        className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                        className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors cursor-pointer"
                         aria-label={t('common.close')}
                     >
                         <X size={16} />
                     </button>
                 </div>
                 <div className="px-5 py-4 space-y-3">
-                    <div className="relative">
+                    <div
+                        className="relative"
+                        onBlur={(e) => {
+                            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                setListVisible(false);
+                            }
+                        }}
+                    >
                         <input
                             ref={inputRef}
                             type="text"
@@ -239,7 +271,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                                 setValue(next);
                                 setError(null);
                                 setActive(0);
-                                setListVisible(true);
+                                setListVisible(next.trim().length > 0);
                                 // Switching to a sign-in scheme drops the masked
                                 // password and the save flag: an OAuth link
                                 // opens through a saved profile, never with one.
@@ -250,15 +282,37 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                                 if (!nameEdited) setProfileName(suggestProfileName(next));
                             }}
                             onKeyDown={onKeyDown}
-                            onFocus={() => setListVisible(true)}
-                            onBlur={() => setListVisible(false)}
-                            className="w-full px-3 py-2 border rounded-lg text-sm font-mono bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                            onFocus={() => {
+                                if (value.trim().length > 0) setListVisible(true);
+                            }}
+                            className={`w-full px-3 py-2 border rounded-lg text-sm font-mono bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 ${suggestions.length > 0 ? 'pr-9' : ''}`}
                         />
-                        {listVisible && suggestions.length > 0 && (
-                            <ul className="absolute left-0 right-0 top-full mt-1 z-10 max-h-48 overflow-auto rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-lg">
+                        {suggestions.length > 0 && (
+                            <button
+                                type="button"
+                                tabIndex={-1}
+                                aria-label={t('connectUrl.title')}
+                                aria-expanded={showList}
+                                onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    inputRef.current?.focus();
+                                    setActive(0);
+                                    setListVisible((prev) => !prev);
+                                }}
+                                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-200/70 dark:hover:bg-gray-600/60 transition-colors"
+                            >
+                                <ChevronDown size={15} className={`transition-transform ${showList ? 'rotate-180' : ''}`} />
+                            </button>
+                        )}
+                        {showList && (
+                            <ul
+                                tabIndex={-1}
+                                className="absolute left-0 right-0 top-full mt-1 z-20 max-h-60 overflow-y-auto overscroll-contain rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 shadow-xl"
+                            >
                                 {suggestions.map((item, i) => (
                                     <li key={item.scheme}>
                                         <button
+                                            ref={(el) => { itemRefs.current[i] = el; }}
                                             type="button"
                                             // mousedown keeps the input focused, so the template's
                                             // first placeholder can be selected right away.
@@ -325,7 +379,7 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                         <p className="text-xs text-red-600 dark:text-red-400 break-words">{error}</p>
                     )}
                 </div>
-                <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-gray-700">
+                <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-gray-700 rounded-b-lg">
                     <button
                         onClick={requestClose}
                         className="px-4 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"

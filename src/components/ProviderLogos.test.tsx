@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
-import { PROVIDER_LOGOS, S3CategoryLogo, WebDavLogo, OpenStackSwiftLogo } from './ProviderLogos';
+import { PROVIDER_LOGOS, S3CategoryLogo, WebDavLogo, OpenStackSwiftLogo, QuotalessLogo, CoritanLogo, TabDigitalLogo } from './ProviderLogos';
 import { Bucket } from './connectionMethodIcons';
 import { getServerIcon } from './IntroHub/ServerCard';
 import type { ServerProfile } from '../types';
@@ -71,5 +73,23 @@ describe('getServerIcon: generic profiles vs presets', () => {
     it('a preset without its own logo (custom-s3) still gets the shared S3 bucket glyph', () => {
         const html = renderToStaticMarkup(createElement(() => <>{getServerIcon(profile({ protocol: 's3', providerId: 'custom-s3' }))}</>));
         expect(html).toBe(renderToStaticMarkup(createElement(Bucket, { size: 20 })));
+    });
+});
+
+describe('light/dark contrast variants for provider logos', () => {
+    it('Quotaless renders blue light asset on light themes and white asset on dark themes', () => {
+        const html = renderToStaticMarkup(createElement(QuotalessLogo, { size: 24 }));
+        expect(html).toContain('/icons/providers/quotaless.png');
+        expect(html).toContain('hidden dark:block');
+        expect(html).toContain('/icons/providers/quotaless-light.png');
+        expect(html).toContain('block dark:hidden');
+        expect(existsSync(resolve(__dirname, '../../public/icons/providers/quotaless-light.png'))).toBe(true);
+    });
+
+    it('Coritan and TAB.DIGITAL invert to white on dark themes', () => {
+        const coritan = renderToStaticMarkup(createElement(CoritanLogo, { size: 24 }));
+        const tabdigital = renderToStaticMarkup(createElement(TabDigitalLogo, { size: 24 }));
+        expect(coritan).toContain('dark:brightness-0 dark:invert');
+        expect(tabdigital).toContain('dark:brightness-0 dark:invert');
     });
 });
