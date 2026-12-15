@@ -2101,11 +2101,14 @@ fn resolve_path_config(
     }
 }
 
+/// The UTF-8 byte order mark Git skips once at the start of an attributes file.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
 /// One attributes source as Git reads it: absent or unreadable is skipped
 /// (Git warns and goes on), a file over Git's size limit refuses (Git would
 /// skip it, so a snapshot could not stand in for it). A symlink is followed,
-/// as Git follows it. A leading UTF-8 byte order mark is dropped: Git skips
-/// it at the start of each file, and in the snapshot it would sit mid-file.
+/// as Git follows it. One leading UTF-8 byte order mark is dropped, as Git
+/// drops it at the start of each file; a second one stays, as for Git.
 fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::metadata(path) {
         Ok(meta) if meta.len() >= GIT_ATTR_MAX_FILE_SIZE => Err(
@@ -2114,7 +2117,7 @@ fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
         ),
         Ok(meta) if meta.is_file() => Ok(std::fs::read(path).ok().map(|bytes| {
             bytes
-                .strip_prefix(b"\xEF\xBB\xBF".as_slice())
+                .strip_prefix(UTF8_BOM)
                 .map(<[u8]>::to_vec)
                 .unwrap_or(bytes)
         })),
@@ -2175,9 +2178,13 @@ fn resolve_outside_sources(
     let (attributes_file, snapshot) = if sources.is_empty() {
         (None, None)
     } else {
-        let mut bytes = Vec::new();
+        // Git drops one byte order mark at the start of the file it reads, so
+        // the snapshot opens with one: what follows is read verbatim, a second
+        // mark the first source still begins with included (part of its
+        // first pattern, as Git reads it in the original file).
+        let mut bytes = UTF8_BOM.to_vec();
         for source in sources {
-            if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            if bytes.len() > UTF8_BOM.len() && !bytes.ends_with(b"\n") {
                 bytes.push(b'\n');
             }
             bytes.extend(source);
@@ -3313,9 +3320,9 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(raw.len());
     // Git skips a UTF-8 byte order mark at the start of the file; it is not
     // part of the first line's pattern or length.
-    let raw = match raw.strip_prefix(b"\xEF\xBB\xBF".as_slice()) {
+    let raw = match raw.strip_prefix(UTF8_BOM) {
         Some(rest) => {
-            out.extend_from_slice(b"\xEF\xBB\xBF");
+            out.extend_from_slice(UTF8_BOM);
             rest
         }
         None => raw,
@@ -6864,6 +6871,10 @@ UU conflict.txt
             fs::write(dir.path().join(".gitattributes"), attrs).expect("attrs");
             let mut child = test_git_cmd(dir.path())
                 .args(["check-attr", "-z", "--stdin", "filter"])
+                // Only the file under test: no system or default global
+                // attributes from the machine running the test.
+                .env("GIT_ATTR_NOSYSTEM", "1")
+                .env("XDG_CONFIG_HOME", dir.path())
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .spawn()
@@ -7355,6 +7366,78 @@ UU conflict.txt
         )
         .expect_err("the rule after the BOM applies");
         assert!(err.contains("filter=lfs"), "{err}");
+    }
+
+    /// Git drops one byte order mark at the start of each attributes file; a
+    /// second one is part of the first pattern. The snapshot opens with a
+    /// mark of its own, so Git reads a doubled mark in the source that comes
+    /// first as it reads it in that file (the system file, or the global one
+    /// after an empty system file), and a single mark is still skipped.
+    #[test]
+    fn outside_attributes_keep_a_second_byte_order_mark_in_the_first_pattern() {
+        let _env = crate::test_env::lock();
+        let repo = init_repo();
+        let bom = "\u{feff}";
+        let bom_name = format!("{bom}a.txt");
+        fs::write(repo.path().join(&bom_name), "abc\n").expect("write mark name");
+        fs::write(repo.path().join("a.txt"), "abc\r\n").expect("write crlf");
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let system_cfg = cfg_dir.path().join("system.gitconfig");
+        fs::write(
+            &system_cfg,
+            "[filter \"unspecified\"]\n\tclean = tr a-z A-Z\n",
+        )
+        .expect("system cfg");
+        let system_attrs = cfg_dir.path().join("gitattributes");
+        let global_attrs = cfg_dir.path().join("attributes");
+        let global_cfg = cfg_dir.path().join("global.gitconfig");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n",
+                global_attrs.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("global cfg");
+        let set = |system: &str, global: &str| {
+            fs::write(&system_attrs, system).expect("system attrs");
+            fs::write(&global_attrs, global).expect("global attrs");
+        };
+        let stage = |path: &str| {
+            git_stage_with_sources(
+                CodingGitStageRequest {
+                    workspace_root: path_to_string(repo.path()),
+                    paths: vec![path.to_string()],
+                    dry_run: false,
+                },
+                sources(&global_cfg, &system_cfg, Some(&system_attrs)),
+            )
+        };
+        let staged_crlf = |what: &str| {
+            run(
+                repo.path(),
+                &["rm", "--cached", "-q", "--ignore-unmatch", "a.txt"],
+            );
+            stage("a.txt").expect(what);
+            index_blob(repo.path(), "a.txt")
+        };
+
+        // Git reads `<mark>a.txt filter=unspecified`, which names the file
+        // whose name starts with the mark: its driver refuses.
+        set(&format!("{bom}{bom}a.txt filter=unspecified\n"), "");
+        let err = stage(&bom_name).expect_err("the rule names the marked file");
+        assert!(err.contains("filter=unspecified"), "{err}");
+        assert!(index_lacks(repo.path(), &bom_name));
+
+        // `<mark>*` does not name `a.txt`, so its CRLF reaches the index as is.
+        let doubled = format!("{bom}{bom}* text eol=lf\n");
+        set(&doubled, "");
+        assert_eq!(staged_crlf("doubled mark, system file"), b"abc\r\n");
+        set("", &doubled);
+        assert_eq!(staged_crlf("doubled mark, global file"), b"abc\r\n");
+        // With one mark Git skips it and `*` applies.
+        set(&format!("{bom}* text eol=lf\n"), "");
+        assert_eq!(staged_crlf("one mark"), b"abc\n");
     }
 
     /// A global or system `core.excludesFile` is read as a plain Git command
