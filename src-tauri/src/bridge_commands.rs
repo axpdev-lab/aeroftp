@@ -5173,6 +5173,77 @@ mod tests {
         );
     }
 
+    /// CodeRabbit r4931246057: a build before 4.2.9 wrote a non-owner's
+    /// imported Filen key to the shared vault as well as its partition, and
+    /// its ledger has no `legacy_owner` record. Settling such a ledger after
+    /// the upgrade still removes the cancelled import's shared vault copy,
+    /// with the account present and with it deleted. Red if the settle
+    /// applies the new partition-only rule to the older write.
+    #[test]
+    fn an_older_non_owner_ledger_discards_its_shared_filen_vault_write() {
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        let fixture = DeletedScanAccountFixture::new("cr-older-ledger-master");
+        let store = &fixture.store;
+        let scans: Vec<_> = ["srv_older_present", "srv_older_deleted"]
+            .into_iter()
+            .map(|profile| {
+                let key = format!("filen_api_key_{profile}");
+                let secret = format!("BOB-OLDER-KEY-{profile}");
+                let scan = bridge_import_scan::Scan::begin(
+                    store,
+                    Some(fixture.other),
+                    vec![profile.to_string()],
+                )
+                .unwrap();
+                scan.record(&key, bridge_import_scan::Kind::Secret, &secret)
+                    .unwrap();
+                // The older build's write: the partition row and the shared
+                // vault key.
+                store_bridge_import_secret_for_user(store, Some(fixture.other), &key, &secret)
+                    .unwrap();
+                store.store(&key, &secret).unwrap();
+                crate::user_partitions::open_or_init_cli()
+                    .unwrap()
+                    .execute(
+                        "UPDATE global_state SET value = ?1 WHERE key = ?2",
+                        rusqlite::params![
+                            serde_json::json!({ "user": fixture.other }).to_string(),
+                            format!("bridge_import_scan_{}", scan.id()),
+                        ],
+                    )
+                    .map(|changed| assert_eq!(changed, 1, "the older ledger's header"))
+                    .unwrap();
+                (scan, key)
+            })
+            .collect();
+
+        // The account still exists.
+        bridge_import_scan::settle(store, scans[0].0.id()).unwrap();
+        assert!(
+            store.get(&scans[0].1).is_err(),
+            "the older non-owner write stays in the shared vault"
+        );
+        assert_eq!(
+            crate::user_partitions::resolve_credential_for_user_owner_aware(
+                store,
+                fixture.other,
+                &scans[0].1
+            )
+            .unwrap(),
+            None,
+            "the cancelled import's partition row is removed"
+        );
+
+        // The account was deleted since.
+        crate::user_partitions::cli_delete_user(store, fixture.other).unwrap();
+        bridge_import_scan::settle(store, scans[1].0.id()).unwrap();
+        assert!(
+            store.get(&scans[1].1).is_err(),
+            "the deleted non-owner's older write stays in the shared vault"
+        );
+    }
+
     /// CodeRabbit r4668518983: an rclone export captured under account A
     /// reads A's OAuth token and A's OneDrive drive selectors even while
     /// account B is the active one, the selectors can no longer be paired

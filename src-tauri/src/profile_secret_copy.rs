@@ -22,6 +22,29 @@ pub fn read_vault_secret(
     })
 }
 
+/// The owner-aware read of a source secret for a duplicate made by `user`.
+/// A Filen API key that reads absent only because the account's pre-4.2.9
+/// keys still wait in the shared vault for their alignment
+/// ([`crate::user_partitions::filen_api_key_awaits_alignment`]) is an error,
+/// not an absent secret: the duplicate would be saved without the key, and no
+/// later pass gives one to its new id.
+pub fn read_owner_aware_secret(
+    store: &CredentialStore,
+    user: i64,
+    key: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let value = crate::user_partitions::resolve_credential_for_user_owner_aware(store, user, key)?;
+    if value.is_none() && crate::user_partitions::filen_api_key_awaits_alignment(store, user, key)?
+    {
+        return Err(FILEN_KEY_AWAITS_ALIGNMENT.to_string());
+    }
+    Ok(value)
+}
+
+/// Why a duplicate whose source Filen API key still waits for its account's
+/// alignment was not made: the end of the copy's error, which names the key.
+pub const FILEN_KEY_AWAITS_ALIGNMENT: &str = "it is still in the shared vault, waiting to be moved to this account's own storage; unlock each account that has its own passphrase, then duplicate the profile again";
+
 /// True for a secret no writer gives a partition home: the OneDrive drive id
 /// and type are captured at connect into the shared vault unless an import or
 /// a relocation gave the account a row. Connections and exports read them from

@@ -637,12 +637,23 @@ fn discard_vault_key(
     }
 }
 
+/// Whether `key` is a private token that an older build, one without a
+/// per-account Filen key, still wrote to the shared vault for every account.
+/// A ledger such a build wrote (it has no `legacy_owner`) therefore has a
+/// shared vault copy to discard even for a non-owner account.
+fn shared_before_partitioning(key: &str) -> bool {
+    crate::user_partitions::private_token_type(key) == Some("filen_api_key")
+}
+
 /// Removes one write of a scan, where it still holds what the scan wrote.
+/// `older_ledger` is a ledger without the `legacy_owner` record, written by a
+/// build that kept a non-owner's Filen key in the shared vault too.
 fn discard(
     store: &CredentialStore,
     conn: &Connection,
     key: &[u8; 32],
     owner: Owner,
+    older_ledger: bool,
     written: &Written,
 ) -> Result<Discarded, String> {
     #[cfg(test)]
@@ -652,7 +663,8 @@ fn discard(
     match written.kind {
         Kind::Secret => {
             let is_private = crate::user_partitions::private_token_type(&written.key).is_some();
-            let touches_vault = match owner {
+            // The account's row is discarded first, whatever the vault holds.
+            let touches_owner_vault = match owner {
                 Owner::Account(user) => {
                     let root_key = Zeroizing::new(store.derive_user_partition_wrapping_key());
                     let row = crate::user_partitions::get_user_credential_for(
@@ -683,6 +695,8 @@ fn discard(
                 Owner::VaultOnly => true,
                 Owner::DeletedNonLegacy => !is_private,
             };
+            let touches_vault =
+                touches_owner_vault || (older_ledger && shared_before_partitioning(&written.key));
             if touches_vault {
                 discard_vault_key(store, &written.key, |value| mac(key, value) == written.mac)?;
             }
@@ -922,6 +936,7 @@ fn settle_ledger(store: &CredentialStore, id: &str) -> Result<(), String> {
         }
         None => (Owner::VaultOnly, legacy_listed(store, &conn)?),
     };
+    let older_ledger = header.legacy_owner.is_none();
     let key = mac_key(store);
     let mut settled = Vec::new();
     let mut kept = false;
@@ -933,7 +948,7 @@ fn settle_ledger(store: &CredentialStore, id: &str) -> Result<(), String> {
             settled.push(entry);
             continue;
         }
-        match discard(store, &conn, &key, owner, &written) {
+        match discard(store, &conn, &key, owner, older_ledger, &written) {
             Ok(Discarded::Done) => settled.push(entry),
             Ok(Discarded::Deferred) => kept = true,
             Err(error) => {

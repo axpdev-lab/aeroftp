@@ -29223,9 +29223,7 @@ pub(crate) fn copy_profile_secrets_for(
             // Owner-aware: a shared vault entry under the same key may be another
             // account's (an imported profile keeps its id), so only the proven
             // legacy owner falls back to it.
-            Some(user) => {
-                user_partitions::resolve_credential_for_user_owner_aware(store, user, key)
-            }
+            Some(user) => profile_secret_copy::read_owner_aware_secret(store, user, key),
             None => profile_secret_copy::read_vault_secret(store, key),
         },
         |base, target_key, value| {
@@ -29822,6 +29820,48 @@ mod copy_profile_secrets_for_tests {
             user_partitions::resolve_credential_for_user_owner_aware(&env.store, env.other, key)
                 .unwrap(),
             None
+        );
+    }
+
+    /// CodeRabbit r4931246070: a pre-4.2.9 Filen key of an account other
+    /// than the legacy owner waits in the shared vault while profile tags are
+    /// pending, and the account's owner-aware read finds nothing. The copy
+    /// fails with nothing written, instead of reporting the key as absent and
+    /// leaving a duplicate no later alignment gives a key. Red if the copy
+    /// reports `filen_api_key -> false`.
+    #[test]
+    fn a_duplicate_of_a_filen_key_awaiting_alignment_is_refused() {
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        let error = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        )
+        .unwrap_err();
+        assert!(
+            error.ends_with(profile_secret_copy::FILEN_KEY_AWAITS_ALIGNMENT),
+            "{error}"
+        );
+        assert_eq!(rows_of(env.other, "filen_api_key_srv_pre_copy"), 0);
+        assert!(env.store.get("filen_api_key_srv_pre_copy").is_err());
+        assert_eq!(
+            env.store.get(key).ok().as_deref(),
+            Some("PRE-UPGRADE-KEY"),
+            "the source key stays for its alignment"
         );
     }
 

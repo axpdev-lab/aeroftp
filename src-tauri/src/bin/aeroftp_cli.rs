@@ -28666,9 +28666,7 @@ fn copy_duplicate_secrets(
                 // Owner-aware: a shared vault entry under the same key may be another
                 // account's (an imported profile keeps its id), so only the proven
                 // legacy owner falls back to it.
-                ftp_client_gui_lib::user_partitions::resolve_credential_for_user_owner_aware(
-                    store, uid, key,
-                )
+                profile_secret_copy::read_owner_aware_secret(store, uid, key)
             }
         },
         |base, target_key, value| {
@@ -95732,6 +95730,173 @@ mod tests {
             root.path(),
             "tests::cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error",
             &[(CHILD, "1")],
+        );
+    }
+
+    /// CodeRabbit r4931246040: `profile add --user` hands the account that
+    /// `persist_new_profile_entry` resolved to the seeding of the Filen API
+    /// key. A later lookup of the same `--user` that fails must change
+    /// nothing: the profile and its key are both Bob's, and the key never
+    /// reaches the shared vault. Red if the seeding looked the account up
+    /// again.
+    #[test]
+    fn a_cli_profile_add_seeds_the_filen_key_under_the_user_it_resolved_once() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_PROFILE_ADD_USER_RESOLVED_ONCE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                cli.user = Some("Bob".to_string());
+
+                arm_user_lookup_failure_after(1);
+                let exit = cmd_profile_add(
+                    &cli,
+                    OutputFormat::Json,
+                    "bob filen",
+                    "filen",
+                    None,
+                    None,
+                    Some("bob@example.invalid"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    Some("BOB-ADDED-FILEN-KEY"),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                disarm_user_lookup_failure();
+                assert_eq!(exit, 0, "profile add");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                let id = saved
+                    .iter()
+                    .find(|p| p["name"] == "bob filen")
+                    .and_then(|p| p["id"].as_str())
+                    .expect("the profile is saved in Bob's list")
+                    .to_string();
+                let key = format!("filen_api_key_{id}");
+                assert!(
+                    store.get(&key).is_err(),
+                    "the seeded key reached the shared vault"
+                );
+                assert_eq!(
+                    up::resolve_credential_for_user_owner_aware(&store, bob, &key)
+                        .unwrap()
+                        .map(|v| v.to_string())
+                        .as_deref(),
+                    Some("BOB-ADDED-FILEN-KEY")
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_profile_add_seeds_the_filen_key_under_the_user_it_resolved_once",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// CodeRabbit r4931246070: a pre-4.2.9 Filen key of an account other than
+    /// the legacy owner waits in the shared vault while profile tags are
+    /// pending, and Bob's owner-aware read finds nothing. `profile duplicate`
+    /// fails and leaves no copy, instead of saving one without the key that
+    /// no later alignment would give it. Red if the duplicate is saved.
+    #[test]
+    fn a_cli_duplicate_of_a_filen_key_awaiting_alignment_is_refused() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DUPLICATE_FILEN_AWAITS_ALIGNMENT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let owner = up::cli_get_active_user(&store).unwrap().expect("owner").id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                let source = serde_json::json!({
+                    "id": "srv_pre", "name": "pre", "protocol": "filen",
+                    "username": "bob@example.invalid",
+                });
+                up::cli_replace_server_profiles_for_user(
+                    &store,
+                    bob,
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                // As a build before 4.2.9 left it: the shared vault alone.
+                store
+                    .store("filen_api_key_srv_pre", "BOB-PRE-UPGRADE-KEY")
+                    .unwrap();
+                up::open_or_init_cli()
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{bob}';
+                         INSERT INTO global_state(key, value, updated_at)
+                         VALUES ('profile_tags_pending_{owner}', '1', 0);"
+                    ))
+                    .unwrap();
+                cli.user = Some("Bob".to_string());
+
+                let exit = cmd_profile_duplicate(
+                    &cli,
+                    OutputFormat::Json,
+                    "srv_pre",
+                    Some("pending copy"),
+                    None,
+                );
+                assert_ne!(exit, 0, "the duplicate must not be reported complete");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                assert_eq!(saved.len(), 1, "no copy is left in Bob's list: {saved:?}");
+                assert_eq!(
+                    store.get("filen_api_key_srv_pre").ok().as_deref(),
+                    Some("BOB-PRE-UPGRADE-KEY"),
+                    "the source key stays for its alignment"
+                );
+                let duplicated = duplicate_profile_in_vault(&cli, &store, "srv_pre", None);
+                let refused = duplicated.err().unwrap_or_default();
+                assert!(
+                    refused.ends_with(
+                        ftp_client_gui_lib::profile_secret_copy::FILEN_KEY_AWAITS_ALIGNMENT
+                    ),
+                    "the shell's copy is refused too: {refused}"
+                );
+                assert_eq!(
+                    up::cli_list_server_profiles_for_user(&store, bob)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_duplicate_of_a_filen_key_awaiting_alignment_is_refused",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
         );
     }
 

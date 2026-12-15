@@ -8736,6 +8736,32 @@ pub fn resolve_active_credential_owner_aware(
     Ok(value)
 }
 
+/// Whether a Filen API key that `user_id`'s owner-aware read found absent may
+/// still be the account's own: an account other than the legacy owner whose
+/// pre-4.2.9 Filen keys have not left the shared vault yet
+/// ([`align_filen_api_keys_of`], deferred while profile tags are pending), and
+/// the vault holds `credential_id`. Until that pass runs, nothing tells the
+/// account's key from the legacy owner's, so a copy of the profile must not
+/// conclude that the source has no key.
+pub fn filen_api_key_awaits_alignment(
+    store: &CredentialStore,
+    user_id: i64,
+    credential_id: &str,
+) -> Result<bool, String> {
+    if private_token_type(credential_id) != Some("filen_api_key") || user_id == LEGACY_ONLY_ACCOUNT
+    {
+        return Ok(false);
+    }
+    init_or_migrate_cli(store)?;
+    let conn = open_cli_for(store)?;
+    if nonprofile_secret_owner_unpersisted(&conn)? == Some(user_id)
+        || filen_api_keys_aligned(&conn, user_id)?
+    {
+        return Ok(false);
+    }
+    Ok(get_optional_secret(store, credential_id)?.is_some())
+}
+
 /// [`resolve_active_credential_owner_aware`] for an explicit `user_id`.
 pub fn resolve_credential_for_user_owner_aware(
     store: &CredentialStore,
