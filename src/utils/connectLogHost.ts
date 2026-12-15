@@ -27,8 +27,23 @@ export function connectLogHost(
 
 /** A DNS name (Unicode labels allowed) or an IPv4/IPv6 literal, nothing else. */
 const DNS_NAME = /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u;
-const IPV6_LITERAL = /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[\w.-]+)?$/;
-const isHostLiteral = (host: string): boolean => DNS_NAME.test(host) || IPV6_LITERAL.test(host);
+/**
+ * A complete IPv6 address, with an optional zone id: the URL parser accepts
+ * only those as a bracketed host. Hex digits and colons alone are not enough
+ * (`ab:cdef`, a hex user and the start of a password, is no address).
+ */
+const isIpv6Literal = (host: string): boolean => {
+    if (!host.includes(':')) return false;
+    const [address, zone, ...rest] = host.split('%');
+    if (rest.length > 0 || (zone !== undefined && !/^[\w.-]+$/.test(zone))) return false;
+    try {
+        new URL(`http://[${address}]/`);
+        return true;
+    } catch {
+        return false;
+    }
+};
+const isHostLiteral = (host: string): boolean => DNS_NAME.test(host) || isIpv6Literal(host);
 
 /**
  * The bare hostname the connect activity log resolves and names, from a server

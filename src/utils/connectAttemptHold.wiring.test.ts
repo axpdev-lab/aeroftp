@@ -684,6 +684,8 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: a pending DNS 
         { server: 'minio.lan:9000/bucket#frag', hostname: 'minio.lan' },
         // Credentials before the host stay out of the lookup and the log.
         { server: 'alice:p@ss@minio.lan:9000', hostname: 'minio.lan' },
+        // A WebDAV server URL with credentials and a token query.
+        { server: 'https://user:pw-secret@example.test/dav?token=private', hostname: 'example.test' },
     ])('resolves and logs the bare host of $server', async ({ server, hostname }) => {
         const { flows } = await build({ realDns: true, savedServerId: null, server });
         expect(await flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} })).toBe('connected');
@@ -691,6 +693,7 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: a pending DNS 
         expect(humanLog.logRaw).toHaveBeenCalledWith('activity.dns_resolving', 'INFO', { hostname }, 'running');
         expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('secret');
         expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('p@ss');
+        expect(JSON.stringify([humanLog.logRaw.mock.calls, humanLog.updateEntry.mock.calls])).not.toMatch(/pw-secret|private|user:/);
     });
 });
 

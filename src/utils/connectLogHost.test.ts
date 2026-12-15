@@ -57,6 +57,12 @@ describe('dnsLogHostname', () => {
         ['minio.lan:9000/a@b', 'minio.lan'],
         // A full URL with credentials, an IPv6 host, a port and a token query.
         ['https://user:pw@[2001:db8::1]:8443/dav?access_token=private-value', '2001:db8::1'],
+        // Hex digits and colons are an IPv6 address only when complete: a hex
+        // user and the start of a password before a `/` are not the host.
+        ['ab:cdef/x@minio.lan:9000/bucket', 'minio.lan'],
+        ['ab:cd:ef', null],
+        ['fe80::1%eth0', 'fe80::1%eth0'],
+        ['::ffff:192.0.2.1', '::ffff:192.0.2.1'],
         // What is left is not a host: no host is named rather than a fragment.
         ['alice:p?ss@minio.lan', null],
         ['not a host', null],
