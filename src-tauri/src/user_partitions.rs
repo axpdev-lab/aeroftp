@@ -6153,8 +6153,37 @@ type SecretLister<'a> = dyn Fn() -> Result<Vec<String>, String> + 'a;
 /// Marks an account whose private tokens left the vault ([`align_private_tokens_inner`]).
 const PRIVATE_TOKENS_ALIGNED_PREFIX: &str = "private_tokens_aligned_";
 
+/// Marks an account whose pre-4.2.9 Filen API keys left the vault ([`align_filen_api_keys_of`]).
+const FILEN_API_KEYS_ALIGNED_PREFIX: &str = "filen_api_keys_aligned_";
+
 fn creds_migrated_key(user_id: i64) -> String {
     format!("{CREDS_MIGRATED_PREFIX}{user_id}")
+}
+
+fn filen_api_keys_aligned(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM global_state WHERE key = ?1",
+            params![format!("{FILEN_API_KEYS_ALIGNED_PREFIX}{user_id}")],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Read Filen API key marker: {e}"))?;
+    Ok(value.as_deref() == Some("1"))
+}
+
+fn mark_filen_api_keys_aligned(conn: &Connection, user_id: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO global_state(key, value, updated_at)
+         VALUES (?1, '1', ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![
+            format!("{FILEN_API_KEYS_ALIGNED_PREFIX}{user_id}"),
+            now_ms()
+        ],
+    )
+    .map_err(|e| format!("Write Filen API key marker: {e}"))?;
+    Ok(())
 }
 
 fn private_tokens_aligned(conn: &Connection, user_id: i64) -> Result<bool, String> {
@@ -6183,11 +6212,12 @@ fn mark_private_tokens_aligned(conn: &Connection, user_id: i64) -> Result<(), St
     Ok(())
 }
 
-/// Both one-time passes over an account's legacy secrets are done, and no
+/// All one-time passes over an account's legacy secrets are done, and no
 /// targeted pass after a restore waits ([`defer_realign`]).
 fn credentials_settled(conn: &Connection, user_id: i64) -> Result<bool, String> {
     Ok(is_creds_migrated(conn, user_id)?
         && private_tokens_aligned(conn, user_id)?
+        && filen_api_keys_aligned(conn, user_id)?
         && deferred_realign_tags(conn, user_id)?.is_none())
 }
 
@@ -6440,6 +6470,11 @@ fn copy_user_secrets_with_dek(
                 read_secret,
             )?;
         }
+        let filen_key = format!("filen_api_key_{id}");
+        if taken(&filen_key) {
+            migrated +=
+                copy_one_credential(&tx, user_id, dek, &filen_key, "filen_api_key", read_secret)?;
+        }
         // An OAuth token's key as its runtime composes it, which may lowercase
         // the id ([`crate::providers::oauth2::oauth_token_key`]).
         let suffix = format!("_{id}");
@@ -6512,6 +6547,7 @@ fn private_token_keys_of_profile(profile_id: &str) -> Vec<String> {
     let mut keys = vec![
         format!("jottacloud_refresh_{profile_id}"),
         format!("{PROTON_SESSION_PREFIX}{profile_id}"),
+        format!("filen_api_key_{profile_id}"),
     ];
     keys.extend(
         OAUTH_TOKEN_SLUGS
@@ -6604,7 +6640,101 @@ fn align_private_tokens_inner(
         read_secret,
         delete_secret,
     )?;
-    Ok(realigned + aligned.unwrap_or(0))
+    let filen_aligned = align_filen_api_keys_of(
+        conn,
+        root_key,
+        user_id,
+        vault_keys,
+        read_secret,
+        delete_secret,
+    )?;
+    Ok(realigned + aligned.unwrap_or(0) + filen_aligned.unwrap_or(0))
+}
+
+/// One-time upgrade pass for accounts whose `private_tokens_aligned_<id>`
+/// marker was already set before `filen_api_key_<id>` became a partitioned
+/// private token: moves any sole `filen_api_key_<id>` belonging to `user_id`
+/// from the shared vault into `user_id`'s partition through the same
+/// crash-safe, lock-guarded alignment engine, leaving shared and orphan keys
+/// in the vault for the legacy owner only.
+fn align_filen_api_keys_of(
+    conn: &Connection,
+    root_key: &[u8; 32],
+    user_id: i64,
+    vault_keys: &[String],
+    read_secret: &SecretReader<'_>,
+    delete_secret: &SecretDeleter<'_>,
+) -> Result<Option<usize>, String> {
+    if filen_api_keys_aligned(conn, user_id)? {
+        return Ok(Some(0));
+    }
+    if nonprofile_secret_owner(conn)? == Some(user_id) {
+        return finish_filen_api_keys_alignment(conn, user_id).map(|done| done.then_some(0));
+    }
+    let only: Vec<String> = vault_keys
+        .iter()
+        .filter(|key| private_token_type(key) == Some("filen_api_key"))
+        .cloned()
+        .collect();
+    let count = if only.is_empty() {
+        0
+    } else {
+        let Some(moved) = align_private_tokens_of(
+            conn,
+            root_key,
+            user_id,
+            vault_keys,
+            Some(&only),
+            read_secret,
+            delete_secret,
+        )?
+        else {
+            return Ok(None);
+        };
+        moved
+    };
+    if !finish_filen_api_keys_alignment(conn, user_id)? {
+        return Ok(None);
+    }
+    Ok(Some(count))
+}
+
+/// Atomically clear any stale `filen_api_key_*` entries from
+/// `inserted_row_digests` (preserving every other token's digest) and set
+/// `filen_api_keys_aligned_<user_id> = 1` under the profile-list lock and an
+/// `IMMEDIATE` SQLite transaction. Returns `Ok(false)` when the profile-list
+/// lock is busy so the pass retries on the next boot.
+fn finish_filen_api_keys_alignment(conn: &Connection, user_id: i64) -> Result<bool, String> {
+    let _lock = match conn.path() {
+        Some(path) if !path.is_empty() => {
+            match ProfileListLock::acquire_within(
+                std::path::Path::new(path),
+                std::time::Duration::ZERO,
+            ) {
+                Ok(lock) => Some(lock),
+                Err(e) if e == PROFILE_LIST_BUSY => {
+                    tracing::debug!("Filen API key alignment completion deferred: {e}");
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        _ => None,
+    };
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("Start Filen API key alignment completion: {e}"))?;
+    let mut inserted = read_inserted_row_digests(&tx, user_id)?;
+    let had_filen = inserted
+        .keys()
+        .any(|key| private_token_type(key) == Some("filen_api_key"));
+    if had_filen {
+        inserted.retain(|key, _| private_token_type(key) != Some("filen_api_key"));
+        write_inserted_row_digests(&tx, user_id, &inserted)?;
+    }
+    mark_filen_api_keys_aligned(&tx, user_id)?;
+    tx.commit()
+        .map_err(|e| format!("Commit Filen API key alignment completion: {e}"))?;
+    Ok(true)
 }
 
 /// Marks the private token keys a targeted pass after a restore could not
@@ -6984,6 +7114,7 @@ fn align_private_tokens_of(
         if only.is_none() {
             write_inserted_row_digests(conn, user_id, &HashMap::new())?;
             mark_private_tokens_aligned(conn, user_id)?;
+            mark_filen_api_keys_aligned(conn, user_id)?;
         }
         return Ok(Some(0));
     }
@@ -7203,6 +7334,7 @@ fn align_private_tokens_of(
     if only.is_none() && !incomplete {
         write_inserted_row_digests(conn, user_id, &HashMap::new())?;
         mark_private_tokens_aligned(conn, user_id)?;
+        mark_filen_api_keys_aligned(conn, user_id)?;
     }
     Ok(Some(moved.len()))
 }
@@ -8604,6 +8736,32 @@ pub fn resolve_active_credential_owner_aware(
     Ok(value)
 }
 
+/// Whether a Filen API key that `user_id`'s owner-aware read found absent may
+/// still be the account's own: an account other than the legacy owner whose
+/// pre-4.2.9 Filen keys have not left the shared vault yet
+/// ([`align_filen_api_keys_of`], deferred while profile tags are pending), and
+/// the vault holds `credential_id`. Until that pass runs, nothing tells the
+/// account's key from the legacy owner's, so a copy of the profile must not
+/// conclude that the source has no key.
+pub fn filen_api_key_awaits_alignment(
+    store: &CredentialStore,
+    user_id: i64,
+    credential_id: &str,
+) -> Result<bool, String> {
+    if private_token_type(credential_id) != Some("filen_api_key") || user_id == LEGACY_ONLY_ACCOUNT
+    {
+        return Ok(false);
+    }
+    init_or_migrate_cli(store)?;
+    let conn = open_cli_for(store)?;
+    if nonprofile_secret_owner_unpersisted(&conn)? == Some(user_id)
+        || filen_api_keys_aligned(&conn, user_id)?
+    {
+        return Ok(false);
+    }
+    Ok(get_optional_secret(store, credential_id)?.is_some())
+}
+
 /// [`resolve_active_credential_owner_aware`] for an explicit `user_id`.
 pub fn resolve_credential_for_user_owner_aware(
     store: &CredentialStore,
@@ -9733,11 +9891,13 @@ fn read_credential_owner_aware_inner(
     }
 }
 
-/// Active-user dual writer (GUI): write the vault first, then mirror in-scope
-/// keys, and any key that already has a row, into the active user's partition.
-/// Other keys land in the vault only, which is the correct MUV-3 behaviour for the
-/// generic `store_credential` command. A failed mirror is an error
-/// ([`mirror_into_partition`]).
+/// Active-user dual writer (GUI): private tokens ([`private_token_type`],
+/// including `filen_api_key_*` and `aws_session_token_*`) owned by a non-owner
+/// account write strictly to that account's partition without touching the
+/// shared vault; the legacy owner and non-private in-scope keys (`server_*`,
+/// `ai_apikey_*`, overlay keys, or keys that already have a row) write the
+/// vault first and mirror into the active user's partition. Other keys land in
+/// the vault only. A failed partition write is an error ([`mirror_into_partition`]).
 ///
 /// The account is the one active when the call starts: the vault write may wait
 /// for another process's lock, and an account switched to meanwhile must not
@@ -9783,6 +9943,13 @@ pub fn store_credential_dual_as(
     credential_id: &str,
     secret: &str,
 ) -> Result<(), String> {
+    if let (Some(uid), Some(kind)) = (user_id, private_token_type(credential_id)) {
+        return if kind == "filen_api_key" {
+            store_signed_in_credential_for_user_typed_dual(store, uid, credential_id, kind, secret)
+        } else {
+            store_credential_for_user_typed_dual(store, uid, credential_id, kind, secret)
+        };
+    }
     store_credential_dual_with(
         store,
         credential_id,
@@ -10120,7 +10287,17 @@ pub fn store_credential_for_user_dual(
     // A private token keeps its type, so another account's stays in its
     // partition (a profile copy, `profile duplicate`).
     if let Some(kind) = private_token_type(credential_id) {
-        return store_credential_for_user_typed_dual(store, user_id, credential_id, kind, secret);
+        return if kind == "filen_api_key" {
+            store_signed_in_credential_for_user_typed_dual(
+                store,
+                user_id,
+                credential_id,
+                kind,
+                secret,
+            )
+        } else {
+            store_credential_for_user_typed_dual(store, user_id, credential_id, kind, secret)
+        };
     }
     store_vault_then_mirror(store, credential_id, secret, || {
         mirror_credential_for_user(store, user_id, credential_id, secret)
@@ -10674,12 +10851,14 @@ pub(crate) fn delete_credential_checked_with(
 // source of truth + fallback during the rollout; no entry is removed (MUV-6).
 
 /// Token types that belong to one user only: OAuth tokens, Jottacloud
-/// refresh chains, native Proton Drive sessions, and AWS STS session tokens.
-const PRIVATE_TOKEN_TYPES: [&str; 4] = [
+/// refresh chains, native Proton Drive sessions, AWS STS session tokens, and
+/// Filen CLI API keys.
+const PRIVATE_TOKEN_TYPES: [&str; 5] = [
     "oauth",
     "jottacloud_refresh",
     "proton_native_session",
     "aws_session_token",
+    "filen_api_key",
 ];
 
 /// Prefix of a native Proton Drive session saved for one profile, and the key
@@ -10756,6 +10935,12 @@ pub fn private_token_type(credential_id: &str) -> Option<&'static str> {
     if credential_id == "aws_session_token" || credential_id.starts_with("aws_session_token_") {
         return Some("aws_session_token");
     }
+    if credential_id
+        .strip_prefix("filen_api_key_")
+        .is_some_and(|tail| !tail.is_empty())
+    {
+        return Some("filen_api_key");
+    }
     if is_proton_session_key(credential_id) {
         return Some("proton_native_session");
     }
@@ -10786,6 +10971,26 @@ pub fn private_token_type(credential_id: &str) -> Option<&'static str> {
                 .is_some_and(|tail| !tail.is_empty())
         })
         .then_some("oauth")
+}
+
+/// The legacy owner id the database keeps, whether or not that account still
+/// exists (deleting an account leaves the record). `None` when none was
+/// recorded yet. For a question about an account that may have been deleted;
+/// [`is_legacy_owner`] answers for a live one.
+pub(crate) fn recorded_legacy_owner(conn: &Connection) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT value FROM global_state WHERE key = ?1",
+        params![LEGACY_OWNER_KEY],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|e| format!("Read legacy credential owner: {e}"))?
+    .map(|stored| {
+        stored
+            .parse::<i64>()
+            .map_err(|e| format!("Read legacy credential owner: {e}"))
+    })
+    .transpose()
 }
 
 /// Whether `user_id` is the legacy owner, whose private tokens are also the
@@ -19012,6 +19217,7 @@ mod tests {
         assert_eq!(retag_restored_profiles(&conn, &here, &rekey).unwrap(), 1);
         mark_creds_migrated(&conn, owner).unwrap();
         mark_private_tokens_aligned(&conn, owner).unwrap();
+        mark_filen_api_keys_aligned(&conn, owner).unwrap();
         let (keys, read) = fake_vault(&[("oauth_dropbox_p", "token")]);
         let deleted = RefCell::new(Vec::<String>::new());
         let delete = |key: &str, _: Option<&str>| {
@@ -20477,8 +20683,15 @@ mod tests {
         if !lock_path.exists() {
             std::fs::create_dir(&lock_path).unwrap();
         }
-        store_vault_without_account(&store, "filen_api_key_x", "plain-key").unwrap();
-        assert_eq!(store.get("filen_api_key_x").unwrap(), "plain-key");
+        store_vault_without_account(&store, "onedrive_drive_id_x", "plain-hint").unwrap();
+        assert_eq!(store.get("onedrive_drive_id_x").unwrap(), "plain-hint");
+        let filen_covered = store_vault_without_account(&store, "filen_api_key_x", "filen-secret");
+        let filen_error = filen_covered.expect_err("a covered Filen key opens the publish lock");
+        assert!(
+            filen_error.contains("Open credential publish lock"),
+            "{filen_error}"
+        );
+        assert!(store.get("filen_api_key_x").is_err());
         let covered = store_vault_without_account(&store, "server_srv_needs_lock", "secret");
         let error = covered.expect_err("a covered key still opens the publish lock");
         assert!(error.contains("Open credential publish lock"), "{error}");
@@ -21540,7 +21753,59 @@ mod tests {
         for user in list_users(&conn).unwrap() {
             mark_private_tokens_aligned(&conn, user.id).unwrap();
         }
+        assert!(
+            has_eager_pending_users(&conn).unwrap(),
+            "missing filen_api_keys_aligned marker alone must keep the account pending"
+        );
+        for user in list_users(&conn).unwrap() {
+            mark_filen_api_keys_aligned(&conn, user.id).unwrap();
+        }
         assert!(!has_eager_pending_users(&conn).unwrap());
+    }
+
+    /// MAY-05 regression: an interrupted Filen alignment that already deleted
+    /// the vault key still clears stale `filen_api_key_*` digests atomically
+    /// when completing on the empty-vault path, while preserving unrelated
+    /// token digests in `inserted_row_digests`.
+    #[test]
+    fn filen_alignment_clears_stale_filen_digests_even_when_vault_is_empty_and_preserves_other_digests(
+    ) {
+        let _guard = test_lock();
+        let mut conn = migrated_conn(0);
+        let root = test_root();
+        let other = create_passphrase_less_user(&mut conn, &root, "Other", None, None).unwrap();
+        clear_user_session();
+        mark_creds_migrated(&conn, other.id).unwrap();
+        mark_private_tokens_aligned(&conn, other.id).unwrap();
+
+        let mut digests = HashMap::new();
+        digests.insert(
+            "filen_api_key_srv_interrupted".to_string(),
+            "stale-filen-digest".to_string(),
+        );
+        digests.insert(
+            "oauth_dropbox_srv_other".to_string(),
+            "keep-oauth-digest".to_string(),
+        );
+        write_inserted_row_digests(&conn, other.id, &digests).unwrap();
+
+        let (keys, read) = fake_vault(&[]);
+        let delete = |_: &str, _: Option<&str>| Ok(true);
+        let aligned =
+            align_filen_api_keys_of(&conn, &root, other.id, &keys, &read, &delete).unwrap();
+        assert_eq!(aligned, Some(0));
+        assert!(filen_api_keys_aligned(&conn, other.id).unwrap());
+
+        let remaining = read_inserted_row_digests(&conn, other.id).unwrap();
+        assert!(
+            !remaining.contains_key("filen_api_key_srv_interrupted"),
+            "stale Filen digest must be cleared on completion: {remaining:?}"
+        );
+        assert_eq!(
+            remaining.get("oauth_dropbox_srv_other").map(String::as_str),
+            Some("keep-oauth-digest"),
+            "unrelated token digests must be preserved"
+        );
     }
 
     /// Whose a private token's vault key is, asked on a read-only connection
@@ -26450,6 +26715,7 @@ mod tests {
             ("proton_native_session_srv_1", "proton_native_session"),
             ("proton_native_unbound_user_7", "proton_native_session"),
             ("aws_session_token_srv_1", "aws_session_token"),
+            ("filen_api_key_srv_1", "filen_api_key"),
         ];
         for (key, kind) in private {
             assert_eq!(private_token_type(key), Some(kind), "{key}");
@@ -26484,7 +26750,7 @@ mod tests {
             "server_modes_srv_1",
             "ai_apikey_openai",
             "aerocrypt_overlay_pw_srv_1",
-            "filen_api_key_srv_1",
+            "filen_api_key_",
             "onedrive_drive_id_srv_1",
             "totp_secret",
         ] {
