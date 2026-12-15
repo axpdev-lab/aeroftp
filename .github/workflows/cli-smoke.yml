@@ -335,12 +335,7 @@ jobs:
     # the baseline), so it runs on main and on demand, and no longer waits
     # for the smoke binaries it never used.
     if: github.event_name != 'pull_request'
-    # TEMPORARY diagnostic matrix, removed before merge.
-    strategy:
-      fail-fast: false
-      matrix:
-        copy: [latest-1, latest-2, latest-3, latest-4, u2404-1, u2404-2]
-    runs-on: ${{ startsWith(matrix.copy, 'latest') && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-latest
     # Same debug info level as the linux-dev family, see ftp-mlsd.yml
     # and the add-swap action for the measurements.
     env:
@@ -348,12 +343,6 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
     steps:
-      - name: Record job start and machine
-        run: |
-          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
-          echo "PROBE start $(date -u +%H:%M:%S) $(grep -m1 'model name' /proc/cpuinfo) nproc=$(nproc)"
-          free -m
-
       - name: Checkout
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
@@ -424,21 +413,8 @@ jobs:
             --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool
           cargo llvm-cov report --lcov --output-path lcov.info
           cargo llvm-cov report --summary-only --fail-under-lines 10 | tee coverage-summary.txt
-          # TEMPORARY: keep the instrumented tests running past minute 56
-          # of the job, the minute at which main's coverage runs died.
-          pass=1
-          while [ $(( $(date +%s) - JOB_START )) -lt 4200 ]; do
-            pass=$((pass + 1))
-            echo "PROBE extra test pass $pass at minute $(( ($(date +%s) - JOB_START) / 60 ))"
-            cargo llvm-cov --no-report --all-targets -- \
-              --skip batch_dag_respects_file_slot_concurrency \
-              --skip batch_dag_independent_file_overlap_for_enabled_executor \
-              --skip batch_dag_peak_bounded_by_min_of_file_slots_and_session_pool > /dev/null
-          done
-          echo "PROBE survived to minute $(( ($(date +%s) - JOB_START) / 60 ))"
 
       - name: Upload coverage artifacts
-        if: matrix.copy == 'latest-1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-linux
@@ -447,7 +423,6 @@ jobs:
             src-tauri/coverage-summary.txt
 
       - name: Upload to Codecov
-        if: matrix.copy == 'latest-1'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: src-tauri/lcov.info

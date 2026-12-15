@@ -16,6 +16,10 @@ FLOOR_MB=${GUARD_FLOOR_MB:-1200}
 
 meminfo() { awk -v k="$1" '$1==k":"{print int($2/1024)}' /proc/meminfo; }
 
+# One line about the machine, so a slow or small runner can be told apart
+# from a regression when two runs of the same commit differ.
+echo "GUARD machine: $(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo) nproc=$(nproc) mem=$(meminfo MemTotal)MB swap=$(meminfo SwapTotal)MB"
+
 while true; do
   avail=$(meminfo MemAvailable)
   swapfree=$(meminfo SwapFree)
