@@ -170,4 +170,24 @@ describe('a decision prompt', () => {
         expect(onCancel).toHaveBeenCalledTimes(1);
         expect(onContinue).not.toHaveBeenCalled();
     });
+
+    it('about unpushed commits: Push First appears only with its callback, Continue and Cancel work either way', () => {
+        const button = (label: string) =>
+            Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes(label));
+        const onContinue = vi.fn();
+        const onCancel = vi.fn();
+        render(<GitHubLocalSyncWarning unpushedCount={1} branch="main" onContinue={onContinue} onCancel={onCancel} />);
+        expect(button('github.pushFirst')).toBeUndefined();
+        act(() => button('github.continueAnyway')!.click());
+        expect(onContinue).toHaveBeenCalledTimes(1);
+        act(() => button('common.cancel')!.click());
+        expect(onCancel).toHaveBeenCalledTimes(1);
+
+        const onPushFirst = vi.fn();
+        render(<GitHubLocalSyncWarning unpushedCount={1} branch="main" onPushFirst={onPushFirst} onContinue={onContinue} onCancel={onCancel} />);
+        act(() => button('github.pushFirst')!.click());
+        expect(onPushFirst).toHaveBeenCalledTimes(1);
+        expect(onContinue).toHaveBeenCalledTimes(1);
+        expect(onCancel).toHaveBeenCalledTimes(1);
+    });
 });

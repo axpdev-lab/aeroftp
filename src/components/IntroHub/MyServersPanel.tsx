@@ -228,6 +228,8 @@ interface MyServersPanelProps {
      *  selected (context menu "Export..."), skipping the landing page. */
     onExportProfiles?: (serverIds: string[]) => void;
     onServersChange?: (count: number) => void;
+    /** Open the Connect to URL modal from the My Servers toolbar. */
+    onConnectToUrl?: () => void;
     /** Open the Cross-Profile Transfer modal. Pre-fills source/destination when provided. */
     onOpenCrossProfile?: (opts?: { sourceId?: string; sourcePath?: string; destId?: string; destPath?: string }) => void;
     /** Open Mount Manager from the My Servers toolbar. */
@@ -275,6 +277,7 @@ export function MyServersPanel({
     onOpenExportImport,
     onExportProfiles,
     onServersChange,
+    onConnectToUrl,
     onOpenCrossProfile,
     onOpenMountManager,
     activeProfileIds,
@@ -1833,6 +1836,7 @@ export function MyServersPanel({
                 onOpenExportImport={onOpenExportImport}
                 onHealthCheck={() => setHealthCheckTarget('all')}
                 onSpeedTest={() => setSpeedTestTarget(undefined)}
+                onConnectToUrl={onConnectToUrl}
                 onOpenCrossProfile={onOpenCrossProfile && servers.length > 1 ? handleOpenCrossProfile : undefined}
                 onOpenMountManager={onOpenMountManager}
                 crossProfileSelectionCount={crossProfileSelection.length}

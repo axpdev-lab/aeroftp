@@ -106,6 +106,9 @@ jobs:
       - name: Workflow cache policy enforces quota limits
         run: python3 -m unittest discover -s .github/scripts -p test_workflow_cache_policy.py -v
 
+      - name: Coverage resource guard reports only a kill that happened
+        run: python3 -m unittest discover -s .github/scripts -p test_ci_resource_guard.py -v
+
       # The snap gate's two passes, with stub snapcraft and unsquashfs: a gpu:
       # finding fails it, and a linter that never ran is UNVERIFIED, never OK.
       # The snap and AppImage gates below read text from tools this repo does
