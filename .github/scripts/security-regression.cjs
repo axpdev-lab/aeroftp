@@ -353,7 +353,7 @@ function checkGitConfigIsolation() {
       providerCmds.includes('fn test_push_failure_error_never_repeats_a_config_value') &&
       providerCmds.includes('fn test_push_failure_message_never_carries_stderr') &&
       providerCmds.includes('GIT_CONFIG_COUNT') &&
-      providerCmds.includes('aeroftp-push/') &&
+      providerCmds.includes('aeroftp-push-') &&
       codingGit.includes('fn redact_config_values(') &&
       /pub\(crate\) fn sanitize_git_stderr\([^\n]*\n(?:(?!\n\}\n)[\s\S])*?sanitize_git_error_urls\(/.test(codingGit) &&
       providerCmds.includes('^{{commit}}:refs/heads/') &&

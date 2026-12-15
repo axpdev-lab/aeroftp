@@ -17433,11 +17433,12 @@ pub async fn github_push_local(
         return Err("Refusing git push: destinations changed during preflight.".into());
     }
 
-    // Push through a per-call nonce alias mapped to the validated URL by a
-    // command-scope `GIT_CONFIG_COUNT` `pushInsteadOf` rule: any live config
-    // edit (`pushInsteadOf`, `insteadOf`, `[remote "<url>"]`, or `.git/remotes`)
-    // written after the check cannot redirect the push, while user SSH and
-    // credential settings still apply.
+    // Push through a per-call nonce alias (`aeroftp-push-<uuid>/target:`)
+    // mapped to the validated URL by a command-scope `GIT_CONFIG_COUNT`
+    // `pushInsteadOf` rule: any live config edit (`pushInsteadOf`,
+    // `insteadOf`, `[remote "<url>"]`, or `.git/remotes`) written after the
+    // check cannot redirect the push, while user SSH and credential settings
+    // still apply.
     let destination = validated_urls
         .first()
         .ok_or_else(|| "No effective git push destinations resolved".to_string())?;
@@ -17450,12 +17451,14 @@ pub async fn github_push_local(
     dispatch_github_push(&canonical, &dispatch).await
 }
 
-/// Prepared `git push` invocation: a per-call alias (`aeroftp-push/<uuid>:`)
-/// containing `/` (never a remote nick, so `.git/remotes` and `.git/branches`
-/// are never read) and no `::` (never a remote helper), paired with a
-/// `GIT_CONFIG_COUNT` `url.<validated_url>.pushInsteadOf = <alias>` rule so
-/// Git rewrites the alias once to the exact validated URL and no live config
-/// rule can override or re-rewrite it. Git older than 2.31 ignores
+/// Prepared `git push` invocation: a per-call alias (`aeroftp-push-<uuid>/target:`)
+/// with the random UUID before `/` (so Git 2.54+'s `pushRepoLooksLikeRef`
+/// check never mistakes `<prefix>/<rest>` for a typo of a static remote named
+/// `aeroftp-push`), containing `/` (never a remote nick, so `.git/remotes` and
+/// `.git/branches` are never read) and no `::` (never a remote helper), paired
+/// with a `GIT_CONFIG_COUNT` `url.<validated_url>.pushInsteadOf = <alias>`
+/// rule so Git rewrites the alias once to the exact validated URL and no live
+/// config rule can override or re-rewrite it. Git older than 2.31 ignores
 /// `GIT_CONFIG_COUNT`, leaves the alias as a local path, and fails closed
 /// under `protocol.allow=never`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17473,7 +17476,7 @@ fn github_push_dispatch(
     remote_branch: &str,
     lease_tip: Option<&str>,
 ) -> GitHubPushDispatch {
-    let alias = format!("aeroftp-push/{}:", uuid::Uuid::new_v4().simple());
+    let alias = format!("aeroftp-push-{}/target:", uuid::Uuid::new_v4().simple());
     let mut args: Vec<String> = [
         "push",
         "--no-verify",
@@ -30492,11 +30495,16 @@ mod tests {
         let evil_url = file_url_for_dir(evil.path());
         let refspec = format!("{head}^{{commit}}:refs/heads/main");
 
-        // Fresh aliases per call, each containing `/` and no `::`.
+        // Fresh aliases per call, each starting with a per-call nonce before
+        // `/`, containing `/`, and containing no `::`.
         let d1 = github_push_dispatch(&good_url, &refspec, "main", None);
         let d2 = github_push_dispatch(&good_url, &refspec, "main", None);
         assert_ne!(d1.alias, d2.alias);
+        let (p1, _) = d1.alias.split_once('/').expect("slash in alias 1");
+        let (p2, _) = d2.alias.split_once('/').expect("slash in alias 2");
+        assert_ne!(p1, p2, "prefix before '/' must be unique per call");
         for d in [&d1, &d2] {
+            assert!(d.alias.starts_with("aeroftp-push-"), "{}", d.alias);
             assert!(d.alias.contains('/'), "{}", d.alias);
             assert!(!d.alias.contains("::"), "{}", d.alias);
         }
@@ -30531,8 +30539,13 @@ mod tests {
                 "global prefix rules on alias",
                 String::new(),
                 format!(
-                    "[url \"{evil_url}\"]\n\tpushInsteadOf = aeroftp\n\tpushInsteadOf = a\n\tinsteadOf = aeroftp-push/\n"
+                    "[url \"{evil_url}\"]\n\tpushInsteadOf = aeroftp\n\tpushInsteadOf = a\n\tinsteadOf = aeroftp-push-\n"
                 ),
+            ),
+            (
+                "static remote named aeroftp-push",
+                format!("[remote \"aeroftp-push\"]\n\turl = {evil_url}\n"),
+                String::new(),
             ),
         ];
 
