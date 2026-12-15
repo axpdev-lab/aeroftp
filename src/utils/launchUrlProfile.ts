@@ -2,7 +2,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { connectionProtocol } from '../providers/connectionManifest';
+import { resolveProfileS3Location } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
+import { isLocalOrFilenHost } from './legacyStartFolder';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
 
 /** A bare `host:port` from the connect form. A URL, a path, and an
@@ -86,7 +88,7 @@ const launchDefaultPort = (protocol: string) => connectionProtocol(protocol)?.de
 /** An S3 `?endpoint=` as compared: scheme and host in any case, no trailing
  *  slash. The path keeps its case: `/TenantA` and `/tenanta` are two
  *  endpoints to the S3 backend. */
-const normalizedEndpoint = (endpoint: string | undefined) => {
+export const normalizedEndpoint = (endpoint: string | undefined) => {
   const value = (endpoint || '').trim().replace(/\/+$/, '');
   const parts = value.match(/^([a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)(.*)$/i);
   return parts ? `${(parts[1] || '').toLowerCase()}${parts[2].toLowerCase()}${parts[3]}` : value;
@@ -94,7 +96,7 @@ const normalizedEndpoint = (endpoint: string | undefined) => {
 
 /** The user name a connection stores when the link names none: GitHub
  *  connects as `token` (App.tsx), every other protocol keeps it empty. */
-const effectiveUsername = (protocol: string, username: string | undefined) =>
+export const effectiveUsername = (protocol: string, username: string | undefined) =>
   username || (protocol === 'github' ? 'token' : '');
 
 /** The transport options a launch URL pins (`webdavScheme` from an
@@ -208,11 +210,43 @@ const sideRegionConflict = (host: string, regionOption: string | undefined): boo
   return !!regional && regional[1] !== explicit;
 };
 
+type S3LocationSide = {
+  host?: string;
+  providerId?: string;
+  options?: { endpoint?: unknown; region?: unknown; accountId?: unknown; jurisdiction?: unknown };
+};
+
+/** Whether two S3 save targets have the same effective signing region. */
+export const s3EffectiveRegionsMatch = (
+  protocol: string,
+  left: S3LocationSide,
+  right: S3LocationSide,
+): boolean => {
+  if (protocol !== 's3') return true;
+  const regionOption = (side: S3LocationSide) =>
+    typeof side.options?.region === 'string' ? side.options.region : undefined;
+  if (sideRegionConflict((left.host || '').toLowerCase(), regionOption(left))
+    || sideRegionConflict((right.host || '').toLowerCase(), regionOption(right))) return false;
+  const effectiveRegion = (side: S3LocationSide) => {
+    const host = (side.host || '').toLowerCase();
+    const hostRegion = awsRegionFromHost(host);
+    const hasEndpoint = typeof side.options?.endpoint === 'string' && side.options.endpoint.trim().length > 0;
+    if (!hasEndpoint && hostRegion) {
+      return (regionOption(side) || '').trim() || hostRegion;
+    }
+    return resolveProfileS3Location(side.providerId, side.options, side.host).signingRegion;
+  };
+  return effectiveRegion(left) === effectiveRegion(right);
+};
+
 /** Whether an open session already is the one a launch URL names, so a
  *  second launch switches to it instead of opening a duplicate tab. Another
- *  bucket, S3 endpoint or branch on the same server is another session. */
-export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequest): boolean => {
+ *  bucket, S3 endpoint or branch on the same server is another session.
+ *  `effectiveBranch` is the branch the connection will actually use (the
+ *  saved profile's when the link names none), overriding the link's own. */
+export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequest, effectiveBranch?: string): boolean => {
   const target = launchEndpoint(req);
+  if (effectiveBranch !== undefined) target.branch = effectiveBranch;
   const protocol = params.protocol || 'ftp';
   const side = sideHostPort(protocol, { host: params.server, port: params.port, options: params.options });
   const targetSide = sideHostPort(target.protocol, { host: req.server, port: req.port, options: req.options });
@@ -228,9 +262,81 @@ export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequ
     && effectiveUsername(protocol, params.username) === target.username;
 };
 
+const firstOptionString = (
+  options: ServerProfile['options'] | undefined,
+  keys: readonly string[],
+): string | undefined => {
+  if (!options) return undefined;
+  const record = options as Record<string, unknown>;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+  }
+  return undefined;
+};
+
+/** Whether a saved WebDAV profile connects over HTTPS. Explicit settings win;
+ *  `auto`/absent follows the backend: HTTPS on 443, HTTP on 80, and HTTP on
+ *  nonstandard ports only for local or Filen hosts. */
+const profileUsesHttpsWebdav = (profile: ServerProfile, effectivePort: number): boolean => {
+  const host = (profile.host || '').trim();
+  if (/^http:\/\//i.test(host)) return false;
+  if (/^https:\/\//i.test(host)) return true;
+  const scheme = firstOptionString(profile.options, ['webdavScheme', 'tls_mode', 'tlsMode', 'ftpsMode']);
+  if (scheme === 'http') return false;
+  if (scheme === 'https') return true;
+  if (effectivePort === 443) return true;
+  if (effectivePort === 80) return false;
+  return !isLocalOrFilenHost(host);
+};
+
+/** Whether a launch URL would downgrade a saved profile's transport security
+ *  (for example an `http://` WebDAV link or a `tlsMode=none` FTP link matched
+ *  against an HTTPS/TLS profile, which would otherwise send the saved password
+ *  in cleartext). */
+export const launchDowngradesProfileTransport = (
+  profile: ServerProfile,
+  req: OpenRequest,
+  protocol: string,
+  effectivePort: number,
+): boolean => {
+  if (protocol === 'webdav') {
+    const reqScheme = (req.options?.webdavScheme || '').trim().toLowerCase();
+    if (reqScheme === 'http' && profileUsesHttpsWebdav(profile, effectivePort)) {
+      return true;
+    }
+  }
+  if (protocol === 'ftp') {
+    const reqTls = (req.options?.tlsMode || '').trim().toLowerCase();
+    // An FTP profile with no stored mode connects with explicit TLS.
+    const savedTls = firstOptionString(profile.options, ['tlsMode', 'ftpsMode', 'tls_mode']) ?? 'explicit';
+    if (reqTls === 'none' && (savedTls === 'explicit' || savedTls === 'implicit')) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/** Whether a launch folder addresses the saved profile's start folder. An
+ *  absent link folder imposes no constraint. A named folder requires a saved
+ *  start folder: an absent one means the login folder, not explicit root.
+ *  Trailing slashes are equivalent and case stays significant. Raw equality
+ *  keeps literal URL saves idempotent; otherwise only the saved path expands
+ *  its `{username}` template, leaving the URL path literal. */
+export const launchFolderMatchesProfile = (profile: ServerProfile, req: OpenRequest): boolean => {
+  if (!req.initialPath) return true;
+  if (!profile.initialPath) return false;
+  const normalize = (path: string | null | undefined) => (path || '/').replace(/\/+$/, '') || '/';
+  const target = normalize(req.initialPath);
+  return normalize(profile.initialPath) === target
+    || normalize(resolveUsernameTemplate(profile.initialPath, profile.username)) === target;
+};
+
 /** Whether a saved profile supplies the secret for a launch URL that carries
  *  none. A URL without a bucket or an S3 endpoint takes the profile's; the
- *  branch does not change the secret, and the URL's branch is the one used. */
+ *  branch does not change the secret, and the URL's branch is the one used.
+ *  A link that downgrades the saved profile's transport to cleartext never
+ *  matches, so its secret is never sent over plain HTTP or plain FTP. */
 export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenRequest): boolean => {
   const target = launchEndpoint(req);
   const protocol = profile.protocol || 'ftp';
@@ -241,6 +347,7 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
     && side.port === targetSide.port
     && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region)
     && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
+    && !launchDowngradesProfileTransport(profile, req, protocol, side.port)
     && effectiveUsername(target.protocol, profile.username) === target.username
     && (!target.bucket || (profile.options?.bucket || '') === target.bucket)
     && (!target.endpoint || normalizedEndpoint(profile.options?.endpoint) === target.endpoint);

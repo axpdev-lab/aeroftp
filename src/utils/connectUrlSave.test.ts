@@ -11,7 +11,8 @@ vi.mock('./serverProfileStore', () => ({
 }));
 
 import { saveLaunchUrlProfile } from './connectUrlSave';
-import type { OpenRequest } from '../types';
+import { savedProfileMatchesLaunch } from './launchUrlProfile';
+import type { OpenRequest, ServerProfile } from '../types';
 
 const baseRequest: OpenRequest = {
     kind: 'remoteUrl',
@@ -69,6 +70,7 @@ describe('saveLaunchUrlProfile', () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: Array<{ id: string }> }) => args.profiles);
         const first = await saveLaunchUrlProfile(baseRequest, '', 'hunter2');
+        readForWrite.mockResolvedValue({ profiles: [first], userId: 1, revision: 'r2' });
         const second = await saveLaunchUrlProfile(baseRequest, 'Renamed', 'hunter2');
         expect(second.id).toBe(first.id);
         const storedList = atomicCall().profiles as Array<{ id: string }>;
@@ -79,7 +81,7 @@ describe('saveLaunchUrlProfile', () => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
         const first = await saveLaunchUrlProfile(baseRequest, 'Original', 'old-secret');
-        readForWrite.mockResolvedValue({ profiles: [{ id: first.id, name: 'Original', hasStoredCredential: true }], userId: 1, revision: 'r2' });
+        readForWrite.mockResolvedValue({ profiles: [{ ...first, name: 'Original', hasStoredCredential: true }], userId: 1, revision: 'r2' });
         const second = await saveLaunchUrlProfile(baseRequest, 'Renamed', 'new-secret');
         expect(second.id).toBe(first.id);
         const args = atomicCall();
@@ -131,5 +133,536 @@ describe('saveLaunchUrlProfile', () => {
         readForWrite.mockRejectedValue(new Error('STORE_NOT_READY'));
         await expect(saveLaunchUrlProfile(baseRequest, '', 'hunter2')).rejects.toThrow('STORE_NOT_READY');
         expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it('merges into an existing profile of the same URL instead of dropping edited fields and stored credentials', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Work SFTP', 'hunter2');
+
+        const editedExisting = {
+            ...initial,
+            initialPath: '/srv/custom',
+            localInitialPath: '/home/bob/work',
+            color: '#22aa88',
+            hasStoredCredential: true,
+            aeroCryptOverlay: {
+                enabled: true,
+                backend: 'rclone-crypt',
+                scopePath: '/vault',
+            },
+            hasStoredAeroCryptPassword: true,
+            options: {
+                allowScpFallback: false,
+                timeout: 45,
+            },
+        };
+        const otherProfile = { id: 'srv_other', name: 'Other', host: 'other.example.com', port: 22, username: 'alice', protocol: 'sftp' };
+        readForWrite.mockResolvedValue({ profiles: [otherProfile, editedExisting], userId: 1, revision: 'r2' });
+
+        // Re-save the same URL with no password and no initialPath.
+        const saved = await saveLaunchUrlProfile(
+            { ...baseRequest, initialPath: undefined, options: { allowScpFallback: true, region: 'eu-west-1' } as OpenRequest['options'] },
+            '',
+            undefined,
+        );
+        expect(saved.id).toBe(initial.id);
+        expect(saved.name).toBe('Work SFTP');
+        expect(saved.initialPath).toBe('/srv/custom');
+        expect(saved.localInitialPath).toBe('/home/bob/work');
+        expect(saved.color).toBe('#22aa88');
+        expect(saved.hasStoredCredential).toBe(true);
+        expect(saved.aeroCryptOverlay).toEqual(editedExisting.aeroCryptOverlay);
+        expect(saved.hasStoredAeroCryptPassword).toBe(true);
+        expect(saved.options).toEqual({
+            allowScpFallback: false,
+            timeout: 45,
+            region: 'eu-west-1',
+        });
+        const args = atomicCall();
+        expect(args.credentialAccount).toBeNull();
+        expect(args.credentialSecret).toBeNull();
+        const list = args.profiles as Array<{ id: string }>;
+        expect(list.map((p) => p.id)).toEqual(['srv_other', initial.id]);
+    });
+
+    it('creates a fresh profile when the URL names a different start folder, leaving the saved record byte-identical', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Old Name', 'hunter2');
+
+        const existing = {
+            ...initial,
+            initialPath: '/saved/path',
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/enc' },
+            hasStoredCredential: true,
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(
+            { ...baseRequest, initialPath: '/different/path' },
+            'New Name',
+            undefined,
+        );
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.initialPath).toBe('/different/path');
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(existing);
+    });
+
+    it('never carries an overlay or stored credential onto a different host when an existing profile with the same id was retargeted', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Work SFTP', 'hunter2');
+
+        const retargeted = {
+            ...initial,
+            host: 'different-host.example.com',
+            hasStoredCredential: true,
+            aeroCryptOverlay: { enabled: true, backend: 'rclone-crypt', scopePath: '/secret' },
+            hasStoredAeroCryptPassword: true,
+        };
+        readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(baseRequest, 'Original Target', undefined);
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.host).toBe('example.com');
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        const list = atomicCall().profiles as Array<{ id: string; host: string }>;
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(retargeted);
+    });
+});
+
+describe('R1 launch save regressions', () => {
+    it.each([
+        {
+            label: 'HTTPS WebDAV to HTTP',
+            protocol: 'webdav',
+            server: 'dav.example.com',
+            port: 443,
+            secureOptions: { webdavScheme: 'https' },
+            plainOptions: { webdavScheme: 'http' },
+        },
+        {
+            label: 'TLS FTP to plain FTP',
+            protocol: 'ftp',
+            server: 'ftp.example.com',
+            port: 21,
+            secureOptions: { tlsMode: 'explicit' },
+            plainOptions: { tlsMode: 'none' },
+        },
+        {
+            label: 'legacy FTP with default TLS to plain FTP',
+            protocol: 'ftp',
+            server: 'ftp.example.com',
+            port: 21,
+            secureOptions: {},
+            plainOptions: { tlsMode: 'none' },
+        },
+    ])('isolates a credential and overlay when saving an $label downgrade', async ({ protocol, server, port, secureOptions, plainOptions }) => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const secureRequest = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol, server, port, username: 'alice', options: secureOptions,
+        } as OpenRequest;
+        const secure = await saveLaunchUrlProfile(secureRequest, 'Secure', 'saved-secret');
+        const existing = {
+            ...secure,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        const plainRequest = { ...secureRequest, options: plainOptions } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const plain = await saveLaunchUrlProfile(plainRequest, 'Plain', undefined);
+
+        expect(plain.id).not.toBe(secure.id);
+        expect(plain.hasStoredCredential).toBe(false);
+        expect(plain.aeroCryptOverlay).toBeUndefined();
+        expect(plain.hasStoredAeroCryptPassword).toBeUndefined();
+        expect(savedProfileMatchesLaunch(existing, plainRequest)).toBe(false);
+        expect(savedProfileMatchesLaunch(plain, plainRequest)).toBe(true);
+        expect(atomicCall().credentialAccount).toBeNull();
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === secure.id)).toEqual(existing);
+    });
+
+    it.each(['endpoint', 'bucket'] as const)('uses a new credential-free slot when the saved S3 profile removed its %s', async (field) => {
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', server: 's3.example.com', port: 443, username: 'AKID',
+            options: { bucket: 'b1', endpoint: 'https://minio.example.com' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(request, 'Old target', 'saved-secret');
+        const editedOptions = { ...(initial.options as Record<string, unknown>) };
+        delete editedOptions[field];
+        const edited = {
+            ...initial,
+            options: editedOptions,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [edited], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(request, 'Old target', undefined);
+
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === initial.id)).toEqual(edited);
+    });
+
+    it('updates a compatible existing slot when an earlier slot is absent', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Base', 'saved-secret');
+        const retargeted = { ...initial, host: 'different.example.com' } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+        const alternate = await saveLaunchUrlProfile(baseRequest, 'Alternate', undefined);
+        expect(alternate.id).not.toBe(initial.id);
+
+        const editedAlternate = { ...alternate, name: 'Edited alternate' };
+        readForWrite.mockResolvedValue({ profiles: [editedAlternate], userId: 1, revision: 'r3' });
+        const retry = await saveLaunchUrlProfile(baseRequest, '', undefined);
+
+        expect(retry.id).toBe(alternate.id);
+        expect(retry.name).toBe('Edited alternate');
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(1);
+        expect(list[0].id).toBe(alternate.id);
+    });
+});
+
+describe('R2 effective target identity', () => {
+    it.each([
+        { label: 'a missing protocol means FTP, not SFTP', requestPort: 22, missingProtocol: true },
+        { label: 'a zero port means the default, not the requested non-default port', requestPort: 2222, missingProtocol: false },
+    ])('isolates credentials and overlay when $label', async ({ requestPort, missingProtocol }) => {
+        const request = { ...baseRequest, port: requestPort } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(request, 'Original target', 'saved-secret');
+        const existing = {
+            ...initial,
+            protocol: missingProtocol ? undefined : initial.protocol,
+            port: missingProtocol ? 22 : 0,
+            hasStoredCredential: true,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            hasStoredAeroCryptPassword: true,
+        } as ServerProfile;
+        expect(savedProfileMatchesLaunch(existing, request)).toBe(false);
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const saved = await saveLaunchUrlProfile(request, 'Requested target', undefined);
+
+        expect(saved.id).not.toBe(initial.id);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(saved.aeroCryptOverlay).toBeUndefined();
+        expect(saved.hasStoredAeroCryptPassword).toBeUndefined();
+        expect(savedProfileMatchesLaunch(saved, request)).toBe(true);
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list.find((p) => p.id === initial.id)).toEqual(existing);
+    });
+});
+
+describe('CodeRabbit review regressions', () => {
+    it.each(['base', 'suffix'] as const)('never reuses a deleted %s id whose vault credential can remain', async (deletedSlot) => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Original', 'residual-secret');
+        let deletedId = initial.id;
+        let remaining: ServerProfile[] = [];
+        if (deletedSlot === 'suffix') {
+            const retargeted = { ...initial, host: 'different.example.com' } as ServerProfile;
+            readForWrite.mockResolvedValue({ profiles: [retargeted], userId: 1, revision: 'r2' });
+            const suffix = await saveLaunchUrlProfile(baseRequest, 'Suffix', 'residual-secret');
+            deletedId = suffix.id;
+            remaining = [retargeted];
+        }
+
+        readForWrite.mockResolvedValue({ profiles: remaining, userId: 1, revision: 'r3' });
+        const saved = await saveLaunchUrlProfile(baseRequest, 'Fresh target', undefined);
+
+        expect(saved.id).not.toBe(deletedId);
+        expect(saved.hasStoredCredential).toBe(false);
+        expect(atomicCall().credentialAccount).toBeNull();
+    });
+
+    it('merges a local automatic WebDAV profile with an explicit HTTP launch on a nonstandard port', async () => {
+        const existing = {
+            id: 'srv_local_auto', name: 'Local DAV', protocol: 'webdav', host: 'localhost', port: 1900,
+            username: 'alice', hasStoredCredential: true, options: { webdavScheme: 'auto' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 'webdav', server: 'localhost', port: 1900, username: 'alice',
+            options: { webdavScheme: 'http' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile(request, '', undefined);
+
+        expect(saved.id).toBe(existing.id);
+        expect(saved.hasStoredCredential).toBe(true);
+        expect(saved.options?.webdavScheme).toBe('http');
+        expect(atomicCall().credentialAccount).toBeNull();
+    });
+
+    it('isolates a different effective S3 region and reuses an equal-region live profile', async () => {
+        const existing = {
+            id: 'srv_manual_s3', name: 'Manual S3', protocol: 's3', host: 's3.amazonaws.com', port: 443,
+            username: 'AK', hasStoredCredential: true,
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope: '/vault' },
+            options: { bucket: 'b1', region: 'eu-west-1' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', server: 's3.amazonaws.com', port: 443, username: 'AK',
+            options: { bucket: 'b1', region: 'us-east-1' },
+        } as OpenRequest;
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+
+        const different = await saveLaunchUrlProfile(request, 'Other region', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.hasStoredCredential).toBe(false);
+        expect(different.aeroCryptOverlay).toBeUndefined();
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { bucket: 'b1', region: 'eu-west-1' } }, 'Same region', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.name).toBe('Same region');
+        expect(equal.hasStoredCredential).toBe(true);
+        expect(equal.aeroCryptOverlay).toEqual(existing.aeroCryptOverlay);
+    });
+
+    it('uses preset and endpoint-aware signing regions before reusing an S3 profile', async () => {
+        const existing = {
+            id: 'srv_tigris', name: 'Tigris', protocol: 's3', providerId: 'tigris',
+            host: 'fly.storage.tigris.dev', port: 443, username: 'AK', hasStoredCredential: true,
+            options: { bucket: 'b1' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', providerId: 'tigris', server: 'fly.storage.tigris.dev', port: 443, username: 'AK',
+            options: { bucket: 'b1', region: 'us-east-1' },
+        } as OpenRequest;
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+
+        const different = await saveLaunchUrlProfile(request, 'Wrong region', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.hasStoredCredential).toBe(false);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { bucket: 'b1' } }, 'Same preset region', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.hasStoredCredential).toBe(true);
+    });
+
+    it('uses an endpoint-template region over a stale stored region', async () => {
+        const existing = {
+            id: 'srv_spaces', name: 'Spaces', protocol: 's3', providerId: 'digitalocean-spaces',
+            host: 'fra1.digitaloceanspaces.com', port: 443, username: 'AK', hasStoredCredential: true,
+            options: { bucket: 'b1', region: 'us-east-1' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', providerId: 'digitalocean-spaces', server: 'fra1.digitaloceanspaces.com', port: 443, username: 'AK',
+            options: { bucket: 'b1', region: 'ams3' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile(request, 'Same endpoint region', undefined);
+
+        expect(saved.id).toBe(existing.id);
+        expect(saved.hasStoredCredential).toBe(true);
+    });
+
+    it('keeps case-distinct S3 signing regions separate and reuses an exact match', async () => {
+        const existing = {
+            id: 'srv_region_case', name: 'Lowercase region', protocol: 's3',
+            host: 's3.example.com', port: 443, username: 'AK', hasStoredCredential: true,
+            options: { bucket: 'b1', region: 'us-east-1' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol: 's3', server: 's3.example.com', port: 443, username: 'AK',
+            options: { bucket: 'b1', region: 'US-EAST-1' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const different = await saveLaunchUrlProfile(request, 'Uppercase region', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.hasStoredCredential).toBe(false);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { bucket: 'b1', region: 'us-east-1' } }, 'Exact region', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.hasStoredCredential).toBe(true);
+    });
+
+    it.each(['github', 'gitlab'])('uses githubBranch as %s save identity without changing launch matching', async (protocol) => {
+        const existing = {
+            id: `srv_${protocol}_main`, name: 'Main', protocol, host: 'owner/repo', port: 443,
+            username: 'alice', hasStoredCredential: true, options: { githubBranch: 'main' },
+        } as ServerProfile;
+        const request = {
+            kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+            protocol, server: 'owner/repo', port: 443, username: 'alice', options: { githubBranch: 'dev' },
+        } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const different = await saveLaunchUrlProfile(request, 'Development', undefined);
+        expect(different.id).not.toBe(existing.id);
+        expect(different.options?.githubBranch).toBe('dev');
+        expect(different.hasStoredCredential).toBe(false);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(existing);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+        const equal = await saveLaunchUrlProfile({ ...request, options: { githubBranch: 'main' } }, 'Same branch', undefined);
+        expect(equal.id).toBe(existing.id);
+        expect(equal.options?.githubBranch).toBe('main');
+        expect(equal.hasStoredCredential).toBe(true);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r3' });
+        const unspecified = await saveLaunchUrlProfile({ ...request, options: {} }, '', undefined);
+        expect(unspecified.id).toBe(existing.id);
+        expect(unspecified.options?.githubBranch).toBe('main');
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r3-empty' });
+        const empty = await saveLaunchUrlProfile({ ...request, options: { githubBranch: '' } }, '', undefined);
+        expect(empty.id).toBe(existing.id);
+        expect(empty.options?.githubBranch).toBe('main');
+
+        const defaultBranch = { ...existing, id: `srv_${protocol}_default`, options: {} } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [defaultBranch], userId: 1, revision: 'r4' });
+        const explicit = await saveLaunchUrlProfile(request, 'Explicit branch', undefined);
+        expect(explicit.id).not.toBe(defaultBranch.id);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(defaultBranch);
+    });
+});
+
+describe('start folder identity', () => {
+    it('merges an equivalent normalized folder without replacing the saved template, and keeps it when the URL omits a folder', async () => {
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const initial = await saveLaunchUrlProfile(baseRequest, 'Work', 'hunter2');
+        const existing = { ...initial, initialPath: '/home/{username}/', hasStoredCredential: true } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r2' });
+
+        const sameFolder = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/home/bob/' }, '', undefined);
+        expect(sameFolder.id).toBe(existing.id);
+        expect(sameFolder.initialPath).toBe('/home/{username}/');
+        expect(sameFolder.hasStoredCredential).toBe(true);
+
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r3' });
+        const noFolder = await saveLaunchUrlProfile({ ...baseRequest, initialPath: undefined }, '', undefined);
+        expect(noFolder.id).toBe(existing.id);
+        expect(noFolder.initialPath).toBe('/home/{username}/');
+    });
+
+    it('keeps repeated literal template URLs idempotent without losing hand-made template matching', async () => {
+        const request = { ...baseRequest, initialPath: '/home/{username}/' } as OpenRequest;
+        readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+        const first = await saveLaunchUrlProfile(request, 'Literal template', 'hunter2');
+        expect(first.initialPath).toBe('/home/{username}/');
+
+        readForWrite.mockResolvedValue({ profiles: [first], userId: 1, revision: 'r2' });
+        const retry = await saveLaunchUrlProfile(request, '', undefined);
+        expect(retry.id).toBe(first.id);
+        expect(retry.initialPath).toBe('/home/{username}/');
+        expect(atomicCall().profiles as ServerProfile[]).toHaveLength(1);
+
+        const handMade = { ...first, id: 'srv_handmade_template' } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [handMade], userId: 1, revision: 'r3' });
+        const expanded = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/home/bob' }, '', undefined);
+        expect(expanded.id).toBe(handMade.id);
+
+        readForWrite.mockResolvedValue({ profiles: [handMade], userId: 1, revision: 'r4' });
+        const otherUser = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/home/alice' }, '', undefined);
+        expect(otherUser.id).not.toBe(handMade.id);
+        expect((atomicCall().profiles as ServerProfile[])[0]).toEqual(handMade);
+    });
+
+    it('updates the second of two live profiles on different folders, leaving the first untouched', async () => {
+        const first = {
+            id: 'srv_first', name: 'First', protocol: 'sftp', host: 'example.com', port: 22,
+            username: 'bob', initialPath: '/first', hasStoredCredential: true,
+        } as ServerProfile;
+        const second = {
+            ...first, id: 'srv_second', name: 'Second', initialPath: '/second',
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [first, second], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/second/' }, 'Second updated', undefined);
+
+        expect(saved.id).toBe(second.id);
+        expect(saved.name).toBe('Second updated');
+        expect(saved.initialPath).toBe('/second');
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(first);
+        expect(list[1]).toMatchObject({ id: second.id, name: 'Second updated', initialPath: '/second' });
+    });
+
+    it('creates a new UUID for a hand-made profile on /saved when the link asks for root', async () => {
+        const existing = {
+            id: 'srv_manual', name: 'Manual', protocol: 'sftp', host: 'example.com', port: 22,
+            username: 'bob', initialPath: '/saved', hasStoredCredential: true,
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/' }, 'Root', undefined);
+
+        expect(saved.id).toMatch(/^srv_[0-9a-f-]{36}$/);
+        expect(saved.id).not.toBe(existing.id);
+        expect(saved.initialPath).toBe('/');
+        expect(saved.hasStoredCredential).toBe(false);
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(existing);
+    });
+
+    it('creates a separate root profile next to one without a start folder', async () => {
+        const existing = {
+            id: 'srv_login_folder', name: 'Login folder', protocol: 'sftp', host: 'example.com', port: 22,
+            username: 'bob', initialPath: undefined, hasStoredCredential: true,
+        } as ServerProfile;
+        readForWrite.mockResolvedValue({ profiles: [existing], userId: 1, revision: 'r1' });
+        invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);
+
+        const saved = await saveLaunchUrlProfile({ ...baseRequest, initialPath: '/' }, 'Root', undefined);
+
+        expect(saved.id).not.toBe(existing.id);
+        expect(saved.initialPath).toBe('/');
+        expect(saved.hasStoredCredential).toBe(false);
+        const list = atomicCall().profiles as ServerProfile[];
+        expect(list).toHaveLength(2);
+        expect(list[0]).toEqual(existing);
     });
 });
