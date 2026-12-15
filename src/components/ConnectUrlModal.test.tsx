@@ -507,6 +507,73 @@ describe('ConnectUrlModal', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
+    it('Escape closes the suggestion list when focus is on a suggestion button (r4934156328)', async () => {
+        const onClose = vi.fn();
+        await render(onClose);
+        const el = input();
+        await typeInto(el, '{user}');
+        const suggestionBtn = host.querySelector('ul li button') as HTMLButtonElement;
+        expect(suggestionBtn).not.toBeNull();
+
+        await act(async () => { suggestionBtn.focus(); });
+        expect(host.querySelector('ul')).not.toBeNull();
+
+        await key(suggestionBtn, 'Escape');
+        expect(host.querySelector('ul')).toBeNull();
+        expect(onClose).not.toHaveBeenCalled();
+
+        await key(el, 'Escape');
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('clicking the chevron after moving focus away from a typed prefix still opens suggestions (r4934156353)', async () => {
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'sf');
+        expect(host.querySelector('ul')).not.toBeNull();
+
+        const checkbox = host.querySelector('#connect-url-save') as HTMLInputElement;
+        await act(async () => { checkbox.focus(); });
+        expect(host.querySelector('ul')).toBeNull();
+
+        const toggle = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
+        await act(async () => {
+            toggle.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        });
+        expect(host.querySelector('ul')).not.toBeNull();
+        expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    });
+
+    it('supports keyboard activation on a focused suggestion button and pointer click once (8ef46f3d)', async () => {
+        await render(() => {});
+        const el = input();
+        await typeInto(el, 'sf');
+        const suggestionBtn = host.querySelector('ul li button') as HTMLButtonElement;
+        expect(suggestionBtn).not.toBeNull();
+
+        // Keyboard activation on a focused button triggers click.
+        await act(async () => { suggestionBtn.focus(); });
+        await act(async () => { suggestionBtn.click(); });
+        await flush();
+        expect(el.value).toBe('sftp://{user}@{host}/{path}');
+        expect(host.querySelector('ul')).toBeNull();
+        expect(el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)).toBe('{user}');
+
+        // Pointer activation (mousedown + click) also applies cleanly without losing focus.
+        await typeInto(el, 'ftpe');
+        const ftpesBtn = host.querySelector('ul li button') as HTMLButtonElement;
+        expect(ftpesBtn).not.toBeNull();
+        await act(async () => {
+            const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+            ftpesBtn.dispatchEvent(md);
+            expect(md.defaultPrevented).toBe(true);
+            ftpesBtn.click();
+        });
+        await flush();
+        expect(el.value).toBe('ftpes://{user}@{host}/{path}');
+        expect(host.querySelector('ul')).toBeNull();
+    });
+
     it('does not close or reset when clicking the backdrop, and keeps the panel draggable without clipping the dropdown', async () => {
         const onClose = vi.fn();
         await render(onClose);

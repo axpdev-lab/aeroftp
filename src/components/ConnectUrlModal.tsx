@@ -124,7 +124,9 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
         // The selection applies to the committed value, after React flushes it.
         requestAnimationFrame(() => {
             const input = inputRef.current;
-            if (input && applied.selection) input.setSelectionRange(applied.selection.start, applied.selection.end);
+            if (!input) return;
+            input.focus();
+            if (applied.selection) input.setSelectionRange(applied.selection.start, applied.selection.end);
         });
     };
 
@@ -177,9 +179,6 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                 setActive(0);
                 setListVisible(true);
             }
-        } else if (e.key === 'Escape' && showList) {
-            e.preventDefault();
-            setListVisible(false);
         } else if (e.key === 'Tab') {
             // Shift+Tab always moves focus backwards; Tab is captured only
             // when it actually applies a placeholder jump or a completion,
@@ -248,6 +247,15 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                 <div className="px-5 py-4 space-y-3">
                     <div
                         className="relative"
+                        onKeyDown={(e) => {
+                            if (e.key === 'Escape' && showList) {
+                                e.preventDefault();
+                                if (document.activeElement !== inputRef.current) {
+                                    inputRef.current?.focus();
+                                }
+                                setListVisible(false);
+                            }
+                        }}
                         onBlur={(e) => {
                             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                                 setListVisible(false);
@@ -295,9 +303,10 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                                 aria-expanded={showList}
                                 onMouseDown={(e) => {
                                     e.preventDefault();
+                                    const nextVisible = !showList;
                                     inputRef.current?.focus();
                                     setActive(0);
-                                    setListVisible((prev) => !prev);
+                                    setListVisible(nextVisible);
                                 }}
                                 className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-200/70 dark:hover:bg-gray-600/60 transition-colors"
                             >
@@ -314,9 +323,11 @@ export function ConnectUrlModal({ onClose }: ConnectUrlModalProps) {
                                         <button
                                             ref={(el) => { itemRefs.current[i] = el; }}
                                             type="button"
-                                            // mousedown keeps the input focused, so the template's
-                                            // first placeholder can be selected right away.
-                                            onMouseDown={(e) => { e.preventDefault(); applySuggestion(item); }}
+                                            // mousedown keeps the input focused for pointer clicks;
+                                            // onClick handles both pointer and keyboard (Enter/Space)
+                                            // activation once.
+                                            onMouseDown={(e) => e.preventDefault()}
+                                            onClick={() => applySuggestion(item)}
                                             onMouseEnter={() => setActive(i)}
                                             className={`w-full flex items-center gap-2 px-3 py-1.5 text-left text-sm ${i === active ? 'bg-blue-100 dark:bg-blue-900/40' : 'hover:bg-gray-100 dark:hover:bg-gray-700'}`}
                                         >
