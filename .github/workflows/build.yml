@@ -943,8 +943,12 @@ jobs:
       # package, failing on any mismatch. The Store re-signs, so the CI
       # artifact stays unsigned; phase 4 sideloads a test-signed copy built
       # with -TestSign on a Windows station. Never attached to the Release.
+      # Skipped on tag runs so a makeappx/SDK failure cannot block uploading
+      # the Windows release installers (.msi, .exe, portable .zip); pushes to
+      # main keep building it as a hard gate and supply the msix-<version>
+      # artifact for the release commit SHA.
       - name: Build MSIX package (Microsoft Store)
-        if: matrix.target == 'windows'
+        if: matrix.target == 'windows' && !startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
@@ -962,8 +966,9 @@ jobs:
       # Store-submission artifact only: the msix-<version> artifact feeds
       # phase 4 (sideload on W0/W2) and the Partner Center upload. Retained
       # longer than the installers because the submission happens after CI.
+      # Skipped on tag runs alongside the MSIX build step above.
       - name: Upload MSIX artifact (Store submission only, not a release asset)
-        if: matrix.target == 'windows'
+        if: matrix.target == 'windows' && !startsWith(github.ref, 'refs/tags/')
         uses: chainguard-actions/actions-upload-artifact@c91615377dcc230c6b156542d25044f9b8d80dd8 # v7.0.2
         with:
           name: msix-${{ env.MSIX_PKG_VERSION }}
