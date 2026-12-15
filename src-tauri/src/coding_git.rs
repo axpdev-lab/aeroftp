@@ -391,7 +391,7 @@ fn git_stage_with_sources(
         .ok_or_else(|| "Failed to locate the git index directory".to_string())?;
     let private_index_path =
         index_dir.join(format!("index.aeroftp-{}", uuid::Uuid::new_v4().simple()));
-    let private_index_guard = TempIndexGuard(private_index_path.clone());
+    let private_index_guard = TempIndexGuard::new(private_index_path.clone());
     let had_index = copy_real_index_if_present(&real_index_path, &private_index_path)?;
     let baseline = if had_index {
         read_index_entries(&workspace.repo_root, Some(&private_index_path))?
@@ -451,6 +451,7 @@ fn git_stage_with_sources(
     if !changed_entries.is_empty() || !removed_paths.is_empty() {
         install_index_changes(
             &workspace.repo_root,
+            &real_index_path,
             &baseline,
             &changed_entries,
             &removed_paths,
@@ -2259,6 +2260,9 @@ fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
 fn attributes_snapshot_bytes(sources: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     for source in sources {
+        if source.is_empty() {
+            continue;
+        }
         if bytes.is_empty() {
             bytes = source;
             continue;
@@ -2355,21 +2359,44 @@ fn resolve_outside_sources(
     })
 }
 
-/// Remove the temporary private index file on every exit path.
-struct TempIndexGuard(PathBuf);
+/// Remove a temporary index or lock file on drop unless disarmed after commit.
+struct TempIndexGuard(Option<PathBuf>);
 
-impl Drop for TempIndexGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl TempIndexGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
     }
 }
 
-/// One entry from `git ls-files --stage -z`.
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// One entry from `git ls-files --stage -z`, including whether Git marks it
+/// `CE_INTENT_TO_ADD` (`git add -N`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct IndexEntry {
     mode: String,
     oid: String,
     stage: u8,
+    intent_to_add: bool,
+}
+
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+fn index_lock_path(real_index: &Path) -> PathBuf {
+    let mut os = real_index.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
 }
 
 fn resolve_git_index_path(repo_root: &Path) -> Result<PathBuf, String> {
@@ -2440,6 +2467,7 @@ fn parse_ls_files_stage(stdout: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<IndexEntr
             mode: mode.to_string(),
             oid: oid.to_string(),
             stage,
+            intent_to_add: false,
         });
     }
     for entries in map.values_mut() {
@@ -2469,7 +2497,57 @@ fn read_index_entries(
             sanitize_git_stderr(&stderr)
         ));
     }
-    parse_ls_files_stage(&out.stdout)
+    let mut map = parse_ls_files_stage(&out.stdout)?;
+    if map.is_empty() {
+        return Ok(map);
+    }
+    // `ls-files --stage` omits the `CE_INTENT_TO_ADD` flag (`git add -N`):
+    // comparing the cached index against Git's virtual empty tree with
+    // `--ita-invisible-in-index` lists every non-ITA entry (blobs, symlinks,
+    // gitlinks, and unmerged stages), so any stage-0 entry absent from that
+    // set is intent-to-add.
+    let empty_tree = match map.values().flatten().next().map(|e| e.oid.len()) {
+        Some(40) => EMPTY_TREE_SHA1,
+        Some(64) => EMPTY_TREE_SHA256,
+        _ => return Err("Failed to determine git object hash format".to_string()),
+    };
+    let ita_out = run_isolated_git_output_with_env_and_extra_config(
+        repo_root,
+        &str_git_args([
+            "diff-index",
+            "--cached",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--ita-invisible-in-index",
+            empty_tree,
+        ]),
+        &env_storage,
+        &[],
+    )?;
+    if !ita_out.status.success() {
+        let stderr = String::from_utf8_lossy(&ita_out.stderr);
+        return Err(format!(
+            "Failed to inspect intent-to-add git index entries ({}): {}",
+            exit_code(&ita_out.status),
+            sanitize_git_stderr(&stderr)
+        ));
+    }
+    let non_ita_paths: BTreeSet<&[u8]> = ita_out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .collect();
+    for (path, entries) in &mut map {
+        if !non_ita_paths.contains(path.as_slice()) {
+            for entry in entries {
+                if entry.stage == 0 {
+                    entry.intent_to_add = true;
+                }
+            }
+        }
+    }
+    Ok(map)
 }
 
 type IndexEntryChanges = (Vec<(Vec<u8>, Vec<IndexEntry>)>, Vec<Vec<u8>>);
@@ -2493,13 +2571,75 @@ fn diff_index_entries(
     (changed, removed)
 }
 
+/// Atomically install `changed` and `removed` into `real_index` under Git's
+/// own `<index>.lock`. While holding the lock, re-reads the current real index
+/// and refuses if any path we are about to modify or delete diverged from
+/// `baseline` (preserving concurrent same-path updates). Applies the delta to
+/// a temporary copy of the current index (never invoking `update-index` on the
+/// locked real index itself, so concurrent updates to unrelated paths survive)
+/// and commits it atomically via `rename(copy, lock)` then `rename(lock, real)`.
 fn install_index_changes(
     repo_root: &Path,
+    real_index: &Path,
     baseline: &BTreeMap<Vec<u8>, Vec<IndexEntry>>,
     changed: &[(Vec<u8>, Vec<IndexEntry>)],
     removed: &[Vec<u8>],
     outside_config: &[(&str, OsString)],
 ) -> Result<(), String> {
+    let index_dir = real_index
+        .parent()
+        .ok_or_else(|| "Failed to locate the git index directory".to_string())?;
+    let lock_path = index_lock_path(real_index);
+    let lock_file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(
+                "Refusing coding_git_stage: the git index is locked by another process."
+                    .to_string(),
+            );
+        }
+        Err(e) => {
+            return Err(format!("Failed to lock git index: {e}"));
+        }
+    };
+    // Close the handle immediately while keeping the lock file on disk so
+    // Windows allows replacing the lock file during atomic commit.
+    drop(lock_file);
+    let mut lock_guard = TempIndexGuard::new(lock_path.clone());
+
+    let staging_copy = index_dir.join(format!(
+        "index.aeroftp-install-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut staging_guard = TempIndexGuard::new(staging_copy.clone());
+    let had_current = copy_real_index_if_present(real_index, &staging_copy)?;
+    let current = if had_current {
+        read_index_entries(repo_root, Some(&staging_copy))?
+    } else {
+        BTreeMap::new()
+    };
+
+    for (path, _) in changed {
+        if current.get(path) != baseline.get(path) {
+            return Err(
+                "Refusing coding_git_stage: the git index changed concurrently for a selected path. Retry staging."
+                    .to_string(),
+            );
+        }
+    }
+    for path in removed {
+        if current.get(path) != baseline.get(path) {
+            return Err(
+                "Refusing coding_git_stage: the git index changed concurrently for a selected path. Retry staging."
+                    .to_string(),
+            );
+        }
+    }
+
     let mut stdin_buf = Vec::new();
     for (path, entries) in changed {
         for entry in entries {
@@ -2522,11 +2662,15 @@ fn install_index_changes(
             stdin_buf.push(0);
         }
     }
-    let out = run_isolated_git_output_with_stdin_and_extra_config(
+    let mut upd_config = outside_config.to_vec();
+    upd_config.push(("core.splitIndex", OsString::from("false")));
+    let staging_env = [("GIT_INDEX_FILE", staging_copy.as_os_str())];
+    let out = run_isolated_git_output_with_stdin_env_and_extra_config(
         repo_root,
         &str_git_args(["update-index", "-z", "--index-info"]),
         &stdin_buf,
-        outside_config,
+        &staging_env,
+        &upd_config,
     )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -2536,6 +2680,16 @@ fn install_index_changes(
             sanitize_git_stderr(&stderr)
         ));
     }
+
+    if let Ok(file) = std::fs::File::open(&staging_copy) {
+        let _ = file.sync_all();
+    }
+    std::fs::rename(&staging_copy, &lock_path)
+        .map_err(|e| format!("Failed to stage updated git index into lock file: {e}"))?;
+    staging_guard.disarm();
+    std::fs::rename(&lock_path, real_index)
+        .map_err(|e| format!("Failed to publish updated git index: {e}"))?;
+    lock_guard.disarm();
     Ok(())
 }
 
@@ -4021,7 +4175,7 @@ fn mirror_repo_attributes_to_scratch(
             continue;
         }
         for entry in entries {
-            if matches!(entry.mode.as_str(), "100644" | "100755") {
+            if !entry.intent_to_add && matches!(entry.mode.as_str(), "100644" | "100755") {
                 unique_oids.insert(entry.oid.clone());
                 index_attr_entries.push((rel_bytes.clone(), entry.mode, entry.oid, entry.stage));
             }
@@ -10120,5 +10274,210 @@ UU conflict.txt
             !bogus_index.exists(),
             "inherited GIT_INDEX_FILE must never be written by fixtures or staging"
         );
+    }
+
+    /// P1: If another process updates the real index for the SAME path between
+    /// private staging and atomic installation (both for an add and for a
+    /// removal), staging must refuse under `index.lock`, keep the concurrent
+    /// staged content B intact, and leave no `.git/index.lock` or temp files.
+    #[test]
+    fn git_stage_refuses_concurrent_index_update_on_same_path() {
+        // Case 1: AeroFTP prepares A on `a.txt`, concurrent process stages B on `a.txt`.
+        let repo = init_repo();
+        fs::write(repo.path().join("a.txt"), "version-A\n").expect("write A");
+        let repo_root = repo.path().to_path_buf();
+        let stage_b = move || {
+            fs::write(repo_root.join("a.txt"), "version-B\n").expect("write B");
+            let out = test_git_cmd(&repo_root)
+                .args(["add", "a.txt"])
+                .output()
+                .expect("concurrent add B");
+            assert!(out.status.success());
+        };
+        let overrides = SourceOverrides {
+            before_install: Some(&stage_b),
+            ..hermetic_sources()
+        };
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("concurrent same-path update must refuse");
+        assert!(err.contains("changed concurrently"), "{err}");
+        assert_eq!(
+            staged_blob_bytes(repo.path(), "a.txt"),
+            b"version-B\n",
+            "concurrently staged version B must stay intact"
+        );
+        assert!(
+            !repo.path().join(".git").join("index.lock").exists(),
+            "index.lock must be cleaned up on conflict"
+        );
+        assert!(
+            !has_private_index_leftovers(repo.path()),
+            "temporary index files must be cleaned up on conflict"
+        );
+
+        // Case 2: AeroFTP prepares a removal of `del.txt`, concurrent process
+        // stages a new version B of `del.txt` before install.
+        let repo_del = init_repo();
+        fs::write(repo_del.path().join("del.txt"), "original\n").expect("write del");
+        run(repo_del.path(), &["add", "del.txt"]);
+        run(repo_del.path(), &["commit", "-qm", "add del.txt"]);
+        fs::remove_file(repo_del.path().join("del.txt")).expect("delete del.txt");
+        let repo_del_root = repo_del.path().to_path_buf();
+        let stage_del_b = move || {
+            fs::write(repo_del_root.join("del.txt"), "revived-B\n").expect("write revived B");
+            let out = test_git_cmd(&repo_del_root)
+                .args(["add", "del.txt"])
+                .output()
+                .expect("concurrent add revived B");
+            assert!(out.status.success());
+        };
+        let del_overrides = SourceOverrides {
+            before_install: Some(&stage_del_b),
+            ..hermetic_sources()
+        };
+        let del_err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo_del.path().to_string_lossy().into_owned(),
+                paths: vec!["del.txt".to_string()],
+                dry_run: false,
+            },
+            del_overrides,
+        )
+        .expect_err("concurrent same-path update during removal must refuse");
+        assert!(del_err.contains("changed concurrently"), "{del_err}");
+        assert_eq!(
+            staged_blob_bytes(repo_del.path(), "del.txt"),
+            b"revived-B\n",
+            "revived version B must not be deleted"
+        );
+        assert!(!repo_del.path().join(".git").join("index.lock").exists());
+        assert!(!has_private_index_leftovers(repo_del.path()));
+    }
+
+    /// P2: Staging an empty file previously marked with `git add -N`
+    /// (intent-to-add) must promote it into a real stage-0 index entry so
+    /// `git write-tree` includes it, leave an unselected intent-to-add sibling
+    /// untouched as intent-to-add, and still run the filter post-check on
+    /// promoted intent-to-add entries.
+    #[test]
+    fn git_stage_promotes_empty_intent_to_add_file_and_keeps_unselected_ita() {
+        let repo = init_repo();
+        run(repo.path(), &["config", "filter.x.clean", "tr a-z A-Z"]);
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=x\n").expect("write attrs");
+        run(repo.path(), &["add", ".gitattributes"]);
+        run(repo.path(), &["commit", "-qm", "attrs"]);
+
+        fs::write(repo.path().join("empty.txt"), b"").expect("write empty");
+        fs::write(repo.path().join("other_ita.txt"), b"").expect("write other_ita");
+        fs::write(repo.path().join("filtered.bin"), b"").expect("write filtered.bin");
+        run(
+            repo.path(),
+            &["add", "-N", "empty.txt", "other_ita.txt", "filtered.bin"],
+        );
+
+        let write_tree_names = |repo_path: &Path| -> Vec<String> {
+            let tree_out = test_git_cmd(repo_path)
+                .args(["write-tree"])
+                .output()
+                .expect("write-tree");
+            assert!(tree_out.status.success());
+            let tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+            let ls_out = test_git_cmd(repo_path)
+                .args(["ls-tree", "--name-only", &tree])
+                .output()
+                .expect("ls-tree");
+            assert!(ls_out.status.success());
+            String::from_utf8_lossy(&ls_out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+
+        // Sanity: before staging, none of the intent-to-add files appear in write-tree.
+        let before_tree = write_tree_names(repo.path());
+        assert!(!before_tree.iter().any(|n| n == "empty.txt"));
+        assert!(!before_tree.iter().any(|n| n == "other_ita.txt"));
+
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["empty.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect("staging empty intent-to-add file must succeed");
+
+        let after_tree = write_tree_names(repo.path());
+        assert!(
+            after_tree.iter().any(|n| n == "empty.txt"),
+            "empty.txt must be promoted into write-tree: {after_tree:?}"
+        );
+        assert!(
+            !after_tree.iter().any(|n| n == "other_ita.txt"),
+            "unselected other_ita.txt must remain intent-to-add: {after_tree:?}"
+        );
+        let entries = read_index_entries(repo.path(), None).expect("read entries");
+        assert!(
+            !entries[b"empty.txt".as_slice()][0].intent_to_add,
+            "empty.txt must no longer be marked intent_to_add"
+        );
+        assert!(
+            entries[b"other_ita.txt".as_slice()][0].intent_to_add,
+            "other_ita.txt must still be marked intent_to_add"
+        );
+
+        // Filtered empty intent-to-add file must be refused and stay intent-to-add.
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["filtered.bin".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect_err("filtered intent-to-add file must refuse");
+        assert!(err.contains("filtered.bin (filter=x)"), "{err}");
+        let entries_after = read_index_entries(repo.path(), None).expect("read entries");
+        assert!(
+            entries_after[b"filtered.bin".as_slice()][0].intent_to_add,
+            "refused filtered.bin must remain intent_to_add"
+        );
+        assert!(!write_tree_names(repo.path())
+            .iter()
+            .any(|n| n == "filtered.bin"));
+    }
+
+    /// P3: Empty trailing sources (including a BOM-only file stripped to empty
+    /// by `read_attributes_source`) must not append a `\r\n` separator that
+    /// would push a 104,857,598-byte or 104,857,599-byte first source to
+    /// Git's 100 MiB size limit.
+    #[test]
+    fn attributes_snapshot_bytes_skips_empty_sources_at_size_limit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let bom_only = dir.path().join("bom-only.gitattributes");
+        fs::write(&bom_only, UTF8_BOM).expect("write bom-only");
+        let stripped_bom = read_attributes_source(&bom_only)
+            .expect("read bom-only")
+            .expect("file exists");
+        assert!(stripped_bom.is_empty());
+
+        for size in [
+            GIT_ATTR_MAX_FILE_SIZE as usize - 2,
+            GIT_ATTR_MAX_FILE_SIZE as usize - 1,
+        ] {
+            let first = vec![b'#'; size];
+            let snapshot = attributes_snapshot_bytes(vec![first.clone(), stripped_bom.clone()])
+                .expect("empty second source must not trigger size limit");
+            assert_eq!(snapshot.len(), size);
+            assert_eq!(snapshot, first);
+        }
     }
 }
