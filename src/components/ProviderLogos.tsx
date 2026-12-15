@@ -188,13 +188,14 @@ export const TigrisLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     />
 );
 
-// Coritan: PNG brand mark, rendered as img like Fastly
+// Coritan: dark-navy PNG brand mark; rendered white on dark themes for contrast
 export const CoritanLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
         src="/icons/providers/coritan.png"
         alt="Coritan"
         width={size}
         height={size}
+        className="dark:brightness-0 dark:invert"
         style={{ objectFit: 'contain' }}
     />
 );
@@ -518,13 +519,14 @@ export const MurenaLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     />
 );
 
-// TAB.DIGITAL: blue arrow + "tab" wordmark (Nextcloud-based, EU/Italy, 8 GB free)
+// TAB.DIGITAL: teal + charcoal arrows; rendered white on dark themes for contrast
 export const TabDigitalLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
         src="/icons/providers/tabdigital.png"
         alt="TAB.DIGITAL"
         width={size}
         height={size}
+        className="dark:brightness-0 dark:invert"
         style={{ objectFit: 'contain' }}
     />
 );
@@ -634,17 +636,26 @@ const SourceForgeLogo: React.FC<LogoProps> = ({ size = 20 }) => (
     </svg>
 );
 
-// Quotaless: white PNG cloud logo, so it is inverted on light themes
-// (light/ice have no `dark` class) and kept white on dark/cyber themes.
+// Quotaless: brand blue (#0848B2) on light themes, white on dark/cyber themes.
 export const QuotalessLogo: React.FC<LogoProps> = ({ size = 24 }) => (
-    <img
-        src="/icons/providers/quotaless.png"
-        alt="Quotaless"
-        width={size}
-        height={size}
-        className="invert dark:invert-0"
-        style={{ objectFit: 'contain' }}
-    />
+    <>
+        <img
+            src="/icons/providers/quotaless.png"
+            alt="Quotaless"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/quotaless-light.png"
+            alt="Quotaless"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
 );
 
 // Hetzner: PNG logo
