@@ -590,6 +590,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
+import { connectLogHost } from './utils/connectLogHost';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
@@ -9635,7 +9636,7 @@ const App: React.FC = () => {
 
 
         logger.debug('[connectToFtp] provider protocol:', providerParams.protocol);
-        const connHost = effectiveParams.server || getProviderHostFallback(protocol, effectiveParams.username);
+        const connHost = connectLogHost(protocol, effectiveParams.server, providerParams, () => getProviderHostFallback(protocol, effectiveParams.username));
         const { resolvedIp: connIp, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol);
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
         await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt, heldProbeToken));
@@ -22650,7 +22651,7 @@ const App: React.FC = () => {
                     const providerParams = providerPayload.providerParams;
 
                     logger.debug('[onSavedServerConnect] provider protocol:', providerParams.protocol);
-                    const savedConnHost = connectedParams.server || getProviderHostFallback(connectedParams.protocol, connectedParams.username);
+                    const savedConnHost = connectLogHost(connectedParams.protocol, connectedParams.server, providerParams, () => getProviderHostFallback(connectedParams.protocol, connectedParams.username));
                     const { resolvedIp: savedIp, connectingLogId: savedConnLogId } = await connectScope.step(() => logConnectionSteps(savedConnHost, connectedParams.port || 443, connectedParams.protocol || 'ftp'));
                       const savedProviderReceipt: ConnectReceipt = { phase: connectPhase };
                       await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt, savedHeldProbeToken)));

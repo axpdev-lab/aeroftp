@@ -23,6 +23,7 @@ import {
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
 import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
+import { connectLogHost } from './connectLogHost';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -150,6 +151,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         initialPath: '/dav/',
         setConnectionParams: vi.fn(),
         getProviderHostFallback: () => 'dav.jianguoyun.com',
+        connectLogHost,
         protocol: 'webdav',
         logConnectionSteps: async () => ({ resolvedIp: null, connectingLogId: 'row-1' }),
         connectUnderRow: <T,>(_row: string, run: () => Promise<T>) => run(),
