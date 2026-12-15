@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -373,13 +373,92 @@ fn git_stage_with_sources(
         });
     }
 
+    #[cfg(test)]
+    if let Some(hook) = overrides.after_preflight {
+        hook();
+    }
+
+    // Stage into a private copy of the index (`GIT_INDEX_FILE`), then re-check
+    // the filter attributes of the exact paths the add touched before copying
+    // only those entries into the real index under Git's own `index.lock`.
+    // Repository `.gitattributes` and directory contents cannot be frozen for
+    // `git add` across all Git versions, so checking the private index before
+    // installing ensures neither a late attribute change nor a late file can
+    // stage unfiltered bytes into the real index.
+    let real_index_path = resolve_git_index_path(&workspace.repo_root)?;
+    let index_dir = real_index_path
+        .parent()
+        .ok_or_else(|| "Failed to locate the git index directory".to_string())?;
+    let private_index_path =
+        index_dir.join(format!("index.aeroftp-{}", uuid::Uuid::new_v4().simple()));
+    let private_index_guard = TempIndexGuard(private_index_path.clone());
+    let had_index = copy_real_index_if_present(&real_index_path, &private_index_path)?;
+    let baseline = if had_index {
+        read_index_entries(&workspace.repo_root, Some(&private_index_path))?
+    } else {
+        BTreeMap::new()
+    };
+
     // The add sees what a plain `git add` sees outside the repository: the
     // attributes outside it (system file, then `core.attributesFile`), the
     // effective conversion config and excludes file. Filters stay disabled:
-    // the preflight above refused every path a filter would touch.
+    // the preflight above and the post-add check below refuse every path a
+    // filter would touch. `core.splitIndex=false` keeps the private index
+    // self-contained.
     let mut add_args = literal_git_args(["add"]);
     append_pathspecs(&mut add_args, &paths);
-    run_git_stdout_with_extra_config(&workspace.workspace_root, &add_args, &outside_config)?;
+    let mut add_config = outside_config.clone();
+    add_config.push(("core.splitIndex", OsString::from("false")));
+    let index_env = [("GIT_INDEX_FILE", private_index_path.as_os_str())];
+    let add_out = run_isolated_git_output_with_env_and_extra_config(
+        &workspace.workspace_root,
+        &add_args,
+        &index_env,
+        &add_config,
+    )?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        return Err(format!(
+            "git {} failed with exit code {}: {}",
+            format_args_for_error(&add_args),
+            exit_code(&add_out.status),
+            sanitize_git_stderr(&stderr)
+        ));
+    }
+
+    let after_add = read_index_entries(&workspace.repo_root, Some(&private_index_path))?;
+    let (changed_entries, removed_paths) = diff_index_entries(&baseline, &after_add);
+
+    if !changed_entries.is_empty() {
+        let changed_paths: BTreeSet<Vec<u8>> = changed_entries
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        reject_disabled_filters_for_candidates(
+            &workspace.workspace_root,
+            &changed_paths,
+            overrides,
+            &sources,
+            Some(&private_index_path),
+        )?;
+    }
+
+    #[cfg(test)]
+    if let Some(hook) = overrides.before_install {
+        hook();
+    }
+
+    if !changed_entries.is_empty() || !removed_paths.is_empty() {
+        install_index_changes(
+            &workspace.repo_root,
+            &baseline,
+            &changed_entries,
+            &removed_paths,
+            &outside_config,
+        )?;
+    }
+
+    drop(private_index_guard);
     let after = git_status_for_workspace(&workspace, &paths, &outside_config)?;
 
     Ok(CodingGitStageResult {
@@ -1315,13 +1394,14 @@ fn build_isolated_git_command(
     args: &[OsString],
     extra_env: &[(&str, &str)],
 ) -> Result<Command, String> {
-    build_isolated_git_command_with_extra_config(root, args, extra_env, &[])
+    let os_env: Vec<(&str, &OsStr)> = extra_env.iter().map(|(k, v)| (*k, OsStr::new(v))).collect();
+    build_isolated_git_command_with_extra_config(root, args, &os_env, &[])
 }
 
 fn build_isolated_git_command_with_extra_config(
     root: &Path,
     args: &[OsString],
-    extra_env: &[(&str, &str)],
+    extra_env: &[(&str, &OsStr)],
     extra_config: &[(&str, OsString)],
 ) -> Result<Command, String> {
     let dynamic_overrides = collect_dynamic_config_overrides(root)?;
@@ -1549,7 +1629,17 @@ fn run_isolated_git_output_with_extra_config(
     args: &[OsString],
     extra_config: &[(&str, OsString)],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = build_isolated_git_command_with_extra_config(root, args, &[], extra_config)?;
+    run_isolated_git_output_with_env_and_extra_config(root, args, &[], extra_config)
+}
+
+fn run_isolated_git_output_with_env_and_extra_config(
+    root: &Path,
+    args: &[OsString],
+    extra_env: &[(&str, &OsStr)],
+    extra_config: &[(&str, OsString)],
+) -> Result<std::process::Output, String> {
+    let mut cmd =
+        build_isolated_git_command_with_extra_config(root, args, extra_env, extra_config)?;
     let output = cmd
         .stdin(Stdio::null())
         .output()
@@ -1686,7 +1776,24 @@ fn run_isolated_git_output_with_stdin_and_extra_config(
     stdin_bytes: &[u8],
     extra_config: &[(&str, OsString)],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = build_isolated_git_command_with_extra_config(root, args, &[], extra_config)?;
+    run_isolated_git_output_with_stdin_env_and_extra_config(
+        root,
+        args,
+        stdin_bytes,
+        &[],
+        extra_config,
+    )
+}
+
+fn run_isolated_git_output_with_stdin_env_and_extra_config(
+    root: &Path,
+    args: &[OsString],
+    stdin_bytes: &[u8],
+    extra_env: &[(&str, &OsStr)],
+    extra_config: &[(&str, OsString)],
+) -> Result<std::process::Output, String> {
+    let mut cmd =
+        build_isolated_git_command_with_extra_config(root, args, extra_env, extra_config)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1852,6 +1959,7 @@ fn reject_disabled_filters_for_stage_with_sources(
         global_config: global_config_override,
         system_config: system_config_override,
         system_attributes: system_attributes_override,
+        ..SourceOverrides::default()
     };
     let sources = resolve_outside_sources(workspace_root, overrides, OutsidePurpose::Stage)?;
     reject_disabled_filters_with_sources(workspace_root, paths, overrides, &sources)
@@ -1869,10 +1977,18 @@ struct OutsideSources {
     attributes_file: Option<PathBuf>,
     /// Keeps the snapshot alive while the operation runs.
     _attributes_snapshot: Option<tempfile::NamedTempFile>,
+    /// Effective `core.attributesFile` (or XDG default) before joining with
+    /// the system file; kept so the pre-2.42 system-attributes oracle can run
+    /// the native side against the exact same global file.
+    effective_attributes_file: Option<PathBuf>,
     /// Where Git reads the system gitattributes file, whether or not it
     /// exists; kept so tests can check the lookup production makes.
     #[cfg_attr(not(test), allow(dead_code))]
     system_attributes_location: Option<PathBuf>,
+    /// True when the system attributes path came from the pre-2.42 fallback
+    /// (Git did not answer `git var GIT_ATTR_SYSTEM`), so staging verifies
+    /// the snapshot against Git's own reading in a scratch repo.
+    system_attributes_from_fallback: bool,
     /// Config entries the child needs besides the attributes file.
     config: Vec<(&'static str, OsString)>,
 }
@@ -1893,6 +2009,10 @@ struct SourceOverrides<'a> {
     system_config: Option<&'a Path>,
     /// The location of the system gitattributes file, existing or not.
     system_attributes: Option<&'a Path>,
+    #[cfg(test)]
+    after_preflight: Option<&'a (dyn Fn() + Sync)>,
+    #[cfg(test)]
+    before_install: Option<&'a (dyn Fn() + Sync)>,
 }
 
 impl OutsideSources {
@@ -2125,13 +2245,16 @@ fn read_attributes_source(path: &Path) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// The outside attributes snapshot: the sources joined in order, with a
-/// newline after one that lacks it. Git drops one byte order mark at the
-/// start of the file it reads, so when the joined sources still begin with
-/// one (a second mark in the first source, part of its first pattern) the
-/// snapshot opens with one more and Git reads them verbatim; otherwise
-/// nothing is added and the snapshot has their size. A snapshot Git would
-/// skip for its size refuses.
+/// The outside attributes snapshot: the sources joined in order. When a source
+/// does not end in LF, `\r\n` is appended before the next source: Git's file
+/// reader (`strbuf_getline`) strips LF and at most one preceding CR, so a line
+/// ending in CR at EOF stays with its terminal CR intact (same byte count and
+/// same 2048-byte line-limit behavior as when read alone). Git drops one byte
+/// order mark at the start of the file it reads, so when the joined sources
+/// still begin with one (a second mark in the first source, part of its first
+/// pattern) the snapshot opens with one more and Git reads them verbatim;
+/// otherwise nothing is added and the snapshot has their size. A snapshot Git
+/// would skip for its size refuses.
 fn attributes_snapshot_bytes(sources: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     for source in sources {
@@ -2140,7 +2263,7 @@ fn attributes_snapshot_bytes(sources: Vec<Vec<u8>>) -> Result<Vec<u8>, String> {
             continue;
         }
         if !bytes.ends_with(b"\n") {
-            bytes.push(b'\n');
+            bytes.extend_from_slice(b"\r\n");
         }
         bytes.extend(source);
     }
@@ -2191,8 +2314,8 @@ fn resolve_outside_sources(
     }
 
     let effective = resolve_effective_attributes_file(root, &list, overrides)?;
-    let system_location = match overrides.system_attributes {
-        Some(path) => Some(path.to_path_buf()),
+    let (system_location, system_from_fallback) = match overrides.system_attributes {
+        Some(path) => (Some(path.to_path_buf()), false),
         None => resolve_system_attributes_location(root)?,
     };
     // The child keeps `GIT_ATTR_NOSYSTEM`, so both sources go in one
@@ -2224,9 +2347,195 @@ fn resolve_outside_sources(
     Ok(OutsideSources {
         attributes_file,
         _attributes_snapshot: snapshot,
+        effective_attributes_file: effective,
         system_attributes_location: system_location,
+        system_attributes_from_fallback: system_from_fallback,
         config,
     })
+}
+
+/// Remove the temporary private index file on every exit path.
+struct TempIndexGuard(PathBuf);
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// One entry from `git ls-files --stage -z`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct IndexEntry {
+    mode: String,
+    oid: String,
+    stage: u8,
+}
+
+fn resolve_git_index_path(repo_root: &Path) -> Result<PathBuf, String> {
+    let raw = run_git_stdout(
+        repo_root,
+        &str_git_args(["rev-parse", "--git-path", "index"]),
+    )?;
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return Err("Failed to resolve git index path".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    })
+}
+
+fn copy_real_index_if_present(real_index: &Path, private_index: &Path) -> Result<bool, String> {
+    match std::fs::File::open(real_index) {
+        Ok(mut src) => {
+            let src_meta = src
+                .metadata()
+                .map_err(|e| format!("Failed to stat git index: {e}"))?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(private_index)
+                .map_err(|e| format!("Failed to prepare private git index: {e}"))?;
+            std::io::copy(&mut src, &mut dst)
+                .map_err(|e| format!("Failed to copy git index: {e}"))?;
+            dst.flush()
+                .map_err(|e| format!("Failed to flush private git index: {e}"))?;
+            drop(dst);
+            // Preserve the real index's mtime so Git's racy-git check sees the
+            // same index timestamp: a newer mtime on the copy would make Git
+            // trust stale stat cache entries for same-second, same-size edits.
+            let mtime = filetime::FileTime::from_last_modification_time(&src_meta);
+            filetime::set_file_mtime(private_index, mtime)
+                .map_err(|e| format!("Failed to preserve private git index timestamp: {e}"))?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("Failed to read git index: {e}")),
+    }
+}
+
+fn parse_ls_files_stage(stdout: &[u8]) -> Result<BTreeMap<Vec<u8>, Vec<IndexEntry>>, String> {
+    let mut map: BTreeMap<Vec<u8>, Vec<IndexEntry>> = BTreeMap::new();
+    for record in stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            return Err("Failed to parse git index entry: missing path separator".to_string());
+        };
+        let meta = std::str::from_utf8(&record[..tab_pos])
+            .map_err(|_| "Failed to parse git index entry metadata".to_string())?;
+        let mut parts = meta.split_whitespace();
+        let (Some(mode), Some(oid), Some(stage_str), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err("Failed to parse git index entry fields".to_string());
+        };
+        let stage: u8 = stage_str
+            .parse()
+            .map_err(|_| "Failed to parse git index stage".to_string())?;
+        let path = record[tab_pos + 1..].to_vec();
+        map.entry(path).or_default().push(IndexEntry {
+            mode: mode.to_string(),
+            oid: oid.to_string(),
+            stage,
+        });
+    }
+    for entries in map.values_mut() {
+        entries.sort_by_key(|e| e.stage);
+    }
+    Ok(map)
+}
+
+fn read_index_entries(
+    repo_root: &Path,
+    index_file: Option<&Path>,
+) -> Result<BTreeMap<Vec<u8>, Vec<IndexEntry>>, String> {
+    let env_storage: Vec<(&str, &OsStr)> = index_file
+        .map(|p| vec![("GIT_INDEX_FILE", p.as_os_str())])
+        .unwrap_or_default();
+    let out = run_isolated_git_output_with_env_and_extra_config(
+        repo_root,
+        &literal_git_args(["ls-files", "--stage", "--full-name", "-z"]),
+        &env_storage,
+        &[],
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Failed to inspect git index ({}): {}",
+            exit_code(&out.status),
+            sanitize_git_stderr(&stderr)
+        ));
+    }
+    parse_ls_files_stage(&out.stdout)
+}
+
+type IndexEntryChanges = (Vec<(Vec<u8>, Vec<IndexEntry>)>, Vec<Vec<u8>>);
+
+fn diff_index_entries(
+    baseline: &BTreeMap<Vec<u8>, Vec<IndexEntry>>,
+    after: &BTreeMap<Vec<u8>, Vec<IndexEntry>>,
+) -> IndexEntryChanges {
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    for (path, entries) in after {
+        if baseline.get(path) != Some(entries) {
+            changed.push((path.clone(), entries.clone()));
+        }
+    }
+    for path in baseline.keys() {
+        if !after.contains_key(path) {
+            removed.push(path.clone());
+        }
+    }
+    (changed, removed)
+}
+
+fn install_index_changes(
+    repo_root: &Path,
+    baseline: &BTreeMap<Vec<u8>, Vec<IndexEntry>>,
+    changed: &[(Vec<u8>, Vec<IndexEntry>)],
+    removed: &[Vec<u8>],
+    outside_config: &[(&str, OsString)],
+) -> Result<(), String> {
+    let mut stdin_buf = Vec::new();
+    for (path, entries) in changed {
+        for entry in entries {
+            let _ = write!(stdin_buf, "{} {} {}\t", entry.mode, entry.oid, entry.stage);
+            stdin_buf.extend_from_slice(path);
+            stdin_buf.push(0);
+        }
+    }
+    if !removed.is_empty() {
+        let oid_len = baseline
+            .values()
+            .flatten()
+            .next()
+            .map(|e| e.oid.len())
+            .unwrap_or(40);
+        let null_oid = "0".repeat(oid_len);
+        for path in removed {
+            let _ = write!(stdin_buf, "0 {null_oid} 0\t");
+            stdin_buf.extend_from_slice(path);
+            stdin_buf.push(0);
+        }
+    }
+    let out = run_isolated_git_output_with_stdin_and_extra_config(
+        repo_root,
+        &str_git_args(["update-index", "-z", "--index-info"]),
+        &stdin_buf,
+        outside_config,
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "git update-index failed with exit code {}: {}",
+            exit_code(&out.status),
+            sanitize_git_stderr(&stderr)
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse `coding_git_stage` (both real and dry-run) if any concrete file
@@ -2244,8 +2553,6 @@ fn reject_disabled_filters_with_sources(
     overrides: SourceOverrides<'_>,
     sources: &OutsideSources,
 ) -> Result<(), String> {
-    let global_config_override = overrides.global_config;
-    let system_config_override = overrides.system_config;
     let mut ls_args = literal_git_args([
         "ls-files",
         "--cached",
@@ -2287,10 +2594,43 @@ fn reject_disabled_filters_with_sources(
         return Ok(());
     }
 
+    reject_disabled_filters_for_candidates(workspace_root, &candidates, overrides, sources, None)
+}
+
+fn reject_disabled_filters_for_candidates(
+    workspace_root: &Path,
+    candidates: &BTreeSet<Vec<u8>>,
+    overrides: SourceOverrides<'_>,
+    sources: &OutsideSources,
+    index_file: Option<&Path>,
+) -> Result<(), String> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let global_config_override = overrides.global_config;
+    let system_config_override = overrides.system_config;
+
     let mut stdin_buf = Vec::new();
-    for entry in &candidates {
+    for entry in candidates {
         stdin_buf.extend_from_slice(entry);
         stdin_buf.push(0);
+    }
+
+    // On Git before 2.42, `git var GIT_ATTR_SYSTEM` is unavailable and the
+    // system attributes path came from the fallback. Verify in a scratch copy
+    // of the repository's own attributes that Git's native reading matches
+    // our snapshot for every candidate path.
+    if sources.system_attributes_from_fallback {
+        let (scratch, ignore_case) =
+            mirror_repo_attributes_to_scratch(workspace_root, index_file, false)?;
+        verify_system_attributes_oracle(
+            scratch.path(),
+            ignore_case.as_deref(),
+            sources.effective_attributes_file.as_deref(),
+            false,
+            sources.attributes_file.as_deref(),
+            &stdin_buf,
+        )?;
     }
 
     // `git check-attr` is purely metadata-only and never executes filters,
@@ -2299,11 +2639,15 @@ fn reject_disabled_filters_with_sources(
     // select are detected and refused before `git add` touches the index.
     let attr_file = sources.attributes_file.clone();
     let extra_cfg = sources.attributes_config();
+    let env_storage: Vec<(&str, &OsStr)> = index_file
+        .map(|p| vec![("GIT_INDEX_FILE", p.as_os_str())])
+        .unwrap_or_default();
 
-    let attr_out = run_isolated_git_output_with_stdin_and_extra_config(
+    let attr_out = run_isolated_git_output_with_stdin_env_and_extra_config(
         workspace_root,
         &str_git_args(["check-attr", "--stdin", "-z", "filter"]),
         &stdin_buf,
+        &env_storage,
         &extra_cfg,
     )?;
     if !attr_out.status.success() {
@@ -2350,6 +2694,7 @@ fn reject_disabled_filters_with_sources(
             workspace_root,
             &ambiguous_paths,
             attr_file.as_deref(),
+            index_file,
         )?;
         for entry in disambiguated {
             if blocked.len() < 10 {
@@ -2832,7 +3177,7 @@ pub(crate) fn effective_push_url_output(
         SourceOverrides {
             global_config: global_config_override,
             system_config: system_config_override,
-            system_attributes: None,
+            ..SourceOverrides::default()
         },
     )?;
     let config = push_url_config(&list, remote)?;
@@ -2951,11 +3296,7 @@ fn init_scratch_attr_repo(
     Ok((scratch, ignore_case))
 }
 
-fn write_scratch_rel_file(
-    scratch_root: &Path,
-    rel_bytes: &[u8],
-    content: &[u8],
-) -> Result<(), String> {
+fn validate_scratch_rel_path(scratch_root: &Path, rel_bytes: &[u8]) -> Result<PathBuf, String> {
     if rel_bytes.is_empty() || rel_bytes.starts_with(b"/") || rel_bytes.contains(&0) {
         return Err("Refusing invalid relative .gitattributes path".to_string());
     }
@@ -2981,12 +3322,96 @@ fn write_scratch_rel_file(
     if segments == 0 {
         return Err("Refusing empty .gitattributes path".to_string());
     }
+    Ok(dest)
+}
+
+fn write_scratch_rel_file(
+    scratch_root: &Path,
+    rel_bytes: &[u8],
+    content: &[u8],
+) -> Result<(), String> {
+    let dest = validate_scratch_rel_path(scratch_root, rel_bytes)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to prepare isolated .gitattributes dir: {e}"))?;
     }
     std::fs::write(&dest, content)
         .map_err(|e| format!("Failed to write isolated .gitattributes file: {e}"))
+}
+
+fn run_command_with_stdin(
+    cmd: &mut Command,
+    stdin_bytes: &[u8],
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(map_git_spawn_error)?;
+    let stdin = child.stdin.take();
+    std::thread::scope(|s| {
+        let writer = stdin.map(|mut pipe| s.spawn(move || pipe.write_all(stdin_bytes)));
+        let out = child.wait_with_output().map_err(map_git_spawn_error)?;
+        if let Some(handle) = writer {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::BrokenPipe && !out.status.success() => {}
+                Ok(Err(e)) => return Err(format!("Failed to write to {label} stdin: {e}")),
+                Err(_) => return Err(format!("{label} stdin writer thread panicked")),
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Register index-backed `.gitattributes` blobs into the scratch repository's
+/// index (same mode and stage) so scratch Git parses them with its native
+/// buffer reader (`read_attr_from_buf`) and makes its own worktree-vs-index
+/// choice.
+fn write_scratch_index_entries(
+    scratch_root: &Path,
+    entries: &[(Vec<u8>, String, u8, Vec<u8>)],
+) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut index_info = Vec::new();
+    for (rel_bytes, mode, stage, content) in entries {
+        let _ = validate_scratch_rel_path(scratch_root, rel_bytes)?;
+        let mut hash_cmd = scratch_git_command(scratch_root);
+        hash_cmd
+            .arg("--no-pager")
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["hash-object", "-w", "--no-filters", "--stdin"]);
+        let hash_out = run_command_with_stdin(&mut hash_cmd, content, "git hash-object")?;
+        if !hash_out.status.success() {
+            return Err(
+                "Refusing coding_git_stage: failed to store scratch index attributes".to_string(),
+            );
+        }
+        let scratch_oid = std::str::from_utf8(&hash_out.stdout)
+            .map_err(|_| "Refusing coding_git_stage: invalid scratch blob hash".to_string())?
+            .trim();
+        if scratch_oid.is_empty() || !scratch_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Refusing coding_git_stage: invalid scratch blob hash".to_string());
+        }
+        let _ = write!(index_info, "{mode} {scratch_oid} {stage}\t");
+        index_info.extend_from_slice(rel_bytes);
+        index_info.push(0);
+    }
+    let mut upd_cmd = scratch_git_command(scratch_root);
+    upd_cmd
+        .arg("--no-pager")
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["update-index", "-z", "--index-info"]);
+    let upd_out = run_command_with_stdin(&mut upd_cmd, &index_info, "git update-index")?;
+    if !upd_out.status.success() {
+        return Err(
+            "Refusing coding_git_stage: failed to populate scratch index attributes".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Git emits one NUL-delimited (path, attribute, value) triple per input.
@@ -3018,6 +3443,24 @@ fn run_scratch_check_attr(
     global_attr_file: Option<&Path>,
     stdin_paths: &[u8],
 ) -> Result<std::process::Output, String> {
+    run_scratch_check_attr_inner(
+        scratch_root,
+        ignore_case,
+        global_attr_file,
+        true,
+        false,
+        stdin_paths,
+    )
+}
+
+fn run_scratch_check_attr_inner(
+    scratch_root: &Path,
+    ignore_case: Option<&str>,
+    global_attr_file: Option<&Path>,
+    nosystem: bool,
+    all_attrs: bool,
+    stdin_paths: &[u8],
+) -> Result<std::process::Output, String> {
     let mut cmd = crate::hidden_command("git");
     cmd.current_dir(scratch_root);
     for var in STRIPPED_GIT_ENV_VARS {
@@ -3027,7 +3470,6 @@ fn run_scratch_check_attr(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
@@ -3035,8 +3477,13 @@ fn run_scratch_check_attr(
         .env("GIT_EXTERNAL_DIFF", "")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_PROTOCOL_FROM_USER", "0")
-        .arg("--no-pager")
+        .env("GIT_PROTOCOL_FROM_USER", "0");
+    if nosystem {
+        cmd.env("GIT_ATTR_NOSYSTEM", "1");
+    } else {
+        cmd.env_remove("GIT_ATTR_NOSYSTEM");
+    }
+    cmd.arg("--no-pager")
         .arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
@@ -3052,27 +3499,57 @@ fn run_scratch_check_attr(
     if let Some(ic) = ignore_case {
         cmd.arg("-c").arg(format!("core.ignoreCase={ic}"));
     }
-    cmd.args(["check-attr", "--stdin", "-z", "filter"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    if all_attrs {
+        cmd.args(["check-attr", "-a", "--stdin", "-z"]);
+    } else {
+        cmd.args(["check-attr", "--stdin", "-z", "filter"]);
+    }
+    run_command_with_stdin(&mut cmd, stdin_paths, "git check-attr")
+}
 
-    let mut child = cmd.spawn().map_err(map_git_spawn_error)?;
-    let stdin = child.stdin.take();
-    std::thread::scope(|s| {
-        let writer = stdin.map(|mut pipe| s.spawn(move || pipe.write_all(stdin_paths)));
-        let out = child.wait_with_output().map_err(map_git_spawn_error)?;
-        if let Some(handle) = writer {
-            match handle.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(e))
-                    if e.kind() == std::io::ErrorKind::BrokenPipe && !out.status.success() => {}
-                Ok(Err(e)) => return Err(format!("Failed to write to git check-attr stdin: {e}")),
-                Err(_) => return Err("Git check-attr stdin writer thread panicked".to_string()),
-            }
-        }
-        Ok(out)
-    })
+/// Compare Git's native `check-attr -a` reading (system file enabled when
+/// `native_nosystem` is false, plus `native_attr_file`) against the snapshot
+/// (`GIT_ATTR_NOSYSTEM=1`, `snapshot_attr_file`). Used on Git before 2.42
+/// where `git var GIT_ATTR_SYSTEM` is unavailable so any mis-resolved system
+/// attributes path refuses fail-closed.
+fn verify_system_attributes_oracle(
+    scratch_root: &Path,
+    ignore_case: Option<&str>,
+    native_attr_file: Option<&Path>,
+    native_nosystem: bool,
+    snapshot_attr_file: Option<&Path>,
+    stdin_paths: &[u8],
+) -> Result<(), String> {
+    let refused = || {
+        "Refusing coding_git_stage: cannot establish where Git reads the system gitattributes. Stage from your terminal."
+            .to_string()
+    };
+    let native_out = run_scratch_check_attr_inner(
+        scratch_root,
+        ignore_case,
+        native_attr_file,
+        native_nosystem,
+        true,
+        stdin_paths,
+    )?;
+    if !native_out.status.success() {
+        return Err(refused());
+    }
+    let snapshot_out = run_scratch_check_attr_inner(
+        scratch_root,
+        ignore_case,
+        snapshot_attr_file,
+        true,
+        true,
+        stdin_paths,
+    )?;
+    if !snapshot_out.status.success() {
+        return Err(refused());
+    }
+    if native_out.stdout != snapshot_out.stdout {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Paths per `ls-tree` call when listing candidate attribute files.
@@ -3303,6 +3780,15 @@ fn committed_tree_paths_match_lfs_filter(
         .any(|(_, value)| *value == b"lfs"))
 }
 
+/// How Git parses an attributes source: files on disk (`read_attr_from_file`)
+/// strip one leading UTF-8 BOM and CR before LF; index or tree blobs
+/// (`read_attr_from_buf`) keep both as part of the first line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrReader {
+    File,
+    Buffer,
+}
+
 /// Rewrite literal `filter=unset` and `filter=unspecified` tokens in an
 /// attributes file into unambiguous sentinel driver names while leaving
 /// `-filter`, `!filter`, patterns, quotes, and macro definitions intact so
@@ -3315,7 +3801,7 @@ fn committed_tree_paths_match_lfs_filter(
 /// answer could not be told apart), and so does one with a NUL byte: Git reads
 /// such a line only up to the NUL, so a token the NUL cuts short would be
 /// read by Git and missed here.
-fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
+fn rewrite_ambiguous_filter_tokens(raw: &[u8], reader: AttrReader) -> Result<Vec<u8>, String> {
     if raw.contains(&0) {
         return Err(
             "Refusing coding_git_stage: an attributes file contains a NUL byte, which Git reads up to the NUL. Stage from your terminal."
@@ -3333,18 +3819,28 @@ fn rewrite_ambiguous_filter_tokens(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     let mut out = Vec::with_capacity(raw.len());
-    // Git skips a UTF-8 byte order mark at the start of the file; it is not
-    // part of the first line's pattern or length.
-    let raw = match raw.strip_prefix(UTF8_BOM) {
-        Some(rest) => {
-            out.extend_from_slice(UTF8_BOM);
-            rest
+    // Git's file reader skips one UTF-8 byte order mark at the start of the
+    // file; its buffer reader (index/tree blobs) does not.
+    let raw = if reader == AttrReader::File {
+        match raw.strip_prefix(UTF8_BOM) {
+            Some(rest) => {
+                out.extend_from_slice(UTF8_BOM);
+                rest
+            }
+            None => raw,
         }
-        None => raw,
+    } else {
+        raw
     };
     for line in raw.split_inclusive(|&b| b == b'\n') {
-        let (body, line_end) = if let Some(stripped) = line.strip_suffix(b"\r\n") {
-            (stripped, &b"\r\n"[..])
+        let (body, line_end) = if reader == AttrReader::File {
+            if let Some(stripped) = line.strip_suffix(b"\r\n") {
+                (stripped, &b"\r\n"[..])
+            } else if let Some(stripped) = line.strip_suffix(b"\n") {
+                (stripped, &b"\n"[..])
+            } else {
+                (line, &b""[..])
+            }
         } else if let Some(stripped) = line.strip_suffix(b"\n") {
             (stripped, &b"\n"[..])
         } else {
@@ -3441,56 +3937,29 @@ fn c_quoted_len(s: &[u8]) -> Option<usize> {
     }
 }
 
-/// Disambiguate `filter=unset` vs `-filter` and `filter=unspecified` vs
-/// `!filter`/unspecified using native `git check-attr` in an isolated scratch
-/// repository. Faithfully honors Git's symlink non-traversal, index fallback
-/// when a tracked `.gitattributes` is absent/symlinked, untracked ignored
-/// `.gitattributes`, common-dir `info/attributes` (for linked worktrees), and
-/// `core.ignoreCase`. Fails closed on any unreadable or indeterminate source.
-fn disambiguate_ambiguous_filter_attrs_native(
+/// Mirror the repository's `.gitattributes` layers (working-tree files into
+/// the scratch working tree, index blobs into the scratch index with their
+/// original mode and stage, and common-dir `info/attributes`) so scratch Git
+/// makes its own worktree-vs-index choice and applies its native file or
+/// buffer reader to each layer. When `rewrite` is true, ambiguous `filter=`
+/// tokens are rewritten using each layer's reader semantics.
+fn mirror_repo_attributes_to_scratch(
     workspace_root: &Path,
-    ambiguous_paths: &[(&[u8], &[u8])],
-    outside_attr_file: Option<&Path>,
-) -> Result<Vec<String>, String> {
+    index_file: Option<&Path>,
+    rewrite: bool,
+) -> Result<(tempfile::TempDir, Option<String>), String> {
     let (scratch, ignore_case) = init_scratch_attr_repo(workspace_root)?;
+    let env_storage: Vec<(&str, &OsStr)> = index_file
+        .map(|p| vec![("GIT_INDEX_FILE", p.as_os_str())])
+        .unwrap_or_default();
 
-    // 1. Attributes outside the repository (the caller's snapshot of the
-    // system file and the effective `core.attributesFile`), if any.
-    let scratch_global_attr = if let Some(outside_path) = outside_attr_file {
-        let meta = std::fs::symlink_metadata(outside_path).map_err(|e| {
-            format!(
-                "Refusing coding_git_stage: cannot inspect the outside attributes snapshot: {e}"
-            )
-        })?;
-        if meta.file_type().is_file() {
-            let content = std::fs::read(outside_path).map_err(|e| {
-                format!(
-                    "Refusing coding_git_stage: cannot read the outside attributes snapshot: {e}"
-                )
-            })?;
-            let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
-            let dst = scratch.path().join(".git").join("aero-global-attributes");
-            std::fs::write(&dst, rewritten).map_err(|e| {
-                format!(
-                    "Refusing coding_git_stage: failed to stage isolated global attributes: {e}"
-                )
-            })?;
-            Some(dst)
-        } else {
-            return Err(
-                "Refusing coding_git_stage: the outside attributes snapshot is not a regular file"
-                    .into(),
-            );
-        }
-    } else {
-        None
-    };
-
-    // 2. Repository `.gitattributes` files (working tree + index, WITHOUT
-    // `--exclude-standard` so ignored working-tree `.gitattributes` are seen).
-    let ls_out = run_isolated_git_output(
+    // (a) Working-tree `.gitattributes` (WITHOUT `--exclude-standard` so
+    // ignored working-tree `.gitattributes` are seen).
+    let ls_out = run_isolated_git_output_with_env_and_extra_config(
         workspace_root,
-        &literal_git_args(["ls-files", "--cached", "--others", "-z"]),
+        &literal_git_args(["ls-files", "--cached", "--others", "--full-name", "-z"]),
+        &env_storage,
+        &[],
     )?;
     if !ls_out.status.success() {
         let stderr = String::from_utf8_lossy(&ls_out.stderr);
@@ -3513,36 +3982,119 @@ fn disambiguate_ambiguous_filter_attrs_native(
         for seg in rel_bytes.split(|&b| b == b'/') {
             wt_path.push(os_bytes_to_pathbuf(seg)?);
         }
-        let content = match std::fs::symlink_metadata(&wt_path) {
-            Ok(meta) if meta.file_type().is_file() => std::fs::read(&wt_path).map_err(|e| {
-                format!("Refusing coding_git_stage: cannot read .gitattributes: {e}")
-            })?,
+        match std::fs::symlink_metadata(&wt_path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                // Git skips a working-tree `.gitattributes` at or above
+                // `GIT_ATTR_MAX_FILE_SIZE` and falls back to the index blob.
+                if meta.len() >= GIT_ATTR_MAX_FILE_SIZE {
+                    continue;
+                }
+                let content = std::fs::read(&wt_path).map_err(|e| {
+                    format!("Refusing coding_git_stage: cannot read .gitattributes: {e}")
+                })?;
+                let bytes = if rewrite {
+                    rewrite_ambiguous_filter_tokens(&content, AttrReader::File)?
+                } else {
+                    content
+                };
+                write_scratch_rel_file(scratch.path(), rel_bytes, &bytes)?;
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!(
                     "Refusing coding_git_stage: cannot inspect .gitattributes: {e}"
                 ));
             }
-            Ok(_) | Err(_) => {
-                // Git does not follow symlinks for `.gitattributes` and falls back
-                // to the index blob `:path` when the working-tree file is missing
-                // or is a symlink.
-                let mut spec = OsString::from(":");
-                spec.push(os_bytes_to_pathbuf(rel_bytes)?.as_os_str());
-                let cat_out = run_isolated_git_output(
-                    workspace_root,
-                    &[OsString::from("cat-file"), OsString::from("blob"), spec],
-                )?;
-                if !cat_out.status.success() {
-                    return Err("Refusing coding_git_stage: cannot verify index attributes".into());
-                }
-                cat_out.stdout
-            }
-        };
-        let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
-        write_scratch_rel_file(scratch.path(), rel_bytes, &rewritten)?;
+            // Absent or non-regular (symlink, directory): Git ignores it and
+            // falls back to the index entry mirrored below.
+            Ok(_) | Err(_) => {}
+        }
     }
 
-    // 3. Common-dir `info/attributes` (supports normal repos and linked worktrees).
+    // (b) Index `.gitattributes` entries (all stages, read by OID so index
+    // blobs stay in the scratch index and keep `read_attr_from_buf` semantics).
+    let index_entries = read_index_entries(workspace_root, index_file)?;
+    let mut index_attr_entries: Vec<(Vec<u8>, String, String, u8)> = Vec::new();
+    let mut unique_oids: BTreeSet<String> = BTreeSet::new();
+    for (rel_bytes, entries) in index_entries {
+        if rel_bytes != b".gitattributes" && !rel_bytes.ends_with(b"/.gitattributes") {
+            continue;
+        }
+        for entry in entries {
+            if matches!(entry.mode.as_str(), "100644" | "100755") {
+                unique_oids.insert(entry.oid.clone());
+                index_attr_entries.push((rel_bytes.clone(), entry.mode, entry.oid, entry.stage));
+            }
+        }
+    }
+
+    if !index_attr_entries.is_empty() {
+        let oid_list: Vec<String> = unique_oids.into_iter().collect();
+        let mut check_stdin = String::new();
+        for oid in &oid_list {
+            check_stdin.push_str(oid);
+            check_stdin.push('\n');
+        }
+        let check_out = run_isolated_git_output_with_stdin(
+            workspace_root,
+            &str_git_args(["cat-file", "--batch-check"]),
+            check_stdin.as_bytes(),
+        )?;
+        if !check_out.status.success() {
+            return Err("Refusing coding_git_stage: cannot inspect index attributes".into());
+        }
+        let mut readable_oids: Vec<String> = Vec::new();
+        let check_lines: Vec<&str> = std::str::from_utf8(&check_out.stdout)
+            .map_err(|_| "Refusing coding_git_stage: cannot inspect index attributes".to_string())?
+            .lines()
+            .collect();
+        if check_lines.len() != oid_list.len() {
+            return Err("Refusing coding_git_stage: cannot inspect index attributes".into());
+        }
+        for (line, oid) in check_lines.iter().zip(&oid_list) {
+            let size = checked_blob_size(line, oid)?;
+            if (size as u64) < GIT_ATTR_MAX_FILE_SIZE {
+                readable_oids.push(oid.clone());
+            }
+        }
+        let mut blob_by_oid: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        if !readable_oids.is_empty() {
+            let mut batch_stdin = String::new();
+            for oid in &readable_oids {
+                batch_stdin.push_str(oid);
+                batch_stdin.push('\n');
+            }
+            let batch_out = run_isolated_git_output_with_stdin(
+                workspace_root,
+                &str_git_args(["cat-file", "--batch"]),
+                batch_stdin.as_bytes(),
+            )?;
+            if !batch_out.status.success() {
+                return Err("Refusing coding_git_stage: cannot verify index attributes".into());
+            }
+            let mut raw = batch_out.stdout.as_slice();
+            for oid in &readable_oids {
+                let content = take_batch_blob(&mut raw, oid)?;
+                let bytes = if rewrite {
+                    rewrite_ambiguous_filter_tokens(content, AttrReader::Buffer)?
+                } else {
+                    content.to_vec()
+                };
+                blob_by_oid.insert(oid.clone(), bytes);
+            }
+            if !raw.is_empty() {
+                return Err(INVALID_BLOB_BATCH.into());
+            }
+        }
+        let mut scratch_entries = Vec::new();
+        for (rel_bytes, mode, oid, stage) in index_attr_entries {
+            if let Some(bytes) = blob_by_oid.get(&oid) {
+                scratch_entries.push((rel_bytes, mode, stage, bytes.clone()));
+            }
+        }
+        write_scratch_index_entries(scratch.path(), &scratch_entries)?;
+    }
+
+    // (c) Common-dir `info/attributes` (supports normal repos and linked worktrees).
     let common_dir_raw = run_git_stdout(
         workspace_root,
         &str_git_args(["rev-parse", "--git-common-dir"]),
@@ -3557,17 +4109,25 @@ fn disambiguate_ambiguous_filter_attrs_native(
     let info_attr_path = resolved_common_dir.join("info").join("attributes");
     match std::fs::symlink_metadata(&info_attr_path) {
         Ok(meta) if meta.file_type().is_file() => {
-            let content = std::fs::read(&info_attr_path).map_err(|e| {
-                format!("Refusing coding_git_stage: cannot read info/attributes: {e}")
-            })?;
-            let rewritten = rewrite_ambiguous_filter_tokens(&content)?;
-            let dst_info_dir = scratch.path().join(".git").join("info");
-            std::fs::create_dir_all(&dst_info_dir).map_err(|e| {
-                format!("Refusing coding_git_stage: failed to prepare scratch info dir: {e}")
-            })?;
-            std::fs::write(dst_info_dir.join("attributes"), rewritten).map_err(|e| {
-                format!("Refusing coding_git_stage: failed to write scratch info/attributes: {e}")
-            })?;
+            if meta.len() < GIT_ATTR_MAX_FILE_SIZE {
+                let content = std::fs::read(&info_attr_path).map_err(|e| {
+                    format!("Refusing coding_git_stage: cannot read info/attributes: {e}")
+                })?;
+                let bytes = if rewrite {
+                    rewrite_ambiguous_filter_tokens(&content, AttrReader::File)?
+                } else {
+                    content
+                };
+                let dst_info_dir = scratch.path().join(".git").join("info");
+                std::fs::create_dir_all(&dst_info_dir).map_err(|e| {
+                    format!("Refusing coding_git_stage: failed to prepare scratch info dir: {e}")
+                })?;
+                std::fs::write(dst_info_dir.join("attributes"), bytes).map_err(|e| {
+                    format!(
+                        "Refusing coding_git_stage: failed to write scratch info/attributes: {e}"
+                    )
+                })?;
+            }
         }
         Ok(_) => return Err("Refusing coding_git_stage: non-regular info/attributes".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -3577,6 +4137,57 @@ fn disambiguate_ambiguous_filter_attrs_native(
             ));
         }
     }
+
+    Ok((scratch, ignore_case))
+}
+
+/// Disambiguate `filter=unset` vs `-filter` and `filter=unspecified` vs
+/// `!filter`/unspecified using native `git check-attr` in an isolated scratch
+/// repository. Faithfully honors Git's symlink non-traversal, index fallback
+/// with native buffer semantics when a tracked `.gitattributes` is
+/// absent/symlinked/oversized, untracked ignored `.gitattributes`, common-dir
+/// `info/attributes` (for linked worktrees), and `core.ignoreCase`. Fails
+/// closed on any unreadable or indeterminate source.
+fn disambiguate_ambiguous_filter_attrs_native(
+    workspace_root: &Path,
+    ambiguous_paths: &[(&[u8], &[u8])],
+    outside_attr_file: Option<&Path>,
+    index_file: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let (scratch, ignore_case) =
+        mirror_repo_attributes_to_scratch(workspace_root, index_file, true)?;
+
+    // 1. Attributes outside the repository (the caller's snapshot of the
+    // system file and the effective `core.attributesFile`), if any.
+    let scratch_global_attr = if let Some(outside_path) = outside_attr_file {
+        let meta = std::fs::symlink_metadata(outside_path).map_err(|e| {
+            format!(
+                "Refusing coding_git_stage: cannot inspect the outside attributes snapshot: {e}"
+            )
+        })?;
+        if meta.file_type().is_file() {
+            let content = std::fs::read(outside_path).map_err(|e| {
+                format!(
+                    "Refusing coding_git_stage: cannot read the outside attributes snapshot: {e}"
+                )
+            })?;
+            let rewritten = rewrite_ambiguous_filter_tokens(&content, AttrReader::File)?;
+            let dst = scratch.path().join(".git").join("aero-global-attributes");
+            std::fs::write(&dst, rewritten).map_err(|e| {
+                format!(
+                    "Refusing coding_git_stage: failed to stage isolated global attributes: {e}"
+                )
+            })?;
+            Some(dst)
+        } else {
+            return Err(
+                "Refusing coding_git_stage: the outside attributes snapshot is not a regular file"
+                    .into(),
+            );
+        }
+    } else {
+        None
+    };
 
     let mut stdin_buf = Vec::new();
     for (p, _) in ambiguous_paths {
@@ -3624,20 +4235,21 @@ fn disambiguate_ambiguous_filter_attrs_native(
 }
 
 /// Where Git reads the system-wide gitattributes file, whether or not it
-/// exists. Git 2.42 and later report it (`git var GIT_ATTR_SYSTEM`, with
-/// `GIT_ATTR_NOSYSTEM` unset). An older Git cannot, but it reports where its
-/// system config lives (`git config --system --edit` hands that path to the
-/// editor, here `printf`), and both are built from the same `sysconfdir`
-/// (`$(sysconfdir)/gitconfig`, `$(sysconfdir)/gitattributes`), so the file
-/// beside it is the one. Neither answering refuses: the check cannot know
-/// which filters the system file selects.
-fn resolve_system_attributes_location(root: &Path) -> Result<Option<PathBuf>, String> {
+/// exists, plus whether the pre-2.42 fallback was used. Git 2.42 and later
+/// report it (`git var GIT_ATTR_SYSTEM`, with `GIT_ATTR_NOSYSTEM` unset). An
+/// older Git cannot, so the fallback reads the lexical system config path via
+/// `git config --system --list --show-origin --null` first (which does not
+/// resolve symlinks), falling back to `--edit` when the system config is empty
+/// or missing, and staging verifies the result against Git's own reading in a
+/// scratch repo. Neither answering refuses: the check cannot know which
+/// filters the system file selects.
+fn resolve_system_attributes_location(root: &Path) -> Result<(Option<PathBuf>, bool), String> {
     // Git reads no system file when the user's environment says so.
     if system_attributes_disabled(std::env::var_os("GIT_ATTR_NOSYSTEM"))? {
-        return Ok(None);
+        return Ok((None, false));
     }
     // The location is fixed for the Git installation: asked once per run.
-    static LOCATION: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static LOCATION: std::sync::OnceLock<(Option<PathBuf>, bool)> = std::sync::OnceLock::new();
     if let Some(location) = LOCATION.get() {
         return Ok(location.clone());
     }
@@ -3658,7 +4270,7 @@ fn system_attributes_disabled(value: Option<OsString>) -> Result<bool, String> {
 }
 
 /// `resolve_system_attributes_location` without the cache.
-fn query_system_attributes_location(root: &Path) -> Result<Option<PathBuf>, String> {
+fn query_system_attributes_location(root: &Path) -> Result<(Option<PathBuf>, bool), String> {
     let mut var = base_isolated_git_command(root);
     var.env_remove("GIT_ATTR_NOSYSTEM")
         .args(["var", "GIT_ATTR_SYSTEM"])
@@ -3666,9 +4278,12 @@ fn query_system_attributes_location(root: &Path) -> Result<Option<PathBuf>, Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(location) = reported_git_path(var.output().map_err(map_git_spawn_error)?) {
-        return Ok(location);
+        return Ok((location, false));
     }
-    system_attributes_beside_system_config(root)
+    Ok((
+        system_attributes_beside_system_config_with(root, None)?,
+        true,
+    ))
 }
 
 /// The output of a Git query that prints one path: `None` when it failed,
@@ -3684,14 +4299,63 @@ fn reported_git_path(out: std::process::Output) -> Option<Option<PathBuf>> {
 
 /// The `gitattributes` file beside the system config Git reports (see
 /// `resolve_system_attributes_location`).
+#[cfg(test)]
 fn system_attributes_beside_system_config(root: &Path) -> Result<Option<PathBuf>, String> {
+    system_attributes_beside_system_config_with(root, None)
+}
+
+/// Lookup helper for the pre-2.42 fallback. `system_config_env` is `None` in
+/// production (which removes `GIT_CONFIG_SYSTEM` so Git reports its built-in
+/// installation path) and `Some(path)` in tests covering symlinked configs.
+fn system_attributes_beside_system_config_with(
+    root: &Path,
+    system_config_env: Option<&Path>,
+) -> Result<Option<PathBuf>, String> {
+    // 1. Primary: `--show-origin --null` without `--includes` prints the
+    // lexical `system_path(ETC_GITCONFIG)` (preserving symlink parents) as
+    // `file:<path>\0...` whenever the system config has at least one entry.
+    let mut list = base_isolated_git_command(root);
+    list.env_remove("GIT_CONFIG_NOSYSTEM");
+    match system_config_env {
+        Some(path) => {
+            list.env("GIT_CONFIG_SYSTEM", path);
+        }
+        None => {
+            list.env_remove("GIT_CONFIG_SYSTEM");
+        }
+    }
+    list.args(["config", "--system", "--list", "--show-origin", "--null"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let list_out = list.output().map_err(map_git_spawn_error)?;
+    if list_out.status.success() {
+        if let Some(first_origin) = list_out.stdout.split(|&b| b == 0).next() {
+            if let Some(path_bytes) = first_origin.strip_prefix(b"file:") {
+                if !path_bytes.is_empty() {
+                    let system_config = os_bytes_to_pathbuf(path_bytes)?;
+                    return Ok(system_config.parent().map(|dir| dir.join("gitattributes")));
+                }
+            }
+        }
+    }
+
+    // 2. When the system config is empty or missing (the Debian/Ubuntu
+    // default), ask `--edit` for the built-in path; staging then verifies the
+    // chosen location with `verify_system_attributes_oracle`.
     let mut edit = base_isolated_git_command(root);
-    // `GIT_CONFIG_SYSTEM` would name another file than the built-in one.
     // The editor holds shell quoting, so Git runs it through its shell on
     // every platform (Git for Windows' `sh` included): `printf` is a builtin.
-    edit.env_remove("GIT_CONFIG_NOSYSTEM")
-        .env_remove("GIT_CONFIG_SYSTEM")
-        .env("GIT_EDITOR", "printf '%s\\n'")
+    edit.env_remove("GIT_CONFIG_NOSYSTEM");
+    match system_config_env {
+        Some(path) => {
+            edit.env("GIT_CONFIG_SYSTEM", path);
+        }
+        None => {
+            edit.env_remove("GIT_CONFIG_SYSTEM");
+        }
+    }
+    edit.env("GIT_EDITOR", "printf '%s\\n'")
         .args(["config", "--system", "--edit"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -4499,6 +5163,7 @@ mod tests {
             global_config: Some(GLOBAL.as_path()),
             system_config: Some(SYSTEM.as_path()),
             system_attributes: Some(absent_system_attributes()),
+            ..SourceOverrides::default()
         }
     }
 
@@ -4518,6 +5183,7 @@ mod tests {
             global_config: Some(global_config),
             system_config: Some(system_config),
             system_attributes,
+            ..SourceOverrides::default()
         }
     }
 
@@ -4718,14 +5384,19 @@ mod tests {
         assert!(commit.message.contains("conflicted"), "{}", commit.message);
     }
 
-    fn test_git_cmd(repo: &Path) -> Command {
+    fn bare_test_git(repo: &Path) -> Command {
         let mut cmd = Command::new("git");
-        cmd.current_dir(repo)
-            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
-            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.current_dir(repo);
         for var in STRIPPED_GIT_ENV_VARS {
             cmd.env_remove(var);
         }
+        cmd
+    }
+
+    fn test_git_cmd(repo: &Path) -> Command {
+        let mut cmd = bare_test_git(repo);
+        cmd.env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1");
         cmd
     }
 
@@ -6858,7 +7529,7 @@ UU conflict.txt
             u.txt filter=unspecified -filter !filter filter=unset\n\
             \"w\\9 filter=unset k=\"\n\
             \"o\\1x filter=unspecified k=\"\n";
-        let rewritten = rewrite_ambiguous_filter_tokens(source).expect("rewrite");
+        let rewritten = rewrite_ambiguous_filter_tokens(source, AttrReader::File).expect("rewrite");
         assert_eq!(rewritten.len(), source.len());
         let paths: &[&[u8]] = &[
             b"\"q.txt",
@@ -6981,7 +7652,8 @@ UU conflict.txt
             "last filter=unspecified".to_string(),
         ]
         .concat();
-        let rewritten = rewrite_ambiguous_filter_tokens(source.as_bytes()).expect("rewrite");
+        let rewritten =
+            rewrite_ambiguous_filter_tokens(source.as_bytes(), AttrReader::File).expect("rewrite");
         assert_eq!(rewritten.len(), source.len());
         let expected = source
             .replace(
@@ -7000,11 +7672,12 @@ UU conflict.txt
         assert!(expected.contains("# filter=unset in a comment"));
         assert!(expected.contains("-filter !filter filter=lfs"));
         for sentinel in [SENTINEL_UNSET_FILTER, SENTINEL_UNSPECIFIED_FILTER] {
-            assert!(
-                rewrite_ambiguous_filter_tokens(format!("x y{sentinel}\n").as_bytes())
-                    .expect_err("a sentinel in a source refuses")
-                    .contains(sentinel)
-            );
+            assert!(rewrite_ambiguous_filter_tokens(
+                format!("x y{sentinel}\n").as_bytes(),
+                AttrReader::File
+            )
+            .expect_err("a sentinel in a source refuses")
+            .contains(sentinel));
         }
     }
 
@@ -7806,7 +8479,7 @@ UU conflict.txt
         assert!(attributes_snapshot_bytes(vec![b"#\n".to_vec(), vec![b'#'; under - 1]]).is_err());
         assert_eq!(
             attributes_snapshot_bytes(vec![b"a x".to_vec(), b"b y\n".to_vec()]).expect("join"),
-            b"a x\nb y\n"
+            b"a x\r\nb y\n"
         );
         assert_eq!(
             attributes_snapshot_bytes(vec![Vec::new(), b"\xEF\xBB\xBFb y\n".to_vec()])
@@ -8721,5 +9394,653 @@ UU conflict.txt
         let expected = "Global User|global-user@example.test|Global User|global-user@example.test";
         assert_eq!(identity_of(plain.path()), expected, "ordinary Git");
         assert_eq!(identity_of(isolated.path()), expected, "isolated commit");
+    }
+
+    fn staged_blob_bytes(repo: &Path, path: &str) -> Vec<u8> {
+        let out = test_git_cmd(repo)
+            .args(["cat-file", "blob", &format!(":{path}")])
+            .output()
+            .expect("cat-file staged blob");
+        assert!(
+            out.status.success(),
+            "cat-file :{path} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    }
+
+    fn has_private_index_leftovers(repo: &Path) -> bool {
+        fs::read_dir(repo.join(".git"))
+            .expect("read .git")
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("index.aeroftp-")
+            })
+    }
+
+    /// Saving a repository `.gitattributes` rule that requires a filter
+    /// between preflight and `git add` must still refuse, leaving the real
+    /// index unchanged and no temporary index file behind; saving a harmless
+    /// non-filter attribute (`text`) succeeds with the same blob Git stages.
+    #[test]
+    fn git_stage_refuses_a_filter_rule_saved_after_the_preflight() {
+        let repo = init_repo();
+        run(repo.path(), &["config", "filter.x.clean", "tr a-z A-Z"]);
+        fs::write(repo.path().join("a.txt"), "hello\r\n").expect("write a.txt");
+
+        let index_before = fs::read(repo.path().join(".git").join("index")).expect("index before");
+        let repo_root = repo.path().to_path_buf();
+        let write_filter_rule = move || {
+            fs::write(repo_root.join(".gitattributes"), "a.txt filter=x\n")
+                .expect("write late .gitattributes");
+        };
+        let overrides = SourceOverrides {
+            after_preflight: Some(&write_filter_rule),
+            ..hermetic_sources()
+        };
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("late filter rule must refuse");
+        assert!(err.contains("a.txt (filter=x)"), "{err}");
+        assert_eq!(
+            fs::read(repo.path().join(".git").join("index")).expect("index after"),
+            index_before,
+            "real index must be unchanged"
+        );
+        assert!(
+            !has_private_index_leftovers(repo.path()),
+            "private index file must be removed"
+        );
+        let cached = test_git_cmd(repo.path())
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .expect("diff cached");
+        assert!(cached.stdout.is_empty(), "nothing must be staged");
+
+        // Control: a non-filter rule saved after preflight succeeds and matches
+        // what plain `git add` stages.
+        fs::remove_file(repo.path().join(".gitattributes")).expect("remove attrs");
+        let repo_root_ctrl = repo.path().to_path_buf();
+        let write_text_rule = move || {
+            fs::write(repo_root_ctrl.join(".gitattributes"), "a.txt text\n")
+                .expect("write text .gitattributes");
+        };
+        let ctrl_overrides = SourceOverrides {
+            after_preflight: Some(&write_text_rule),
+            ..hermetic_sources()
+        };
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            ctrl_overrides,
+        )
+        .expect("non-filter late rule must stage");
+        assert!(!has_private_index_leftovers(repo.path()));
+
+        let twin = init_repo();
+        fs::write(twin.path().join(".gitattributes"), "a.txt text\n").expect("twin attrs");
+        fs::write(twin.path().join("a.txt"), "hello\r\n").expect("twin a.txt");
+        let twin_add = bare_test_git(twin.path())
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", twin.path())
+            .args(["add", "a.txt"])
+            .output()
+            .expect("twin add");
+        assert!(twin_add.status.success());
+        assert_eq!(
+            staged_blob_bytes(repo.path(), "a.txt"),
+            staged_blob_bytes(twin.path(), "a.txt")
+        );
+    }
+
+    /// Installing into the real index uses Git's own `index.lock`: when
+    /// another process holds the lock, staging fails cleanly, preserves the
+    /// lock file and the real index, and removes the private index.
+    #[test]
+    fn git_stage_refuses_when_the_index_is_locked() {
+        let repo = init_repo();
+        fs::write(repo.path().join("a.txt"), "hello\n").expect("write a.txt");
+        let index_before = fs::read(repo.path().join(".git").join("index")).expect("index before");
+        let lock_path = repo.path().join(".git").join("index.lock");
+        let lock_for_hook = lock_path.clone();
+        let create_lock = move || {
+            fs::write(&lock_for_hook, "held\n").expect("create index.lock");
+        };
+        let overrides = SourceOverrides {
+            after_preflight: Some(&create_lock),
+            ..hermetic_sources()
+        };
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("locked index must fail");
+        assert!(!err.is_empty());
+        assert!(
+            lock_path.exists(),
+            "existing index.lock must not be removed"
+        );
+        assert_eq!(
+            fs::read(repo.path().join(".git").join("index")).expect("index after"),
+            index_before
+        );
+        assert!(!has_private_index_leftovers(repo.path()));
+    }
+
+    /// Copying only the changed entries via `update-index --index-info`
+    /// preserves concurrent index updates made to unrelated paths between
+    /// the private add and installation.
+    #[test]
+    fn git_stage_preserves_concurrent_index_updates_on_other_paths() {
+        let repo = init_repo();
+        fs::write(repo.path().join("a.txt"), "aaa\n").expect("write a.txt");
+        fs::write(repo.path().join("other.txt"), "bbb\n").expect("write other.txt");
+        let repo_root = repo.path().to_path_buf();
+        let stage_other = move || {
+            let out = test_git_cmd(&repo_root)
+                .args(["add", "other.txt"])
+                .output()
+                .expect("concurrent add");
+            assert!(out.status.success());
+        };
+        let overrides = SourceOverrides {
+            before_install: Some(&stage_other),
+            ..hermetic_sources()
+        };
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect("stage must succeed");
+        let cached = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["diff", "--cached", "--name-only"])
+                .output()
+                .expect("diff cached")
+                .stdout,
+        )
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(cached, vec!["a.txt", "other.txt"]);
+    }
+
+    /// A file appearing inside a selected directory after preflight is checked
+    /// against its filter rules before the real index changes; unfiltered
+    /// late files and tracked deletions stage normally.
+    #[test]
+    fn git_stage_checks_files_that_appear_after_the_preflight() {
+        let repo = init_repo();
+        run(repo.path(), &["config", "filter.x.clean", "tr a-z A-Z"]);
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=x\n").expect("write attrs");
+        fs::create_dir_all(repo.path().join("dir")).expect("mkdir dir");
+        fs::write(repo.path().join("dir/a.txt"), "v1\n").expect("write a.txt");
+        fs::write(repo.path().join("dir/old.txt"), "old\n").expect("write old.txt");
+        run(repo.path(), &["add", ".gitattributes", "dir"]);
+        run(repo.path(), &["commit", "-m", "dir fixture"]);
+
+        fs::remove_file(repo.path().join("dir/old.txt")).expect("delete old.txt");
+        fs::write(repo.path().join("dir/a.txt"), "v2\n").expect("modify a.txt");
+        let index_before = fs::read(repo.path().join(".git").join("index")).expect("index before");
+
+        let repo_root = repo.path().to_path_buf();
+        let add_late_bin = move || {
+            fs::write(repo_root.join("dir/late.bin"), "late\n").expect("write late.bin");
+        };
+        let overrides = SourceOverrides {
+            after_preflight: Some(&add_late_bin),
+            ..hermetic_sources()
+        };
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["dir".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("late filtered file must refuse");
+        assert!(err.contains("dir/late.bin (filter=x)"), "{err}");
+        assert_eq!(
+            fs::read(repo.path().join(".git").join("index")).expect("index after"),
+            index_before
+        );
+        fs::remove_file(repo.path().join("dir/late.bin")).expect("remove late.bin");
+
+        // Control: an unfiltered late file stages alongside modifications and
+        // tracked deletions.
+        let repo_root_ctrl = repo.path().to_path_buf();
+        let add_late_txt = move || {
+            fs::write(repo_root_ctrl.join("dir/late.txt"), "ok\n").expect("write late.txt");
+        };
+        let ctrl_overrides = SourceOverrides {
+            after_preflight: Some(&add_late_txt),
+            ..hermetic_sources()
+        };
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["dir".to_string()],
+                dry_run: false,
+            },
+            ctrl_overrides,
+        )
+        .expect("unfiltered late file must stage");
+        let status = String::from_utf8_lossy(
+            &test_git_cmd(repo.path())
+                .args(["diff", "--cached", "--name-status"])
+                .output()
+                .expect("diff cached")
+                .stdout,
+        )
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            status,
+            vec!["M\tdir/a.txt", "A\tdir/late.txt", "D\tdir/old.txt"]
+        );
+    }
+
+    /// A literal path that did not exist at preflight and becomes a directory
+    /// holding a filtered file before add is still checked and refused.
+    #[test]
+    fn git_stage_checks_a_literal_that_became_a_directory() {
+        let repo = init_repo();
+        run(repo.path(), &["config", "filter.x.clean", "tr a-z A-Z"]);
+        fs::write(repo.path().join(".gitattributes"), "*.bin filter=x\n").expect("write attrs");
+        run(repo.path(), &["add", ".gitattributes"]);
+        run(repo.path(), &["commit", "-m", "attrs"]);
+
+        let index_before = fs::read(repo.path().join(".git").join("index")).expect("index before");
+        let repo_root = repo.path().to_path_buf();
+        let make_newdir = move || {
+            fs::create_dir_all(repo_root.join("newdir")).expect("mkdir newdir");
+            fs::write(repo_root.join("newdir/s.bin"), "secret\n").expect("write s.bin");
+        };
+        let overrides = SourceOverrides {
+            after_preflight: Some(&make_newdir),
+            ..hermetic_sources()
+        };
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["newdir".to_string()],
+                dry_run: false,
+            },
+            overrides,
+        )
+        .expect_err("late directory with filtered file must refuse");
+        assert!(err.contains("newdir/s.bin (filter=x)"), "{err}");
+        assert_eq!(
+            fs::read(repo.path().join(".git").join("index")).expect("index after"),
+            index_before
+        );
+    }
+
+    /// Joining outside attribute sources with `\r\n` preserves a terminal CR
+    /// at EOF of the first source when Git reads the joined file.
+    #[test]
+    fn attributes_snapshot_bytes_keeps_each_source_line_intact() {
+        assert_eq!(
+            attributes_snapshot_bytes(vec![b"x\r".to_vec(), b"y\n".to_vec()]).expect("cr join"),
+            b"x\r\r\ny\n"
+        );
+        assert_eq!(
+            attributes_snapshot_bytes(vec![b"x".to_vec(), b"y".to_vec()]).expect("plain join"),
+            b"x\r\ny"
+        );
+    }
+
+    /// A 2047-byte `text eol=lf` rule followed by a terminal CR at EOF is
+    /// ignored by Git standalone (>= 2048 bytes); joining a second outside
+    /// source must keep the exact same staged index bytes across endings and
+    /// line-length boundaries.
+    #[test]
+    fn outside_snapshot_keeps_a_terminal_cr_line_as_git_reads_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let global_cfg = dir.path().join("global.gitconfig");
+        let system_cfg = dir.path().join("system.gitconfig");
+        let global_attrs = dir.path().join("global.gitattributes");
+        fs::write(&system_cfg, "").expect("system cfg");
+        fs::write(&global_attrs, "# second\n").expect("global attrs");
+        fs::write(
+            &global_cfg,
+            format!(
+                "[core]\n\tattributesFile = {}\n",
+                global_attrs.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .expect("global cfg");
+
+        let prefix = b"crlf.txt ";
+        let suffix = b"text eol=lf";
+        for &body_len in &[2046usize, 2047, 2048] {
+            let pad = body_len - prefix.len() - suffix.len();
+            for ending in [&b""[..], b"\r", b"\r\r", b"\n", b"\r\n"] {
+                let mut rule = Vec::with_capacity(body_len + ending.len());
+                rule.extend_from_slice(prefix);
+                rule.resize(prefix.len() + pad, b' ');
+                rule.extend_from_slice(suffix);
+                rule.extend_from_slice(ending);
+
+                let sys_attrs = dir.path().join("system.gitattributes");
+                fs::write(&sys_attrs, &rule).expect("write sys attrs");
+
+                let repo = init_repo();
+                fs::write(repo.path().join("crlf.txt"), b"a\r\nb\r\n").expect("write crlf");
+                git_stage_with_sources(
+                    CodingGitStageRequest {
+                        workspace_root: repo.path().to_string_lossy().into_owned(),
+                        paths: vec!["crlf.txt".to_string()],
+                        dry_run: false,
+                    },
+                    sources(&global_cfg, &system_cfg, Some(&sys_attrs)),
+                )
+                .expect("stage crlf.txt");
+
+                let twin = init_repo();
+                fs::write(twin.path().join("crlf.txt"), b"a\r\nb\r\n").expect("twin crlf");
+                let mut attr_opt = OsString::from("core.attributesFile=");
+                attr_opt.push(sys_attrs.as_os_str());
+                let out = bare_test_git(twin.path())
+                    .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_ATTR_NOSYSTEM", "1")
+                    .env("XDG_CONFIG_HOME", twin.path())
+                    .arg("-c")
+                    .arg(attr_opt)
+                    .args(["add", "crlf.txt"])
+                    .output()
+                    .expect("twin add");
+                assert!(out.status.success());
+
+                let got = staged_blob_bytes(repo.path(), "crlf.txt");
+                let expected = staged_blob_bytes(twin.path(), "crlf.txt");
+                assert_eq!(
+                    got, expected,
+                    "mismatch for body_len={body_len}, ending={ending:?}"
+                );
+                if body_len == 2047 && ending == b"\r" {
+                    assert_eq!(got, b"a\r\nb\r\n", "2047+CR rule must stay ignored");
+                }
+            }
+        }
+    }
+
+    /// Index-only `.gitattributes` blobs are mirrored into the scratch index
+    /// so Git reads them with `read_attr_from_buf` (no BOM stripping): a
+    /// BOM-prefixed `a.txt -filter` in the index alone does not match `a.txt`,
+    /// so staging `a.txt` with a configured `unspecified` driver succeeds,
+    /// while an index rule selecting that driver still refuses.
+    #[test]
+    fn git_stage_reads_an_index_only_gitattributes_as_a_blob() {
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["config", "filter.unspecified.clean", "tr a-z A-Z"],
+        );
+        let mut bom_unset = UTF8_BOM.to_vec();
+        bom_unset.extend_from_slice(b"a.txt -filter\n");
+        fs::write(repo.path().join(".gitattributes"), &bom_unset).expect("write attrs");
+        run(repo.path(), &["add", ".gitattributes"]);
+        run(repo.path(), &["commit", "-m", "index-only bom attrs"]);
+        fs::remove_file(repo.path().join(".gitattributes")).expect("remove wt attrs");
+
+        fs::write(repo.path().join("a.txt"), "hello\n").expect("write a.txt");
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["a.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect("BOM index-only -filter must not falsely refuse");
+
+        let twin = init_repo();
+        run(
+            twin.path(),
+            &["config", "filter.unspecified.clean", "tr a-z A-Z"],
+        );
+        fs::write(twin.path().join(".gitattributes"), &bom_unset).expect("twin attrs");
+        run(twin.path(), &["add", ".gitattributes"]);
+        run(twin.path(), &["commit", "-m", "twin attrs"]);
+        fs::remove_file(twin.path().join(".gitattributes")).expect("rm twin attrs");
+        fs::write(twin.path().join("a.txt"), "hello\n").expect("twin a.txt");
+        let twin_add = bare_test_git(twin.path())
+            .env("GIT_CONFIG_GLOBAL", NULL_DEVICE)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("XDG_CONFIG_HOME", twin.path())
+            .args(["add", "a.txt"])
+            .output()
+            .expect("twin add");
+        assert!(twin_add.status.success());
+        assert_eq!(
+            staged_blob_bytes(repo.path(), "a.txt"),
+            staged_blob_bytes(twin.path(), "a.txt")
+        );
+
+        // Control: an index-only rule selecting the configured `unspecified`
+        // driver must still refuse.
+        fs::write(
+            repo.path().join(".gitattributes"),
+            "b.txt filter=unspecified\n",
+        )
+        .expect("write filter=unspecified");
+        run(repo.path(), &["add", ".gitattributes"]);
+        fs::remove_file(repo.path().join(".gitattributes")).expect("remove wt attrs again");
+        fs::write(repo.path().join("b.txt"), "secret\n").expect("write b.txt");
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo.path().to_string_lossy().into_owned(),
+                paths: vec!["b.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect_err("index-only filter=unspecified must refuse");
+        assert!(err.contains("b.txt (filter=unspecified)"), "{err}");
+    }
+
+    /// A root `sub/a.txt filter=unset` rule is NOT overridden by an index-only
+    /// `sub/.gitattributes` whose `-filter` line starts with a BOM or reaches
+    /// 2047 bytes + CRLF (buffer reader keeps both BOM and CR): staging must
+    /// refuse instead of letting raw bytes bypass the filter. Without BOM/CR,
+    /// the override applies and staging succeeds.
+    #[test]
+    fn git_stage_refuses_a_rule_an_index_only_bom_line_does_not_override() {
+        // Buffer-reader rewrite unit check: BOM before a quoted pattern makes
+        // the leading byte 0xEF instead of `"`, so `filter=unset` is a state
+        // token in Buffer mode, while in File mode it sits inside the quoted
+        // pattern.
+        let mut quoted_bom = UTF8_BOM.to_vec();
+        quoted_bom.extend_from_slice(b"\"x filter=unset y\" text\n");
+        let buf_rewritten =
+            rewrite_ambiguous_filter_tokens(&quoted_bom, AttrReader::Buffer).expect("buf rewrite");
+        let file_rewritten =
+            rewrite_ambiguous_filter_tokens(&quoted_bom, AttrReader::File).expect("file rewrite");
+        assert!(
+            buf_rewritten
+                .windows(SENTINEL_UNSET_FILTER.len())
+                .any(|w| w == SENTINEL_UNSET_FILTER.as_bytes()),
+            "Buffer mode must rewrite filter=unset after BOM+quote"
+        );
+        assert!(
+            !file_rewritten
+                .windows(SENTINEL_UNSET_FILTER.len())
+                .any(|w| w == SENTINEL_UNSET_FILTER.as_bytes()),
+            "File mode strips BOM so quoted pattern keeps filter=unset literal"
+        );
+
+        let setup_repo = |sub_attrs: &[u8]| {
+            let repo = init_repo();
+            run(repo.path(), &["config", "filter.unset.clean", "tr a-z A-Z"]);
+            fs::write(
+                repo.path().join(".gitattributes"),
+                "sub/a.txt filter=unset\n",
+            )
+            .expect("root attrs");
+            fs::create_dir_all(repo.path().join("sub")).expect("mkdir sub");
+            fs::write(repo.path().join("sub/.gitattributes"), sub_attrs).expect("sub attrs");
+            run(
+                repo.path(),
+                &["add", ".gitattributes", "sub/.gitattributes"],
+            );
+            run(repo.path(), &["commit", "-m", "attrs"]);
+            fs::remove_file(repo.path().join("sub/.gitattributes")).expect("rm wt sub attrs");
+            fs::write(repo.path().join("sub/a.txt"), "hello\n").expect("write sub/a.txt");
+            repo
+        };
+
+        // Case B: index-only BOM `-filter` does not override root `filter=unset`.
+        let mut bom_sub = UTF8_BOM.to_vec();
+        bom_sub.extend_from_slice(b"a.txt -filter\n");
+        let repo_bom = setup_repo(&bom_sub);
+        let index_before =
+            fs::read(repo_bom.path().join(".git").join("index")).expect("index before");
+        let err = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo_bom.path().to_string_lossy().into_owned(),
+                paths: vec!["sub/a.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect_err("BOM index-only -filter must not bypass root filter=unset");
+        assert!(err.contains("sub/a.txt (filter=unset)"), "{err}");
+        assert_eq!(
+            fs::read(repo_bom.path().join(".git").join("index")).expect("index after"),
+            index_before
+        );
+
+        // Case C: index-only 2047-byte `a.txt -filter` + CRLF is ignored by
+        // `read_attr_from_buf` (2048 bytes with CR), so root `filter=unset` wins.
+        let prefix = b"a.txt ";
+        let suffix = b"-filter";
+        let mut crlf_sub = Vec::with_capacity(2049);
+        crlf_sub.extend_from_slice(prefix);
+        crlf_sub.resize(2047 - suffix.len(), b' ');
+        crlf_sub.extend_from_slice(suffix);
+        crlf_sub.extend_from_slice(b"\r\n");
+        let repo_cr = setup_repo(&crlf_sub);
+        let err_cr = git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo_cr.path().to_string_lossy().into_owned(),
+                paths: vec!["sub/a.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect_err("2047+CRLF index-only -filter must not bypass root filter=unset");
+        assert!(err_cr.contains("sub/a.txt (filter=unset)"), "{err_cr}");
+
+        // Control: plain index-only `a.txt -filter\n` genuinely overrides root
+        // `filter=unset`, so staging succeeds with raw bytes matching Git.
+        let repo_ctrl = setup_repo(b"a.txt -filter\n");
+        git_stage_with_sources(
+            CodingGitStageRequest {
+                workspace_root: repo_ctrl.path().to_string_lossy().into_owned(),
+                paths: vec!["sub/a.txt".to_string()],
+                dry_run: false,
+            },
+            hermetic_sources(),
+        )
+        .expect("plain index-only -filter overrides root filter=unset");
+        assert_eq!(staged_blob_bytes(repo_ctrl.path(), "sub/a.txt"), b"hello\n");
+    }
+
+    /// On Git before 2.42, the fallback must derive the system attributes
+    /// directory from the lexical system config path (`--show-origin`), not
+    /// the symlink-resolved target `--edit` passes to the editor.
+    #[cfg(unix)]
+    #[test]
+    fn system_attributes_fallback_keeps_the_symlinked_config_directory() {
+        let dir = tempfile::tempdir().expect("dir");
+        let repo = init_repo();
+        let etc_dir = dir.path().join("etc");
+        let managed_dir = dir.path().join("managed");
+        let regular_dir = dir.path().join("regular");
+        fs::create_dir_all(&etc_dir).expect("mkdir etc");
+        fs::create_dir_all(&managed_dir).expect("mkdir managed");
+        fs::create_dir_all(&regular_dir).expect("mkdir regular");
+
+        let managed_cfg = managed_dir.join("gitconfig");
+        fs::write(&managed_cfg, "[core]\n\tautocrlf = false\n").expect("managed cfg");
+        let symlink_cfg = etc_dir.join("gitconfig");
+        std::os::unix::fs::symlink(&managed_cfg, &symlink_cfg).expect("symlink gitconfig");
+
+        let resolved = system_attributes_beside_system_config_with(repo.path(), Some(&symlink_cfg))
+            .expect("symlink fallback");
+        assert_eq!(resolved, Some(etc_dir.join("gitattributes")));
+
+        // Control: regular system config file yields its own directory.
+        let regular_cfg = regular_dir.join("gitconfig");
+        fs::write(&regular_cfg, "[core]\n\tautocrlf = false\n").expect("regular cfg");
+        let resolved_regular =
+            system_attributes_beside_system_config_with(repo.path(), Some(&regular_cfg))
+                .expect("regular fallback");
+        assert_eq!(resolved_regular, Some(regular_dir.join("gitattributes")));
+    }
+
+    /// The pre-2.42 system-attributes oracle refuses when Git's native reading
+    /// disagrees with the snapshot, and accepts when both read the same rules.
+    #[test]
+    fn system_attributes_oracle_refuses_a_location_that_reads_differently() {
+        let repo = init_repo();
+        let (scratch, ignore_case) = init_scratch_attr_repo(repo.path()).expect("scratch");
+        let dir = tempfile::tempdir().expect("dir");
+        let file_x = dir.path().join("attrs-x");
+        let file_y = dir.path().join("attrs-y");
+        fs::write(&file_x, "a.txt filter=sysclean\n").expect("write x");
+        fs::write(&file_y, "# empty\n").expect("write y");
+        let stdin_paths = b"a.txt\0";
+
+        let err = verify_system_attributes_oracle(
+            scratch.path(),
+            ignore_case.as_deref(),
+            Some(&file_x),
+            true,
+            Some(&file_y),
+            stdin_paths,
+        )
+        .expect_err("different attributes must refuse");
+        assert!(
+            err.contains("cannot establish where Git reads the system gitattributes"),
+            "{err}"
+        );
+
+        verify_system_attributes_oracle(
+            scratch.path(),
+            ignore_case.as_deref(),
+            Some(&file_x),
+            true,
+            Some(&file_x),
+            stdin_paths,
+        )
+        .expect("identical attributes must succeed");
     }
 }
