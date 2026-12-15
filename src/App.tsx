@@ -20308,6 +20308,7 @@ const App: React.FC = () => {
     const defaultPort = manifestDefaultPort(targetProtocol);
     const targetPort = req.port || defaultPort;
     const targetUser = req.username || '';
+    const launchPhase = remoteConnectPhaseVersionRef.current;
 
     const launchOptions = { ...req.options };
     if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;
@@ -20352,6 +20353,7 @@ const App: React.FC = () => {
       }
     }
 
+    if (launchPhase !== remoteConnectPhaseVersionRef.current) return;
     const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch));
 
     if (existingSession) {

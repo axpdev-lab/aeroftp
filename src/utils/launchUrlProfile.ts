@@ -308,7 +308,8 @@ export const launchDowngradesProfileTransport = (
   }
   if (protocol === 'ftp') {
     const reqTls = (req.options?.tlsMode || '').trim().toLowerCase();
-    const savedTls = firstOptionString(profile.options, ['tlsMode', 'ftpsMode', 'tls_mode']);
+    // An FTP profile with no stored mode connects with explicit TLS.
+    const savedTls = firstOptionString(profile.options, ['tlsMode', 'ftpsMode', 'tls_mode']) ?? 'explicit';
     if (reqTls === 'none' && (savedTls === 'explicit' || savedTls === 'implicit')) {
       return true;
     }

@@ -257,6 +257,14 @@ describe('R1 launch save regressions', () => {
             secureOptions: { tlsMode: 'explicit' },
             plainOptions: { tlsMode: 'none' },
         },
+        {
+            label: 'legacy FTP with default TLS to plain FTP',
+            protocol: 'ftp',
+            server: 'ftp.example.com',
+            port: 21,
+            secureOptions: {},
+            plainOptions: { tlsMode: 'none' },
+        },
     ])('isolates a credential and overlay when saving an $label downgrade', async ({ protocol, server, port, secureOptions, plainOptions }) => {
         readForWrite.mockResolvedValue({ profiles: [], userId: 1, revision: 'r1' });
         invoke.mockImplementation(async (_cmd: string, args: { profiles: unknown[] }) => args.profiles);

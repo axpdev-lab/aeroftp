@@ -31,7 +31,7 @@ describe('a launch navigates only on the tab it made active', () => {
             const navigateAfterLaunch = vi.fn();
             const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
                 ...panels, sessions: [tabB], manifestDefaultPort: () => 22, openSessionMatchesLaunch: () => true,
-                loadSavedServerProfiles: async () => [],
+                remoteConnectPhaseVersionRef: { current: 7 }, loadSavedServerProfiles: async () => [],
                 switchSession: async () => switched, launchFolderToOpen, navigateAfterLaunch,
             });
             await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'b.example', initialPath: '/b/' });
@@ -49,17 +49,52 @@ describe('a launch navigates only on the tab it made active', () => {
         };
         const getCredentialWithRetry = vi.fn();
         const navigateAfterLaunch = vi.fn();
+        const switchSession = vi.fn(async () => true);
+        const remoteConnectPhaseVersionRef = { current: 7 };
         const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
-            ...panels, sessions: [tab], manifestDefaultPort: () => 443,
+            ...panels, sessions: [tab], manifestDefaultPort: () => 443, remoteConnectPhaseVersionRef,
             openSessionMatchesLaunch, savedProfileMatchesLaunch, loadSavedServerProfiles: async () => [profile],
             savedPasswordStaysInRust: () => false, getCredentialWithRetry,
-            switchSession: async () => true, launchFolderToOpen, navigateAfterLaunch,
+            switchSession, launchFolderToOpen, navigateAfterLaunch,
         });
 
         await open({ kind: 'remoteUrl', protocol: 'github', server: 'owner/repo', username: 'alice', options: { githubBranch: '' } });
 
         expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        expect(switchSession).toHaveBeenCalledWith('G');
         expect(navigateAfterLaunch).not.toHaveBeenCalled();
+    });
+
+    it('stops a superseded launch when a branch switch begins during the profile read', async () => {
+        const tab = {
+            id: 'G', savedServerId: 'profile-git',
+            connectionParams: { protocol: 'github', server: 'owner/repo', port: 443, username: 'alice', options: { githubBranch: 'main' } },
+        };
+        const profile = {
+            id: 'profile-git', name: 'Repository', protocol: 'github', host: 'owner/repo', port: 443,
+            username: 'alice', options: { githubBranch: 'main' },
+        };
+        let completeProfiles!: (profiles: typeof profile[]) => void;
+        const pendingProfiles = new Promise<typeof profile[]>(resolve => { completeProfiles = resolve; });
+        const remoteConnectPhaseVersionRef = { current: 7 };
+        const getCredentialWithRetry = vi.fn();
+        const switchSession = vi.fn(async () => true);
+        const navigateAfterLaunch = vi.fn();
+        const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+            ...panels, sessions: [tab], manifestDefaultPort: () => 443, remoteConnectPhaseVersionRef,
+            openSessionMatchesLaunch, savedProfileMatchesLaunch, loadSavedServerProfiles: () => pendingProfiles,
+            savedPasswordStaysInRust: () => false, getCredentialWithRetry,
+            switchSession, launchFolderToOpen, navigateAfterLaunch,
+        });
+
+        const launch = open({ kind: 'remoteUrl', protocol: 'github', server: 'owner/repo', username: 'alice', initialPath: '/docs', options: { githubBranch: '' } });
+        remoteConnectPhaseVersionRef.current++;
+        completeProfiles([profile]);
+        await launch;
+
+        expect(switchSession).not.toHaveBeenCalled();
+        expect(navigateAfterLaunch).not.toHaveBeenCalled();
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
     });
 
     it.each([[false, []], [null, []], [true, [['/b/', 'sftp', 'B']]]] as const)(

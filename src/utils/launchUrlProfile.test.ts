@@ -238,6 +238,11 @@ describe('a launch URL and the sessions and profiles it can reuse', () => {
       options: { tlsMode: 'none' },
     });
     expect(savedProfileMatchesLaunch(ftpesProfile, plainFtpLink)).toBe(false);
+    // A legacy profile with no stored mode uses explicit TLS, just like the
+    // connection defaults. Only an explicitly plain profile may match.
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: undefined }, plainFtpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: { tlsMode: '' } as unknown as ServerProfile['options'] }, plainFtpLink)).toBe(false);
+    expect(savedProfileMatchesLaunch({ ...ftpesProfile, options: { tlsMode: 'none' } }, plainFtpLink)).toBe(true);
   });
 
   it('uses the backend automatic HTTP rule for local WebDAV hosts on nonstandard ports', () => {
