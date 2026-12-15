@@ -21027,9 +21027,8 @@ mod tests {
     }
 
     use super::{
-        build_github_push_command, build_github_push_command_with_extra_config,
-        count_unpushed_commits, decrypt_rel_aerocrypt, discovery_bucket_placeholder,
-        dispatch_github_push, dispatch_github_push_command, drain_in_flight_transfers,
+        build_github_push_command_with_extra_config, count_unpushed_commits, decrypt_rel_aerocrypt,
+        discovery_bucket_placeholder, dispatch_github_push, drain_in_flight_transfers,
         effective_remotes_match_github_repo, github_push_dispatch, github_push_failure_message,
         local_push_eligibility, normalize_aerocrypt_remote_files_for_compare,
         normalize_rclone_remote_files_for_compare, normalize_remote_files_for_compare,
@@ -30713,14 +30712,14 @@ mod tests {
                 "main",
                 None,
             );
-            let mut cmd = build_github_push_command(&dispatch, dir.path());
+            let mut cmd = super::build_github_push_command(&dispatch, dir.path());
             cmd.env("GIT_CONFIG_GLOBAL", &global)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
                     "GIT_SSH_COMMAND",
                     format!("sh -c 'echo token={token} >&2; exit 255'"),
                 );
-            let err = dispatch_github_push_command(cmd)
+            let err = super::dispatch_github_push_command(cmd)
                 .await
                 .expect_err("wrapper fails push");
             assert!(!err.contains(token), "SSH wrapper token leaked: {err}");
@@ -30730,14 +30729,14 @@ mod tests {
             // read would fail), the token never reaches the returned error.
             std::fs::write(dir.path().join(".git").join("config"), "[broken\n")
                 .expect("corrupt config");
-            let mut cmd2 = build_github_push_command(&dispatch, dir.path());
+            let mut cmd2 = super::build_github_push_command(&dispatch, dir.path());
             cmd2.env("GIT_CONFIG_GLOBAL", &global)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(
                     "GIT_SSH_COMMAND",
                     format!("sh -c 'echo token={token} >&2; exit 255'"),
                 );
-            let err2 = dispatch_github_push_command(cmd2)
+            let err2 = super::dispatch_github_push_command(cmd2)
                 .await
                 .expect_err("corrupt config fails push");
             assert!(
