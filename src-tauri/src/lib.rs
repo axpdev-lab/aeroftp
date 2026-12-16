@@ -34858,15 +34858,27 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &_event {
                 let requests: Vec<_> = urls.iter().filter_map(opened_url_request).collect();
-                if !requests.is_empty() {
-                    // An extract-only process boots the app first; a window
-                    // hidden to the tray must come back to show it.
-                    ensure_app_booted(_app);
-                    open_request::raise_main_window(_app);
-                    open_request::deliver(_app, requests);
-                }
+                route_opened_requests(_app, requests, ensure_app_booted);
             }
         });
+}
+
+/// The links and files the OS hands the running app (macOS `Opened`): an
+/// extract-only process boots the app first (`ensure_booted`), a window
+/// hidden to the tray comes back, and the requests are queued for the main
+/// window, which confirms an untrusted link before anything connects.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn route_opened_requests<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    requests: Vec<open_request::OpenRequest>,
+    ensure_booted: impl FnOnce(&tauri::AppHandle<R>) -> bool,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    ensure_booted(app);
+    open_request::raise_main_window(app);
+    open_request::deliver(app, requests);
 }
 
 /// Where the full boot was asked from.
@@ -41550,6 +41562,84 @@ mod start_refusal_tests {
             count(&boots)
         ));
         assert_eq!(boots.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_link_opened_while_an_extraction_runs_boots_the_main_window_that_confirms_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+        let _guard = crate::test_env::lock();
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
+        struct Restore(Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = crate::portable::set_test_data_root(self.0.take());
+            }
+        }
+        let _restore = Restore(previous);
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        // An "Extract here" launch whose extract window is already open, and
+        // whose boot has not run yet.
+        let extract_only = AtomicBool::new(true);
+        let booted = AtomicBool::new(false);
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
+        let notified = Arc::new(AtomicUsize::new(0));
+        let seen = notified.clone();
+        handle.listen_any(open_request::OPEN_REQUEST_EVENT, move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        // The boot creates the main window, the consumer of the queue.
+        let boots = Arc::new(AtomicUsize::new(0));
+        let ran = boots.clone();
+        let boot = move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        };
+        // The macOS path: an `Opened` URL, through the shared routing.
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        assert_eq!(requests.len(), 1);
+        route_opened_requests(&handle, requests, |app| {
+            schedule_boot_if_extract_only(app, &extract_only, &booted, boot)
+        });
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
+        assert!(
+            app.get_webview_window("main").is_some(),
+            "the consumer exists"
+        );
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        assert_eq!(
+            notified.load(Ordering::SeqCst),
+            1,
+            "the main window was told"
+        );
+        // What the main window drains is one untrusted link: the frontend
+        // shows the confirmation for this origin before any connect.
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(queued[0].protocol.as_deref(), Some("sftp"));
+        // A second link boots nothing more and is queued the same way.
+        let again: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, again, |app| {
+            schedule_boot_if_extract_only(app, &extract_only, &booted, |_| panic!("booted twice"))
+        });
+        assert_eq!(
+            tauri::async_runtime::block_on(open_request::take_open_requests()).len(),
+            1
+        );
     }
 
     fn launches(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {

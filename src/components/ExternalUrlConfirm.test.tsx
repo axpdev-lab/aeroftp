@@ -251,9 +251,11 @@ describe('ExternalUrlConfirm', () => {
         const cancel = buttonByText('common.cancel')!;
         const open = buttonByText('common.open')!;
         // jsdom computes no layout, so the property is pinned on the box
-        // model that produces it: a viewport-bounded flex column whose
-        // destination section is the one that shrinks and scrolls.
-        expect(panel.className).toMatch(/(^|\s)max-h-\[\d+vh\](\s|$)/);
+        // model that produces it: a flex column bounded to exactly 80vh
+        // (the only max-height class) whose destination section is the one
+        // that shrinks and scrolls. The measured proof in Chromium, with the
+        // compiled CSS, is `npm run proof:url-confirm-layout`.
+        expect(panel.className.split(/\s+/).filter(c => c.startsWith('max-h-'))).toEqual(['max-h-[80vh]']);
         expect(panel.className.split(/\s+/)).toEqual(expect.arrayContaining(['flex', 'flex-col']));
         expect(destination.textContent).toContain(longPath);
         expect(destination.className.split(/\s+/)).toEqual(expect.arrayContaining(['flex-1', 'min-h-0', 'overflow-y-auto']));

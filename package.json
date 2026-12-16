@@ -13,6 +13,7 @@
     "test": "cd src-tauri && cargo test",
     "test:unit": "vitest run && node --test scripts/gui-controller-dev.test.mjs",
     "test:gui-driver": "node --test scripts/gui-controller-dev.test.mjs",
+    "proof:url-confirm-layout": "node scripts/layout-proof/external-url-confirm.mjs",
     "test:unit:watch": "vitest",
     "smoke": "node scripts/smoke.mjs",
     "typecheck": "tsc --noEmit",
