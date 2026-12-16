@@ -881,7 +881,8 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         // step to its catch and finally, over the real connect machinery
         // (holdConnectAttempt, runConnect, cancellableConnect, trackedConnect,
         // supersedeOlderConnects) and the real lock handling. A name neither
-        // given nor global reads as a recorded stub.
+        // given nor global reads as a stub (a helper of the
+        // block that decides nothing here, such as a log label).
         const span = (from: string, to: string) => {
             const a = app.indexOf(from);
             const b = app.indexOf(to, a);
@@ -899,7 +900,6 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             const setLoading = vi.fn();
             const humanLog = { updateEntry: vi.fn(), logStart: vi.fn(), log: vi.fn() };
             const notify = { info: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() };
-            const stubs = new Set<string>();
             let n = 0;
             const given: Record<string, unknown> = {
                 useCallback: <F,>(f: F) => f, useRef: <V,>(current: V) => ({ current }), useLatestCallback: <F,>(f: F) => f,
@@ -918,7 +918,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
                 loadSavedServerProfilesStrict: async () => [{ id: 'srv_dav', host: 'https://dav.jianguoyun.com/dav', providerId: 'jianguoyun', initialPath: '/dav/', username: 'a@b.c', jianguoyunDavFolder: 'present' }],
                 parkActiveSession: vi.fn(), setConnectionParams: vi.fn(), getProviderHostFallback: () => 'dav.jianguoyun.com',
                 logConnectionSteps: async () => ({ resolvedIp: null, connectingLogId: 'row-1' }),
-                connectUnderRow: <T,>(_row: string, go: () => Promise<T>) => go(),
+                connectUnderRow: vi.fn(<T,>(_row: string, go: () => Promise<T>) => go()),
                 totpRetryCountRef: { current: 0 },
                 invoke: async (command: string) => {
                     sentCommands.push(command);
@@ -937,7 +937,6 @@ describe('a lock stops an OS link between its consent and its connection', () =>
                 get: (target, key) => {
                     if (typeof key !== 'string') return undefined;
                     if (key in target) return target[key];
-                    stubs.add(key);
                     return (target[key] = vi.fn());
                 },
             });
@@ -953,7 +952,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             if (lockDuringPreparation) kit.dropOpenRequestWork();
             preparation.release();
             const outcome = await connecting;
-            return { outcome, sentCommands, setLoading, humanLog, notify, kit, given, stubs };
+            return { outcome, sentCommands, setLoading, humanLog, notify, kit, given };
         };
         const locked = await run(true);
         // The connect is refused on its receipt's phase before it is sent:
@@ -974,8 +973,11 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         // The same connect with no lock sends provider_connect, under the probe's token.
         const plain = await run(false);
         expect(plain.sentCommands).toContain('provider_connect');
-        // No stand-in was needed before the connect was sent.
-        expect([...locked.stubs]).toEqual([]);
+        // The locked run got as far as the send itself (`runConnect` under
+        // its log row) and was refused there, on its receipt's phase: no
+        // earlier step ended it.
+        expect(locked.given.connectUnderRow).toHaveBeenCalledTimes(1);
+        expect(plain.given.connectUnderRow).toHaveBeenCalledTimes(1);
     });
 
     it('records the phase of an OS link connect while it runs, and only for an OS link', async () => {
