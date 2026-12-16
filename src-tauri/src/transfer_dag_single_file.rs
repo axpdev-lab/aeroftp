@@ -621,26 +621,38 @@ fn with_partial_copy_note(error: ProviderError, note: &str) -> ProviderError {
     use ProviderError as E;
     let add = |message: String| format!("{message}. {note}");
     match error {
+        E::FtpRefused { code, during } => E::FtpRefused {
+            code,
+            during: format!("{during}. {note}"),
+        },
         E::ConnectionFailed(m) => E::ConnectionFailed(add(m)),
         E::AuthenticationFailed(m) => E::AuthenticationFailed(add(m)),
         E::HostKeyRejected(m) => E::HostKeyRejected(add(m)),
         E::NotFound(m) => E::NotFound(add(m)),
         E::PermissionDenied(m) => E::PermissionDenied(add(m)),
         E::FileTooLarge(m) => E::FileTooLarge(add(m)),
+        E::QuotaExceeded(m) => E::QuotaExceeded(add(m)),
         E::AlreadyExists(m) => E::AlreadyExists(add(m)),
         E::DirectoryNotEmpty(m) => E::DirectoryNotEmpty(add(m)),
         E::InvalidPath(m) => E::InvalidPath(add(m)),
         E::InvalidConfig(m) => E::InvalidConfig(add(m)),
         E::NotSupported(m) => E::NotSupported(add(m)),
         E::TransferFailed(m) => E::TransferFailed(add(m)),
+        E::ParallelRefused(m) => E::ParallelRefused(add(m)),
+        E::PinRefused(m) => E::PinRefused(add(m)),
         E::NetworkError(m) => E::NetworkError(add(m)),
         E::ParseError(m) => E::ParseError(add(m)),
         E::ServerError(m) => E::ServerError(add(m)),
+        E::IoError(e) => E::IoError(std::io::Error::new(e.kind(), format!("{e}. {note}"))),
         E::ConnectionLost(m) => E::ConnectionLost(add(m)),
         E::ReadOnly(m) => E::ReadOnly(add(m)),
         E::Unknown(m) => E::Unknown(add(m)),
         E::Other(m) => E::Other(add(m)),
-        other => {
+        other @ (E::TargetChanged
+        | E::NotConnected
+        | E::Cancelled
+        | E::Timeout
+        | E::RestrictedChar { .. }) => {
             tracing::warn!(target: "copy_fallback", error = %other, "{note}");
             other
         }
@@ -6071,5 +6083,81 @@ mod tests {
             "two 20ms-delayed parts must total >= 30ms, got {}ns",
             metrics.ttfb_nanos_total
         );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_quota_exceeded_variant_and_appends_note() {
+        let note = "destination holds a partial copy";
+        let annotated = with_partial_copy_note(
+            ProviderError::QuotaExceeded("WebDAV 507 Insufficient Storage".to_string()),
+            note,
+        );
+        assert!(
+            matches!(&annotated, ProviderError::QuotaExceeded(m) if m.contains(note)),
+            "QuotaExceeded must keep its variant and carry the partial copy note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_ftp_refused_code_message_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::FtpRefused {
+                code: 550,
+                during: "upload refused".to_string(),
+            },
+            "destination holds a partial copy",
+        );
+        match annotated {
+            ProviderError::FtpRefused { code, during } => {
+                assert_eq!(code, 550);
+                assert_eq!(during, "upload refused. destination holds a partial copy");
+            }
+            other => panic!("FtpRefused variant was not preserved: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_parallel_refused_variant_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::ParallelRefused("parallel copy refused".to_string()),
+            "destination holds a partial copy",
+        );
+        assert!(
+            matches!(&annotated, ProviderError::ParallelRefused(m) if m == "parallel copy refused. destination holds a partial copy"),
+            "ParallelRefused must keep its variant, message and note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_pin_refused_variant_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::PinRefused("pinned copy refused".to_string()),
+            "destination holds a partial copy",
+        );
+        assert!(
+            matches!(&annotated, ProviderError::PinRefused(m) if m == "pinned copy refused. destination holds a partial copy"),
+            "PinRefused must keep its variant, message and note: {annotated:?}"
+        );
+    }
+
+    #[test]
+    fn with_partial_copy_note_keeps_io_error_kind_message_and_appends_note() {
+        let annotated = with_partial_copy_note(
+            ProviderError::IoError(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "source read failed",
+            )),
+            "destination holds a partial copy",
+        );
+        match annotated {
+            ProviderError::IoError(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+                assert_eq!(
+                    error.to_string(),
+                    "source read failed. destination holds a partial copy"
+                );
+            }
+            other => panic!("IoError variant was not preserved: {other:?}"),
+        }
     }
 }

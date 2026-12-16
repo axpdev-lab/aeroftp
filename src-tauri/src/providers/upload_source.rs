@@ -55,11 +55,10 @@ impl UploadSource {
     /// modification time and identity all come from that one open file, so
     /// they describe one file even if the path is swapped meanwhile, and a
     /// caller that reads through the handle reads that same file.
-    async fn observe_open(local_path: &str) -> Result<(Self, tokio::fs::File), ProviderError> {
-        let file = tokio::fs::File::open(local_path)
+    pub async fn observe_open(local_path: &str) -> Result<(Self, tokio::fs::File), ProviderError> {
+        let (file, meta) = Self::open_regular_file(local_path)
             .await
             .map_err(ProviderError::IoError)?;
-        let meta = file.metadata().await.map_err(ProviderError::IoError)?;
         let file_id = crate::transfer_dag::open_file_id(&file)
             .await
             .map_err(ProviderError::IoError)?;
@@ -76,6 +75,23 @@ impl UploadSource {
             file_id,
         };
         Ok((source, file))
+    }
+
+    async fn open_regular_file(
+        local_path: &str,
+    ) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = options.open(local_path).await?;
+        let meta = file.metadata().await?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(format!(
+                "Local upload source '{local_path}' is not a regular file"
+            )));
+        }
+        Ok((file, meta))
     }
 
     /// The size the file had when it was observed. An upload either plans
@@ -100,6 +116,11 @@ impl UploadSource {
         Err(self.changed(scope, &format!("size {planned} became {}", self.size)))
     }
 
+    /// The modification time the file had when it was observed.
+    pub fn modified(&self) -> Option<SystemTime> {
+        self.modified
+    }
+
     /// The observed modification time as an upload sends it: the date of the
     /// bytes checked by [`Self::ensure_unchanged`]. Read again at the commit, a
     /// rewrite in between would put the new file's date on the old bytes.
@@ -110,22 +131,46 @@ impl UploadSource {
             .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
     }
 
+    /// Refuse the commit when the open handle's facts no longer match what was
+    /// observed before reading began.
+    pub async fn ensure_handle_unchanged(
+        &self,
+        file: &tokio::fs::File,
+        scope: &str,
+    ) -> Result<(), ProviderError> {
+        let (now, seen_id) = match (
+            file.metadata().await,
+            crate::transfer_dag::open_file_id(file).await,
+        ) {
+            (Ok(meta), Ok(id)) => (meta, id),
+            (Err(e), _) | (_, Err(e)) => {
+                return Err(self.changed(scope, &format!("it can no longer be read: {e}")))
+            }
+        };
+        self.verify_metadata_and_id(scope, &now, seen_id)
+    }
+
     /// Refuse the commit when the file no longer has the facts it had before
     /// the upload read it. `scope` names the upload in the message.
     pub async fn ensure_unchanged(&self, scope: &str) -> Result<(), ProviderError> {
         // One handle for all three facts, as in `observe_open`.
-        let (now, seen_id) = match tokio::fs::File::open(&self.path).await {
-            Ok(file) => match (
-                file.metadata().await,
-                crate::transfer_dag::open_file_id(&file).await,
-            ) {
-                (Ok(meta), Ok(id)) => (meta, id),
-                (Err(e), _) | (_, Err(e)) => {
-                    return Err(self.changed(scope, &format!("it can no longer be read: {e}")))
-                }
-            },
+        let (file, now) = match Self::open_regular_file(&self.path).await {
+            Ok(opened) => opened,
             Err(e) => return Err(self.changed(scope, &format!("it can no longer be read: {e}"))),
         };
+        let seen_id = match crate::transfer_dag::open_file_id(&file).await {
+            Ok(id) => id,
+            Err(e) => return Err(self.changed(scope, &format!("it can no longer be read: {e}"))),
+        };
+        self.verify_metadata_and_id(scope, &now, seen_id)
+    }
+
+    fn verify_metadata_and_id(
+        &self,
+        scope: &str,
+        now: &std::fs::Metadata,
+        seen_id: Option<(u64, u64)>,
+    ) -> Result<(), ProviderError> {
         if now.len() != self.size {
             return Err(self.changed(scope, &format!("size {} became {}", self.size, now.len())));
         }
