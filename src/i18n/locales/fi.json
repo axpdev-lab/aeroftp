@@ -6765,12 +6765,13 @@
             "signInNameTheProfile": "{provider}-tilejä on tallennettu useita. Nimeä avattava: {scheme}://<profiilin nimi>/kansio/."
         },
         "urlHandlers": {
-            "title": "Protokolllinkit",
+            "title": "Protokollalinkit",
             "confirm": "Toinen sovellus haluaa avata tämän linkin",
             "insecure": "Tämä yhteys voi olla salaamaton",
             "enabled": "Hyväksy linkit",
             "saved": "Käytä tallennettuja kirjautumistietoja",
-            "makeDefault": "Aseta oletukseksi"
+            "makeDefault": "Aseta oletukseksi",
+            "enableFirst": "Ota ensin käyttöön ”Hyväksy linkit”, jotta voit asettaa AeroFTP:n oletukseksi"
         }
     }
 }

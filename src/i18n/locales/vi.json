@@ -6770,7 +6770,8 @@
             "insecure": "Kết nối này có thể không được mã hóa",
             "enabled": "Chấp nhận liên kết",
             "saved": "Sử dụng thông tin đăng nhập đã lưu",
-            "makeDefault": "Đặt làm mặc định"
+            "makeDefault": "Đặt làm mặc định",
+            "enableFirst": "Hãy bật \"Chấp nhận liên kết\" trước để đặt AeroFTP làm mặc định"
         }
     }
 }

@@ -6770,7 +6770,8 @@
             "insecure": "Cette connexion n'est peut-être pas chiffrée",
             "enabled": "Accepter les liens",
             "saved": "Utiliser les identifiants enregistrés",
-            "makeDefault": "Définir par défaut"
+            "makeDefault": "Définir par défaut",
+            "enableFirst": "Activez d'abord « Accepter les liens » pour définir AeroFTP par défaut"
         }
     }
 }

@@ -6770,7 +6770,8 @@
             "insecure": "Diese Verbindung ist möglicherweise unverschlüsselt",
             "enabled": "Links akzeptieren",
             "saved": "Gespeicherte Anmeldedaten verwenden",
-            "makeDefault": "Als Standard festlegen"
+            "makeDefault": "Als Standard festlegen",
+            "enableFirst": "Aktivieren Sie zuerst „Links akzeptieren“, um AeroFTP als Standard festzulegen"
         }
     }
 }

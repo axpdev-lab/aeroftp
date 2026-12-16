@@ -63,6 +63,17 @@
     IfErrors _aeroftp_registration_failed 0
 !macroend
 !macro AeroFTPUnregister_urls
+    ; Ownership guard: another install's command keeps every URL value.
+    Push $0
+    ClearErrors
+    ReadRegStr $0 HKCU "Software\Classes\AeroFTP.Url\shell\open\command" ""
+    IfErrors _aeroftp_url_owned 0
+    StrCmp $0 "" _aeroftp_url_owned 0
+    StrCmp $0 "$\"$INSTDIR\AeroFTP.exe$\" --url-handler $\"%1$\"" _aeroftp_url_owned 0
+    Pop $0
+    Goto _aeroftp_url_unregister_done
+    _aeroftp_url_owned:
+    Pop $0
     !insertmacro AeroFTPDeleteMatchingValue "Software\Classes\AeroFTP.Url" "" "AeroFTP URL Handler"
     !insertmacro AeroFTPDeleteMatchingValue "Software\Classes\AeroFTP.Url" "URL Protocol" ""
     !insertmacro AeroFTPDeleteMatchingValue "Software\Classes\AeroFTP.Url\DefaultIcon" "" "$\"$INSTDIR\AeroFTP.exe$\",0"
@@ -88,4 +99,5 @@
     DeleteRegKey /ifempty HKCU "Software\AeroFTP\UrlCapabilities\URLAssociations"
     DeleteRegKey /ifempty HKCU "Software\Classes\AeroFTP.Url"
     DeleteRegKey /ifempty HKCU "Software\AeroFTP\UrlCapabilities"
+    _aeroftp_url_unregister_done:
 !macroend

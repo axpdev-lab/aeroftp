@@ -148,6 +148,21 @@ check(
   'NSIS never touches a scheme key outside its own ProgID (no default takeover, negative test)',
 );
 check(!/WriteRegStr[^\n]*UserChoice/.test(urlNsis), 'NSIS writes no UserChoice');
+{
+  // Uninstall ownership: the command is read first, and another install's
+  // command skips every removal; only then are values removed one by one.
+  const unregister = urlNsis.slice(urlNsis.indexOf('!macro AeroFTPUnregister_urls'));
+  const guard = unregister.indexOf('ReadRegStr $0 HKCU "Software\\Classes\\AeroFTP.Url\\shell\\open\\command" ""');
+  const skip = unregister.indexOf('Goto _aeroftp_url_unregister_done');
+  const firstDelete = unregister.indexOf('AeroFTPDeleteMatchingValue');
+  const registered = urlNsis.match(/WriteRegStr HKCU "Software\\Classes\\AeroFTP\.Url\\shell\\open\\command" "" "([^\n]*)"\n/);
+  check(guard >= 0 && skip > guard && firstDelete > skip, 'NSIS uninstall checks the command owner before removing any URL value');
+  check(
+    registered !== null && unregister.includes(`StrCmp $0 "${registered[1]}" _aeroftp_url_owned 0`),
+    'NSIS uninstall owner check compares against the exact registered command',
+  );
+  check(unregister.includes('_aeroftp_url_unregister_done:'), 'NSIS uninstall skip label closes the macro');
+}
 const hooks = read('src-tauri/installer/hooks.nsh');
 check(hooks.includes('!insertmacro AeroFTPRegister_urls'), 'NSIS install applies the URL handler registration');
 check(hooks.includes('!insertmacro AeroFTPUnregister_urls'), 'NSIS full uninstall removes the URL handler registration');

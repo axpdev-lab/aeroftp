@@ -6789,7 +6789,8 @@
             "insecure": "Esta conexión pode non estar cifrada",
             "enabled": "Aceptar ligazóns",
             "saved": "Usar credenciais gardadas",
-            "makeDefault": "Establecer como predeterminado"
+            "makeDefault": "Establecer como predeterminado",
+            "enableFirst": "Activa primeiro «Aceptar ligazóns» para establecer AeroFTP como predeterminado"
         }
     }
 }

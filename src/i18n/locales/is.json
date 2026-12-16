@@ -6789,7 +6789,8 @@
             "insecure": "Þessi tenging gæti verið ekki dulkóðuð",
             "enabled": "Samþykkja tengla",
             "saved": "Nota vistaðar innskráningarupplýsingar",
-            "makeDefault": "Gera að sjálfgefinu"
+            "makeDefault": "Gera að sjálfgefinu",
+            "enableFirst": "Kveiktu fyrst á „Samþykkja tengla“ til að gera AeroFTP að sjálfgefnu forriti"
         }
     }
 }

@@ -6789,7 +6789,8 @@
             "insecure": "Maaaring hindi naka-encrypt ang koneksyong ito",
             "enabled": "Tanggapin ang mga link",
             "saved": "Gamitin ang mga naka-save na credential",
-            "makeDefault": "Itakda bilang default"
+            "makeDefault": "Itakda bilang default",
+            "enableFirst": "I-on muna ang \"Tanggapin ang mga link\" para maitakda ang AeroFTP bilang default"
         }
     }
 }

@@ -6770,7 +6770,8 @@
             "insecure": "Ez a kapcsolat titkosítatlan lehet",
             "enabled": "Hivatkozások elfogadása",
             "saved": "Mentett hitelesítő adatok használata",
-            "makeDefault": "Alapértelmezetté tétel"
+            "makeDefault": "Alapértelmezetté tétel",
+            "enableFirst": "Előbb kapcsolja be a „Hivatkozások elfogadása” lehetőséget, hogy az AeroFTP legyen az alapértelmezett"
         }
     }
 }

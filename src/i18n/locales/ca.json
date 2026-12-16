@@ -6789,7 +6789,8 @@
             "insecure": "Aquesta connexió pot no estar xifrada",
             "enabled": "Accepta enllaços",
             "saved": "Utilitza credencials desades",
-            "makeDefault": "Fes-lo predeterminat"
+            "makeDefault": "Fes-lo predeterminat",
+            "enableFirst": "Activa primer «Accepta enllaços» per fer d'AeroFTP l'aplicació predeterminada"
         }
     }
 }

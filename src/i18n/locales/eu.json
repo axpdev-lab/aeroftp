@@ -6789,7 +6789,8 @@
             "insecure": "Konexio hau enkriptatu gabe egon daiteke",
             "enabled": "Onartu estekak",
             "saved": "Erabili gordetako kredentzialak",
-            "makeDefault": "Ezarri lehenetsi gisa"
+            "makeDefault": "Ezarri lehenetsi gisa",
+            "enableFirst": "Aktibatu lehenik «Onartu estekak» AeroFTP lehenetsi gisa ezartzeko"
         }
     }
 }

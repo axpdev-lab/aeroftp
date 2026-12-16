@@ -6770,7 +6770,8 @@
             "insecure": "Denne forbindelse er muligvis ikke krypteret",
             "enabled": "Accepter links",
             "saved": "Brug gemte legitimationsoplysninger",
-            "makeDefault": "Gør til standard"
+            "makeDefault": "Gør til standard",
+            "enableFirst": "Slå \"Accepter links\" til først for at gøre AeroFTP til standard"
         }
     }
 }

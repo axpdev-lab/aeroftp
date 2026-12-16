@@ -6770,7 +6770,8 @@
             "insecure": "이 연결은 암호화되지 않았을 수 있습니다",
             "enabled": "링크 허용",
             "saved": "저장된 자격 증명 사용",
-            "makeDefault": "기본값으로 설정"
+            "makeDefault": "기본값으로 설정",
+            "enableFirst": "AeroFTP를 기본값으로 설정하려면 먼저 '링크 허용'을 켜세요"
         }
     }
 }

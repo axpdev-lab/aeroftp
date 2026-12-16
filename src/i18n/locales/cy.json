@@ -6789,7 +6789,8 @@
             "insecure": "Efallai nad yw'r cysylltiad hwn wedi'i amgryptio",
             "enabled": "Derbyn dolenni",
             "saved": "Defnyddio manylion mewngofnodi wedi'u cadw",
-            "makeDefault": "Gosod yn ddiofyn"
+            "makeDefault": "Gosod yn ddiofyn",
+            "enableFirst": "Trowch \"Derbyn dolenni\" ymlaen yn gyntaf i osod AeroFTP yn ddiofyn"
         }
     }
 }

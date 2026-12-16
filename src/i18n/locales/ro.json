@@ -6770,7 +6770,8 @@
             "insecure": "Această conexiune poate fi necriptată",
             "enabled": "Acceptă linkuri",
             "saved": "Folosește acreditările salvate",
-            "makeDefault": "Setează ca implicit"
+            "makeDefault": "Setează ca implicit",
+            "enableFirst": "Activați mai întâi „Acceptă linkuri” pentru a seta AeroFTP ca implicit"
         }
     }
 }

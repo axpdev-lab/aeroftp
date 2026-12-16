@@ -6770,7 +6770,8 @@
             "insecure": "Muunganisho huu huenda haujasimbwa",
             "enabled": "Kubali viungo",
             "saved": "Tumia vitambulisho vilivyohifadhiwa",
-            "makeDefault": "Weka kama chaguo-msingi"
+            "makeDefault": "Weka kama chaguo-msingi",
+            "enableFirst": "Washa \"Kubali viungo\" kwanza ili kuweka AeroFTP kama chaguo-msingi"
         }
     }
 }

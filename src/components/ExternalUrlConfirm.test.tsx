@@ -133,7 +133,17 @@ describe('ExternalUrlConfirm', () => {
         expect(host.textContent).not.toContain('secret-pw');
         await clickOpen();
         expect(onConfirm).toHaveBeenCalledTimes(1);
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, password: '', username: 'alice' });
+    });
+
+    it('a link that names no folder shows the matched profile start folder and answers it', async () => {
+        const { onConfirm } = await render({
+            request: { ...sftpRequest(), initialPath: undefined },
+            matchedProfileName: 'Production', matchedProfileId: 'srv_1', matchedProfileStart: '/srv/www',
+        });
+        expect(host.textContent).toContain('/srv/www');
+        await clickOpen();
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', password: '', username: 'alice' });
     });
 
     it('an unmatched link gets a real controlled masked password input; the carried secret never reaches the DOM', async () => {
@@ -148,7 +158,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(input!, 'hunter2');
         expect(input!.value).toBe('hunter2');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, password: 'hunter2', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, password: 'hunter2', username: 'alice' });
     });
 
     it('a blank password field answers no password, never one the payload carries', async () => {
@@ -177,7 +187,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(keyInput!, 'AKIA-TYPED');
         setInputValue(passwordInput()!, 's3-secret');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, password: 's3-secret', username: 'AKIA-TYPED' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, password: 's3-secret', username: 'AKIA-TYPED' });
     });
 
     it('S3 with a supplied access key ID shows only the password input and answers the link username', async () => {
@@ -200,6 +210,68 @@ describe('ExternalUrlConfirm', () => {
         expect(cancel).toBeTruthy();
         expect(document.activeElement).toBe(cancel);
         expect(document.activeElement).not.toBe(buttonByText('common.open'));
+    });
+
+    it('keeps Tab inside the modal dialog: Tab from Open wraps to the first control, Shift+Tab from it wraps to Open', async () => {
+        await render();
+        const panel = host.querySelector<HTMLElement>('[data-external-url-panel]')!;
+        const close = host.querySelector<HTMLButtonElement>('button[aria-label="common.close"]')!;
+        const open = buttonByText('common.open')!;
+        // Cancel keeps the initial focus with the trap in place.
+        expect(document.activeElement).toBe(buttonByText('common.cancel'));
+        act(() => { open.focus(); });
+        const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+        act(() => { open.dispatchEvent(tab); });
+        expect(tab.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(close);
+        const shiftTab = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+        act(() => { close.dispatchEvent(shiftTab); });
+        expect(shiftTab.defaultPrevented).toBe(true);
+        expect(document.activeElement).toBe(open);
+        expect(panel.contains(document.activeElement)).toBe(true);
+    });
+
+    it('returns focus to the opener when the dialog closes', async () => {
+        const opener = document.createElement('button');
+        document.body.append(opener);
+        opener.focus();
+        await render();
+        expect(document.activeElement).toBe(buttonByText('common.cancel'));
+        await act(async () => root.render(createElement('div')));
+        expect(document.activeElement).toBe(opener);
+        opener.remove();
+    });
+
+    it('bounds the panel to the viewport: a long destination scrolls in its own section, Cancel and Open stay reachable', async () => {
+        const longPath = '/' + Array.from({ length: 400 }, (_, i) => `very-long-folder-name-${i}`).join('/');
+        await render({ request: sftpRequest({ protocol: 'ftp', initialPath: longPath, path: `ftp://alice@example.com${longPath}` }) });
+        const panel = host.querySelector<HTMLElement>('[data-external-url-panel]')!;
+        const destination = host.querySelector<HTMLElement>('[data-external-url-destination]')!;
+        const actions = host.querySelector<HTMLElement>('[data-external-url-actions]')!;
+        const cancel = buttonByText('common.cancel')!;
+        const open = buttonByText('common.open')!;
+        // jsdom computes no layout, so the property is pinned on the box
+        // model that produces it: a viewport-bounded flex column whose
+        // destination section is the one that shrinks and scrolls.
+        expect(panel.className).toMatch(/(^|\s)max-h-\[\d+vh\](\s|$)/);
+        expect(panel.className.split(/\s+/)).toEqual(expect.arrayContaining(['flex', 'flex-col']));
+        expect(destination.textContent).toContain(longPath);
+        expect(destination.className.split(/\s+/)).toEqual(expect.arrayContaining(['flex-1', 'min-h-0', 'overflow-y-auto']));
+        // The footer is a non-shrinking sibling of the scrolling section,
+        // never inside it, and it holds both actions.
+        expect(actions.parentElement).toBe(panel);
+        expect(actions.className.split(/\s+/)).toContain('shrink-0');
+        expect(destination.contains(actions)).toBe(false);
+        expect(actions.contains(cancel) && actions.contains(open)).toBe(true);
+        // The cleartext warning and the password input stay outside the
+        // scrolling section too.
+        expect(destination.textContent).not.toContain('urlHandlers.insecure');
+        expect(host.textContent).toContain('urlHandlers.insecure');
+        expect(destination.contains(passwordInput())).toBe(false);
+        // Both actions are reachable from the keyboard and still answer.
+        expect(cancel.disabled || open.disabled).toBe(false);
+        act(() => { open.focus(); });
+        expect(document.activeElement).toBe(open);
     });
 
     it('Escape cancels, the X cancels, Cancel cancels, Open confirms', async () => {

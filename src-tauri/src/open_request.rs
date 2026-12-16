@@ -495,7 +495,15 @@ pub fn external_url(raw: &str) -> Option<OpenRequest> {
     };
     let port =
         (!target.endpoint_given()).then(|| target.port.unwrap_or_else(|| default_port(&target)));
-    let options = frontend_options(&target);
+    let mut options = frontend_options(&target);
+    // The region a known S3 host spells (`s3.eu-central-2.wasabisys.com`)
+    // signs the request, as it does on the command line; it comes from the
+    // preset table, never from the AWS chain.
+    if protocol == "s3" {
+        if let Some(region) = target.s3_endpoint_region() {
+            options.insert("region".to_string(), serde_json::Value::String(region));
+        }
+    }
     Some(OpenRequest {
         kind: OpenKind::RemoteUrl,
         path: crate::launch_url::redact(raw),
@@ -809,7 +817,7 @@ fn partition_external(requests: Vec<OpenRequest>) -> (Vec<OpenRequest>, Vec<Open
 
 /// Queue requests and tell the main window once, which drains them now if
 /// it is ready, or at the end of its boot or unlock otherwise.
-pub fn deliver(app: &AppHandle, requests: Vec<OpenRequest>) {
+pub fn deliver<R: tauri::Runtime>(app: &AppHandle<R>, requests: Vec<OpenRequest>) {
     if requests.is_empty() {
         return;
     }
@@ -2205,6 +2213,35 @@ mod tests {
                 assert!(!req.options.clone().unwrap().contains_key("launchSecret"));
                 assert_never_serialized(&req, &["urlsecret"]);
                 assert_eq!(req.path, "s3://URLKEY:***@minio.lan:9000/?bucket=b1");
+                // A host that spells its region signs with it, not with the
+                // region of the AWS files.
+                let req =
+                    external_url("s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1").unwrap();
+                assert_eq!(req.options.clone().unwrap()["region"], "eu-central-2");
+                // An AWS regional host names its region too, and it reaches
+                // the connection options the confirmed connect uses.
+                let req = external_url("s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1").unwrap();
+                let options = req.options.clone().unwrap();
+                assert_eq!(options["region"], "eu-west-1");
+                assert_eq!(options["bucket"], "b1");
+                assert_eq!(req.provider_id.as_deref(), Some("amazon-s3"));
+                // An explicit region is kept where the host names none.
+                let req =
+                    external_url("s3://KEY@storage.example/?bucket=b1&region=eu-south-1").unwrap();
+                assert_eq!(req.options.clone().unwrap()["region"], "eu-south-1");
+                // A region that contradicts the host's cannot sign (SigV4
+                // uses the host's region): the host's wins, as it does for an
+                // in-app link, a CLI URL and a saved profile.
+                let req = external_url(
+                    "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1&region=us-east-1",
+                )
+                .unwrap();
+                assert_eq!(req.options.clone().unwrap()["region"], "eu-central-2");
+                // A token nested in the endpoint refuses the link outright.
+                assert_eq!(
+                    external_url("s3://KEY@storage.example/?bucket=b1&endpoint=https%3A%2F%2Fstorage.example%2F%3Ftoken%3Dsentinel"),
+                    None
+                );
             },
         );
     }

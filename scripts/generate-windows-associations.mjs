@@ -143,10 +143,24 @@ for (const v of urlValues) {
 }
 urlNsis += '!macroend\n';
 urlNsis += '!macro AeroFTPUnregister_urls\n';
+// The ProgID and the capability key are shared by name: when the registered
+// command starts another AeroFTP install, every URL value belongs to that
+// install, so nothing is removed. Only an absent command or this install's
+// own command lets the value-by-value removal below run.
+const urlCommandKey = `Software\\Classes\\${urlProgId}\\shell\\open\\command`;
+urlNsis += '    ; Ownership guard: another install\'s command keeps every URL value.\n';
+urlNsis += '    Push $0\n    ClearErrors\n';
+urlNsis += `    ReadRegStr $0 HKCU "${urlCommandKey}" ""\n`;
+urlNsis += '    IfErrors _aeroftp_url_owned 0\n';
+urlNsis += '    StrCmp $0 "" _aeroftp_url_owned 0\n';
+urlNsis += `    StrCmp $0 "${nsisValue(urlHandlerCommand)}" _aeroftp_url_owned 0\n`;
+urlNsis += '    Pop $0\n    Goto _aeroftp_url_unregister_done\n';
+urlNsis += '    _aeroftp_url_owned:\n    Pop $0\n';
 for (const v of urlValues) {
   urlNsis += `    !insertmacro AeroFTPDeleteMatchingValue "${v.key}" "${v.name}" "${nsisValue(v.value)}"\n`;
 }
 for (const key of urlOwnKeys()) urlNsis += `    DeleteRegKey /ifempty HKCU "${key}"\n`;
+urlNsis += '    _aeroftp_url_unregister_done:\n';
 urlNsis += '!macroend\n';
 outputs.set('src-tauri/installer/url-handlers-generated.nsh', urlNsis);
 

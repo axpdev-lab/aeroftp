@@ -6770,7 +6770,8 @@
             "insecure": "Šis savienojums, iespējams, nav šifrēts",
             "enabled": "Pieņemt saites",
             "saved": "Izmantot saglabātos piekļuves datus",
-            "makeDefault": "Iestatīt kā noklusējumu"
+            "makeDefault": "Iestatīt kā noklusējumu",
+            "enableFirst": "Vispirms ieslēdziet “Pieņemt saites”, lai iestatītu AeroFTP kā noklusējumu"
         }
     }
 }

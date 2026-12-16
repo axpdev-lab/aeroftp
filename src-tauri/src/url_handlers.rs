@@ -275,10 +275,23 @@ const LINUX_DESKTOP_IDS: &[&str] = &[
     "aeroftp.desktop",
 ];
 
-/// Unique desktop id for the running AppImage. Writing this file never
-/// touches an installed AeroFTP entry or a foreign entry under another id.
+/// Prefix of the desktop ids AeroFTP writes for AppImages.
 #[cfg(target_os = "linux")]
-const APPIMAGE_DESKTOP_ID: &str = "app.aeroftp.AeroFTP.appimage-urlhandler.desktop";
+const APPIMAGE_DESKTOP_ID_PREFIX: &str = "app.aeroftp.AeroFTP.appimage-";
+
+/// The desktop id for one AppImage file: the prefix plus a digest of its
+/// path. Each AppImage owns its own entry, so making a second copy the
+/// default for one scheme never redirects a scheme the first one handles,
+/// and the file never touches an installed AeroFTP entry or a foreign one.
+#[cfg(target_os = "linux")]
+fn appimage_desktop_id(appimage: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(appimage.as_os_str().as_encoded_bytes());
+    format!(
+        "{APPIMAGE_DESKTOP_ID_PREFIX}{}.desktop",
+        &hex::encode(digest)[..16]
+    )
+}
 
 #[cfg(target_os = "linux")]
 fn linux_application_dirs() -> Vec<PathBuf> {
@@ -317,19 +330,135 @@ fn effective_desktop_path(id: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// True when a non-comment `Exec=` line passes URLs to AeroFTP. A token in a
-/// comment does not count.
+/// The value of `key` in the main `[Desktop Entry]` group. Keys of a
+/// `[Desktop Action ...]` group, of any other group, or in a comment do not
+/// count: only the main group says how the launcher starts the app.
+#[cfg(target_os = "linux")]
+fn desktop_main_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let mut in_main = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_main = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_main || line.starts_with('#') {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once('=') {
+            if name.trim() == key {
+                return Some(value.trim());
+            }
+        }
+    }
+    None
+}
+
+/// True when the main group's `Exec` runs AeroFTP and passes it URLs: the
+/// shell-open flag with the `%U` field code, or the URL-handler flag with a
+/// URL code.
 #[cfg(target_os = "linux")]
 fn desktop_entry_handles_urls(content: &str) -> bool {
-    content.lines().any(|line| {
-        let line = line.trim();
-        if line.starts_with('#') {
-            return false;
-        }
-        line.strip_prefix("Exec=").is_some_and(|value| {
-            value.contains("--desktop-open %U") || value.contains("--url-handler")
-        })
+    desktop_entry_handles_urls_for(content, &own_executables())
+}
+
+/// The paths this process runs from: the executable and, inside an
+/// AppImage, the AppImage file the entry's `Exec` names.
+#[cfg(target_os = "linux")]
+fn own_executables() -> Vec<String> {
+    let mut own = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        own.push(exe.to_string_lossy().into_owned());
+    }
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        own.push(appimage.to_string_lossy().into_owned());
+    }
+    own
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_entry_handles_urls_for(content: &str, own: &[String]) -> bool {
+    desktop_main_value(content, "Exec").is_some_and(|exec| {
+        let args = desktop_exec_args(exec);
+        // Flatpak's exported entry wraps the field code: `@@u %U @@`.
+        let url_args = args
+            .windows(2)
+            .any(|pair| pair[0] == "--desktop-open" && pair[1] == "%U")
+            || args
+                .windows(3)
+                .any(|w| w[0] == "--desktop-open" && w[1] == "@@u" && w[2] == "%U")
+            || (args.iter().any(|arg| arg == "--url-handler")
+                && args.iter().any(|arg| arg == "%U" || arg == "%u"));
+        url_args && desktop_exec_runs_aeroftp(&args, own)
     })
+}
+
+/// Split an `Exec` value into its arguments, honouring the desktop entry
+/// quoting rules (double quotes, backslash escapes inside them).
+#[cfg(target_os = "linux")]
+fn desktop_exec_args(exec: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_arg = false;
+    let mut quoted = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                in_arg = true;
+            }
+            '\\' if quoted => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_arg {
+                    args.push(std::mem::take(&mut current));
+                    in_arg = false;
+                }
+            }
+            c => {
+                current.push(c);
+                in_arg = true;
+            }
+        }
+    }
+    if in_arg {
+        args.push(current);
+    }
+    args
+}
+
+/// True when the program an `Exec` starts is AeroFTP: the `aeroftp` binary
+/// (any directory, also behind `env VAR=value` as snapd writes it), the
+/// Flatpak app through `flatpak run`, an `AeroFTP*.AppImage`, or the very
+/// file this process runs from (a renamed AppImage).
+#[cfg(target_os = "linux")]
+fn desktop_exec_runs_aeroftp(args: &[String], own: &[String]) -> bool {
+    let mut program = args.iter();
+    let mut first = program.next();
+    if first.is_some_and(|arg| file_name_of(arg) == "env") {
+        first = program.find(|arg| !arg.contains('=') && !arg.starts_with('-'));
+    }
+    let Some(exe) = first else {
+        return false;
+    };
+    let name = file_name_of(exe).to_ascii_lowercase();
+    if name == "flatpak" {
+        return args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "app.aeroftp.AeroFTP" | "com.aeroftp.AeroFTP"));
+    }
+    name == "aeroftp"
+        || (name.starts_with("aeroftp") && name.ends_with(".appimage"))
+        || own.iter().any(|path| path == exe)
+}
+
+#[cfg(target_os = "linux")]
+fn file_name_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 #[cfg(target_os = "linux")]
@@ -490,6 +619,30 @@ fn appimage_desktop_entry(appimage: &Path, schemes: &[String]) -> Result<String,
     ))
 }
 
+/// Write the entry of one AppImage into `dir` under its own id and return
+/// the id. Installed entries and other AppImages keep their own files, and a
+/// foreign file already at this id is kept.
+#[cfg(target_os = "linux")]
+fn write_appimage_entry(dir: &Path, appimage: &Path, schemes: &[String]) -> Result<String, String> {
+    let desktop_id = appimage_desktop_id(appimage);
+    let path = dir.join(&desktop_id);
+    if path.is_file() {
+        let existing = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        let ours = desktop_entry_handles_urls(&existing)
+            && desktop_main_value(&existing, "Name") == Some("AeroFTP");
+        if !ours {
+            return Err(format!(
+                "Refusing to overwrite the foreign desktop entry {}",
+                path.display()
+            ));
+        }
+    }
+    let content = appimage_desktop_entry(appimage, schemes)?;
+    write_atomic(&path, content.as_bytes(), false)?;
+    Ok(desktop_id)
+}
+
 #[cfg(target_os = "linux")]
 fn refresh_desktop_database(dir: &Path) {
     // Best effort: the database rebuild is a cache refresh, not the
@@ -506,8 +659,8 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
     let verified = verified_linux_desktop_ids(&dirs);
     let is_default = current_handler.as_deref().is_some_and(|handler| {
         verified.contains(&handler)
-            || (handler == APPIMAGE_DESKTOP_ID
-                && effective_entry_handles_urls(APPIMAGE_DESKTOP_ID, &dirs))
+            || (handler.starts_with(APPIMAGE_DESKTOP_ID_PREFIX)
+                && effective_entry_handles_urls(handler, &dirs))
     });
     if linux_is_sandbox() {
         // A sandboxed install cannot change the host default, and its exports
@@ -542,40 +695,25 @@ fn make_default_for_scheme(scheme: &str) -> Result<(), String> {
     }
     if let Some(appimage) = current_appimage() {
         let dir = user_applications_dir()?;
-        let path = dir.join(APPIMAGE_DESKTOP_ID);
-        // Write only the unique AppImage entry. Installed entries keep their
-        // own files, and a foreign file already at the unique path is kept.
-        if path.is_file() {
-            let existing = std::fs::read_to_string(&path)
-                .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-            let ours = desktop_entry_handles_urls(&existing)
-                && existing.lines().any(|line| line.trim() == "Name=AeroFTP");
-            if !ours {
-                return Err(format!(
-                    "Refusing to overwrite the foreign desktop entry {}",
-                    path.display()
-                ));
-            }
-        }
-        let content = appimage_desktop_entry(&appimage, &schemes()?)?;
-        write_atomic(&path, content.as_bytes(), false)?;
+        let desktop_id = write_appimage_entry(&dir, &appimage, &schemes()?)?;
+        let path = dir.join(&desktop_id);
         refresh_desktop_database(&dir);
         // Verify precedence: the effective file for this id (first existing
         // in XDG order) must be the file just written and must pass URLs.
         let dirs = linux_application_dirs();
-        let effective = effective_desktop_path(APPIMAGE_DESKTOP_ID, &dirs).ok_or_else(|| {
+        let effective = effective_desktop_path(&desktop_id, &dirs).ok_or_else(|| {
             format!(
                 "The AppImage desktop entry {} was not written",
                 path.display()
             )
         })?;
-        if effective != path || !effective_entry_handles_urls(APPIMAGE_DESKTOP_ID, &dirs) {
+        if effective != path || !effective_entry_handles_urls(&desktop_id, &dirs) {
             return Err(format!(
                 "Another desktop entry shadows {} in the applications search order",
                 path.display()
             ));
         }
-        return xdg_mime_set_default(APPIMAGE_DESKTOP_ID, scheme);
+        return xdg_mime_set_default(&desktop_id, scheme);
     }
     let dirs = linux_application_dirs();
     let verified = verified_linux_desktop_ids(&dirs);
@@ -627,6 +765,151 @@ const WINDOWS_REGISTERED_APPLICATIONS_KEY: &str = r"Software\RegisteredApplicati
 fn windows_prog_id_is_ours(prog: &str) -> bool {
     prog.eq_ignore_ascii_case(WINDOWS_PROG_ID)
         || prog.eq_ignore_ascii_case(WINDOWS_PORTABLE_PROG_ID)
+}
+
+/// Default value of the portable ProgID root key.
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PORTABLE_PROG_DESCRIPTION: &str = "AeroFTP URL Handler";
+
+/// What the command already registered under the portable ProgID is, next
+/// to the exact command of the running executable.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq, Eq)]
+enum PortableCommand {
+    /// Nothing registered yet.
+    Absent,
+    /// The exact command of this executable.
+    Current,
+    /// The command a portable AeroFTP writes, for an executable that no
+    /// longer exists (the folder was moved): stale, ours, and repaired in
+    /// place.
+    Relocated,
+    /// Anything else, including the command of another portable copy whose
+    /// executable is still there: left alone.
+    Foreign,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_portable_command(
+    existing: Option<&str>,
+    expected: &str,
+    exe_exists: impl Fn(&str) -> bool,
+) -> PortableCommand {
+    let Some(existing) = existing.filter(|command| !command.is_empty()) else {
+        return PortableCommand::Absent;
+    };
+    if existing == expected {
+        return PortableCommand::Current;
+    }
+    let ours = existing
+        .strip_prefix('"')
+        .and_then(|rest| rest.split_once('"'))
+        .is_some_and(|(exe, args)| {
+            args == " --url-handler \"%1\""
+                && !exe.is_empty()
+                && exe.to_ascii_lowercase().ends_with(".exe")
+                // A second portable copy that still runs from its own folder
+                // shares the ProgID: its working command is not ours to
+                // rewrite. Only a command whose executable is gone is stale.
+                && !exe_exists(exe)
+        });
+    if ours {
+        PortableCommand::Relocated
+    } else {
+        PortableCommand::Foreign
+    }
+}
+
+/// True when the executable a registered portable command names is still
+/// on disk.
+#[cfg(windows)]
+fn portable_exe_exists(exe: &str) -> bool {
+    Path::new(exe).is_file()
+}
+
+/// True when the portable ProgID root holds data AeroFTP did not write: a
+/// default value other than its own description, or a `URL Protocol` value
+/// that is not the empty marker.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn portable_root_is_foreign(default: Option<&str>, url_protocol: Option<&str>) -> bool {
+    default.is_some_and(|value| !value.is_empty() && value != WINDOWS_PORTABLE_PROG_DESCRIPTION)
+        || url_protocol.is_some_and(|value| !value.is_empty())
+}
+
+/// The package full name of an executable installed from an MSIX package:
+/// the folder right under `WindowsApps` in its path.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn package_full_name_from_exe(exe: &str) -> Option<&str> {
+    let mut parts = exe.split(['\\', '/']);
+    parts.find(|part| part.eq_ignore_ascii_case("WindowsApps"))?;
+    parts.next().filter(|name| !name.is_empty())
+}
+
+/// The package family name of a package full name
+/// (`Name_Version_Arch_ResourceId_PublisherId` gives `Name_PublisherId`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn package_family_name(full_name: &str) -> Option<String> {
+    let parts: Vec<&str> = full_name.split('_').collect();
+    (parts.len() == 5 && !parts[0].is_empty() && !parts[4].is_empty())
+        .then(|| format!("{}_{}", parts[0], parts[4]))
+}
+
+/// Whether an application user model id (`Family!AppId`, the value MSIX
+/// writes under its generated ProgID) belongs to the package family.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn aumid_in_family(aumid: &str, family: &str) -> bool {
+    aumid
+        .split_once('!')
+        .is_some_and(|(owner, app)| owner.eq_ignore_ascii_case(family) && !app.is_empty())
+}
+
+/// Whether a UserChoice ProgID is the one MSIX generated for this package:
+/// its `Application\AppUserModelID` names the running package's family.
+#[cfg(windows)]
+fn windows_msix_prog_id_is_ours(prog: &str) -> bool {
+    use winreg::enums::{HKEY_CLASSES_ROOT, KEY_READ};
+    use winreg::RegKey;
+    if !crate::windows_packaging::is_packaged() {
+        return false;
+    }
+    let Some(family) = std::env::current_exe().ok().and_then(|exe| {
+        exe.to_str()
+            .and_then(package_full_name_from_exe)
+            .and_then(package_family_name)
+    }) else {
+        return false;
+    };
+    RegKey::predef(HKEY_CLASSES_ROOT)
+        .open_subkey_with_flags(format!(r"{prog}\Application"), KEY_READ)
+        .and_then(|key| key.get_value::<String, _>("AppUserModelID"))
+        .is_ok_and(|aumid| aumid_in_family(&aumid, &family))
+}
+
+/// The command this portable executable registers.
+#[cfg(windows)]
+fn windows_portable_expected_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| "Executable path is not valid UTF-8".to_string())?;
+    if exe.contains('"') {
+        return Err("Executable path contains a quote character".to_string());
+    }
+    Ok(format!("\"{exe}\" --url-handler \"%1\""))
+}
+
+/// The command registered under the portable ProgID, if any.
+#[cfg(windows)]
+fn windows_portable_registered_command() -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            format!(r"Software\Classes\{WINDOWS_PORTABLE_PROG_ID}\shell\open\command"),
+            KEY_READ,
+        )
+        .and_then(|key| key.get_value::<String, _>(""))
+        .ok()
 }
 
 /// HKCU key holding the user's explicit protocol choice. URL schemes live
@@ -683,9 +966,22 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
     // scheme's class command, so the status names that program instead of
     // reporting no handler. Only the UserChoice can make AeroFTP the default.
     let user_choice = windows_userchoice_prog_id(scheme);
-    let is_default = user_choice
-        .as_ref()
-        .is_some_and(|prog| windows_prog_id_is_ours(prog));
+    let is_default = user_choice.as_ref().is_some_and(|prog| {
+        if prog.eq_ignore_ascii_case(WINDOWS_PORTABLE_PROG_ID) && portable {
+            // A portable folder that moved leaves the choice on a command
+            // for the old executable: not the default until "Make default"
+            // repairs the registration.
+            windows_portable_expected_command().is_ok_and(|expected| {
+                classify_portable_command(
+                    windows_portable_registered_command().as_deref(),
+                    &expected,
+                    portable_exe_exists,
+                ) == PortableCommand::Current
+            })
+        } else {
+            windows_prog_id_is_ours(prog) || windows_msix_prog_id_is_ours(prog)
+        }
+    });
     let current_handler = user_choice.or_else(|| windows_class_handler(scheme));
     OsInfo {
         current_handler,
@@ -716,17 +1012,10 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
 fn register_portable_candidate() -> Result<(), String> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
     use winreg::RegKey;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let exe = exe
-        .to_str()
-        .ok_or_else(|| "Executable path is not valid UTF-8".to_string())?;
-    if exe.contains('"') {
-        return Err("Executable path contains a quote character".to_string());
-    }
     // The exact command this executable registers. An existing command is
-    // only ours when it matches this string exactly; a different path that
-    // merely contains the handler flag is foreign data and is left alone.
-    let expected_command = format!("\"{exe}\" --url-handler \"%1\"");
+    // ours when it is this one, or the same command for an executable the
+    // user moved (repaired in place); anything else is foreign and kept.
+    let expected_command = windows_portable_expected_command()?;
     let catalog = schemes()?;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let prog_key = format!(r"Software\Classes\{WINDOWS_PORTABLE_PROG_ID}");
@@ -736,15 +1025,24 @@ fn register_portable_candidate() -> Result<(), String> {
     // a foreign ApplicationName or ApplicationDescription at the portable
     // capability key, or a URLAssociations value for a catalog scheme naming
     // a ProgID that is not the portable ProgID.
-    let command_key = format!(r"{prog_key}\shell\open\command");
-    if let Ok(key) = hkcu.open_subkey_with_flags(&command_key, KEY_READ) {
-        if let Ok(command) = key.get_value::<String, _>("") {
-            if !command.is_empty() && command != expected_command {
-                return Err(format!(
-                    "Refusing to overwrite the foreign {WINDOWS_PORTABLE_PROG_ID} registration"
-                ));
-            }
+    if let Ok(key) = hkcu.open_subkey_with_flags(&prog_key, KEY_READ) {
+        let default = key.get_value::<String, _>("").ok();
+        let url_protocol = key.get_value::<String, _>("URL Protocol").ok();
+        if portable_root_is_foreign(default.as_deref(), url_protocol.as_deref()) {
+            return Err(format!(
+                "Refusing to overwrite the foreign {WINDOWS_PORTABLE_PROG_ID} registration"
+            ));
         }
+    }
+    if classify_portable_command(
+        windows_portable_registered_command().as_deref(),
+        &expected_command,
+        portable_exe_exists,
+    ) == PortableCommand::Foreign
+    {
+        return Err(format!(
+            "Refusing to overwrite the foreign {WINDOWS_PORTABLE_PROG_ID} registration"
+        ));
     }
     if let Ok(key) = hkcu.open_subkey_with_flags(WINDOWS_REGISTERED_APPLICATIONS_KEY, KEY_READ) {
         if let Ok(existing) = key.get_value::<String, _>(WINDOWS_PORTABLE_APP_NAME) {
@@ -791,7 +1089,7 @@ fn register_portable_candidate() -> Result<(), String> {
     }
     let (classes, _) = hkcu.create_subkey(&prog_key).map_err(|e| e.to_string())?;
     classes
-        .set_value("", &"AeroFTP URL Handler")
+        .set_value("", &WINDOWS_PORTABLE_PROG_DESCRIPTION)
         .map_err(|e| e.to_string())?;
     classes
         .set_value("URL Protocol", &"")
@@ -1187,6 +1485,78 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_portable_registration_is_ours_and_a_foreign_one_is_kept() {
+        let expected = r#""D:\Tools\AeroFTP\AeroFTP.exe" --url-handler "%1""#;
+        let gone = |_: &str| false;
+        assert_eq!(
+            classify_portable_command(None, expected, gone),
+            PortableCommand::Absent
+        );
+        assert_eq!(
+            classify_portable_command(Some(""), expected, gone),
+            PortableCommand::Absent
+        );
+        assert_eq!(
+            classify_portable_command(Some(expected), expected, gone),
+            PortableCommand::Current
+        );
+        assert_eq!(
+            classify_portable_command(
+                Some(r#""E:\USB\AeroFTP\AeroFTP.exe" --url-handler "%1""#),
+                expected,
+                gone
+            ),
+            PortableCommand::Relocated
+        );
+        // A second portable copy that still runs keeps its registration:
+        // the same command shape, but its executable is on disk.
+        assert_eq!(
+            classify_portable_command(
+                Some(r#""E:\USB\AeroFTP\AeroFTP.exe" --url-handler "%1""#),
+                expected,
+                |exe: &str| exe == r"E:\USB\AeroFTP\AeroFTP.exe"
+            ),
+            PortableCommand::Foreign
+        );
+        for foreign in [
+            r#""C:\Other\other.exe" "%1""#,
+            r#"C:\Other\other.exe --url-handler "%1""#,
+            r#""C:\Other\other.exe" --url-handler "%1" --evil"#,
+            r#""C:\Other\run.bat" --url-handler "%1""#,
+        ] {
+            assert_eq!(
+                classify_portable_command(Some(foreign), expected, gone),
+                PortableCommand::Foreign,
+                "{foreign}"
+            );
+        }
+        // The ProgID root: our own description and the empty marker, or nothing.
+        assert!(!portable_root_is_foreign(None, None));
+        assert!(!portable_root_is_foreign(
+            Some("AeroFTP URL Handler"),
+            Some("")
+        ));
+        assert!(!portable_root_is_foreign(Some(""), None));
+        assert!(portable_root_is_foreign(Some("Someone else"), None));
+        assert!(portable_root_is_foreign(None, Some("x")));
+    }
+
+    #[test]
+    fn the_msix_prog_id_is_recognized_through_the_package_family() {
+        let exe =
+            r"C:\Program Files\WindowsApps\AxpDev.AeroFTP_4.2.9.0_x64__abcd1234efgh5\AeroFTP.exe";
+        let full = package_full_name_from_exe(exe).unwrap();
+        assert_eq!(full, "AxpDev.AeroFTP_4.2.9.0_x64__abcd1234efgh5");
+        let family = package_family_name(full).unwrap();
+        assert_eq!(family, "AxpDev.AeroFTP_abcd1234efgh5");
+        assert!(aumid_in_family("AxpDev.AeroFTP_abcd1234efgh5!App", &family));
+        assert!(!aumid_in_family("Other.App_abcd1234efgh5!App", &family));
+        assert!(!aumid_in_family("AxpDev.AeroFTP_abcd1234efgh5", &family));
+        assert_eq!(package_full_name_from_exe(r"C:\Tools\AeroFTP.exe"), None);
+        assert_eq!(package_family_name("not-a-package"), None);
+    }
+
+    #[test]
     fn the_user_choice_is_read_from_the_url_associations_key() {
         assert_eq!(
             windows_userchoice_key("sftp"),
@@ -1229,26 +1599,118 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn url_handling_desktop_entries_are_recognized() {
-        assert!(desktop_entry_handles_urls("Exec=aeroftp --desktop-open %U"));
-        assert!(desktop_entry_handles_urls("Exec=aeroftp --url-handler %U"));
-        assert!(!desktop_entry_handles_urls("Exec=aeroftp %f"));
-        assert!(!desktop_entry_handles_urls("Exec=aeroftp"));
+        let main = |exec: &str| format!("[Desktop Entry]\nName=AeroFTP\n{exec}\n");
+        assert!(desktop_entry_handles_urls(&main(
+            "Exec=aeroftp --desktop-open %U"
+        )));
+        assert!(desktop_entry_handles_urls(&main(
+            "Exec=aeroftp --url-handler %U"
+        )));
+        assert!(!desktop_entry_handles_urls(&main(
+            "Exec=aeroftp --url-handler"
+        )));
+        assert!(!desktop_entry_handles_urls(&main("Exec=aeroftp %f")));
+        assert!(!desktop_entry_handles_urls(&main("Exec=aeroftp")));
         // A handler token in a comment does not count; only the Exec line does.
-        assert!(!desktop_entry_handles_urls(
+        assert!(!desktop_entry_handles_urls(&main(
             "#Exec=aeroftp --desktop-open %U\nExec=aeroftp %f"
-        ));
-        assert!(desktop_entry_handles_urls(
+        )));
+        assert!(desktop_entry_handles_urls(&main(
             "# generated entry\nExec=aeroftp --desktop-open %U"
+        )));
+        // Only the main group counts: a desktop action that passes URLs does
+        // not make an entry whose own Exec takes files a URL handler.
+        assert!(!desktop_entry_handles_urls(
+            "[Desktop Entry]\nExec=aeroftp %f\n\n[Desktop Action open]\nExec=aeroftp --desktop-open %U\n"
         ));
+        assert!(!desktop_entry_handles_urls(
+            "Exec=aeroftp --desktop-open %U"
+        ));
+        // The entries AeroFTP ships verify as they are.
+        for shipped in [
+            include_str!("../../app.aeroftp.AeroFTP.desktop"),
+            include_str!("../../snap/gui/aeroftp.desktop"),
+        ] {
+            assert!(desktop_entry_handles_urls(shipped));
+        }
+        // The executable is verified too: another program with the same
+        // arguments is not an AeroFTP entry.
+        let none: [String; 0] = [];
+        for foreign in [
+            "Exec=/usr/bin/other --desktop-open %U",
+            "Exec=\"/opt/My Apps/Other.AppImage\" --desktop-open %U",
+            "Exec=env AEROFTP=1 other --desktop-open %U",
+            "Exec=flatpak run org.example.Other --desktop-open @@u %U @@",
+            "Exec=aeroftp-helper --desktop-open %U",
+        ] {
+            assert!(
+                !desktop_entry_handles_urls_for(&main(foreign), &none),
+                "{foreign}"
+            );
+        }
+        for packaged in [
+            "Exec=/usr/bin/aeroftp --desktop-open %U",
+            "Exec=env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/aeroftp_aeroftp.desktop /snap/bin/aeroftp --desktop-open %U",
+            "Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=aeroftp --file-forwarding app.aeroftp.AeroFTP --desktop-open @@u %U @@",
+            "Exec=\"/home/user/My Apps/AeroFTP-4.2.9.AppImage\" --desktop-open %U",
+        ] {
+            assert!(desktop_entry_handles_urls_for(&main(packaged), &none), "{packaged}");
+        }
+        // A renamed AppImage counts only as the file this process runs from.
+        let renamed = main("Exec=\"/home/user/Apps/ftp.AppImage\" --desktop-open %U");
+        assert!(!desktop_entry_handles_urls_for(&renamed, &none));
+        assert!(desktop_entry_handles_urls_for(
+            &renamed,
+            &["/home/user/Apps/ftp.AppImage".to_string()]
+        ));
+        assert_eq!(
+            desktop_exec_args(r#""/a b/c\"d" --x %U"#),
+            ["/a b/c\"d", "--x", "%U"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn each_appimage_writes_its_own_entry() {
+        let apps = tempfile::tempdir().unwrap();
+        let first = Path::new("/opt/a/AeroFTP.AppImage");
+        let second = Path::new("/home/user/b/AeroFTP.AppImage");
+        let schemes = schemes().unwrap();
+        // FTP made default from the first copy, SFTP from the second: the
+        // first entry still starts the first copy.
+        let ftp_id = write_appimage_entry(apps.path(), first, &schemes).unwrap();
+        let sftp_id = write_appimage_entry(apps.path(), second, &schemes).unwrap();
+        assert_ne!(ftp_id, sftp_id);
+        assert!(ftp_id.starts_with(APPIMAGE_DESKTOP_ID_PREFIX) && ftp_id.ends_with(".desktop"));
+        let exec = |id: &str| {
+            let content = std::fs::read_to_string(apps.path().join(id)).unwrap();
+            desktop_main_value(&content, "Exec").unwrap().to_string()
+        };
+        assert_eq!(
+            exec(&ftp_id),
+            "\"/opt/a/AeroFTP.AppImage\" --desktop-open %U"
+        );
+        assert_eq!(
+            exec(&sftp_id),
+            "\"/home/user/b/AeroFTP.AppImage\" --desktop-open %U"
+        );
+        // The same copy keeps its id; a foreign file at that id is kept.
+        assert_eq!(
+            write_appimage_entry(apps.path(), first, &schemes).unwrap(),
+            ftp_id
+        );
+        std::fs::write(
+            apps.path().join(&ftp_id),
+            "[Desktop Entry]\nName=Other\nExec=other %U\n",
+        )
+        .unwrap();
+        assert!(write_appimage_entry(apps.path(), first, &schemes).is_err());
+        assert!(exec(&ftp_id).starts_with("other"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn effective_desktop_file_is_the_first_existing_in_xdg_order() {
-        assert_eq!(
-            APPIMAGE_DESKTOP_ID,
-            "app.aeroftp.AeroFTP.appimage-urlhandler.desktop"
-        );
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let dirs = vec![first.path().to_path_buf(), second.path().to_path_buf()];

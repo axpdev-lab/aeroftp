@@ -6770,7 +6770,8 @@
             "insecure": "Den här anslutningen är kanske inte krypterad",
             "enabled": "Acceptera länkar",
             "saved": "Använd sparade inloggningsuppgifter",
-            "makeDefault": "Gör till standard"
+            "makeDefault": "Gör till standard",
+            "enableFirst": "Aktivera \"Acceptera länkar\" först för att göra AeroFTP till standard"
         }
     }
 }

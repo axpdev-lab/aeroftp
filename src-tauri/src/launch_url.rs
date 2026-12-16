@@ -414,8 +414,9 @@ pub fn parse(raw: &str) -> Result<LaunchTarget, String> {
             });
         }
         // An endpoint names a host, never an account: credentials written
-        // into it would reach the logs that print the launch URL.
-        if key == "endpoint" && value.contains('@') {
+        // into it, as a user part or a nested query or fragment, would reach
+        // the logs that print the launch URL and the webview.
+        if key == "endpoint" && endpoint_may_carry_secret(&value) {
             return Err(
                 "The endpoint option names a host, never a user or a password: set the keys in the URL user part or the environment"
                     .to_string(),
@@ -534,14 +535,20 @@ impl LaunchTarget {
         credentials
     }
 
-    /// The region an `s3://` URL's endpoint names through its preset's
-    /// endpoint template in the connection manifest, if it names one.
+    /// The region an `s3://` URL's endpoint names: through its preset's
+    /// endpoint template in the connection manifest, or, for an AWS host,
+    /// through the regional host name (`s3.eu-west-1.amazonaws.com`).
     pub fn s3_endpoint_region(&self) -> Option<String> {
         let endpoint = self
             .options
             .get("endpoint")
             .map_or(self.host.as_str(), String::as_str);
-        crate::profile_loader::s3_region_from_endpoint(self.s3_provider_id(), endpoint)
+        let provider = self.s3_provider_id();
+        crate::profile_loader::s3_region_from_endpoint(provider, endpoint).or_else(|| {
+            (provider == "amazon-s3")
+                .then(|| aws_region_from_host(endpoint))
+                .flatten()
+        })
     }
 
     /// The S3 preset an `s3://` URL's endpoint host belongs to (`wasabi`,
@@ -763,6 +770,12 @@ fn first_env<'a>(vars: impl Iterator<Item = &'a str>) -> Option<String> {
         .find(|value| !value.is_empty())
 }
 
+/// An S3 endpoint is a scheme, a host and a port: a user part, a query or a
+/// fragment in it could carry a credential, so the link is refused.
+fn endpoint_may_carry_secret(value: &str) -> bool {
+    value.contains(['@', '?', '#'])
+}
+
 /// `raw` with its password and every secret-like query value masked, safe to
 /// log or show.
 pub fn redact(raw: &str) -> String {
@@ -779,7 +792,9 @@ pub fn redact(raw: &str) -> String {
             let pairs: Vec<(String, String)> = url
                 .query_pairs()
                 .map(|(key, value)| {
-                    let value = if secret_like(&key) || (key == "endpoint" && value.contains('@')) {
+                    let value = if secret_like(&key)
+                        || (key == "endpoint" && endpoint_may_carry_secret(&value))
+                    {
                         "***".to_string()
                     } else {
                         value.into_owned()
@@ -916,6 +931,48 @@ fn mask_raw_password(raw: &str) -> String {
     format!("{}{}:***{}", &raw[..start], &rest[..colon], &rest[at..])
 }
 
+/// The region an AWS S3 host name spells: `s3.<region>.amazonaws.com`,
+/// `s3-<region>.amazonaws.com`, `s3.dualstack.<region>.amazonaws.com`, the
+/// same behind a virtual-hosted bucket, and the `.amazonaws.com.cn` hosts.
+/// The global `s3.amazonaws.com` names none.
+fn aws_region_from_host(endpoint: &str) -> Option<String> {
+    let host = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()?
+        .to_ascii_lowercase();
+    let stem = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
+    let labels: Vec<&str> = stem.split('.').collect();
+    let region = labels.iter().enumerate().find_map(|(i, label)| {
+        if *label == "s3" {
+            let next = labels.get(i + 1)?;
+            let next = if *next == "dualstack" {
+                labels.get(i + 2)?
+            } else {
+                next
+            };
+            Some(*next)
+        } else {
+            label.strip_prefix("s3-")
+        }
+    })?;
+    let parts: Vec<&str> = region.split('-').collect();
+    let valid = parts.len() >= 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && parts
+            .last()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    valid.then(|| region.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1040,6 +1097,30 @@ mod tests {
     }
 
     #[test]
+    fn an_aws_host_names_its_region() {
+        for (host, region) in [
+            ("s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3-eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3.dualstack.ap-south-1.amazonaws.com", Some("ap-south-1")),
+            ("photos.s3.us-west-2.amazonaws.com", Some("us-west-2")),
+            (
+                "https://s3.us-gov-west-1.amazonaws.com:443/x",
+                Some("us-gov-west-1"),
+            ),
+            ("s3.cn-north-1.amazonaws.com.cn", Some("cn-north-1")),
+            ("S3.EU-WEST-1.AMAZONAWS.COM", Some("eu-west-1")),
+            ("s3.amazonaws.com", None),
+            ("s3-external-1.amazonaws.com", None),
+            ("s3.amazonaws.com.evil.example", None),
+            ("s3.eu-west-1.example.com", None),
+        ] {
+            assert_eq!(aws_region_from_host(host).as_deref(), region, "{host}");
+        }
+        let target = parse("s3://AKID@s3.eu-west-1.amazonaws.com/?bucket=b1").unwrap();
+        assert_eq!(target.s3_endpoint_region().as_deref(), Some("eu-west-1"));
+    }
+
+    #[test]
     fn an_s3_endpoint_never_carries_credentials() {
         let raw = "s3://AKID@host/?bucket=b&endpoint=https://u:hunter2@minio.example.com";
         let error = parse(raw).unwrap_err();
@@ -1058,6 +1139,16 @@ mod tests {
             Some("https://minio.example.com:9000")
         );
         assert!(redact(raw).contains("minio.example.com"));
+        // A query or a fragment nested in the endpoint can carry a token too.
+        for raw in [
+            "s3://AKID@host/?bucket=b&endpoint=https%3A%2F%2Fminio.example.com%2F%3Ftoken%3Dsentinel",
+            "s3://AKID@host/?bucket=b&endpoint=https%3A%2F%2Fminio.example.com%2F%23sentinel",
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(!error.contains("sentinel"), "{error}");
+            let masked = redact(raw);
+            assert!(!masked.contains("sentinel"), "{masked}");
+        }
     }
 
     #[test]

@@ -6770,7 +6770,8 @@
             "insecure": "Bu bağlantı şifrelenmemiş olabilir",
             "enabled": "Bağlantıları kabul et",
             "saved": "Kaydedilmiş kimlik bilgilerini kullan",
-            "makeDefault": "Varsayılan yap"
+            "makeDefault": "Varsayılan yap",
+            "enableFirst": "AeroFTP'yi varsayılan yapmak için önce \"Bağlantıları kabul et\" seçeneğini açın"
         }
     }
 }

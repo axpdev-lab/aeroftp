@@ -20330,7 +20330,7 @@ const App: React.FC = () => {
   // until the user consents in ExternalUrlConfirm, even when a session
   // already matches the link. CLI (`aeroftp <url>`) and Connect-to-URL
   // launches are trusted and keep the direct path.
-  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null } | null>(null);
+  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null; matchedProfileStart: string | null } | null>(null);
   // One dialog at a time: every external request chains onto this promise,
   // so a second link waits for the first one's answer.
   const externalUrlConfirmChainRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -20377,6 +20377,7 @@ const App: React.FC = () => {
           request: req,
           matchedProfileName: match?.name ?? null,
           matchedProfileId: match?.id ?? null,
+          matchedProfileStart: match ? launchStartFolder(undefined, match) : null,
         });
       });
     });
@@ -20445,8 +20446,10 @@ const App: React.FC = () => {
       matchedProfile = match;
       // An OS link reuses only the profile the user confirmed: none when the
       // dialog showed none, the same one again on the fresh list otherwise.
-      // A profile that vanished, changed or appeared meanwhile fails closed.
+      // A profile that vanished, changed or appeared meanwhile fails closed,
+      // and so does one whose start folder moved since the dialog showed it.
       if (urlHandlerAnswer && (match?.id ?? null) !== urlHandlerAnswer.profileId) return;
+      if (urlHandlerAnswer && match && launchStartFolder(undefined, match) !== urlHandlerAnswer.profileStart) return;
       if (match) {
         params.savedServerId = match.id;
         params.profileStart = match.initialPath ?? '';
@@ -22229,6 +22232,7 @@ const App: React.FC = () => {
             request={externalUrlConfirm.request}
             matchedProfileName={externalUrlConfirm.matchedProfileName}
             matchedProfileId={externalUrlConfirm.matchedProfileId}
+            matchedProfileStart={externalUrlConfirm.matchedProfileStart}
             onConfirm={(answer) => settleExternalUrlConfirm(answer)}
             onCancel={() => settleExternalUrlConfirm(null)}
           />

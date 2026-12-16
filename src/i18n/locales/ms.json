@@ -6770,7 +6770,8 @@
             "insecure": "Sambungan ini mungkin tidak disulitkan",
             "enabled": "Terima pautan",
             "saved": "Gunakan kelayakan yang disimpan",
-            "makeDefault": "Tetapkan sebagai lalai"
+            "makeDefault": "Tetapkan sebagai lalai",
+            "enableFirst": "Hidupkan \"Terima pautan\" terlebih dahulu untuk menetapkan AeroFTP sebagai lalai"
         }
     }
 }

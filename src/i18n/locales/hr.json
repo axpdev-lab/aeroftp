@@ -6770,7 +6770,8 @@
             "insecure": "Ova veza možda nije šifrirana",
             "enabled": "Prihvati poveznice",
             "saved": "Koristi spremljene vjerodajnice",
-            "makeDefault": "Postavi kao zadano"
+            "makeDefault": "Postavi kao zadano",
+            "enableFirst": "Najprije uključite „Prihvati poveznice” kako biste AeroFTP postavili kao zadano"
         }
     }
 }

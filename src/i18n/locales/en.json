@@ -6770,7 +6770,8 @@
             "insecure": "This connection may be unencrypted",
             "enabled": "Accept links",
             "saved": "Use saved credentials",
-            "makeDefault": "Make default"
+            "makeDefault": "Make default",
+            "enableFirst": "Turn on \"Accept links\" first to make AeroFTP the default"
         }
     }
 }

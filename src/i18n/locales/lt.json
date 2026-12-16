@@ -6770,7 +6770,8 @@
             "insecure": "Šis ryšys gali būti nešifruotas",
             "enabled": "Priimti nuorodas",
             "saved": "Naudoti išsaugotus prisijungimo duomenis",
-            "makeDefault": "Nustatyti kaip numatytąjį"
+            "makeDefault": "Nustatyti kaip numatytąjį",
+            "enableFirst": "Pirmiausia įjunkite „Priimti nuorodas“, kad galėtumėte nustatyti AeroFTP kaip numatytąją programą"
         }
     }
 }

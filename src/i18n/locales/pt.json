@@ -6765,12 +6765,13 @@
             "signInNameTheProfile": "Há várias contas {provider} guardadas. Indique qual abrir: {scheme}://<nome do perfil>/pasta/."
         },
         "urlHandlers": {
-            "title": "Ligações de protocolo",
+            "title": "Links de protocolo",
             "confirm": "Outro aplicativo quer abrir este link",
             "insecure": "Esta conexão pode não estar criptografada",
             "enabled": "Aceitar links",
             "saved": "Usar credenciais salvas",
-            "makeDefault": "Definir como padrão"
+            "makeDefault": "Definir como padrão",
+            "enableFirst": "Ative \"Aceitar links\" primeiro para definir o AeroFTP como padrão"
         }
     }
 }

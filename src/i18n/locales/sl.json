@@ -6770,7 +6770,8 @@
             "insecure": "Ta povezava morda ni šifrirana",
             "enabled": "Sprejmi povezave",
             "saved": "Uporabi shranjene poverilnice",
-            "makeDefault": "Nastavi kot privzeto"
+            "makeDefault": "Nastavi kot privzeto",
+            "enableFirst": "Najprej vklopite »Sprejmi povezave«, da AeroFTP nastavite kot privzeto"
         }
     }
 }

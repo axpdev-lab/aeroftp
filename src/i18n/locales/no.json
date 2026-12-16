@@ -6789,7 +6789,8 @@
             "insecure": "Denne tilkoblingen er kanskje ikke kryptert",
             "enabled": "Godta lenker",
             "saved": "Bruk lagrede påloggingsopplysninger",
-            "makeDefault": "Angi som standard"
+            "makeDefault": "Angi som standard",
+            "enableFirst": "Slå på \"Godta lenker\" først for å angi AeroFTP som standard"
         }
     }
 }

@@ -6765,12 +6765,13 @@
             "signInNameTheProfile": "Er zijn meerdere {provider}-accounts opgeslagen. Geef aan welke geopend moet worden: {scheme}://<profielnaam>/map/."
         },
         "urlHandlers": {
-            "title": "Protokolllinks",
+            "title": "Protocollinks",
             "confirm": "Een andere toepassing wil deze link openen",
             "insecure": "Deze verbinding is mogelijk niet versleuteld",
             "enabled": "Links accepteren",
             "saved": "Opgeslagen inloggegevens gebruiken",
-            "makeDefault": "Instellen als standaard"
+            "makeDefault": "Instellen als standaard",
+            "enableFirst": "Schakel eerst \"Links accepteren\" in om AeroFTP als standaard in te stellen"
         }
     }
 }

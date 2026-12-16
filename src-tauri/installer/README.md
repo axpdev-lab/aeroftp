@@ -54,9 +54,14 @@ Every surface is generated or checked by `scripts/check-url-schemes.mjs`, which
 None of these surfaces writes a scheme default, a foreign value or
 `UserChoice`. On Windows AeroFTP is offered as a candidate and the user chooses
 it as the default in Windows Settings; on macOS the user can request the
-change from AeroFTP's own Settings. The NSIS uninstaller removes only values
-that match its own command exactly, so a foreign handler or another
-application's registration survives install, upgrade and uninstall.
+change from AeroFTP's own Settings. The NSIS uninstaller first reads the
+`AeroFTP.Url` command: when it starts another AeroFTP install, the uninstaller
+removes nothing, because every URL value under that shared ProgID and
+capability key then belongs to the other install. Otherwise (the command is
+this install's own, or absent) it compares each value it wrote, one by one,
+and removes only the values that still hold exactly what it wrote; keys are
+removed only when empty. A value another program rewrote is therefore kept,
+and a foreign handler under another ProgID is never read or touched.
 
 ## NSIS
 

@@ -6770,7 +6770,8 @@
             "insecure": "Toto připojení nemusí být šifrované",
             "enabled": "Přijímat odkazy",
             "saved": "Používat uložené přihlašovací údaje",
-            "makeDefault": "Nastavit jako výchozí"
+            "makeDefault": "Nastavit jako výchozí",
+            "enableFirst": "Nejprve zapněte „Přijímat odkazy“, aby bylo možné nastavit AeroFTP jako výchozí"
         }
     }
 }

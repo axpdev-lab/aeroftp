@@ -17,7 +17,7 @@
  * Defaults come from the OS; Windows registration choices come from the installer.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Archive, FileCheck, Link2 } from 'lucide-react';
 import { useTranslation } from '../../i18n';
@@ -85,6 +85,12 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   const [urlHandlers, setUrlHandlers] = useState<UrlHandlerStatus[] | null>(null);
   const [urlHandlersError, setUrlHandlersError] = useState<string | null>(null);
   const [applyingUrlScheme, setApplyingUrlScheme] = useState<string | null>(null);
+  // Generation of the URL handler catalog: bumped when an apply starts and
+  // again when it settles. A status read carries the generation it began
+  // under and is dropped (result and error alike) if an apply started or
+  // finished since, so an older refresh never overwrites the applied state.
+  const urlHandlersGeneration = useRef(0);
+  const urlHandlerIdBase = useId();
 
   const loadStatus = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -101,11 +107,14 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   }, [t]);
 
   const loadUrlHandlers = useCallback(async () => {
+    const generation = urlHandlersGeneration.current;
     try {
       const list = await invoke<UrlHandlerStatus[]>('url_handlers_status');
+      if (generation !== urlHandlersGeneration.current) return;
       setUrlHandlers(Array.isArray(list) ? list : []);
       setUrlHandlersError(null);
     } catch (e: any) {
+      if (generation !== urlHandlersGeneration.current) return;
       setUrlHandlers([]);
       setUrlHandlersError(String(e?.message || e || 'Failed to load protocol link status'));
     }
@@ -125,12 +134,16 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   // `enabled` accepts links in the app, `makeDefault` asks the OS to hand
   // the scheme to AeroFTP. Both return the whole catalog, applied here.
   const applyUrlHandler = useCallback(async (scheme: string, enabled: boolean, makeDefault: boolean) => {
+    urlHandlersGeneration.current += 1;
     setApplyingUrlScheme(`${scheme}:${makeDefault ? 'default' : 'toggle'}`);
     setUrlHandlersError(null);
     try {
       const list = await invoke<UrlHandlerStatus[]>('url_handlers_apply', { scheme, enabled, makeDefault });
+      // Any status read still in flight began before this result.
+      urlHandlersGeneration.current += 1;
       setUrlHandlers(Array.isArray(list) ? list : []);
     } catch (e: any) {
+      urlHandlersGeneration.current += 1;
       // Reload the real OS state first: a successful reload clears the
       // error slot, so the failure is reported after it.
       await loadUrlHandlers();
@@ -306,12 +319,22 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
     // Disable every URL action while one apply is pending, so two
     // url_handlers_apply calls cannot race each other.
     const busy = applyingUrlScheme !== null;
+    // The backend refuses to make a scheme default while AeroFTP does not
+    // accept its links, so the action waits for Accept links.
+    const showMakeDefault = row.canMakeDefault && !row.isDefault;
+    const needsEnabled = showMakeDefault && !row.enabled;
+    // Accessible names carry the row's scheme (the visible text stays the
+    // same), so each row's controls are distinct for assistive technology.
+    const schemeId = `${urlHandlerIdBase}url-handler-scheme-${row.scheme}`;
+    const enabledLabelId = `${urlHandlerIdBase}url-handler-enabled-${row.scheme}`;
+    const makeDefaultId = `${urlHandlerIdBase}url-handler-make-default-${row.scheme}`;
+    const enableFirstId = `${urlHandlerIdBase}url-handler-enable-first-${row.scheme}`;
     return (
       <div key={row.scheme} data-url-handler-row className="flex items-center justify-between gap-3 px-3 py-2 border-b border-gray-100 dark:border-gray-800 last:border-b-0 text-sm">
         <div className="min-w-0 flex-1">
           <div className="font-medium text-gray-800 dark:text-gray-100 flex items-center gap-2">
             <Link2 size={14} className="text-gray-400 shrink-0" />
-            <span className="font-mono">{row.scheme}://</span>
+            <span id={schemeId} className="font-mono">{row.scheme}://</span>
             {row.isDefault && (
               <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
                 <CheckCircle2 size={14} /> {t('settings.fileAssociationDefault') || 'Default'}
@@ -323,6 +346,11 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
               {t('settings.fileAssociationCurrentHandler') || 'Current handler'}: {row.currentHandler}
             </div>
           )}
+          {needsEnabled && (
+            <div id={enableFirstId} className="text-[10px] text-gray-500 dark:text-gray-400 mt-0.5">
+              {t('urlHandlers.enableFirst')}
+            </div>
+          )}
         </div>
         <div className="flex items-center gap-3 shrink-0">
           <label className="flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-200">
@@ -330,15 +358,20 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
               type="checkbox"
               checked={row.enabled}
               disabled={busy}
+              aria-labelledby={`${enabledLabelId} ${schemeId}`}
               onChange={event => void applyUrlHandler(row.scheme, event.target.checked, false)}
             />
-            {t('urlHandlers.enabled')}
+            <span id={enabledLabelId}>{t('urlHandlers.enabled')}</span>
           </label>
-          {row.canMakeDefault && !row.isDefault && (
+          {showMakeDefault && (
             <button
-              onClick={() => void applyUrlHandler(row.scheme, row.enabled, true)}
-              disabled={busy}
-              className="text-xs px-2 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-60"
+              id={makeDefaultId}
+              onClick={() => { if (row.enabled) void applyUrlHandler(row.scheme, true, true); }}
+              disabled={busy || needsEnabled}
+              aria-labelledby={`${makeDefaultId} ${schemeId}`}
+              aria-describedby={needsEnabled ? enableFirstId : undefined}
+              title={needsEnabled ? t('urlHandlers.enableFirst') : undefined}
+              className="text-xs px-2 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {t('urlHandlers.makeDefault')}
             </button>

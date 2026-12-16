@@ -4,7 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchFolderToOpen, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
+import { launchFolderToOpen, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
 import type { OpenRequest } from '../types';
 
 // The external-link confirmation wiring of App.tsx, run with stand-ins for
@@ -39,8 +39,12 @@ const req = (extra: Partial<OpenRequest> = {}): OpenRequest => ({
     origin: 'urlHandler', ...extra,
 });
 
-interface Answer { profileId: string | null; password: string; username: string }
-const answer = (extra: Partial<Answer> = {}): Answer => ({ profileId: null, password: '', username: 'alice', ...extra });
+interface Answer { profileId: string | null; profileStart: string | null; password: string; username: string }
+// A matched profile without a start folder opens on the root.
+const answer = (extra: Partial<Answer> = {}): Answer => ({
+    profileId: null, password: '', username: 'alice',
+    profileStart: extra.profileId ? '/' : null, ...extra,
+});
 
 const baseContext = (overrides: Record<string, unknown> = {}) => ({
     setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn(),
@@ -183,6 +187,31 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         expect(getCredentialWithRetry).not.toHaveBeenCalled();
     });
 
+    it('fails closed when the confirmed profile moved its start folder', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>, _opts?: unknown) => {});
+        const moved = { ...profile, initialPath: '/srv/other' };
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            launchStartFolder,
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/' }),
+            loadSavedServerProfiles: async () => [moved], getCredentialWithRetry, connectToFtp,
+        }));
+        // The link names no folder: the dialog showed the profile's root, the
+        // fresh profile would open elsewhere, so nothing is read or dialed.
+        await open(req({ password: undefined, initialPath: undefined }));
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+
+        const same = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            launchStartFolder,
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/srv/other' }),
+            loadSavedServerProfiles: async () => [moved], getCredentialWithRetry, connectToFtp,
+        }));
+        await same(req({ password: undefined, initialPath: undefined }));
+        expect(connectToFtp).toHaveBeenCalledTimes(1);
+        expect(connectToFtp.mock.calls[0][1]).toEqual({ initialRemotePath: '/srv/other' });
+    });
+
     it('a profile that matches only after the dialog confirmed none fails closed', async () => {
         const getCredentialWithRetry = vi.fn();
         const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
@@ -300,7 +329,7 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
             setExternalUrlConfirm,
             latestOpenRequestsReady: () => ready,
             loadSavedServerProfiles: async () => [profile],
-            savedProfileMatchesLaunch,
+            savedProfileMatchesLaunch, launchStartFolder,
         };
         return { chain, pending, setExternalUrlConfirm, context, lock: () => { ready = false; } };
     };
@@ -312,7 +341,7 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
         await tick(); await tick();
         expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
         expect(setExternalUrlConfirm.mock.calls[0][0]).toEqual({
-            request: req(), matchedProfileName: 'Production', matchedProfileId: 'p1',
+            request: req(), matchedProfileName: 'Production', matchedProfileId: 'p1', matchedProfileStart: '/',
         });
         // A second link queues behind the unanswered first one.
         const second = enqueue(req({ initialPath: '/other' }));

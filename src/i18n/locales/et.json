@@ -6770,7 +6770,8 @@
             "insecure": "See ühendus võib olla krüptimata",
             "enabled": "Lingid vastu võtta",
             "saved": "Kasuta salvestatud sisselogimisandmeid",
-            "makeDefault": "Määra vaikeseks"
+            "makeDefault": "Määra vaikimisi",
+            "enableFirst": "Lülitage esmalt sisse „Lingid vastu võtta“, et määrata AeroFTP vaikimisi rakenduseks"
         }
     }
 }

@@ -131,7 +131,7 @@
                     <RegistryValue Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
                 </RegistryKey>
                 <!-- URL handlers live in the generated url-handlers.wxs
-                     fragment (HKCU, candidate only, no UserChoice). They are
+                     fragment (HKLM, per machine, candidate only, no UserChoice). They are
                      referenced by the mandatory MainProgram feature so they
                      exist even when both file-format features are disabled. -->
             </Component>

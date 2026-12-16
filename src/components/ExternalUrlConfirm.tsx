@@ -7,6 +7,7 @@ import { AlertTriangle, Link2, X } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { useDraggableModal } from '../hooks/useDraggableModal';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { connectionProtocol } from '../providers/connectionManifest';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
 import type { OpenRequest } from '../types';
@@ -20,6 +21,10 @@ import type { OpenRequest } from '../types';
  *  saved. */
 export interface ExternalUrlConfirmAnswer {
   profileId: string | null;
+  /** The start folder the matched profile opened on when the dialog showed
+   *  it (null when none matched): the caller refuses the link if the fresh
+   *  profile names another one. */
+  profileStart: string | null;
   password: string;
   username: string;
 }
@@ -36,6 +41,9 @@ export interface ExternalUrlConfirmProps {
   /** Id of that same matched profile, determined before the dialog opened.
    *  Carried back in the answer so the caller can reuse only this profile. */
   matchedProfileId?: string | null;
+  /** The folder that matched profile opens on, shown when the link names
+   *  none and carried back in the answer. */
+  matchedProfileStart?: string | null;
   onConfirm: (answer: ExternalUrlConfirmAnswer) => void;
   onCancel: () => void;
 }
@@ -82,14 +90,21 @@ export const externalUrlTransportInsecure = (request: OpenRequest): boolean => {
  * There is no save option and nothing is re-parsed: confirming answers with
  * the confirmed profile id (or null) and the credentials typed here.
  * Cancel is the default action (it holds focus, Escape answers it), and
- * Enter inside an input never submits.
+ * Enter inside an input never submits. The dialog is modal (a full-window
+ * backdrop, `aria-modal`), so Tab and Shift+Tab stay inside it.
+ *
+ * The panel is bounded by the viewport: a long destination scrolls inside
+ * its own section, while the warning, the credential inputs and the
+ * Cancel / Open footer stay visible.
  */
-export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, onConfirm, onCancel }: ExternalUrlConfirmProps) {
+export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, matchedProfileStart, onConfirm, onCancel }: ExternalUrlConfirmProps) {
     const t = useTranslation();
     const modalDrag = useDraggableModal();
+    const panelRef = useRef<HTMLDivElement>(null);
     const cancelRef = useRef<HTMLButtonElement>(null);
-    // Cancel is the default focus, never the Open button.
-    useEffect(() => { cancelRef.current?.focus(); }, []);
+    // Cancel is the default focus, never the Open button, and focus stays
+    // inside the dialog until it closes (then it returns to the opener).
+    useModalFocusTrap(panelRef, cancelRef);
     // An account switch while the dialog is open cancels it: the link was
     // presented under the previous account.
     useEffect(() => {
@@ -116,6 +131,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const confirm = () => {
         onConfirm({
             profileId: matchedProfileId ?? null,
+            profileStart: matchedProfileStart ?? null,
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,
@@ -127,7 +143,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
         [t('connection.protocol'), protocol || '-'],
         [t('settings.host'), request.server || '-'],
         [t('connection.port'), port ? String(port) : '-'],
-        [t('common.path'), request.initialPath || '/'],
+        [t('common.path'), request.initialPath || matchedProfileStart || '/'],
         [t('connection.username'), request.username || '-'],
     ];
     if (bucket) rows.push([t('settings.bucket'), bucket]);
@@ -154,12 +170,14 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
         >
             <div
                 {...modalDrag.panelProps}
-                className="w-full max-w-lg bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 animate-scale-in"
+                ref={panelRef}
+                data-external-url-panel
+                className="w-full max-w-lg max-h-[80vh] flex flex-col bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 animate-scale-in"
                 onClick={(e) => e.stopPropagation()}
             >
                 <div
                     {...modalDrag.dragHandleProps}
-                    className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-700 rounded-t-lg cursor-grab active:cursor-grabbing select-none"
+                    className="shrink-0 flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-700 rounded-t-lg cursor-grab active:cursor-grabbing select-none"
                 >
                     <div className="flex items-center gap-3 min-w-0">
                         <div className="p-2 bg-amber-100 dark:bg-amber-900/40 rounded-lg shrink-0">
@@ -177,7 +195,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                         <X size={16} />
                     </button>
                 </div>
-                <div className="px-5 py-4 space-y-3">
+                <div data-external-url-destination className="flex-1 min-h-0 overflow-y-auto px-5 pt-4 pb-3">
                     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
                         {rows.map(([label, value]) => (
                             <React.Fragment key={label}>
@@ -186,6 +204,8 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                             </React.Fragment>
                         ))}
                     </dl>
+                </div>
+                <div className="shrink-0 px-5 pb-4 space-y-3 empty:hidden">
                     {insecure && (
                         <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
                             <AlertTriangle size={13} className="mt-0.5 shrink-0" />
@@ -236,10 +256,9 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                         </div>
                     )}
                 </div>
-                <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-gray-700 rounded-b-lg">
+                <div data-external-url-actions className="shrink-0 flex justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-gray-700 rounded-b-lg">
                     <button
                         ref={cancelRef}
-                        autoFocus
                         onClick={requestClose}
                         className="px-4 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
                     >

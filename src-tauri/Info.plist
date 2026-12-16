@@ -5,10 +5,9 @@
     <key>CFBundleURLTypes</key>
     <array>
         <dict>
-            <!-- Candidate URL handlers only: macOS shows AeroFTP in the
-                 "Open with" list. The role is Viewer, so the bundle never
-                 claims a default scheme and never edits another app's
-                 handler. The scheme list is mirrored from
+            <!-- Declares the URL schemes AeroFTP can open; the bundle
+                 never sets the user's default handler explicitly. The
+                 scheme list is mirrored from
                  src-tauri/installer/url-schemes.json and checked by
                  scripts/check-url-schemes.mjs. -->
             <key>CFBundleURLName</key>

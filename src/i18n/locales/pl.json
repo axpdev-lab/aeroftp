@@ -6770,7 +6770,8 @@
             "insecure": "To połączenie może być nieszyfrowane",
             "enabled": "Akceptuj linki",
             "saved": "Użyj zapisanych danych logowania",
-            "makeDefault": "Ustaw jako domyślną"
+            "makeDefault": "Ustaw jako domyślną",
+            "enableFirst": "Najpierw włącz „Akceptuj linki”, aby ustawić AeroFTP jako domyślną aplikację"
         }
     }
 }

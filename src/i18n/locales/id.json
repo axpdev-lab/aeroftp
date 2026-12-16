@@ -6770,7 +6770,8 @@
             "insecure": "Koneksi ini mungkin tidak terenkripsi",
             "enabled": "Terima tautan",
             "saved": "Gunakan kredensial tersimpan",
-            "makeDefault": "Jadikan default"
+            "makeDefault": "Jadikan default",
+            "enableFirst": "Aktifkan \"Terima tautan\" terlebih dahulu untuk menjadikan AeroFTP sebagai default"
         }
     }
 }
