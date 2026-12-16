@@ -2229,37 +2229,59 @@ mod tests {
         let _guard = crate::test_env::lock();
         let (_dir, _root) = isolated_data_root();
         let sentinel = "fragment-sentinel-7c41";
-        let raw = format!("sftp://alice@fragment.example.com/srv/#access_token={sentinel}");
-        let requests = with_env(SFTP_SECRET_VARS, &[], || {
-            vec![
-                external_url(&raw).expect("an ordinary link with a fragment opens"),
-                parse_remote_url(&raw).expect("the command line opens it"),
-                launch_url_request(&raw, None).expect("the dialog opens it"),
-            ]
-        });
-        PENDING.lock().unwrap().clear();
-        EXTERNAL_PENDING.lock().unwrap().clear();
-        install_delivery_log_capture();
-        let app = tauri::test::mock_app();
-        deliver(app.handle(), requests);
-        let logged = DELIVERY_LOG.lock().unwrap().clone();
-        assert!(!logged.contains(sentinel), "{logged}");
-        assert_eq!(
-            logged
-                .matches("OS open request: RemoteUrl (sftp://alice@fragment.example.com/srv/")
-                .count(),
-            3,
-            "every delivery is logged: {logged}"
-        );
-        let taken = tauri::async_runtime::block_on(take_open_requests());
-        assert_eq!(taken.len(), 3);
-        let json = serde_json::to_string(&taken).unwrap();
-        assert!(!json.contains(sentinel), "{json}");
-        assert!(!json.contains("access_token"), "{json}");
-        for request in &taken {
-            assert_eq!(request.server.as_deref(), Some("fragment.example.com"));
-            assert_eq!(request.initial_path.as_deref(), Some("/srv/"));
-            assert_eq!(request.path, "sftp://alice@fragment.example.com/srv/");
+        // (link, the URL every copy keeps, server, port, folder): a user
+        // name and a token, then an explicit port, no user name, a folder two
+        // levels deep and an `@` in the fragment (which once stretched the
+        // log's port mask over the `#` and left the fragment as the host).
+        let cases = [
+            (
+                format!("sftp://alice@fragment.example.com/srv/#access_token={sentinel}"),
+                "sftp://alice@fragment.example.com/srv/",
+                Some(22),
+                "/srv/",
+            ),
+            (
+                format!("sftp://fragment.example.com:2222/srv/data/#user@{sentinel}.example"),
+                "sftp://fragment.example.com:2222/srv/data/",
+                Some(2222),
+                "/srv/data/",
+            ),
+        ];
+        for (raw, kept, port, folder) in &cases {
+            let requests = with_env(SFTP_SECRET_VARS, &[], || {
+                vec![
+                    external_url(raw).expect("an ordinary link with a fragment opens"),
+                    parse_remote_url(raw).expect("the command line opens it"),
+                    launch_url_request(raw, None).expect("the dialog opens it"),
+                ]
+            });
+            PENDING.lock().unwrap().clear();
+            EXTERNAL_PENDING.lock().unwrap().clear();
+            install_delivery_log_capture();
+            let app = tauri::test::mock_app();
+            deliver(app.handle(), requests);
+            let logged = DELIVERY_LOG.lock().unwrap().clone();
+            assert!(!logged.contains(sentinel), "{logged}");
+            assert_eq!(
+                logged
+                    .matches(&format!("OS open request: RemoteUrl ({kept}"))
+                    .count(),
+                3,
+                "every delivery is logged: {logged}"
+            );
+            let taken = tauri::async_runtime::block_on(take_open_requests());
+            assert_eq!(taken.len(), 3);
+            let json = serde_json::to_string(&taken).unwrap();
+            assert!(!json.contains(sentinel), "{json}");
+            assert!(!json.contains("access_token"), "{json}");
+            for request in &taken {
+                assert_eq!(request.server.as_deref(), Some("fragment.example.com"));
+                assert_eq!(request.port, *port);
+                assert_eq!(request.initial_path.as_deref(), Some(*folder));
+                assert_eq!(request.path, *kept);
+                // A second pass keeps what the first kept.
+                assert_eq!(crate::launch_url::redact(&request.path), request.path);
+            }
         }
     }
 

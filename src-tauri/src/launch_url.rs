@@ -787,8 +787,13 @@ fn endpoint_may_carry_secret(value: &str) -> bool {
 pub fn redact(raw: &str) -> String {
     // The password is masked on the raw text first: a raw `?`, `#`, `/` or
     // `@` in it ends the authority early, and the parser then reads part of
-    // the password as a port or a path (an all-digit one even parses).
-    let masked = mask_port_path_at(&mask_raw_password(&mask_bare_credentials(raw)));
+    // the password as a port or a path (an all-digit one even parses). The
+    // fragment goes next, before the port-to-`@` mask: an `@` inside the
+    // fragment would otherwise stretch that mask over the `#` and leave the
+    // fragment's tail behind it, where the parser reads it as the host.
+    let masked = mask_port_path_at(&drop_fragment(&mask_raw_password(&mask_bare_credentials(
+        raw,
+    ))));
     let raw = masked.as_str();
     if let Ok(mut url) = url::Url::parse(raw) {
         if url.password().is_some() {
@@ -816,6 +821,23 @@ pub fn redact(raw: &str) -> String {
     // Not a URL the parser takes: the password is already masked; drop the
     // query and the fragment, which may hold a secret too.
     raw.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
+/// `text` (a URL with its password already masked) without its fragment:
+/// from the first `#` after the user part, as [`user_part_end`] finds it, to
+/// the end. A `#` before that `@` belongs to a password (masked by then, or
+/// refused by [`parse`]); every later one starts the fragment, as the URL
+/// parser reads it. A text without `://` is left to the caller's fallback.
+fn drop_fragment(text: &str) -> String {
+    let Some(start) = text.find("://").map(|index| index + 3) else {
+        return text.to_string();
+    };
+    let rest = &text[start..];
+    let host_start = user_part_end(rest).map_or(0, |at| at + 1);
+    match rest[host_start..].find('#') {
+        Some(hash) => text[..start + host_start + hash].to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// Where the user part of `rest` (the text after `://`) ends: the index of
@@ -1694,6 +1716,45 @@ mod tests {
         let masked = redact("ftp://u:12/x/y@host/");
         assert_eq!(masked, "ftp://u:***@host/");
         assert!(!masked.contains("12/x/y"), "{masked}");
+        // An `@` in a fragment is not the end of that cut-short password:
+        // the fragment is dropped before the port-to-`@` mask, so its tail is
+        // never read back as a host, on a first or a second pass. The link
+        // itself opens its destination, the fragment ignored.
+        for (raw, kept) in [
+            (
+                "sftp://example.com:2222/srv/data/#user@fragment-sentinel.example",
+                "sftp://example.com:2222/srv/data/",
+            ),
+            (
+                "sftp://example.com:2222/srv/data/#a@b@fragment-sentinel.example/x",
+                "sftp://example.com:2222/srv/data/",
+            ),
+            (
+                "sftp://example.com:2222/photos/a@2x.png#fragment-sentinel@x",
+                "sftp://example.com:***@2x.png",
+            ),
+            (
+                "sftp://u:pw@example.com:2222/srv/#fragment-sentinel@x",
+                "sftp://u:***@example.com:2222/srv/",
+            ),
+        ] {
+            let once = redact(raw);
+            assert_eq!(once, kept, "{raw}");
+            assert_eq!(redact(&once), once, "{raw}");
+            assert!(!once.contains("fragment-sentinel"), "{raw}: {once}");
+            let (without, _) = raw.split_once('#').unwrap();
+            let (target, plain) = (parse(raw).unwrap(), parse(without).unwrap());
+            assert_eq!(
+                (target.host, target.port, target.path),
+                (plain.host, plain.port, plain.path),
+                "{raw}"
+            );
+        }
+        // An `@` in the first name after a port ends a user part (the rule's
+        // limit above), so a `#` before it is part of that password: the
+        // link is refused, and the password is masked in the log.
+        assert!(parse("sftp://h:2222/#a@host/").is_err());
+        assert_eq!(redact("sftp://h:2222/#a@host/"), "sftp://h:***@host/");
         // A port without an `@` after it, or a user part, is logged as is.
         assert_eq!(redact("sftp://h:2222/var/log"), "sftp://h:2222/var/log");
         assert_eq!(
