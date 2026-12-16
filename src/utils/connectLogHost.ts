@@ -28,22 +28,28 @@ export function connectLogHost(
 /** A DNS name (Unicode labels allowed) or an IPv4/IPv6 literal, nothing else. */
 const DNS_NAME = /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*\.?$/u;
 /**
- * A complete IPv6 address, with an optional zone id: the URL parser accepts
- * only those as a bracketed host. Hex digits and colons alone are not enough
- * (`ab:cdef`, a hex user and the start of a password, is no address).
+ * The address of a complete IPv6 literal, without its zone id, or `null`.
+ * Only hex digits, colons and dots (an embedded IPv4) may form it, which the
+ * URL parser then accepts as a bracketed host. Hex digits and colons alone are
+ * not enough (`ab:cdef`, a hex user and the start of a password, is no
+ * address); any other character is refused before the parser sees it, since a
+ * `]` would close the brackets early and let the parser read the rest as a
+ * path (`ab::cd]\pw-secret`). The zone id is dropped: it is free text after
+ * `%`, and the log has no use for it.
  */
-const isIpv6Literal = (host: string): boolean => {
-    if (!host.includes(':')) return false;
-    const [address, zone, ...rest] = host.split('%');
-    if (rest.length > 0 || (zone !== undefined && !/^[\w.-]+$/.test(zone))) return false;
+const ipv6Address = (host: string): string | null => {
+    if (!host.includes(':')) return null;
+    const address = host.split('%', 1)[0];
+    if (!/^[0-9A-Fa-f:.]+$/.test(address)) return null;
     try {
         new URL(`http://[${address}]/`);
-        return true;
+        return address;
     } catch {
-        return false;
+        return null;
     }
 };
-const isHostLiteral = (host: string): boolean => DNS_NAME.test(host) || isIpv6Literal(host);
+/** The host as the log names it: a DNS name, an IPv6 address, or `null`. */
+const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : ipv6Address(host));
 
 /**
  * The bare hostname the connect activity log resolves and names, from a server
@@ -51,9 +57,12 @@ const isHostLiteral = (host: string): boolean => DNS_NAME.test(host) || isIpv6Li
  * host with a path, query or fragment, a port, or an IPv6 literal with or
  * without brackets and port (`[::1]:7480` is `::1`). A query or fragment
  * always ends the host (`minio.lan?token=a@b` is `minio.lan`), and so does
- * the first `/` (`nas.example.net/dav@x` is `nas.example.net`); credentials
- * written before the host are cut at the last `@` before it, since an
- * unencoded password may hold `@` or `/`. `null` when what is left is not a
+ * the first `/` (`nas.example.net/dav@x` is `nas.example.net`). Credentials
+ * in the authority end at its last `@`, since an unencoded password may hold
+ * `@`; a `user:password` start whose password holds an unencoded `/`
+ * (`alice:p/ss@minio.lan`) is read past that `/` only when exactly one `@`
+ * follows, so an `@` in a path never names the host. An `@` on both sides of
+ * the first `/` leaves the end of the credentials unknown, and names none. `null` when what is left is not a
  * DNS name or an IP literal: the log then names no host at all, so nothing it
  * does not recognize (a fragment of a malformed credential) is ever written.
  */
@@ -68,17 +77,28 @@ export function dnsLogHostname(server: string): string | null {
         // Not a full URL.
     }
     if (host === undefined) {
-        const beforeQuery = server.split(/[?#]/, 1)[0];
+        // A URL the parser refused (a port over 65535) is read past its scheme
+        // like any other authority, never by the last `@` of its path.
+        const beforeQuery = server.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, '').split(/[?#]/, 1)[0];
         // The authority ends at the first `/` (an `@` in the path is path).
-        // Only when that reading gives no host (`alice:p/ss@minio.lan`, a
-        // password with an unencoded `/`) is the host taken after the last `@`.
         const authority = beforeQuery.split('/', 1)[0];
-        const direct = authority.includes('@') ? null : serverHost(authority);
-        if (direct !== null && isHostLiteral(direct)) return direct;
-        const afterUserinfo = beforeQuery.slice(beforeQuery.lastIndexOf('@') + 1);
-        host = serverHost(afterUserinfo.split('/', 1)[0]);
+        if (authority.includes('@')) {
+            // `alice:p@x/y@minio.lan`: the password may run past the `/`.
+            if (beforeQuery.indexOf('@', authority.length) !== -1) return null;
+            host = serverHost(authority.slice(authority.lastIndexOf('@') + 1));
+        } else {
+            const named = logHost(serverHost(authority));
+            if (named !== null) return named;
+            // No host there: only a `user:password` start (`alice:p/ss@...`,
+            // a password with an unencoded `/`) is read on, and only when one
+            // `@` alone can end it. Anything else (`bad host/x@y`, or two
+            // `@` that leave the end of the credentials unknown) names none.
+            const ats = beforeQuery.split('@').length - 1;
+            if (ats !== 1 || !/^[^\s:]*:\S*$/.test(authority)) return null;
+            host = serverHost(beforeQuery.slice(beforeQuery.indexOf('@') + 1).split('/', 1)[0]);
+        }
     }
-    return isHostLiteral(host) ? host : null;
+    return logHost(host);
 }
 
 /** How long the DNS row may hold a connect before it gives up waiting. */
@@ -116,16 +136,17 @@ export function settleDnsLookup(
             resolve(outcome);
         };
         // Handled first: a lookup that rejects after the wait stopped is
-        // still a handled rejection.
+        // still a handled rejection. A cancel that lands between two polls
+        // still wins over the answer.
         lookup.then(
-            (ip) => finish({ kind: 'resolved', ip }),
-            (error) => finish({ kind: 'failed', error: String(error) }),
+            (ip) => finish(stopped() ? { kind: 'stopped' } : { kind: 'resolved', ip }),
+            (error) => finish(stopped() ? { kind: 'stopped' } : { kind: 'failed', error: String(error) }),
         );
         if (stopped()) {
             finish({ kind: 'stopped' });
             return;
         }
-        timer = setTimeout(() => finish({ kind: 'timed_out' }), timeoutMs);
+        timer = setTimeout(() => finish(stopped() ? { kind: 'stopped' } : { kind: 'timed_out' }), timeoutMs);
         poll = setInterval(() => { if (stopped()) finish({ kind: 'stopped' }); }, pollMs);
     });
 }
