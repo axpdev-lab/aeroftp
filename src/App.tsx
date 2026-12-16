@@ -590,7 +590,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
-import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './utils/connectLogHost';
+import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, localBridgeAddress, settleDnsLookup } from './utils/connectLogHost';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
@@ -8780,11 +8780,15 @@ const App: React.FC = () => {
     const dnsLogId = humanLog.logRaw('activity.dns_resolving', 'INFO', { hostname }, 'running');
     let resolvedIp: string | null = null;
     // The lookup only feeds this row: it may hold the connect at most
-    // DNS_LOG_TIMEOUT_MS, before the connect's own hard timeout is armed.
-    const outcome = await settleDnsLookup(
-      invoke<string>('resolve_hostname', { hostname, port }),
-      () => !!attemptToken && attemptCancelled(attemptToken),
-    );
+    // DNS_LOG_TIMEOUT_MS, before the connect's own hard timeout is armed. A
+    // local bridge the backend reaches on loopback is never looked up.
+    const bridgeIp = localBridgeAddress(server, port);
+    const outcome = bridgeIp
+      ? { kind: 'resolved' as const, ip: bridgeIp }
+      : await settleDnsLookup(
+        invoke<string>('resolve_hostname', { hostname, port }),
+        () => !!attemptToken && attemptCancelled(attemptToken),
+      );
     if (outcome.kind === 'resolved') {
       resolvedIp = outcome.ip;
       humanLog.updateEntry(dnsLogId, { status: 'success', message: t('activity.dns_resolved', { hostname, ip: resolvedIp }) });

@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './connectLogHost';
+import { connectLogHost, dnsLogHostname, localBridgeAddress, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './connectLogHost';
 
 const fallback = () => 'localhost';
 
@@ -88,6 +88,10 @@ describe('dnsLogHostname', () => {
         ['  https://alice:p@private-token/rest@minio.lan  ', null],
         ['https://alice:p@private-token/re\tst@minio.lan', null],
         ['https:///minio.lan/bucket', 'minio.lan'],
+        // A URL the parser takes with no host: its path is never a host.
+        ['file:///private-token.example/path', null],
+        ['custom:///private-token.example/path', null],
+        ['https:///private-token.example/path', 'private-token.example'],
         [' https://minio.lan/bucket\n', 'minio.lan'],
         ['https://alice:p@private-token#rest@minio.lan', null],
         ['alice:p@private-token?rest@minio.lan', null],
@@ -189,5 +193,28 @@ describe('settleDnsLookup', () => {
         } finally {
             process.off('unhandledRejection', onUnhandled);
         }
+    });
+});
+
+describe('localBridgeAddress', () => {
+    it.each([
+        // The Filen Desktop bridges on their own ports, as the backend matches them.
+        ['https://local.s3.filen.io:1800', 443, '127.0.0.1'],
+        ['local.s3.filen.io', 1800, '127.0.0.1'],
+        ['https://LOCAL.WEBDAV.FILEN.IO:1900/dav', 443, '127.0.0.1'],
+        // The port written in the text wins over the one the connect was given.
+        ['https://local.s3.filen.io:1801', 1800, null],
+        ['https://local.webdav.filen.io:1800', 1800, null],
+        ['https://local.s3.filen.io', 443, null],
+        // A default port written out is still the port the text names.
+        ['https://local.s3.filen.io:443', 1800, null],
+        ['http://local.webdav.filen.io:80', 1900, null],
+        // Any other host on a bridge port is an ordinary host.
+        ['https://minio.lan:1800', 1800, null],
+        ['127.0.0.1:1800', 1800, null],
+        // A text whose host is unknown names no bridge either.
+        ['https://alice:p@local.s3.filen.io/x@y', 1800, null],
+    ] as const)('%s on port %s -> %s', (server, port, expected) => {
+        expect(localBridgeAddress(server, port)).toBe(expected);
     });
 });

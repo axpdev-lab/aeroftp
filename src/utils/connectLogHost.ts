@@ -51,6 +51,54 @@ const ipv6Address = (host: string): string | null => {
 /** The host as the log names it: a DNS name, an IPv6 address, or `null`. */
 const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : ipv6Address(host));
 
+/** The host and the port written in a server text, as the log reads them. */
+interface LogAuthority {
+    host: string | null;
+    port: number | null;
+}
+
+function logAuthority(server: string): LogAuthority {
+    const none: LogAuthority = { host: null, port: null };
+    // The text as the URL parser reads it: tabs and newlines removed, spaces
+    // and control characters trimmed at both ends.
+    const text = server.replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    // `scheme://` and every further `/` or `\` the parser skips before the
+    // authority (`https:///alice@x` has the authority `alice@x`) are dropped,
+    // so that a URL the parser refuses (a port over 65535) reads like any
+    // other server text.
+    const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2}/;
+    const afterScheme = text.replace(/^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2,}/, '');
+    // The authority ends where the URL parser ends it: at the first `/`, `\`,
+    // `?` or `#`. An `@` after it is path, query or fragment.
+    const authority = afterScheme.split(/[/\\?#]/, 1)[0];
+    // `alice:p@x/y@minio.lan`, `alice:p@x?y@minio.lan`: the password may run
+    // past that delimiter, so where the credentials end is unknown, with a
+    // scheme or without one.
+    if (authority.includes('@') && afterScheme.slice(authority.length).includes('@')) return none;
+    const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+    // The port as the text writes it: the URL parser empties a scheme's
+    // default port (`https://host:443`), which still names port 443.
+    const written = /^(?:\[[^\]]*\]|[^:]*):(\d+)$/.exec(hostPort);
+    const port = written ? Number(written[1]) : null;
+    // Only text with an explicit `scheme://` is a URL: `ftp:2121` (a host
+    // named `ftp` on port 2121) would otherwise parse as the address 0.0.8.73.
+    if (scheme.test(text)) {
+        let url: URL | undefined;
+        try {
+            url = new URL(text);
+        } catch {
+            // A URL the parser refuses: read by its authority below.
+        }
+        if (url) {
+            // A URL the parser takes with no host (`file:///token/path`)
+            // names none: its path is never a host.
+            if (!url.hostname) return none;
+            return { host: logHost(url.hostname.replace(/^\[(.*)\]$/, '$1')), port };
+        }
+    }
+    return { host: logHost(serverHost(hostPort)), port };
+}
+
 /**
  * The bare hostname the connect activity log resolves and names, from a server
  * field or an endpoint: a full URL (`https://webdav.cloudme.com/path/`), a
@@ -67,37 +115,31 @@ const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : i
  * does not recognize (a fragment of a malformed credential) is ever written.
  */
 export function dnsLogHostname(server: string): string | null {
-    // The text as the URL parser reads it: tabs and newlines removed, spaces
-    // and control characters trimmed at both ends.
-    const text = server.replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
-    // `scheme://` and every further `/` or `\` the parser skips before the
-    // authority (`https:///alice@x` has the authority `alice@x`) are dropped,
-    // so that a URL the parser refuses (a port over 65535) reads like any
-    // other server text.
-    const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2}/;
-    const afterScheme = text.replace(/^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2,}/, '');
-    // The authority ends where the URL parser ends it: at the first `/`, `\`,
-    // `?` or `#`. An `@` after it is path, query or fragment.
-    const authority = afterScheme.split(/[/\\?#]/, 1)[0];
-    // `alice:p@x/y@minio.lan`, `alice:p@x?y@minio.lan`: the password may run
-    // past that delimiter, so where the credentials end is unknown, with a
-    // scheme or without one.
-    if (authority.includes('@') && afterScheme.slice(authority.length).includes('@')) return null;
-    let host: string | undefined;
-    // Only text with an explicit `scheme://` is a URL: `ftp:2121` (a host
-    // named `ftp` on port 2121) would otherwise parse as the address 0.0.8.73.
-    if (scheme.test(text)) {
-        try {
-            const hostname = new URL(text).hostname;
-            if (hostname) host = hostname.replace(/^\[(.*)\]$/, '$1');
-        } catch {
-            // A URL the parser refuses: read by its authority below.
-        }
-    }
-    if (host === undefined) {
-        host = serverHost(authority.slice(authority.lastIndexOf('@') + 1));
-    }
-    return logHost(host);
+    return logAuthority(server).host;
+}
+
+/**
+ * The local mount-app bridges that the backend reaches on loopback, by host
+ * and port, without asking the system resolver (`is_local_bridge_authority`
+ * in `local_bridge.rs`): the Filen Desktop S3 (1800) and WebDAV (1900)
+ * servers. On another port the name is an ordinary host.
+ */
+const LOCAL_BRIDGE_PORTS: ReadonlyMap<string, number> = new Map([
+    ['local.s3.filen.io', 1800],
+    ['local.webdav.filen.io', 1900],
+]);
+
+/**
+ * The loopback address of a local bridge the server text names, or `null`.
+ * The connect log names it without a lookup: the backend never resolves it,
+ * and a lookup would only tell the resolver the bridge is in use and could
+ * hold the connect for the whole DNS wait. The port written in the text
+ * wins over `port`, the one the connect was given.
+ */
+export function localBridgeAddress(server: string, port: number): string | null {
+    const { host, port: written } = logAuthority(server);
+    if (host === null) return null;
+    return LOCAL_BRIDGE_PORTS.get(host.toLowerCase()) === (written ?? port) ? '127.0.0.1' : null;
 }
 
 /** How long the DNS row may hold a connect before it gives up waiting. */
