@@ -6771,7 +6771,8 @@
             "enabled": "Links akzeptieren",
             "saved": "Gespeicherte Anmeldedaten verwenden",
             "makeDefault": "Als Standard festlegen",
-            "enableFirst": "Aktivieren Sie zuerst „Links akzeptieren“, um AeroFTP als Standard festzulegen"
+            "enableFirst": "Aktivieren Sie zuerst „Links akzeptieren“, um AeroFTP als Standard festzulegen",
+            "regionConflict": "Der Host befindet sich in der Region {hostRegion}, aber der Link verlangt die Region {region}"
         }
     }
 }

@@ -6771,7 +6771,8 @@
             "enabled": "接受链接",
             "saved": "使用已保存的凭据",
             "makeDefault": "设为默认",
-            "enableFirst": "请先开启“接受链接”，才能将 AeroFTP 设为默认"
+            "enableFirst": "请先开启“接受链接”，才能将 AeroFTP 设为默认",
+            "regionConflict": "主机位于区域 {hostRegion},但链接请求的是区域 {region}"
         }
     }
 }

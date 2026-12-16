@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderMatchesProfile, launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchFolderMatchesProfile, launchFolderToOpen, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -343,6 +343,59 @@ describe('an AWS S3 profile with an empty host field matches a launch URL by its
     expect(openSessionMatchesLaunch(agreeing, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(true);
   });
 
+  it('a regional host of any preset whose template spells the region conflicts with another explicit region', () => {
+    // Wasabi: the host spells eu-central-2 through `s3.{region}.wasabisys.com`.
+    const wasabi = awsProfile({ host: 's3.eu-central-2.wasabisys.com', providerId: 'wasabi', options: { bucket: 'b1', region: 'eu-central-2' } });
+    const wasabiReq = (region?: string) => awsReq('s3.eu-central-2.wasabisys.com', { bucket: 'b1', ...(region ? { region } : {}) });
+    expect(savedProfileMatchesLaunch(wasabi, wasabiReq('us-east-1'))).toBe(false);
+    expect(savedProfileMatchesLaunch(wasabi, wasabiReq('eu-central-2'))).toBe(true);
+    expect(savedProfileMatchesLaunch(wasabi, wasabiReq())).toBe(true);
+    expect(launchS3RegionConflict(wasabiReq('us-east-1'))).toEqual({ hostRegion: 'eu-central-2', region: 'us-east-1' });
+    expect(launchS3RegionConflict(wasabiReq('eu-central-2'))).toBeNull();
+    // A stored Wasabi profile whose region is stale (an importer's us-east-1)
+    // still signs with the region its host spells (#1506), so it is not a
+    // contradiction on the profile side, unlike an AWS regional host.
+    const imported = awsProfile({ host: 's3.eu-central-2.wasabisys.com', providerId: 'wasabi', options: { bucket: 'b1', region: 'us-east-1' } });
+    expect(savedProfileMatchesLaunch(imported, wasabiReq('eu-central-2'))).toBe(true);
+    expect(savedProfileMatchesLaunch(imported, wasabiReq('us-east-1'))).toBe(false);
+    // The open-tab matcher applies the same rule.
+    const session = { protocol: 's3', server: 's3.eu-central-2.wasabisys.com', port: 443, username: 'AKID', password: 'x', options: { bucket: 'b1', region: 'eu-central-2' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(session, wasabiReq('us-east-1'))).toBe(false);
+    expect(openSessionMatchesLaunch(session, wasabiReq('eu-central-2'))).toBe(true);
+    // The global Wasabi host spells no region: an explicit one never conflicts.
+    expect(s3HostSpelledRegion('s3.wasabisys.com')).toBeUndefined();
+    // Every AWS regional spelling the backend reads, next to the suffix.
+    for (const [host, region] of [
+      ['s3.eu-west-1.amazonaws.com', 'eu-west-1'],
+      ['s3-eu-west-1.amazonaws.com', 'eu-west-1'],
+      ['s3.dualstack.ap-south-1.amazonaws.com', 'ap-south-1'],
+      ['photos.s3.us-west-2.amazonaws.com', 'us-west-2'],
+      ['s3-us-west-2.s3.eu-west-1.amazonaws.com', 'eu-west-1'],
+      ['s3.photos.s3.eu-west-1.amazonaws.com', 'eu-west-1'],
+      ['s3.cn-north-1.amazonaws.com.cn', 'cn-north-1'],
+    ] as const) {
+      expect(s3HostSpelledRegion(host)).toBe(region);
+      expect(launchS3RegionConflict(awsReq(host, { bucket: 'b1', region: 'eu-central-1' }))).toEqual({ hostRegion: region, region: 'eu-central-1' });
+      expect(launchS3RegionConflict(awsReq(host, { bucket: 'b1', region }))).toBeNull();
+    }
+    for (const host of ['s3.amazonaws.com', 's3-external-1.amazonaws.com', 's3-us-west-2.s3.amazonaws.com', 's3.amazonaws.com.evil.example']) {
+      expect(s3HostSpelledRegion(host)).toBeUndefined();
+    }
+    // A stored side on any regional spelling with another region is contradictory.
+    const dashed = { protocol: 's3', server: 's3-eu-west-1.amazonaws.com', port: 443, username: 'AKID', password: 'x', options: { bucket: 'b1', region: 'eu-central-1' } } as ConnectionParams;
+    expect(openSessionMatchesLaunch(dashed, awsReq('s3-eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
+    expect(launchS3RegionConflict(awsReq('s3.wasabisys.com', { bucket: 'b1', region: 'eu-central-2' }))).toBeNull();
+    // Every preset template of the shared table, read back the same way.
+    expect(s3HostSpelledRegion('s3.us-south.cloud-object-storage.appdomain.cloud')).toBe('us-south');
+    expect(s3HostSpelledRegion('nyc3.digitaloceanspaces.com')).toBe('nyc3');
+    expect(s3HostSpelledRegion('oss-cn-hangzhou.aliyuncs.com')).toBe('cn-hangzhou');
+    expect(s3HostSpelledRegion('S3.EU-WEST-1.AMAZONAWS.COM')).toBe('eu-west-1');
+    // A custom endpoint, or a lookalike outside the preset's domain, spells none.
+    expect(s3HostSpelledRegion('s3.eu-central-2.wasabisys.com.example')).toBeUndefined();
+    expect(s3HostSpelledRegion('minio.lan')).toBeUndefined();
+    expect(launchS3RegionConflict(awsReq('minio.lan', { bucket: 'b1', region: 'us-east-1' }))).toBeNull();
+  });
+
   it('dials a portless endpoint on the scheme default when no port is configured', () => {
     // No configured port: the backend leaves the scheme's own default, 80
     // for `http:`, 443 for `https:` (the scheme an endpoint without one
@@ -382,6 +435,17 @@ describe('an AWS S3 profile with an empty host field matches a launch URL by its
     expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b2' }))).toBe(false);
     expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }, { username: 'OTHER' }))).toBe(false);
   });
+
+  it('resolves the connect region of a link over the matched profile the way the connect merges them', () => {
+    // The link's options win over the profile's, the profile's preset over the link's.
+    const req = awsReq('s3.amazonaws.com', { bucket: 'b1' }, { providerId: 'amazon-s3' });
+    expect(launchS3Location(req).signingRegion).toBe('us-east-1');
+    expect(launchS3Location(req, { providerId: 'amazon-s3', options: { bucket: 'b1', region: 'eu-north-1' } }).signingRegion).toBe('eu-north-1');
+    const stated = awsReq('s3.amazonaws.com', { bucket: 'b1', region: 'eu-central-1' }, { providerId: 'amazon-s3' });
+    expect(launchS3Location(stated, { providerId: 'amazon-s3', options: { bucket: 'b1', region: 'eu-north-1' } }).signingRegion).toBe('eu-central-1');
+    // An explicit preset host signs with the region it spells.
+    expect(launchS3Location(awsReq('s3.eu-central-2.wasabisys.com', { bucket: 'b1', region: 'us-east-1' }, { providerId: 'wasabi' })).signingRegion).toBe('eu-central-2');
+  });
 });
 
 describe('launchFolderToOpen', () => {
@@ -406,10 +470,12 @@ describe('launchFolderToOpen', () => {
     expect(saved).toContain('profileConnector.current(matched.id, scope)');
     expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\);\s*$/);
     const remote = body('openRemoteUrlSession');
-    // The open tab reads the link's own path: a link with no folder carries
-    // none (open_request.rs) and leaves the tab where it is.
-    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*const folder = launchFolderToOpen\(req\.initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, targetProtocol, existingSession\.id\);/);
-    expect(remote).toContain('await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });');
+    // The open tab reads the link's own path on a trusted launch: a link
+    // with no folder carries none (open_request.rs) and leaves the tab where
+    // it is. An OS link opens the folder its dialog showed, in the open tab
+    // and on a fresh connect alike.
+    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;(\s*\/\/[^\n]*)*\s*const folder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchFolderToOpen\(req\.initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toContain('await connectToFtp(params, { initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile) });');
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);

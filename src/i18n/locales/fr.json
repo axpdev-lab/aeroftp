@@ -6771,7 +6771,8 @@
             "enabled": "Accepter les liens",
             "saved": "Utiliser les identifiants enregistrés",
             "makeDefault": "Définir par défaut",
-            "enableFirst": "Activez d'abord « Accepter les liens » pour définir AeroFTP par défaut"
+            "enableFirst": "Activez d'abord « Accepter les liens » pour définir AeroFTP par défaut",
+            "regionConflict": "L'hôte se trouve dans la région {hostRegion}, mais le lien demande la région {region}"
         }
     }
 }

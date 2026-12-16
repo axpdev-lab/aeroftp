@@ -6771,7 +6771,8 @@
             "enabled": "Akceptuj linki",
             "saved": "Użyj zapisanych danych logowania",
             "makeDefault": "Ustaw jako domyślną",
-            "enableFirst": "Najpierw włącz „Akceptuj linki”, aby ustawić AeroFTP jako domyślną aplikację"
+            "enableFirst": "Najpierw włącz „Akceptuj linki”, aby ustawić AeroFTP jako domyślną aplikację",
+            "regionConflict": "Host znajduje się w regionie {hostRegion}, ale link żąda regionu {region}"
         }
     }
 }

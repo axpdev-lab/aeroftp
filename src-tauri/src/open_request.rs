@@ -29,6 +29,8 @@ pub const OPEN_REQUEST_EVENT: &str = "open-request";
 /// the queue only means nobody is draining it, and the newest entries win.
 const MAX_PENDING: usize = 256;
 
+/// Process-wide, like [`EXTERNAL_PENDING`]: a test that delivers to or drains
+/// either queue holds `test_env::lock()` from its setup to its last assertion.
 static PENDING: Mutex<Vec<OpenRequest>> = Mutex::new(Vec::new());
 
 /// OS-handler deliveries (`origin` [`LaunchOrigin::UrlHandler`]) sit in
@@ -710,12 +712,7 @@ const INTERNAL_OPTIONS_WITH_VALUE: &[&str] =
 /// honors `--profile` or any other flag. Either flag anywhere but first
 /// fails the whole argv closed, as main.rs does before startup.
 pub fn from_argv<S: AsRef<str>>(argv: &[S], cwd: Option<&Path>) -> Vec<OpenRequest> {
-    let handler_flag = |arg: &str| {
-        ["--url-handler", "--desktop-open"]
-            .iter()
-            .any(|flag| arg == *flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
-    };
-    if argv.iter().skip(2).any(|arg| handler_flag(arg.as_ref())) {
+    if argv.iter().skip(2).any(|arg| is_handler_flag(arg.as_ref())) {
         return Vec::new();
     }
     let mut requests = Vec::new();
@@ -777,6 +774,21 @@ pub fn from_argv<S: AsRef<str>>(argv: &[S], cwd: Option<&Path>) -> Vec<OpenReque
         requests.extend(classify(arg, cwd));
     }
     requests
+}
+
+/// `--url-handler` or `--desktop-open`, alone or in its `=` spelling.
+fn is_handler_flag(arg: &str) -> bool {
+    ["--url-handler", "--desktop-open"]
+        .iter()
+        .any(|flag| arg == *flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
+}
+
+/// Whether `argv` is an OS handler launch: one of the handler flags among its
+/// arguments (`argv[0]` skipped), well formed or not. Such a launch exists
+/// only to open what it names, so when [`from_argv`] accepts nothing from it
+/// the running app is left as it is.
+pub fn is_handler_launch<S: AsRef<str>>(argv: &[S]) -> bool {
+    argv.iter().skip(1).any(|arg| is_handler_flag(arg.as_ref()))
 }
 
 /// Add one delivery to the queue. The bound trims only what was already
@@ -858,16 +870,31 @@ pub fn deliver<R: tauri::Runtime>(app: &AppHandle<R>, requests: Vec<OpenRequest>
     }
 }
 
+/// Set when a raise found no main window yet: the boot that builds it shows
+/// it then (see [`take_deferred_raise`]).
+static RAISE_DEFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Bring the main window forward for a file opened while the app runs,
 /// including from the tray: what the file opens must be visible. Window
 /// calls go through Tauri's main-thread message path, so this is safe from
-/// the single-instance D-Bus thread.
+/// the single-instance D-Bus thread. Before the main window exists (a launch
+/// handled during the startup, or one that boots the window on demand) the
+/// raise is kept, and the boot that builds the window shows it even where
+/// the startup would keep it hidden.
 pub fn raise_main_window<R: tauri::Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+    } else {
+        RAISE_DEFERRED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+/// Takes the raise a launch asked for before the main window existed: true
+/// once per such raise.
+pub fn take_deferred_raise() -> bool {
+    RAISE_DEFERRED.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Drain the queue. Called by the main window when it can act on the
@@ -1073,6 +1100,10 @@ mod tests {
 
     #[test]
     fn each_entry_is_taken_once_and_the_queue_is_bounded() {
+        // The real queues are process-wide: held from the setup to the last
+        // assertion, like every other test that delivers to or drains them.
+        let _guard = crate::test_env::lock();
+        EXTERNAL_PENDING.lock().unwrap().clear();
         let entry = |n: usize| OpenRequest {
             kind: OpenKind::Local,
             path: format!("/q/{n}"),
@@ -2236,6 +2267,9 @@ mod tests {
                     "s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-central-1",
                     // absent: a preset template host names it
                     "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1",
+                    // conflict on a preset template host: the explicit region
+                    // is kept as written
+                    "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1&region=us-east-1",
                 ]
                 .iter()
                 .map(|url| {
@@ -2262,6 +2296,7 @@ mod tests {
                 assert_eq!(region(2), "eu-central-1");
                 assert_eq!(region(3), "eu-central-1");
                 assert_eq!(region(4), "eu-central-2");
+                assert_eq!(region(5), "us-east-1");
                 assert_eq!(cases[0]["request"]["providerId"], "amazon-s3");
                 assert_eq!(cases[0]["request"]["options"]["bucket"], "b1");
                 // A token nested in the endpoint refuses the link outright.

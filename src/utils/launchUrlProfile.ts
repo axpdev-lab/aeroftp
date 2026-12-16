@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { connectionProtocol } from '../providers/connectionManifest';
-import { resolveProfileS3Location } from '../providers/registry';
+import { resolveProfileS3Location, s3RegionFromPresetHost } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
@@ -124,10 +124,35 @@ const launchEndpoint = (req: OpenRequest) => {
 /** The AWS region an S3 host names, lowercased: `s3.eu-west-1.amazonaws.com`
  *  names `eu-west-1`, the global `s3.amazonaws.com` names `us-east-1`, any
  *  other host names none. */
+/** The region an AWS regional S3 host spells, read next to the AWS suffix
+ *  as the backend reads it (`aws_region_from_host` in launch_url.rs):
+ *  `s3.<region>`, `s3-<region>`, `s3.dualstack.<region>`, also behind a
+ *  virtual-hosted bucket, on `.amazonaws.com` and `.amazonaws.com.cn`. A
+ *  bucket label that looks like an endpoint does not count; the global host
+ *  spells none. */
+const awsRegionalHostRegion = (host: string): string | undefined => {
+  const value = host.toLowerCase();
+  const stem = value.endsWith('.amazonaws.com.cn')
+    ? value.slice(0, -'.amazonaws.com.cn'.length)
+    : value.endsWith('.amazonaws.com') ? value.slice(0, -'.amazonaws.com'.length) : undefined;
+  if (!stem) return undefined;
+  const labels = stem.split('.').reverse();
+  const last = labels[0];
+  let region: string | undefined;
+  if (last.startsWith('s3-')) region = last.slice(3);
+  else if (labels[1] === 's3') region = last;
+  else if (labels[1] === 'dualstack' && labels[2] === 's3') region = last;
+  if (!region) return undefined;
+  const parts = region.split('-');
+  const valid = parts.length >= 3
+    && parts.every(part => /^[a-z0-9]+$/.test(part))
+    && /^[0-9]+$/.test(parts[parts.length - 1]);
+  return valid ? region : undefined;
+};
+
 const awsRegionFromHost = (host: string): string | undefined => {
   if (host === 's3.amazonaws.com') return 'us-east-1';
-  const regional = /^s3\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?$/.exec(host);
-  return regional ? regional[1] : undefined;
+  return awsRegionalHostRegion(host);
 };
 
 /** The AWS host a region is matched by: the global endpoint for `us-east-1`,
@@ -198,17 +223,58 @@ const sideHostPort = (
   return { host: awsHostForRegion(region), port: fallbackPort };
 };
 
-/** Whether an S3 side's regional host and its explicit `region` option name
- *  different regions: `s3://k@s3.eu-west-1.amazonaws.com/?region=eu-central-1`
- *  is contradictory and must not match a eu-west-1 profile. The global host
- *  `s3.amazonaws.com` names no region of its own (an explicit `region` picks
- *  the regional endpoint there), so it never conflicts. */
+/** The region an S3 host itself spells, lowercased: an AWS regional host
+ *  (`s3.eu-west-1.amazonaws.com`), or a host built from the `{region}`
+ *  template of the preset the shared table assigns it
+ *  (`s3.eu-central-2.wasabisys.com`). A global host (`s3.amazonaws.com`,
+ *  `s3.wasabisys.com`) or a custom endpoint spells none. */
+export const s3HostSpelledRegion = (host: string | undefined): string | undefined => {
+  const value = (host || '').trim().toLowerCase();
+  if (!value) return undefined;
+  return awsRegionalHostRegion(value) ?? s3RegionFromPresetHost(value)?.toLowerCase();
+};
+
+/** Whether a stored S3 side (a saved profile, an open session) is
+ *  self-contradictory: an AWS regional host with another `region` option.
+ *  The connection signs with that option there (an AWS host is not an
+ *  explicit endpoint), so the side names two regions at once. A preset host
+ *  that spells its region (`s3.eu-central-2.wasabisys.com`) is an explicit
+ *  endpoint whose region wins over a stale stored one (an importer's
+ *  `us-east-1`, #1506), so it is not a conflict on a stored side. The global
+ *  host names no region of its own, so it never conflicts. */
 const sideRegionConflict = (host: string, regionOption: string | undefined): boolean => {
   const explicit = (regionOption || '').trim().toLowerCase();
   if (!explicit) return false;
-  const regional = /^s3\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?$/.exec(host);
-  return !!regional && regional[1] !== explicit;
+  const regional = awsRegionalHostRegion(host);
+  return regional !== undefined && regional !== explicit;
 };
+
+/** The region an S3 launch link's host spells and the explicit `region` it
+ *  states, when the two disagree (`s3.eu-west-1.amazonaws.com` or
+ *  `s3.eu-central-2.wasabisys.com` with a `?region=` naming another one);
+ *  null when they agree, either is absent, or the link is not S3. Unlike a
+ *  stored side, a link that contradicts itself is untrusted input: it never
+ *  reuses a saved profile or an open tab, and the confirmation flags it. */
+export const launchS3RegionConflict = (req: OpenRequest): { hostRegion: string; region: string } | null => {
+  if ((req.protocol || '').toLowerCase() !== 's3') return null;
+  const region = typeof req.options?.region === 'string' ? req.options.region.trim() : '';
+  const hostRegion = s3HostSpelledRegion(req.server);
+  if (!region || hostRegion === undefined || hostRegion === region.toLowerCase()) return null;
+  return { hostRegion, region };
+};
+
+/** Endpoint and signing region the connect of an S3 launch link uses, from
+ *  the shared resolver (`resolveProfileS3Location`) over the same inputs
+ *  `openRemoteUrlSession` hands `connectToFtp`: the link's server, its options
+ *  over the matched profile's, and the profile's preset over the link's. */
+export const launchS3Location = (
+  req: OpenRequest,
+  profile?: Pick<ServerProfile, 'providerId' | 'options'> | null,
+) => resolveProfileS3Location(
+  profile ? (profile.providerId ?? req.providerId) : req.providerId,
+  profile ? { ...profile.options, ...req.options } : req.options,
+  req.server,
+);
 
 type S3LocationSide = {
   host?: string;
@@ -254,7 +320,7 @@ export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequ
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
     && !sideRegionConflict((params.server || '').toLowerCase(), params.options?.region)
-    && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
+    && !launchS3RegionConflict(req)
     && (params.options?.bucket || '') === target.bucket
     && normalizedEndpoint(params.options?.endpoint) === target.endpoint
     && (params.options?.githubBranch || '') === target.branch
@@ -346,7 +412,7 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
     && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region)
-    && !sideRegionConflict((req.server || '').toLowerCase(), req.options?.region)
+    && !launchS3RegionConflict(req)
     && !launchDowngradesProfileTransport(profile, req, protocol, side.port)
     && effectiveUsername(target.protocol, profile.username) === target.username
     && (!target.bucket || (profile.options?.bucket || '') === target.bucket)

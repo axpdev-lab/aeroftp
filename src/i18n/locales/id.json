@@ -6771,7 +6771,8 @@
             "enabled": "Terima tautan",
             "saved": "Gunakan kredensial tersimpan",
             "makeDefault": "Jadikan default",
-            "enableFirst": "Aktifkan \"Terima tautan\" terlebih dahulu untuk menjadikan AeroFTP sebagai default"
+            "enableFirst": "Aktifkan \"Terima tautan\" terlebih dahulu untuk menjadikan AeroFTP sebagai default",
+            "regionConflict": "Host berada di wilayah {hostRegion}, tetapi tautan meminta wilayah {region}"
         }
     }
 }

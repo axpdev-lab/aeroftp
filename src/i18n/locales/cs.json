@@ -6771,7 +6771,8 @@
             "enabled": "Přijímat odkazy",
             "saved": "Používat uložené přihlašovací údaje",
             "makeDefault": "Nastavit jako výchozí",
-            "enableFirst": "Nejprve zapněte „Přijímat odkazy“, aby bylo možné nastavit AeroFTP jako výchozí"
+            "enableFirst": "Nejprve zapněte „Přijímat odkazy“, aby bylo možné nastavit AeroFTP jako výchozí",
+            "regionConflict": "Hostitel je v regionu {hostRegion}, ale odkaz žádá region {region}"
         }
     }
 }

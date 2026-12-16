@@ -6771,7 +6771,8 @@
             "enabled": "Priimti nuorodas",
             "saved": "Naudoti išsaugotus prisijungimo duomenis",
             "makeDefault": "Nustatyti kaip numatytąjį",
-            "enableFirst": "Pirmiausia įjunkite „Priimti nuorodas“, kad galėtumėte nustatyti AeroFTP kaip numatytąją programą"
+            "enableFirst": "Pirmiausia įjunkite „Priimti nuorodas“, kad galėtumėte nustatyti AeroFTP kaip numatytąją programą",
+            "regionConflict": "Serveris yra regione {hostRegion}, bet nuoroda prašo regiono {region}"
         }
     }
 }

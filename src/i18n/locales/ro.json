@@ -6771,7 +6771,8 @@
             "enabled": "Acceptă linkuri",
             "saved": "Folosește acreditările salvate",
             "makeDefault": "Setează ca implicit",
-            "enableFirst": "Activați mai întâi „Acceptă linkuri” pentru a seta AeroFTP ca implicit"
+            "enableFirst": "Activați mai întâi „Acceptă linkuri” pentru a seta AeroFTP ca implicit",
+            "regionConflict": "Gazda se află în regiunea {hostRegion}, dar linkul solicită regiunea {region}"
         }
     }
 }

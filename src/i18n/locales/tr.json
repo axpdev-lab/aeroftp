@@ -6771,7 +6771,8 @@
             "enabled": "Bağlantıları kabul et",
             "saved": "Kaydedilmiş kimlik bilgilerini kullan",
             "makeDefault": "Varsayılan yap",
-            "enableFirst": "AeroFTP'yi varsayılan yapmak için önce \"Bağlantıları kabul et\" seçeneğini açın"
+            "enableFirst": "AeroFTP'yi varsayılan yapmak için önce \"Bağlantıları kabul et\" seçeneğini açın",
+            "regionConflict": "Ana makine {hostRegion} bölgesinde, ancak bağlantı {region} bölgesini istiyor"
         }
     }
 }

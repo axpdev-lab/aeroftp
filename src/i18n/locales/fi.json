@@ -6771,7 +6771,8 @@
             "enabled": "Hyväksy linkit",
             "saved": "Käytä tallennettuja kirjautumistietoja",
             "makeDefault": "Aseta oletukseksi",
-            "enableFirst": "Ota ensin käyttöön ”Hyväksy linkit”, jotta voit asettaa AeroFTP:n oletukseksi"
+            "enableFirst": "Ota ensin käyttöön ”Hyväksy linkit”, jotta voit asettaa AeroFTP:n oletukseksi",
+            "regionConflict": "Isäntä on alueella {hostRegion}, mutta linkki pyytää aluetta {region}"
         }
     }
 }

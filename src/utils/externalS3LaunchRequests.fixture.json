@@ -103,5 +103,26 @@
       "username": "KEY"
     },
     "url": "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1"
+  },
+  {
+    "request": {
+      "folder": "/",
+      "initialPath": "/",
+      "isDir": true,
+      "kind": "remoteUrl",
+      "name": "",
+      "options": {
+        "bucket": "b1",
+        "region": "us-east-1"
+      },
+      "origin": "urlHandler",
+      "path": "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1&region=us-east-1",
+      "port": 443,
+      "protocol": "s3",
+      "providerId": "wasabi",
+      "server": "s3.eu-central-2.wasabisys.com",
+      "username": "KEY"
+    },
+    "url": "s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1&region=us-east-1"
   }
 ]

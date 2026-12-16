@@ -33,7 +33,7 @@ import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
 import { connectionProtocol, getConnectionPreset } from './providers/connectionManifest';
-import { launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
+import { launchFolderToOpen, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
 import { protocolDisplayName } from './utils/protocolDisplayName';
 import { pickFile } from './utils/pickPath';
 import { homeDir, downloadDir } from '@tauri-apps/api/path';
@@ -20330,7 +20330,7 @@ const App: React.FC = () => {
   // until the user consents in ExternalUrlConfirm, even when a session
   // already matches the link. CLI (`aeroftp <url>`) and Connect-to-URL
   // launches are trusted and keep the direct path.
-  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null; matchedProfileStart: string | null } | null>(null);
+  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null; matchedProfileStart: string | null; s3SigningRegion: string | null } | null>(null);
   // One dialog at a time: every external request chains onto this promise,
   // so a second link waits for the first one's answer.
   const externalUrlConfirmChainRef = useRef<Promise<unknown>>(Promise.resolve());
@@ -20378,6 +20378,8 @@ const App: React.FC = () => {
           matchedProfileName: match?.name ?? null,
           matchedProfileId: match?.id ?? null,
           matchedProfileStart: match ? launchStartFolder(undefined, match) : null,
+          // The region the connect signs with, over the same profile.
+          s3SigningRegion: req.protocol === 's3' ? launchS3Location(req, match).signingRegion : null,
         });
       });
     });
@@ -20480,7 +20482,9 @@ const App: React.FC = () => {
       setShowLocalPreview(false);
       if (!await switchSession(existingSession.id)) return;
       if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
-      const folder = launchFolderToOpen(req.initialPath);
+      // An OS link opens the folder its dialog showed, even in a tab that
+      // is elsewhere; a trusted launch that names none leaves the tab there.
+      const folder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
       if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
       return;
     }
@@ -20497,7 +20501,7 @@ const App: React.FC = () => {
     // link re-checks readiness once more, so a lock that arrived meanwhile
     // stops it.
     if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
-    await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });
+    await connectToFtp(params, { initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile) });
   };
 
   const handleOpenRequests = async (requests: OpenRequest[]) => {
@@ -22233,6 +22237,7 @@ const App: React.FC = () => {
             matchedProfileName={externalUrlConfirm.matchedProfileName}
             matchedProfileId={externalUrlConfirm.matchedProfileId}
             matchedProfileStart={externalUrlConfirm.matchedProfileStart}
+            s3SigningRegion={externalUrlConfirm.s3SigningRegion}
             onConfirm={(answer) => settleExternalUrlConfirm(answer)}
             onCancel={() => settleExternalUrlConfirm(null)}
           />

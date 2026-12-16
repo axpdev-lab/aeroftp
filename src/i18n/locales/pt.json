@@ -6771,7 +6771,8 @@
             "enabled": "Aceitar links",
             "saved": "Usar credenciais salvas",
             "makeDefault": "Definir como padrão",
-            "enableFirst": "Ative \"Aceitar links\" primeiro para definir o AeroFTP como padrão"
+            "enableFirst": "Ative \"Aceitar links\" primeiro para definir o AeroFTP como padrão",
+            "regionConflict": "O host está na região {hostRegion}, mas o link pede a região {region}"
         }
     }
 }

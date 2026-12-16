@@ -6771,7 +6771,8 @@
             "enabled": "Terima pautan",
             "saved": "Gunakan kelayakan yang disimpan",
             "makeDefault": "Tetapkan sebagai lalai",
-            "enableFirst": "Hidupkan \"Terima pautan\" terlebih dahulu untuk menetapkan AeroFTP sebagai lalai"
+            "enableFirst": "Hidupkan \"Terima pautan\" terlebih dahulu untuk menetapkan AeroFTP sebagai lalai",
+            "regionConflict": "Hos berada di rantau {hostRegion}, tetapi pautan meminta rantau {region}"
         }
     }
 }

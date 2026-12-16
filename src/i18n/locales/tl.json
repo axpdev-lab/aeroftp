@@ -6790,7 +6790,8 @@
             "enabled": "Tanggapin ang mga link",
             "saved": "Gamitin ang mga naka-save na credential",
             "makeDefault": "Itakda bilang default",
-            "enableFirst": "I-on muna ang \"Tanggapin ang mga link\" para maitakda ang AeroFTP bilang default"
+            "enableFirst": "I-on muna ang \"Tanggapin ang mga link\" para maitakda ang AeroFTP bilang default",
+            "regionConflict": "Ang host ay nasa rehiyong {hostRegion}, ngunit ang link ay humihingi ng rehiyong {region}"
         }
     }
 }

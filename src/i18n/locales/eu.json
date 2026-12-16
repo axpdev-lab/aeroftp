@@ -6790,7 +6790,8 @@
             "enabled": "Onartu estekak",
             "saved": "Erabili gordetako kredentzialak",
             "makeDefault": "Ezarri lehenetsi gisa",
-            "enableFirst": "Aktibatu lehenik «Onartu estekak» AeroFTP lehenetsi gisa ezartzeko"
+            "enableFirst": "Aktibatu lehenik «Onartu estekak» AeroFTP lehenetsi gisa ezartzeko",
+            "regionConflict": "Ostalaria {hostRegion} eskualdean dago, baina estekak {region} eskualdea eskatzen du"
         }
     }
 }

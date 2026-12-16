@@ -41,4 +41,18 @@ describe('external S3 link requests', () => {
     expect(savedProfileMatchesLaunch(awsProfile('eu-west-1'), request('s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1'))).toBe(true);
     expect(savedProfileMatchesLaunch(awsProfile('eu-west-1'), request('s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-west-1'))).toBe(true);
   });
+
+  it('a regional Wasabi host contradicting its explicit region reuses no saved profile, the valid one still does', () => {
+    const wasabiProfile = (region: string): ServerProfile => ({
+      id: `wasabi-${region}`, name: 'Wasabi', protocol: 's3', host: 's3.eu-central-2.wasabisys.com', port: 443, username: 'KEY',
+      providerId: 'wasabi', options: { bucket: 'b1', region },
+    } as ServerProfile);
+    // The second carries an importer's stale region: its host still wins.
+    const saved = [wasabiProfile('eu-central-2'), wasabiProfile('us-east-1')];
+    const conflict = request('s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1&region=us-east-1');
+    expect(conflict.options?.region).toBe('us-east-1');
+    expect(saved.filter(p => savedProfileMatchesLaunch(p, conflict))).toEqual([]);
+    const valid = request('s3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1');
+    expect(saved.filter(p => savedProfileMatchesLaunch(p, valid)).map(p => p.id)).toEqual(['wasabi-eu-central-2', 'wasabi-us-east-1']);
+  });
 });

@@ -6771,7 +6771,8 @@
             "enabled": "Links accepteren",
             "saved": "Opgeslagen inloggegevens gebruiken",
             "makeDefault": "Instellen als standaard",
-            "enableFirst": "Schakel eerst \"Links accepteren\" in om AeroFTP als standaard in te stellen"
+            "enableFirst": "Schakel eerst \"Links accepteren\" in om AeroFTP als standaard in te stellen",
+            "regionConflict": "De host bevindt zich in regio {hostRegion}, maar de link vraagt om regio {region}"
         }
     }
 }

@@ -934,7 +934,10 @@ fn mask_raw_password(raw: &str) -> String {
 /// The region an AWS S3 host name spells: `s3.<region>.amazonaws.com`,
 /// `s3-<region>.amazonaws.com`, `s3.dualstack.<region>.amazonaws.com`, the
 /// same behind a virtual-hosted bucket, and the `.amazonaws.com.cn` hosts.
-/// The global `s3.amazonaws.com` names none.
+/// The global `s3.amazonaws.com` names none. The region is read from the
+/// labels right before the service suffix, so a bucket label that looks like
+/// an endpoint (`s3-us-west-2.s3.eu-west-1...`, `s3.photos.s3...`) is never
+/// taken for one.
 fn aws_region_from_host(endpoint: &str) -> Option<String> {
     let host = endpoint
         .split_once("://")
@@ -945,20 +948,16 @@ fn aws_region_from_host(endpoint: &str) -> Option<String> {
     let stem = host
         .strip_suffix(".amazonaws.com")
         .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
-    let labels: Vec<&str> = stem.split('.').collect();
-    let region = labels.iter().enumerate().find_map(|(i, label)| {
-        if *label == "s3" {
-            let next = labels.get(i + 1)?;
-            let next = if *next == "dualstack" {
-                labels.get(i + 2)?
-            } else {
-                next
-            };
-            Some(*next)
-        } else {
-            label.strip_prefix("s3-")
-        }
-    })?;
+    let mut labels = stem.rsplit('.');
+    let last = labels.next()?;
+    let region = match last.strip_prefix("s3-") {
+        Some(region) => region,
+        None => match labels.next()? {
+            "s3" => last,
+            "dualstack" if labels.next()? == "s3" => last,
+            _ => return None,
+        },
+    };
     let parts: Vec<&str> = region.split('-').collect();
     let valid = parts.len() >= 3
         && parts.iter().all(|part| {
@@ -1103,6 +1102,9 @@ mod tests {
             ("s3-eu-west-1.amazonaws.com", Some("eu-west-1")),
             ("s3.dualstack.ap-south-1.amazonaws.com", Some("ap-south-1")),
             ("photos.s3.us-west-2.amazonaws.com", Some("us-west-2")),
+            ("s3-us-west-2.s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3.photos.s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3-us-west-2.s3.amazonaws.com", None),
             (
                 "https://s3.us-gov-west-1.amazonaws.com:443/x",
                 Some("us-gov-west-1"),

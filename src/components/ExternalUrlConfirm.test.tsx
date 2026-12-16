@@ -7,11 +7,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ExternalUrlConfirm, externalUrlTransportInsecure, type ExternalUrlConfirmAnswer } from './ExternalUrlConfirm';
 import type { OpenRequest } from '../types';
+import s3Cases from '../utils/externalS3LaunchRequests.fixture.json';
+import { launchS3Location } from '../utils/launchUrlProfile';
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock('@tauri-apps/api/core', () => ({ invoke }));
 vi.mock('../i18n', () => ({
-    useTranslation: () => (key: string) => key,
+    useTranslation: () => (key: string, params?: Record<string, string>) =>
+        params ? `${key} ${JSON.stringify(params)}` : key,
 }));
 vi.mock('../utils/serverProfileStore', () => ({ PROFILES_CHANGED_EVENT: 'aeroftp-profiles-changed' }));
 
@@ -133,7 +136,7 @@ describe('ExternalUrlConfirm', () => {
         expect(host.textContent).not.toContain('secret-pw');
         await clickOpen();
         expect(onConfirm).toHaveBeenCalledTimes(1);
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', password: '', username: 'alice' });
     });
 
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
@@ -143,7 +146,7 @@ describe('ExternalUrlConfirm', () => {
         });
         expect(host.textContent).toContain('/srv/www');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', password: '', username: 'alice' });
     });
 
     it('an unmatched link gets a real controlled masked password input; the carried secret never reaches the DOM', async () => {
@@ -158,7 +161,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(input!, 'hunter2');
         expect(input!.value).toBe('hunter2');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, password: 'hunter2', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', password: 'hunter2', username: 'alice' });
     });
 
     it('a blank password field answers no password, never one the payload carries', async () => {
@@ -187,7 +190,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(keyInput!, 'AKIA-TYPED');
         setInputValue(passwordInput()!, 's3-secret');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, password: 's3-secret', username: 'AKIA-TYPED' });
+        expect(lastAnswer(onConfirm)).toMatchObject({ profileId: null, profileStart: null, password: 's3-secret', username: 'AKIA-TYPED' });
     });
 
     it('S3 with a supplied access key ID shows only the password input and answers the link username', async () => {
@@ -276,6 +279,20 @@ describe('ExternalUrlConfirm', () => {
         expect(document.activeElement).toBe(open);
     });
 
+    it('the destination is a focusable region named by the dialog title, so the keyboard can scroll it', async () => {
+        await render();
+        const destination = host.querySelector<HTMLElement>('[data-external-url-destination]')!;
+        expect(destination.tabIndex).toBe(0);
+        expect(destination.getAttribute('tabindex')).toBe('0');
+        expect(destination.getAttribute('role')).toBe('region');
+        const labelledBy = destination.getAttribute('aria-labelledby')!;
+        expect(document.getElementById(labelledBy)?.textContent).toBe('urlHandlers.confirm');
+        act(() => { destination.focus(); });
+        expect(document.activeElement).toBe(destination);
+        // The measured keyboard scroll (PageDown / End) in a real browser is
+        // `npm run proof:url-confirm-layout`.
+    });
+
     it('Escape cancels, the X cancels, Cancel cancels, Open confirms', async () => {
         const { onConfirm, onCancel } = await render();
         key(window, 'Escape');
@@ -309,6 +326,60 @@ describe('ExternalUrlConfirm', () => {
         expect(event.defaultPrevented).toBe(true);
         expect(onConfirm).not.toHaveBeenCalled();
         stray.remove();
+    });
+
+    describe('S3 region', () => {
+        const s3Request = (url: string): OpenRequest => {
+            const found = (s3Cases as Array<{ url: string; request: OpenRequest }>).find(c => c.url === url);
+            if (!found) throw new Error(`no fixture case for ${url}`);
+            return found.request;
+        };
+        const rowValue = (label: string) => {
+            const dt = Array.from(host.querySelectorAll('dt')).find(d => d.textContent === label);
+            return dt?.nextElementSibling?.textContent ?? null;
+        };
+        const conflictFlag = () => host.querySelector('[data-external-url-region-conflict]');
+
+        it('flags a host whose region contradicts the stated one and shows the region the connect signs with', async () => {
+            await render({ request: s3Request('s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-central-1') });
+            expect(rowValue('settings.host')).toBe('s3.eu-west-1.amazonaws.com');
+            expect(rowValue('settings.region')).toBe('eu-central-1');
+            expect(conflictFlag()?.textContent).toBe('urlHandlers.regionConflict {"hostRegion":"eu-west-1","region":"eu-central-1"}');
+            // The flag stays outside the scrolling destination, always visible.
+            expect(host.querySelector('[data-external-url-destination]')!.contains(conflictFlag())).toBe(false);
+        });
+
+        it.each([
+            ['a region that agrees with the host', 's3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-west-1', 'eu-west-1'],
+            ['a regional host with no stated region', 's3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1', 'eu-west-1'],
+            ['the global host with a stated region', 's3://KEY@s3.amazonaws.com/?bucket=b1&region=eu-central-1', 'eu-central-1'],
+            ['a regional Wasabi host', 's3://KEY@s3.eu-central-2.wasabisys.com/?bucket=b1', 'eu-central-2'],
+        ])('%s shows its region and no flag', async (_label, url, region) => {
+            await render({ request: s3Request(url) });
+            expect(rowValue('settings.region')).toBe(region);
+            expect(conflictFlag()).toBeNull();
+        });
+
+        it('shows the region the caller resolved over the matched profile, not the link alone', async () => {
+            // A global-host link that states no region: the matched profile's
+            // own region is the one the connect signs with.
+            const global = s3Request('s3://KEY@s3.amazonaws.com/?bucket=b1&region=eu-central-1');
+            const request = { ...global, options: { bucket: 'b1' } };
+            const profile = { providerId: 'amazon-s3', options: { bucket: 'b1', region: 'eu-north-1' } };
+            const resolved = launchS3Location(request, profile).signingRegion;
+            expect(resolved).toBe('eu-north-1');
+            await render({ request, matchedProfileName: 'AWS', matchedProfileId: 'aws', s3SigningRegion: resolved });
+            expect(rowValue('settings.region')).toBe('eu-north-1');
+            await act(async () => root.render(createElement('div')));
+            await render({ request });
+            expect(rowValue('settings.region')).toBe('us-east-1');
+        });
+
+        it('shows no region row for a protocol other than S3', async () => {
+            await render();
+            expect(rowValue('settings.region')).toBeNull();
+            expect(conflictFlag()).toBeNull();
+        });
     });
 
     it('never calls a backend command: the shown request is never re-parsed, nothing is saved', async () => {

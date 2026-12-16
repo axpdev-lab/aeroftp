@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "test": "cd src-tauri && cargo test",
-    "test:unit": "vitest run && node --test scripts/gui-controller-dev.test.mjs",
+    "test:unit": "vitest run && node --test scripts/gui-controller-dev.test.mjs scripts/layout-proof/cdp-client.test.mjs",
     "test:gui-driver": "node --test scripts/gui-controller-dev.test.mjs",
     "proof:url-confirm-layout": "node scripts/layout-proof/external-url-confirm.mjs",
     "test:unit:watch": "vitest",

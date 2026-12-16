@@ -6771,7 +6771,8 @@
             "enabled": "Aceptar enlaces",
             "saved": "Usar credenciales guardadas",
             "makeDefault": "Establecer como predeterminado",
-            "enableFirst": "Activa primero «Aceptar enlaces» para establecer AeroFTP como predeterminado"
+            "enableFirst": "Activa primero «Aceptar enlaces» para establecer AeroFTP como predeterminado",
+            "regionConflict": "El host está en la región {hostRegion}, pero el enlace solicita la región {region}"
         }
     }
 }

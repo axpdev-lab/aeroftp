@@ -6771,7 +6771,8 @@
             "enabled": "링크 허용",
             "saved": "저장된 자격 증명 사용",
             "makeDefault": "기본값으로 설정",
-            "enableFirst": "AeroFTP를 기본값으로 설정하려면 먼저 '링크 허용'을 켜세요"
+            "enableFirst": "AeroFTP를 기본값으로 설정하려면 먼저 '링크 허용'을 켜세요",
+            "regionConflict": "호스트는 {hostRegion} 리전에 있지만 링크는 {region} 리전을 요청합니다"
         }
     }
 }

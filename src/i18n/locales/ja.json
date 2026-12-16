@@ -6771,7 +6771,8 @@
             "enabled": "リンクを受け付ける",
             "saved": "保存された認証情報を使用",
             "makeDefault": "既定に設定",
-            "enableFirst": "AeroFTP を既定にするには、先に「リンクを受け付ける」をオンにしてください"
+            "enableFirst": "AeroFTP を既定にするには、先に「リンクを受け付ける」をオンにしてください",
+            "regionConflict": "ホストはリージョン {hostRegion} にありますが、リンクはリージョン {region} を要求しています"
         }
     }
 }

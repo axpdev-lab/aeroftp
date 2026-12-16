@@ -4,7 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchFolderToOpen, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
+import { launchFolderToOpen, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
 import type { OpenRequest } from '../types';
 
 // The external-link confirmation wiring of App.tsx, run with stand-ins for
@@ -12,7 +12,7 @@ import type { OpenRequest } from '../types';
 // before anything else, even when a
 // session already matches, and CLI or Connect-to-URL launches keep the direct
 // path. The confirmation resolves null on cancel, else the answer
-// `{ profileId, password, username }`; the profile id is the exact
+// `{ profileId, profileStart, folder, password, username }`; the profile id is the exact
 // `savedProfileMatchesLaunch` match made BEFORE the modal, and only that
 // same id is reused after matching again on a fresh list (fail closed on a
 // missing, changed or newly appeared match). A link with no confirmed
@@ -39,10 +39,11 @@ const req = (extra: Partial<OpenRequest> = {}): OpenRequest => ({
     origin: 'urlHandler', ...extra,
 });
 
-interface Answer { profileId: string | null; profileStart: string | null; password: string; username: string }
-// A matched profile without a start folder opens on the root.
+interface Answer { profileId: string | null; profileStart: string | null; folder: string; password: string; username: string }
+// A matched profile without a start folder opens on the root; the folder the
+// dialog showed is the link's own (`req()` names /reports).
 const answer = (extra: Partial<Answer> = {}): Answer => ({
-    profileId: null, password: '', username: 'alice',
+    profileId: null, password: '', username: 'alice', folder: '/reports',
     profileStart: extra.profileId ? '/' : null, ...extra,
 });
 
@@ -125,6 +126,39 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1');
     });
 
+    it('an open tab that is elsewhere moves to the folder the dialog showed, not the one it is on', async () => {
+        // The saved profile starts on /srv/start; its open tab has since
+        // moved to /srv/elsewhere. The link names no folder, so the dialog
+        // showed the profile start: confirming opens that folder in the tab.
+        const profile = { id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice', initialPath: '/srv/start' };
+        const tab = { id: 'S1', currentPath: '/srv/elsewhere', connectionParams: { protocol: 'sftp', server: 'example.com', port: 22, username: 'alice', savedServerId: 'p1' } };
+        const switchSession = vi.fn(async () => true);
+        const navigateAfterLaunch = vi.fn();
+        const connectToFtp = vi.fn();
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], launchStartFolder,
+            loadSavedServerProfiles: async () => [profile],
+            savedPasswordStaysInRust: () => true,
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/srv/start', folder: '/srv/start' }),
+            switchSession, navigateAfterLaunch, connectToFtp,
+        }));
+        await open(req({ initialPath: undefined, password: undefined }));
+        expect(switchSession).toHaveBeenCalledWith('S1');
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/srv/start', 'sftp', 'S1');
+        expect(connectToFtp).not.toHaveBeenCalled();
+
+        // A trusted launch naming no folder still leaves the tab where it is.
+        const trusted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], launchStartFolder,
+            loadSavedServerProfiles: async () => [profile],
+            savedPasswordStaysInRust: () => true,
+            switchSession, navigateAfterLaunch, connectToFtp,
+        }));
+        navigateAfterLaunch.mockClear();
+        await trusted(req({ initialPath: undefined, password: undefined, origin: 'commandLine' }));
+        expect(navigateAfterLaunch).not.toHaveBeenCalled();
+    });
+
     it('a refused link triggers no secret lookup and no connect', async () => {
         const getCredentialWithRetry = vi.fn();
         const connectToFtp = vi.fn();
@@ -193,7 +227,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const moved = { ...profile, initialPath: '/srv/other' };
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             launchStartFolder,
-            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/' }),
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/', folder: '/' }),
             loadSavedServerProfiles: async () => [moved], getCredentialWithRetry, connectToFtp,
         }));
         // The link names no folder: the dialog showed the profile's root, the
@@ -204,7 +238,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
 
         const same = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             launchStartFolder,
-            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/srv/other' }),
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/srv/other', folder: '/srv/other' }),
             loadSavedServerProfiles: async () => [moved], getCredentialWithRetry, connectToFtp,
         }));
         await same(req({ password: undefined, initialPath: undefined }));
@@ -329,7 +363,7 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
             setExternalUrlConfirm,
             latestOpenRequestsReady: () => ready,
             loadSavedServerProfiles: async () => [profile],
-            savedProfileMatchesLaunch, launchStartFolder,
+            savedProfileMatchesLaunch, launchStartFolder, launchS3Location,
         };
         return { chain, pending, setExternalUrlConfirm, context, lock: () => { ready = false; } };
     };
@@ -342,6 +376,7 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
         expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
         expect(setExternalUrlConfirm.mock.calls[0][0]).toEqual({
             request: req(), matchedProfileName: 'Production', matchedProfileId: 'p1', matchedProfileStart: '/',
+            s3SigningRegion: null,
         });
         // A second link queues behind the unanswered first one.
         const second = enqueue(req({ initialPath: '/other' }));

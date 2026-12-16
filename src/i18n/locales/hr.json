@@ -6771,7 +6771,8 @@
             "enabled": "Prihvati poveznice",
             "saved": "Koristi spremljene vjerodajnice",
             "makeDefault": "Postavi kao zadano",
-            "enableFirst": "Najprije uključite „Prihvati poveznice” kako biste AeroFTP postavili kao zadano"
+            "enableFirst": "Najprije uključite „Prihvati poveznice” kako biste AeroFTP postavili kao zadano",
+            "regionConflict": "Host je u regiji {hostRegion}, ali poveznica traži regiju {region}"
         }
     }
 }

@@ -6790,7 +6790,8 @@
             "enabled": "Accepta enllaços",
             "saved": "Utilitza credencials desades",
             "makeDefault": "Fes-lo predeterminat",
-            "enableFirst": "Activa primer «Accepta enllaços» per fer d'AeroFTP l'aplicació predeterminada"
+            "enableFirst": "Activa primer «Accepta enllaços» per fer d'AeroFTP l'aplicació predeterminada",
+            "regionConflict": "L'amfitrió és a la regió {hostRegion}, però l'enllaç demana la regió {region}"
         }
     }
 }

@@ -6771,7 +6771,8 @@
             "enabled": "Lingid vastu võtta",
             "saved": "Kasuta salvestatud sisselogimisandmeid",
             "makeDefault": "Määra vaikimisi",
-            "enableFirst": "Lülitage esmalt sisse „Lingid vastu võtta“, et määrata AeroFTP vaikimisi rakenduseks"
+            "enableFirst": "Lülitage esmalt sisse „Lingid vastu võtta“, et määrata AeroFTP vaikimisi rakenduseks",
+            "regionConflict": "Host asub regioonis {hostRegion}, kuid link nõuab regiooni {region}"
         }
     }
 }

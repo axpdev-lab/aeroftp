@@ -6771,7 +6771,8 @@
             "enabled": "Hivatkozások elfogadása",
             "saved": "Mentett hitelesítő adatok használata",
             "makeDefault": "Alapértelmezetté tétel",
-            "enableFirst": "Előbb kapcsolja be a „Hivatkozások elfogadása” lehetőséget, hogy az AeroFTP legyen az alapértelmezett"
+            "enableFirst": "Előbb kapcsolja be a „Hivatkozások elfogadása” lehetőséget, hogy az AeroFTP legyen az alapértelmezett",
+            "regionConflict": "A gazdagép a(z) {hostRegion} régióban van, de a hivatkozás a(z) {region} régiót kéri"
         }
     }
 }

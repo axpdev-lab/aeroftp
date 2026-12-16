@@ -6771,7 +6771,8 @@
             "enabled": "Pieņemt saites",
             "saved": "Izmantot saglabātos piekļuves datus",
             "makeDefault": "Iestatīt kā noklusējumu",
-            "enableFirst": "Vispirms ieslēdziet “Pieņemt saites”, lai iestatītu AeroFTP kā noklusējumu"
+            "enableFirst": "Vispirms ieslēdziet “Pieņemt saites”, lai iestatītu AeroFTP kā noklusējumu",
+            "regionConflict": "Resursdators atrodas reģionā {hostRegion}, bet saite pieprasa reģionu {region}"
         }
     }
 }

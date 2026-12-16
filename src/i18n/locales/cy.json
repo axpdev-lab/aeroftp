@@ -6790,7 +6790,8 @@
             "enabled": "Derbyn dolenni",
             "saved": "Defnyddio manylion mewngofnodi wedi'u cadw",
             "makeDefault": "Gosod yn ddiofyn",
-            "enableFirst": "Trowch \"Derbyn dolenni\" ymlaen yn gyntaf i osod AeroFTP yn ddiofyn"
+            "enableFirst": "Trowch \"Derbyn dolenni\" ymlaen yn gyntaf i osod AeroFTP yn ddiofyn",
+            "regionConflict": "Mae'r gwesteiwr yn rhanbarth {hostRegion}, ond mae'r ddolen yn gofyn am ranbarth {region}"
         }
     }
 }

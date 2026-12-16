@@ -10,6 +10,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { connectionProtocol } from '../providers/connectionManifest';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
+import { launchS3Location, launchS3RegionConflict } from '../utils/launchUrlProfile';
 import type { OpenRequest } from '../types';
 
 /** The user's answer to the confirmation. `profileId` is the saved profile
@@ -25,6 +26,10 @@ export interface ExternalUrlConfirmAnswer {
    *  it (null when none matched): the caller refuses the link if the fresh
    *  profile names another one. */
   profileStart: string | null;
+  /** The folder the dialog showed as the destination path, the one the
+   *  launch opens: on the fresh connection's start and in an already open
+   *  tab alike, so consent never covers a folder other than the one shown. */
+  folder: string;
   password: string;
   username: string;
 }
@@ -44,6 +49,10 @@ export interface ExternalUrlConfirmProps {
   /** The folder that matched profile opens on, shown when the link names
    *  none and carried back in the answer. */
   matchedProfileStart?: string | null;
+  /** For an S3 link, the signing region the connect will use, resolved by
+   *  the caller with `launchS3Location` over the matched profile. Absent, the
+   *  dialog resolves it the same way over the link alone (no profile). */
+  s3SigningRegion?: string | null;
   onConfirm: (answer: ExternalUrlConfirmAnswer) => void;
   onCancel: () => void;
 }
@@ -97,7 +106,7 @@ export const externalUrlTransportInsecure = (request: OpenRequest): boolean => {
  * its own section, while the warning, the credential inputs and the
  * Cancel / Open footer stay visible.
  */
-export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, matchedProfileStart, onConfirm, onCancel }: ExternalUrlConfirmProps) {
+export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, matchedProfileStart, s3SigningRegion, onConfirm, onCancel }: ExternalUrlConfirmProps) {
     const t = useTranslation();
     const modalDrag = useDraggableModal();
     const panelRef = useRef<HTMLDivElement>(null);
@@ -126,12 +135,22 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const endpoint = typeof options.endpoint === 'string' ? options.endpoint : '';
     const insecure = externalUrlTransportInsecure(request);
     const hasMatchedProfile = matchedProfileId != null || matchedProfileName != null;
-    const showAccessKeyInput = !hasMatchedProfile && protocol.toLowerCase() === 's3' && !request.username;
+    const isS3 = protocol.toLowerCase() === 's3';
+    const showAccessKeyInput = !hasMatchedProfile && isS3 && !request.username;
+    // The folder shown is the folder used: the link's own, else the matched
+    // profile's start, else the root, for a fresh connect and an open tab.
+    const folder = request.initialPath || matchedProfileStart || '/';
+    // The region the connect signs with, next to the host, from the same
+    // resolver the connection uses; a host that spells another region than
+    // the link states is flagged.
+    const s3Region = isS3 ? (s3SigningRegion ?? launchS3Location(request).signingRegion) : null;
+    const regionConflict = isS3 ? launchS3RegionConflict(request) : null;
 
     const confirm = () => {
         onConfirm({
             profileId: matchedProfileId ?? null,
             profileStart: matchedProfileStart ?? null,
+            folder,
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,
@@ -142,8 +161,9 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const rows: Array<[string, string]> = [
         [t('connection.protocol'), protocol || '-'],
         [t('settings.host'), request.server || '-'],
+        ...(s3Region ? [[t('settings.region'), s3Region] as [string, string]] : []),
         [t('connection.port'), port ? String(port) : '-'],
-        [t('common.path'), request.initialPath || matchedProfileStart || '/'],
+        [t('common.path'), folder],
         [t('connection.username'), request.username || '-'],
     ];
     if (bucket) rows.push([t('settings.bucket'), bucket]);
@@ -195,7 +215,15 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                         <X size={16} />
                     </button>
                 </div>
-                <div data-external-url-destination className="flex-1 min-h-0 overflow-y-auto px-5 pt-4 pb-3">
+                {/* A focusable named region, so a keyboard user can scroll a
+                    long destination with the arrow and page keys. */}
+                <div
+                    data-external-url-destination
+                    role="region"
+                    tabIndex={0}
+                    aria-labelledby="external-url-confirm-title"
+                    className="flex-1 min-h-0 overflow-y-auto px-5 pt-4 pb-3"
+                >
                     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
                         {rows.map(([label, value]) => (
                             <React.Fragment key={label}>
@@ -210,6 +238,12 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                         <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
                             <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                             <span>{t('urlHandlers.insecure')}</span>
+                        </p>
+                    )}
+                    {regionConflict && (
+                        <p data-external-url-region-conflict className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                            <span>{t('urlHandlers.regionConflict', { hostRegion: regionConflict.hostRegion, region: regionConflict.region })}</span>
                         </p>
                     )}
                     {matchedProfileName && (

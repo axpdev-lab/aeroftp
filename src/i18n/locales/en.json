@@ -6768,6 +6768,7 @@
             "title": "Protocol links",
             "confirm": "Another application wants to open this link",
             "insecure": "This connection may be unencrypted",
+            "regionConflict": "The host is in region {hostRegion}, but the link asks for region {region}",
             "enabled": "Accept links",
             "saved": "Use saved credentials",
             "makeDefault": "Make default",

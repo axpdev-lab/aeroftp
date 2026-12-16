@@ -6771,7 +6771,8 @@
             "enabled": "Kubali viungo",
             "saved": "Tumia vitambulisho vilivyohifadhiwa",
             "makeDefault": "Weka kama chaguo-msingi",
-            "enableFirst": "Washa \"Kubali viungo\" kwanza ili kuweka AeroFTP kama chaguo-msingi"
+            "enableFirst": "Washa \"Kubali viungo\" kwanza ili kuweka AeroFTP kama chaguo-msingi",
+            "regionConflict": "Seva iko katika eneo la {hostRegion}, lakini kiungo kinaomba eneo la {region}"
         }
     }
 }

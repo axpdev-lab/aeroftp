@@ -6771,7 +6771,8 @@
             "enabled": "Accepter links",
             "saved": "Brug gemte legitimationsoplysninger",
             "makeDefault": "Gør til standard",
-            "enableFirst": "Slå \"Accepter links\" til først for at gøre AeroFTP til standard"
+            "enableFirst": "Slå \"Accepter links\" til først for at gøre AeroFTP til standard",
+            "regionConflict": "Værten ligger i regionen {hostRegion}, men linket beder om regionen {region}"
         }
     }
 }

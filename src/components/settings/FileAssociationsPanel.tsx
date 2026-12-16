@@ -83,13 +83,20 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   // Protocol links (URL handlers): a separate OS catalog from file
   // associations, shown on every platform, macOS included.
   const [urlHandlers, setUrlHandlers] = useState<UrlHandlerStatus[] | null>(null);
-  const [urlHandlersError, setUrlHandlersError] = useState<string | null>(null);
+  // Two error slots: a failed status read, owned by the reads, and a failed
+  // apply, owned by the applies. A read never clears the apply failure.
+  const [urlHandlersStatusError, setUrlHandlersStatusError] = useState<string | null>(null);
+  const [urlHandlersApplyError, setUrlHandlersApplyError] = useState<string | null>(null);
   const [applyingUrlScheme, setApplyingUrlScheme] = useState<string | null>(null);
-  // Generation of the URL handler catalog: bumped when an apply starts and
-  // again when it settles. A status read carries the generation it began
-  // under and is dropped (result and error alike) if an apply started or
-  // finished since, so an older refresh never overwrites the applied state.
-  const urlHandlersGeneration = useRef(0);
+  // Sequence of the URL handler catalog: every status read takes the next
+  // number, and an apply advances it when it starts and again when it
+  // settles. A read lands (result and error alike) only while it still holds
+  // the latest number, so neither an older read nor a read that began before
+  // an apply ever overwrites a newer state.
+  const urlHandlersSeq = useRef(0);
+  // True from the start of an apply until its failure is reported, the
+  // recovery read included: a Refresh started meanwhile does not clear it.
+  const urlHandlerApplyPending = useRef(false);
   const urlHandlerIdBase = useId();
 
   const loadStatus = useCallback(async (isRefresh = false) => {
@@ -107,16 +114,16 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   }, [t]);
 
   const loadUrlHandlers = useCallback(async () => {
-    const generation = urlHandlersGeneration.current;
+    const seq = ++urlHandlersSeq.current;
     try {
       const list = await invoke<UrlHandlerStatus[]>('url_handlers_status');
-      if (generation !== urlHandlersGeneration.current) return;
+      if (seq !== urlHandlersSeq.current) return;
       setUrlHandlers(Array.isArray(list) ? list : []);
-      setUrlHandlersError(null);
+      setUrlHandlersStatusError(null);
     } catch (e: any) {
-      if (generation !== urlHandlersGeneration.current) return;
+      if (seq !== urlHandlersSeq.current) return;
       setUrlHandlers([]);
-      setUrlHandlersError(String(e?.message || e || 'Failed to load protocol link status'));
+      setUrlHandlersStatusError(String(e?.message || e || 'Failed to load protocol link status'));
     }
   }, []);
 
@@ -126,6 +133,9 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   }, [loadStatus, loadUrlHandlers]);
 
   const refresh = useCallback(() => {
+    // An explicit Refresh after an apply settled retires its failure; one
+    // started while the apply or its recovery runs leaves it to be reported.
+    if (!urlHandlerApplyPending.current) setUrlHandlersApplyError(null);
     void loadStatus(true);
     void loadUrlHandlers();
   }, [loadStatus, loadUrlHandlers]);
@@ -134,21 +144,24 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   // `enabled` accepts links in the app, `makeDefault` asks the OS to hand
   // the scheme to AeroFTP. Both return the whole catalog, applied here.
   const applyUrlHandler = useCallback(async (scheme: string, enabled: boolean, makeDefault: boolean) => {
-    urlHandlersGeneration.current += 1;
+    urlHandlersSeq.current += 1;
+    urlHandlerApplyPending.current = true;
     setApplyingUrlScheme(`${scheme}:${makeDefault ? 'default' : 'toggle'}`);
-    setUrlHandlersError(null);
+    setUrlHandlersApplyError(null);
     try {
       const list = await invoke<UrlHandlerStatus[]>('url_handlers_apply', { scheme, enabled, makeDefault });
       // Any status read still in flight began before this result.
-      urlHandlersGeneration.current += 1;
+      urlHandlersSeq.current += 1;
       setUrlHandlers(Array.isArray(list) ? list : []);
+      setUrlHandlersStatusError(null);
     } catch (e: any) {
-      urlHandlersGeneration.current += 1;
-      // Reload the real OS state first: a successful reload clears the
-      // error slot, so the failure is reported after it.
+      urlHandlersSeq.current += 1;
+      // Show the real OS state with the failure: the recovery read has its
+      // own slot, so it never clears the failure reported here.
       await loadUrlHandlers();
-      setUrlHandlersError(String(e?.message || e || 'Failed to apply protocol link setting'));
+      setUrlHandlersApplyError(String(e?.message || e || 'Failed to apply protocol link setting'));
     } finally {
+      urlHandlerApplyPending.current = false;
       setApplyingUrlScheme(null);
     }
   }, [loadUrlHandlers]);
@@ -477,16 +490,16 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
           {t('urlHandlers.title')}
         </div>
         <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden bg-white dark:bg-gray-900">
-          {urlHandlersError && (
-            <div className="flex items-start gap-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 p-2 m-2 rounded">
+          {[urlHandlersApplyError, urlHandlersStatusError].map((message, index) => message && (
+            <div key={index} data-url-handlers-error={index === 0 ? 'apply' : 'status'} className="flex items-start gap-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 p-2 m-2 rounded">
               <AlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span>{urlHandlersError}</span>
+              <span>{message}</span>
             </div>
-          )}
+          ))}
           {urlHandlers === null ? (
             <div className="p-2 text-xs text-gray-400">{t('settings.loading')}</div>
           ) : urlHandlers.length > 0 ? urlHandlers.map(renderUrlHandlerRow) : (
-            !urlHandlersError && <div className="p-2 text-xs text-gray-400">-</div>
+            !urlHandlersStatusError && !urlHandlersApplyError && <div className="p-2 text-xs text-gray-400">-</div>
           )}
         </div>
       </div>

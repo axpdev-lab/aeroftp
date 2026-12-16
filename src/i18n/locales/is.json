@@ -6790,7 +6790,8 @@
             "enabled": "Samþykkja tengla",
             "saved": "Nota vistaðar innskráningarupplýsingar",
             "makeDefault": "Gera að sjálfgefinu",
-            "enableFirst": "Kveiktu fyrst á „Samþykkja tengla“ til að gera AeroFTP að sjálfgefnu forriti"
+            "enableFirst": "Kveiktu fyrst á „Samþykkja tengla“ til að gera AeroFTP að sjálfgefnu forriti",
+            "regionConflict": "Hýsillinn er á svæðinu {hostRegion}, en tengillinn biður um svæðið {region}"
         }
     }
 }

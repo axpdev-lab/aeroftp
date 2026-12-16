@@ -16676,14 +16676,35 @@ fn ui_origin_owned() -> bool {
     second_launch_gate().owned
 }
 
+/// Opens the second-launch gate once the UI origin is verified as ours, and
+/// returns the launch kept during the check. A cold `--extract-here` start
+/// (`extract_only`) is published first: from the moment the gate opens, a
+/// launch it lets through finds the mode and boots the main window it needs,
+/// while the window itself is still only built once the origin is ours.
+fn own_ui_origin(
+    extract_only: bool,
+    boot: &AppBootState,
+    gate: &std::sync::Mutex<SecondLaunchGate>,
+) -> Option<Launch> {
+    if extract_only {
+        boot.extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let mut gate = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gate.own()
+}
+
 /// What a second launch can open in the running process.
 trait SecondLaunch {
     fn open_extract(&mut self, mode: &str, path: &str);
-    /// Boot the full app first when this process only extracts (see
+    /// Boot the full app first when this process has no main window (an
+    /// extract-only process, or a closed main window; see
     /// [`ensure_app_booted`]); nothing to do otherwise.
     fn ensure_app(&mut self) {}
     fn raise_main(&mut self);
-    fn deliver(&mut self, argv: &[String], cwd: &str);
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>);
 }
 
 /// The running app, as a second launch reaches it.
@@ -16699,14 +16720,8 @@ impl SecondLaunch for AppSecondLaunch<'_> {
     fn raise_main(&mut self) {
         open_request::raise_main_window(self.0);
     }
-    fn deliver(&mut self, argv: &[String], cwd: &str) {
-        // Every openable path: an associated format, or "Open with AeroFTP"
-        // on any other file, which opens in AeroFile (#347). A relative path
-        // is the second instance's, read against its folder.
-        open_request::deliver(
-            self.0,
-            open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd))),
-        );
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+        open_request::deliver(self.0, requests);
     }
 }
 
@@ -16754,24 +16769,38 @@ async fn parse_launch_url(
 /// OS "Extract here / to folder" verb (Deliverable G) opens only the
 /// dedicated extract window, leaving the main window exactly as the user left
 /// it (possibly hidden); any other launch raises the main window and opens
-/// the paths it names.
+/// the paths it names. An OS handler launch (`--url-handler`,
+/// `--desktop-open`) that names nothing openable boots and raises nothing:
+/// it exists only to open what it names.
 fn handle_second_launch(argv: &[String], cwd: &str, to: &mut impl SecondLaunch) {
     if let Some((mode, path)) = parse_extract_intent(argv) {
         to.open_extract(&mode, &path);
         return;
     }
+    // Every openable path: an associated format, or "Open with AeroFTP" on
+    // any other file, which opens in AeroFile (#347). A relative path is the
+    // second instance's, read against its folder. Read once, here: a link's
+    // password becomes a launch-secret handle as it is read.
+    let requests =
+        open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd)));
+    if requests.is_empty() && open_request::is_handler_launch(argv) {
+        log::info!("An OS handler launch named nothing AeroFTP opens: nothing raised");
+        return;
+    }
     to.ensure_app();
     to.raise_main();
-    to.deliver(argv, cwd);
+    to.deliver(requests);
 }
 
 /// One URL of a macOS `Opened` event, split out as a pure function so it is
-/// tested off macOS too (in the Linux test module): a `file://` URL is a
-/// local path and is read as a path only, never parsed as an untrusted link;
-/// any other URL is a remote link for the one launch-URL parser.
+/// tested off macOS too (in the Linux test module): a `file:` URL is a local
+/// path and is read as a path only, never parsed as an untrusted link; any
+/// other URL is a remote link for the one launch-URL parser. The scheme
+/// decides: `to_file_path` alone also reads `ftp://localhost/...` as a path.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 fn opened_url_request(url: &Url) -> Option<open_request::OpenRequest> {
-    if let Ok(path) = url.to_file_path() {
+    if url.scheme() == "file" {
+        let path = url.to_file_path().ok()?;
         open_request::classify(&path.to_string_lossy(), None)
     } else {
         open_request::external_url(url.as_str())
@@ -18517,7 +18546,6 @@ async fn app_ready(app: AppHandle, start_minimized: Option<bool>) {
 /// with `appmenu-gtk-module` loaded (the GNOME default `GTK_MODULES`) GTK then
 /// recursed until the main thread overflowed its stack and the app aborted.
 async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str) {
-    use tauri_plugin_window_state::{StateFlags, WindowExt};
     if STARTUP_FINISH_CLAIMED.swap(true, Ordering::SeqCst) {
         info!("Startup already finished or finishing; {by} has nothing to do");
         return;
@@ -18530,6 +18558,11 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
     // as the proof that the frontend booted; pinned by
     // .github/scripts/test_snap_gui_check.py.
     info!("Finishing startup ({by})");
+    // A launch that asked for the main window before it existed (a link
+    // whose confirmation waits in the queue, a file) is shown even when an
+    // autostart launch would start the window hidden.
+    let start_minimized =
+        startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise());
 
     // IMPORTANT: Do NOT set APP_READY_DONE here! Setting it early creates a race
     // condition: rebuild_menu sees the flag and relabels the installed menu (none
@@ -18603,29 +18636,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             // user opt-in) the window stays hidden and the user reaches the app
             // via the tray icon.
             if let Some(main_window) = app_main.get_webview_window("main") {
-                if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
-                    let _ = main_window.remove_menu();
-                }
-                let _ = main_window
-                    .restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
-                // Heal a poisoned 0x0 size restored from a saved state (#290) before
-                // the window is shown, so it never flashes at zero size on that path.
-                log_window_diagnostics(&main_window, "app_ready pre-show");
-                heal_restored_window_size(&main_window);
-                if start_minimized {
-                    info!("Main window kept hidden (autostart minimized)");
-                } else {
-                    let _ = main_window.show();
-                    let _ = main_window.set_focus();
-                    info!("Main window shown");
-                    log_window_diagnostics(&main_window, "app_ready post-show");
-                    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
-                    // at show() time even with a valid built size and no saved state
-                    // at all (#290). Re-assert the size once it is on screen; the
-                    // +300ms/+1200ms re-heal below catches a collapse that lands a
-                    // frame or two after present.
-                    heal_restored_window_size(&main_window);
-                }
+                present_main_window(&main_window, !start_minimized, "app_ready");
             }
 
             // 5. LAST (still on the main thread, right after the menu is installed):
@@ -18653,6 +18664,45 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             }
         });
     }
+}
+
+/// Step 4 of the startup, shared with the rebuild of a main window that was
+/// closed: the menu bar as Settings left it, the saved size, position and
+/// maximized state, then the window shown and focused unless `show` is false.
+/// Runs on the main thread.
+fn present_main_window(main_window: &tauri::WebviewWindow, show: bool, by: &str) {
+    use tauri_plugin_window_state::{StateFlags, WindowExt};
+    if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+        let _ = main_window.remove_menu();
+    }
+    let _ =
+        main_window.restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
+    // Heal a poisoned 0x0 size restored from a saved state (#290) before
+    // the window is shown, so it never flashes at zero size on that path.
+    log_window_diagnostics(main_window, &format!("{by} pre-show"));
+    heal_restored_window_size(main_window);
+    if !show {
+        info!("Main window kept hidden (autostart minimized)");
+        return;
+    }
+    let _ = main_window.show();
+    let _ = main_window.set_focus();
+    info!("Main window shown");
+    log_window_diagnostics(main_window, &format!("{by} post-show"));
+    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
+    // at show() time even with a valid built size and no saved state
+    // at all (#290). Re-assert the size once it is on screen; the
+    // +300ms/+1200ms re-heal of `finish_startup` catches a collapse that
+    // lands a frame or two after present.
+    heal_restored_window_size(main_window);
+}
+
+/// Whether the startup keeps the main window hidden: only for a launch that
+/// starts minimized (autostart), and never once a launch asked for the window
+/// before it existed (`raise_deferred`), since what that launch opened (a
+/// link's confirmation, a file) would otherwise wait out of reach.
+fn startup_keeps_main_hidden(start_minimized: bool, raise_deferred: bool) -> bool {
+    start_minimized && !raise_deferred
 }
 
 /// Whether the user turned the native menu bar on for the main window
@@ -33775,10 +33825,13 @@ pub fn run() {
             }
             // The origin is ours from here on: release builds on Linux just
             // verified it, and the others have no shared origin to check. A
-            // second launch that came during the check is handled below, once
-            // the windows of this launch exist: after the extract window, so
-            // a link held for an extract-only process boots the app for it.
-            let kept = second_launch_gate().own();
+            // cold "Extract here" mode is published as the gate opens, so a
+            // launch let through from now on boots the main window it needs.
+            // A second launch that came during the check is handled below,
+            // once the windows of this launch exist.
+            let early_args: Vec<String> = std::env::args().collect();
+            let extract = parse_extract_intent(&early_args);
+            let kept = own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE);
 
             // OS "Extract here / to folder" verb on a COLD launch (no instance was
             // running): open ONLY the dedicated extract window and skip the rest of
@@ -33787,19 +33840,12 @@ pub fn run() {
             // extract.html webview needs. The process exits when that window closes.
             // Subsequent launches while running are handled by the single-instance
             // hook above. This is the Option B "skip the heavy boot" short-circuit.
-            {
-                let early_args: Vec<String> = std::env::args().collect();
-                if let Some((mode, path)) = parse_extract_intent(&early_args) {
-                    // Marked before the window exists: the window is built
-                    // later on the main thread, and a link held during the
-                    // origin check is handled right below.
-                    EXTRACT_ONLY_LAUNCH.store(true, std::sync::atomic::Ordering::SeqCst);
-                    open_extract_window(app.handle(), &mode, &path);
-                    if let Some((argv, cwd)) = kept {
-                        handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
-                    }
-                    return Ok(());
+            if let Some((mode, path)) = extract {
+                open_extract_window(app.handle(), &mode, &path);
+                if let Some((argv, cwd)) = kept {
+                    handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
                 }
+                return Ok(());
             }
             if let Some((argv, cwd)) = kept {
                 handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
@@ -33808,7 +33854,7 @@ pub fn run() {
             // Everything else: the main window, splash, menus, tray, stores.
             // An extract-only process runs the same boot later, on demand
             // (see `ensure_app_booted`).
-            boot_app(app.handle(), BootFrom::Launch)
+            start_app(app.handle(), BootFrom::Launch)
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -34863,8 +34909,8 @@ pub fn run() {
         });
 }
 
-/// The links and files the OS hands the running app (macOS `Opened`): an
-/// extract-only process boots the app first (`ensure_booted`), a window
+/// The links and files the OS hands the running app (macOS `Opened`): a
+/// process with no main window boots it first (`ensure_booted`), a window
 /// hidden to the tray comes back, and the requests are queued for the main
 /// window, which confirms an untrusted link before anything connects.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
@@ -34886,42 +34932,82 @@ fn route_opened_requests<R: tauri::Runtime>(
 enum BootFrom {
     /// The normal start: the paths of the first launch are opened too.
     Launch,
-    /// An extract-only process that a link or a file reached: its own argv
-    /// names the archive being extracted, which is not reopened.
-    ExtractOnly,
+    /// A link or a file that reached a process with no main window: an
+    /// extract-only one, or one whose main window was closed. The process's
+    /// own argv (the archive being extracted, the first launch's paths) is
+    /// not reopened.
+    OnDemand,
 }
 
-/// Set when this process took the cold "Extract here" short-circuit, before
-/// its extract window is built: the app boot it skipped then runs on demand.
-static EXTRACT_ONLY_LAUNCH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Set once the full boot ran in this process.
-static APP_BOOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Claims the full boot: true exactly once per process.
-fn claim_app_boot() -> bool {
-    !APP_BOOTED.swap(true, std::sync::atomic::Ordering::SeqCst)
+/// Where the app boot stands in this process. The process-wide services and
+/// the main window are tracked apart: the services start once, whatever
+/// happens to the window, and the window is built again when it is missing.
+struct AppBootState {
+    /// This process took the cold "Extract here" short-circuit: the boot it
+    /// skipped runs on demand. Set before the second-launch gate opens.
+    extract_only: std::sync::atomic::AtomicBool,
+    /// The process-wide services (config folder, stores, watchers) started.
+    services: std::sync::atomic::AtomicBool,
+    /// A boot completed: a main window missing since then was closed, and
+    /// the next open builds it again.
+    booted: std::sync::atomic::AtomicBool,
+    /// An on-demand boot is queued on the main thread and has not run yet.
+    queued: std::sync::atomic::AtomicBool,
 }
+
+impl AppBootState {
+    /// Nothing started yet.
+    const fn new() -> Self {
+        Self {
+            extract_only: std::sync::atomic::AtomicBool::new(false),
+            services: std::sync::atomic::AtomicBool::new(false),
+            booted: std::sync::atomic::AtomicBool::new(false),
+            queued: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// This process's app boot.
+static APP_BOOT: AppBootState = AppBootState::new();
 
 /// The UI origin port the release builds serve the frontend on.
 const UI_PORT: u16 = 14321;
 
-/// The app boot after the cold-extract short-circuit: main window, splash,
-/// menus, tray and stores. `setup` runs it on a normal start; a process that
-/// started only to extract an archive runs it on the main thread when a link
-/// or a file reaches it, so the request gets the main window it needs while
-/// the extraction window keeps running.
-fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(not(target_os = "linux"))]
-    use tauri::menu::IconMenuItem;
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
-    if from == BootFrom::Launch && !claim_app_boot() {
-        return Ok(());
-    }
-    let port = UI_PORT;
+/// The whole app boot: the process-wide services, then the windows (see
+/// [`run_app_boot`]). `setup` runs it on a normal start; a process with no
+/// main window runs it on the main thread when a link or a file reaches it
+/// (see [`ensure_app_booted`]).
+fn start_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::error::Error>> {
+    run_app_boot(
+        &APP_BOOT,
+        || init_process_services(app),
+        |rebuild| boot_app(app, from, rebuild),
+    )
+}
 
+/// One attempt at the app boot. `init_services` runs the first time only, so
+/// a failed attempt retried later, or a main window rebuilt after it was
+/// closed, never starts the process-wide services twice. `boot` builds what
+/// is missing; `rebuild` tells it that an earlier attempt completed, so only
+/// a closed main window is missing. The boot counts as completed only once
+/// `boot` succeeds.
+fn run_app_boot<E>(
+    state: &AppBootState,
+    init_services: impl FnOnce(),
+    boot: impl FnOnce(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::atomic::Ordering;
+    if !state.services.swap(true, Ordering::SeqCst) {
+        init_services();
+    }
+    boot(state.booted.load(Ordering::SeqCst))?;
+    state.booted.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The process-wide part of the app boot: config folder, stores, watchers
+/// and the background tasks that serve every window. Runs once per process.
+fn init_process_services(app: &tauri::AppHandle) {
     // Ensure AppConfig directory exists with restricted permissions (0700).
     // In portable mode this resolves to <exe-dir>/data/config; otherwise
     // to the OS-native app config dir.
@@ -35059,7 +35145,12 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
 
     // Local panel filesystem watcher state (one watcher slot, swapped on path change)
     app.manage(local_panel_watcher::LocalPanelWatcherState::default());
+}
 
+/// Builds the main window, hidden until the startup or the rebuild shows it.
+fn build_main_window(
+    app: &tauri::AppHandle,
+) -> Result<tauri::WebviewWindow, Box<dyn std::error::Error>> {
     // === Main window ===
     // Built programmatically (not via tauri.conf.json) so the URL can
     // be platform-specific and the window is created AFTER the UI
@@ -35099,7 +35190,7 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
         #[cfg(all(not(dev), target_os = "linux"))]
         {
             WebviewUrl::External(
-                url::Url::parse(&format!("http://127.0.0.1:{}/index.html", port))
+                url::Url::parse(&format!("http://127.0.0.1:{}/index.html", UI_PORT))
                     .expect("valid localhost URL"),
             )
         }
@@ -35199,15 +35290,48 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
         Some(dir) => main_builder.data_directory(dir),
         None => main_builder,
     };
-    let _main = main_builder.build()?;
+    let main = main_builder.build()?;
     // A crashed WebKitGTK web process otherwise leaves the window grey
     // until the app is restarted from the tray.
     #[cfg(target_os = "linux")]
-    webview_recovery::install(&_main);
+    webview_recovery::install(&main);
     // A touchpad pinch magnified the whole window: hand it to the
     // frontend instead (#1075).
     #[cfg(target_os = "linux")]
-    webview_pinch::install(&_main);
+    webview_pinch::install(&main);
+    Ok(main)
+}
+
+/// The windows of the app boot after the cold-extract short-circuit: the
+/// main window when it is missing, then splash, menus and tray. A
+/// `rebuild` (an earlier boot completed, and its main window was closed
+/// since) builds the main window again and shows it at once, since the
+/// startup sequence that shows the first one does not run twice; the splash,
+/// menus and tray it left are kept. The main window, the splash and the
+/// tray are not built again when an earlier failed attempt built them, so
+/// the boot can be retried.
+fn boot_app(
+    app: &tauri::AppHandle,
+    from: BootFrom,
+    rebuild: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "linux"))]
+    use tauri::menu::IconMenuItem;
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
+    if app.get_webview_window("main").is_none() {
+        let main = build_main_window(app)?;
+        if rebuild {
+            // The open that rebuilt it raised a window that did not exist:
+            // that raise is answered here.
+            open_request::take_deferred_raise();
+            present_main_window(&main, true, "main window rebuilt");
+        }
+    }
+    if rebuild {
+        return Ok(());
+    }
+    let port = UI_PORT;
 
     let accel = |id: &'static str| -> Option<&'static str> {
         // The table is read on every platform (and pinned by its
@@ -35388,8 +35512,10 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
     // Create splash BEFORE setting the global app menu so it never inherits it.
     // The main window was built earlier with `visible(false)` and stays
     // hidden until the frontend signals readiness via the `app_ready`
-    // command. An OS autostart launch must not present the splash window.
-    let show_splash = should_show_splash(is_autostart_launch());
+    // command. An OS autostart launch must not present the splash window,
+    // and a retried boot does not build a second one.
+    let show_splash =
+        should_show_splash(is_autostart_launch()) && SPLASH_CREATED_AT.get().is_none();
     if show_splash {
         let splash_url = {
             // In dev the splash follows the configured `devUrl`, joined the
@@ -35722,7 +35848,7 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
 
     let tray_available = appindicator_available();
     TRAY_AVAILABLE.store(tray_available, std::sync::atomic::Ordering::SeqCst);
-    if tray_available {
+    if tray_available && app.tray_by_id("main").is_none() {
         let _tray = tray_builder.build(app)?;
         info!("System tray icon initialized");
         let cloud = cloud_config::load_cloud_config();
@@ -35755,39 +35881,77 @@ fn boot_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// Before a link or a file is delivered: an extract-only process has no main
-/// window to confirm or open it, so it runs the full boot once, on the main
-/// thread. The request waits in the queue meanwhile, and the main window
-/// drains it at the end of its own boot. Returns whether a boot was started.
+/// Before a link or a file is delivered: a process with no main window (an
+/// extract-only one, or one whose main window was closed) has nothing to
+/// confirm or open it, so it runs the app boot on the main thread. The
+/// request waits in the queue meanwhile, and the main window drains it at
+/// the end of its own boot. Returns whether a boot was queued.
 fn ensure_app_booted(app: &tauri::AppHandle) -> bool {
-    schedule_boot_if_extract_only(app, &EXTRACT_ONLY_LAUNCH, &APP_BOOTED, |handle| {
-        if let Err(error) = boot_app(&handle, BootFrom::ExtractOnly) {
+    schedule_app_boot(app, &APP_BOOT, |handle: tauri::AppHandle| {
+        if let Err(error) = start_app(&handle, BootFrom::OnDemand) {
             log::error!("AeroFTP could not start its main window: {error}");
         }
     })
 }
 
-/// The decision and the scheduling of [`ensure_app_booted`], with the boot
-/// and its once-flag passed in so a test drives them on a mock app.
-fn schedule_boot_if_extract_only<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    extract_only: &std::sync::atomic::AtomicBool,
-    booted: &std::sync::atomic::AtomicBool,
-    boot: impl FnOnce(tauri::AppHandle<R>) + Send + 'static,
+/// A task queued on the main thread.
+type MainThreadTask = Box<dyn FnOnce() + Send>;
+
+/// What the on-demand boot reads and drives: whether the main window exists,
+/// and the main thread the boot runs on. The app handle in production; the
+/// tests also use a host whose main window can be closed and whose main
+/// thread can refuse a task, which a mock app cannot do.
+trait BootHost: Clone + Send + 'static {
+    /// Whether the main window exists.
+    fn has_main_window(&self) -> bool;
+    /// Queue `task` on the main thread.
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()>;
+}
+
+impl<R: tauri::Runtime> BootHost for tauri::AppHandle<R> {
+    fn has_main_window(&self) -> bool {
+        self.get_webview_window("main").is_some()
+    }
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+        self.run_on_main_thread(task)
+    }
+}
+
+/// The decision and the scheduling of [`ensure_app_booted`], with the state
+/// and the boot passed in so a test drives them. A boot is queued while an
+/// extract-only process has not completed one (a failed attempt is tried
+/// again), and once a boot completed, whenever its main window was closed
+/// since. A full launch before its own boot, a booted process whose main
+/// window exists, or one whose boot is already queued, delivers as it is.
+/// Returns whether a boot was queued: a refused dispatch is reported as not
+/// queued, and leaves the next open free to try again.
+fn schedule_app_boot<H: BootHost>(
+    host: &H,
+    state: &'static AppBootState,
+    boot: impl FnOnce(H) + Send + 'static,
 ) -> bool {
-    // Only a launch that skipped the boot for "Extract here" boots here; a
-    // full launch, or one whose main window exists, delivers as it is.
-    if !extract_only.load(std::sync::atomic::Ordering::SeqCst)
-        || app.get_webview_window("main").is_some()
-        || booted.swap(true, std::sync::atomic::Ordering::SeqCst)
-    {
+    use std::sync::atomic::Ordering;
+    let wanted = if state.booted.load(Ordering::SeqCst) {
+        !host.has_main_window()
+    } else {
+        state.extract_only.load(Ordering::SeqCst)
+    };
+    if !wanted || state.queued.swap(true, Ordering::SeqCst) {
         return false;
     }
-    let handle = app.clone();
-    if let Err(error) = app.run_on_main_thread(move || boot(handle)) {
-        log::error!("AeroFTP could not schedule its main window: {error}");
+    let handle = host.clone();
+    let task = Box::new(move || {
+        boot(handle);
+        state.queued.store(false, Ordering::SeqCst);
+    });
+    match host.run_on_main(task) {
+        Ok(()) => true,
+        Err(error) => {
+            state.queued.store(false, Ordering::SeqCst);
+            log::error!("AeroFTP could not schedule its main window: {error}");
+            false
+        }
     }
-    true
 }
 
 /// The GUI's log file target. It is an explicit folder rather than the
@@ -41458,20 +41622,124 @@ mod start_refusal_tests {
 
     /// Records what a second launch opened.
     #[derive(Default)]
-    struct Opened(Vec<String>);
+    struct Opened {
+        steps: Vec<String>,
+        delivered: Vec<open_request::OpenRequest>,
+    }
 
     impl SecondLaunch for Opened {
         fn open_extract(&mut self, mode: &str, _path: &str) {
-            self.0.push(format!("extract:{mode}"));
+            self.steps.push(format!("extract:{mode}"));
         }
         fn ensure_app(&mut self) {
-            self.0.push("ensure".to_string());
+            self.steps.push("ensure".to_string());
         }
         fn raise_main(&mut self) {
-            self.0.push("raise".to_string());
+            self.steps.push("raise".to_string());
         }
-        fn deliver(&mut self, argv: &[String], _cwd: &str) {
-            self.0.push(format!("deliver:{}", argv.len()));
+        fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+            self.steps.push(format!("deliver:{}", requests.len()));
+            self.delivered.extend(requests);
+        }
+    }
+
+    /// Restores the data root a test replaced.
+    struct RestoreRoot(Option<std::path::PathBuf>);
+
+    impl Drop for RestoreRoot {
+        fn drop(&mut self) {
+            let _ = crate::portable::set_test_data_root(self.0.take());
+        }
+    }
+
+    /// An empty data root: every catalog scheme is enabled, whatever the
+    /// developer's own settings say. The caller holds `test_env::lock()`.
+    fn empty_data_root() -> (tempfile::TempDir, RestoreRoot) {
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
+        (root, RestoreRoot(previous))
+    }
+
+    /// Empties both open-request queues and the deferred raise, which are
+    /// process-wide. The caller holds `test_env::lock()` until its last
+    /// assertion.
+    fn drain_open_state() {
+        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
+        let _ = open_request::take_deferred_raise();
+    }
+
+    /// A fresh boot state for one test (the scheduled task needs it for the
+    /// life of the process).
+    fn fresh_boot_state() -> &'static AppBootState {
+        Box::leak(Box::new(AppBootState::new()))
+    }
+
+    /// A host whose main window is a flag the test opens and closes (a mock
+    /// app never forgets a closed window), and whose main thread runs a task
+    /// at once, holds it for later, or refuses it.
+    #[derive(Clone, Default)]
+    struct TestHost {
+        main: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        held: std::sync::Arc<std::sync::Mutex<Vec<MainThreadTask>>>,
+    }
+
+    impl BootHost for TestHost {
+        fn has_main_window(&self) -> bool {
+            self.main.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(tauri::Error::FailedToReceiveMessage);
+            }
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.lock().unwrap().push(task);
+            } else {
+                task();
+            }
+            Ok(())
+        }
+    }
+
+    /// The app boot on a [`TestHost`], through the real [`run_app_boot`]:
+    /// counts the process-wide services and the attempts, fails while
+    /// `failing` is set, and otherwise opens the host's main window. Records
+    /// the `rebuild` flag of every attempt.
+    #[derive(Clone, Default)]
+    struct TestBoot {
+        services: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        attempts: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl TestBoot {
+        fn run(&self, state: &'static AppBootState) -> impl FnOnce(TestHost) + Send + 'static {
+            let this = self.clone();
+            move |host: TestHost| {
+                use std::sync::atomic::Ordering;
+                let _ = run_app_boot(
+                    state,
+                    || {
+                        this.services.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |rebuild| {
+                        this.attempts.lock().unwrap().push(rebuild);
+                        if this.failing.load(Ordering::SeqCst) {
+                            return Err("the main window could not be built");
+                        }
+                        host.main.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                );
+            }
+        }
+        fn services(&self) -> usize {
+            self.services.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn attempts(&self) -> Vec<bool> {
+            self.attempts.lock().unwrap().clone()
         }
     }
 
@@ -41480,67 +41748,45 @@ mod start_refusal_tests {
     // window that boot creates; the extraction window stays open.
     #[test]
     fn a_link_to_an_extract_only_process_boots_the_app_and_is_queued() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         let _guard = crate::test_env::lock();
-        // An empty data root: every catalog scheme is enabled, whatever the
-        // developer's own settings say.
-        let root = tempfile::tempdir().unwrap();
-        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
-        struct Restore(Option<std::path::PathBuf>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = crate::portable::set_test_data_root(self.0.take());
-            }
-        }
-        let _restore = Restore(previous);
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
         let app = tauri::test::mock_app();
         let handle = app.handle().clone();
-        let extract_only = AtomicBool::new(false);
-        let booted = AtomicBool::new(false);
+        let state = fresh_boot_state();
         let boots = Arc::new(AtomicUsize::new(0));
-        let count = |boots: &Arc<AtomicUsize>| {
+        let boot = |boots: &Arc<AtomicUsize>| {
             let boots = boots.clone();
-            move |_: tauri::AppHandle<tauri::test::MockRuntime>| {
+            move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
                 boots.fetch_add(1, Ordering::SeqCst);
+                tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                    .build()
+                    .unwrap();
+                state.booted.store(true, Ordering::SeqCst);
             }
         };
         // A full launch: nothing to boot here, requests just queue for the
         // main window its own boot creates.
-        assert!(!schedule_boot_if_extract_only(
-            &handle,
-            &extract_only,
-            &booted,
-            count(&boots)
-        ));
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
         assert_eq!(boots.load(Ordering::SeqCst), 0);
         // An "Extract here" launch, before its extract window is built (the
         // build waits for the main thread): a link held during the origin
         // check already boots the app.
-        extract_only.store(true, Ordering::SeqCst);
-        assert!(schedule_boot_if_extract_only(
-            &handle,
-            &extract_only,
-            &booted,
-            count(&boots)
-        ));
+        state.extract_only.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&handle, state, boot(&boots)));
         assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran");
         let _extract =
             tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
                 .build()
                 .unwrap();
         // With the extract window open too: once, never twice.
-        assert!(!schedule_boot_if_extract_only(
-            &handle,
-            &extract_only,
-            &booted,
-            count(&boots)
-        ));
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
         assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
         // The link reaches the queue the main window drains into the
         // confirmation dialog, as an untrusted url-handler request.
         let link = open_request::external_url("sftp://bob@h.example/x/").expect("enabled scheme");
-        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
         open_request::deliver(&handle, vec![link]);
         let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
         assert_eq!(queued.len(), 1);
@@ -41549,47 +41795,26 @@ mod start_refusal_tests {
             app.get_webview_window("extract").is_some(),
             "the extraction keeps its window"
         );
-        // With a main window the app is already booted: nothing to schedule,
-        // even for a fresh once-flag.
-        let full = AtomicBool::new(false);
-        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
-            .build()
-            .unwrap();
-        assert!(!schedule_boot_if_extract_only(
-            &handle,
-            &extract_only,
-            &full,
-            count(&boots)
-        ));
-        assert_eq!(boots.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn a_link_opened_while_an_extraction_runs_boots_the_main_window_that_confirms_it() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
         use tauri::Listener;
         let _guard = crate::test_env::lock();
-        let root = tempfile::tempdir().unwrap();
-        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
-        struct Restore(Option<std::path::PathBuf>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = crate::portable::set_test_data_root(self.0.take());
-            }
-        }
-        let _restore = Restore(previous);
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
         let app = tauri::test::mock_app();
         let handle = app.handle().clone();
         // An "Extract here" launch whose extract window is already open, and
         // whose boot has not run yet.
-        let extract_only = AtomicBool::new(true);
-        let booted = AtomicBool::new(false);
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
         let _extract =
             tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
                 .build()
                 .unwrap();
-        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
         let notified = Arc::new(AtomicUsize::new(0));
         let seen = notified.clone();
         handle.listen_any(open_request::OPEN_REQUEST_EVENT, move |_| {
@@ -41603,14 +41828,13 @@ mod start_refusal_tests {
             tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
                 .build()
                 .unwrap();
+            state.booted.store(true, Ordering::SeqCst);
         };
         // The macOS path: an `Opened` URL, through the shared routing.
         let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
         let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
         assert_eq!(requests.len(), 1);
-        route_opened_requests(&handle, requests, |app| {
-            schedule_boot_if_extract_only(app, &extract_only, &booted, boot)
-        });
+        route_opened_requests(&handle, requests, |app| schedule_app_boot(app, state, boot));
         assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
         assert!(
             app.get_webview_window("main").is_some(),
@@ -41634,12 +41858,180 @@ mod start_refusal_tests {
         // A second link boots nothing more and is queued the same way.
         let again: Vec<_> = opened_url_request(&url).into_iter().collect();
         route_opened_requests(&handle, again, |app| {
-            schedule_boot_if_extract_only(app, &extract_only, &booted, |_| panic!("booted twice"))
+            schedule_app_boot(app, state, |_| panic!("booted twice"))
         });
         assert_eq!(
             tauri::async_runtime::block_on(open_request::take_open_requests()).len(),
             1
         );
+        assert!(!open_request::take_deferred_raise(), "the window was there");
+    }
+
+    // A refused dispatch is reported as no boot queued, and does not leave
+    // the boot marked as queued: the next open tries again. While a boot is
+    // queued and has not run, a second open queues no second one.
+    #[test]
+    fn a_refused_boot_dispatch_is_reported_and_the_next_open_tries_again() {
+        let state = fresh_boot_state();
+        state
+            .extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        host.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert!(boot.attempts().is_empty(), "nothing ran");
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        // The main thread takes tasks again, slowly: the open queues the
+        // boot, and a second open meanwhile queues nothing more.
+        host.refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        host.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "one boot queued");
+        for task in held {
+            task();
+        }
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.booted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A boot that fails leaves the promotion open: the next open boots again,
+    // and the process-wide services the failed attempt started are not
+    // started twice.
+    #[test]
+    fn a_failed_boot_is_retried_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        boot.failing.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(!host.has_main_window());
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // The next open retries, and this attempt succeeds.
+        boot.failing.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, false], "a first boot again");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window());
+        assert!(state.booted.load(Ordering::SeqCst));
+        // Booted, with its main window: nothing more to do.
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts().len(), 2);
+    }
+
+    // After the promotion, closing the main window leaves the extraction
+    // running; the next open builds the main window again, as a rebuild,
+    // without starting the process-wide services again or touching the
+    // extraction window. A full launch whose main window was closed (an
+    // extraction opened by a second launch keeps the process alive) is
+    // rebuilt the same way.
+    #[test]
+    fn a_closed_main_window_is_rebuilt_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        // The promotion: a link boots the app for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(host.has_main_window());
+        assert_eq!(boot.services(), 1);
+        // The user closes the main window; the extraction goes on.
+        host.main.store(false, Ordering::SeqCst);
+        assert!(app.get_webview_window("extract").is_some());
+        // A second link: the main window comes back for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, true], "the second is a rebuild");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window(), "the main window is back");
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let link = open_request::external_url("sftp://bob@h.example/y/").expect("enabled scheme");
+        open_request::deliver(&handle, vec![link]);
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        // A full launch: no boot before its own one, a rebuild once its main
+        // window is closed.
+        let full = fresh_boot_state();
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        run_app_boot(
+            full,
+            || {
+                boot.services.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                host.main.store(true, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        host.main.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, full, boot.run(full)));
+        assert_eq!(boot.attempts(), [true]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+    }
+
+    // A raise asked before the main window exists (a link handled during the
+    // startup, whose confirmation waits in the queue) is kept: the startup
+    // shows the window even on an autostart launch that starts it hidden.
+    // With the window there, the raise acts at once and keeps nothing.
+    #[test]
+    fn a_raise_before_the_main_window_exists_shows_it_when_the_startup_finishes() {
+        let _guard = crate::test_env::lock();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        open_request::raise_main_window(&handle);
+        let deferred = open_request::take_deferred_raise();
+        assert!(deferred, "kept for the window to come");
+        assert!(!open_request::take_deferred_raise(), "taken once");
+        assert!(!startup_keeps_main_hidden(true, deferred));
+        assert!(startup_keeps_main_hidden(true, false));
+        assert!(!startup_keeps_main_hidden(false, false));
+        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        open_request::raise_main_window(&handle);
+        assert!(!open_request::take_deferred_raise(), "raised at once");
+        // The startup reads the kept raise once it has claimed the finish.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup");
+        let finish = &src[start..start + src[start..].find("\n}\n").expect("its end")];
+        let claim = finish
+            .find("STARTUP_FINISH_CLAIMED.swap(true")
+            .expect("claim");
+        let decided = finish
+            .find("startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise())")
+            .expect("the kept raise is read");
+        assert!(claim < decided);
     }
 
     fn launches(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
@@ -41671,7 +42063,7 @@ mod start_refusal_tests {
         let kept = gate.own().expect("the kept launch");
         let mut opened = Opened::default();
         handle_second_launch(&kept.0, &kept.1, &mut opened);
-        assert_eq!(opened.0, ["extract:here"]);
+        assert_eq!(opened.steps, ["extract:here"]);
         // Once owned, a launch is handled at once, and nothing stays kept.
         assert!(gate.own().is_none());
         let now = gate
@@ -41679,7 +42071,107 @@ mod start_refusal_tests {
             .expect("handled now");
         let mut opened = Opened::default();
         handle_second_launch(&now.0, &now.1, &mut opened);
-        assert_eq!(opened.0, ["ensure", "raise", "deliver:2"]);
+        assert_eq!(opened.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(opened.delivered[0].kind, open_request::OpenKind::Archive);
+    }
+
+    // A cold "Extract here" start publishes its mode as the second-launch gate
+    // opens. A link kept during the origin check, and one let through right
+    // as the gate opens (before the extract window exists), both reach a
+    // process that knows it has no main window: each boots it (once) for the
+    // confirmation, and the extraction keeps its window.
+    #[test]
+    fn a_link_at_the_gate_opening_or_kept_before_it_boots_the_main_window_beside_the_extraction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        let boots = Arc::new(AtomicUsize::new(0));
+
+        /// The running app as a second launch reaches it, with the boot of
+        /// the test and its own state.
+        struct Promoting {
+            app: tauri::AppHandle<tauri::test::MockRuntime>,
+            state: &'static AppBootState,
+            boots: Arc<AtomicUsize>,
+        }
+        impl SecondLaunch for Promoting {
+            fn open_extract(&mut self, _mode: &str, _path: &str) {
+                panic!("a link is no extraction");
+            }
+            fn ensure_app(&mut self) {
+                let boots = self.boots.clone();
+                let state = self.state;
+                schedule_app_boot(&self.app, state, move |app| {
+                    boots.fetch_add(1, Ordering::SeqCst);
+                    tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                        .build()
+                        .unwrap();
+                    state.booted.store(true, Ordering::SeqCst);
+                });
+            }
+            fn raise_main(&mut self) {
+                open_request::raise_main_window(&self.app);
+            }
+            fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+                open_request::deliver(&self.app, requests);
+            }
+        }
+        let mut running = Promoting {
+            app: handle.clone(),
+            state,
+            boots: boots.clone(),
+        };
+        let link = |url: &str| -> Launch {
+            (
+                vec![
+                    "aeroftp".to_string(),
+                    "--url-handler".to_string(),
+                    url.to_string(),
+                ],
+                String::new(),
+            )
+        };
+        let gate = std::sync::Mutex::new(SecondLaunchGate::default());
+        // Kept during the origin check.
+        assert!(gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/kept/"))
+            .is_none());
+        // The origin is ours: the mode is published as the gate opens.
+        let kept = own_ui_origin(true, state, &gate).expect("the kept launch");
+        assert!(state.extract_only.load(Ordering::SeqCst));
+        // At the boundary: let through before the extract window exists.
+        let now = gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/now/"))
+            .expect("handled now");
+        handle_second_launch(&now.0, &now.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the main window booted");
+        // `setup` goes on: the extract window, then the kept launch.
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        handle_second_launch(&kept.0, &kept.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "booted once");
+        assert!(app.get_webview_window("main").is_some());
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 2, "both links wait for their confirmation");
+        assert!(queued
+            .iter()
+            .all(|request| request.origin == open_request::LaunchOrigin::UrlHandler));
+        let _ = open_request::take_deferred_raise();
     }
 
     // After a refused start this process never owns the origin: the launch
@@ -41697,52 +42189,57 @@ mod start_refusal_tests {
     }
 
     // An OS handler launch (`--url-handler <url>`, `--desktop-open
-    // <target>...`) is no extract verb and no autostart flag: the second
-    // launch is raised and its argv forwarded to delivery exactly as
-    // received, flags included.
+    // <target>...`) exists to open what it names: when nothing of it is
+    // accepted, the running app is neither booted nor raised. An ordinary
+    // activation with no argument still raises the app, and a desktop-open
+    // batch with one accepted file opens it. What is delivered is what
+    // `from_argv` read from the argv, flags included.
     #[test]
-    fn a_url_handler_launch_is_forwarded_intact() {
-        struct Forwarded(Vec<String>);
-        impl SecondLaunch for Forwarded {
-            fn open_extract(&mut self, _mode: &str, _path: &str) {
-                self.0.push("extract".to_string());
-            }
-            fn raise_main(&mut self) {
-                self.0.push("raise".to_string());
-            }
-            fn deliver(&mut self, argv: &[String], _cwd: &str) {
-                self.0.extend(argv.iter().cloned());
-            }
-        }
-        for argv in [
-            vec!["aeroftp", "--url-handler", "ftp://host/path"],
-            vec!["aeroftp", "--desktop-open", "sftp://host/p", "/tmp/a.txt"],
+    fn an_os_handler_launch_boots_and_raises_only_for_what_it_opens() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.to_string_lossy().to_string();
+        let run = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            let mut opened = Opened::default();
+            handle_second_launch(&argv, "", &mut opened);
+            opened
+        };
+        let accepted = run(&["aeroftp", "--url-handler", "ftp://host/path"]);
+        assert_eq!(accepted.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(
+            accepted.delivered[0].origin,
+            open_request::LaunchOrigin::UrlHandler
+        );
+        for nothing in [
+            vec!["aeroftp", "--url-handler", "gopher://host/path"],
+            vec!["aeroftp", "--url-handler", "ftp://host/path", "extra"],
+            vec!["aeroftp", "--url-handler"],
+            vec![
+                "aeroftp",
+                "--desktop-open",
+                "gopher://host/p",
+                "/no/such/file",
+            ],
+            vec!["aeroftp", "--desktop-open"],
         ] {
-            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
-            let mut seen = Forwarded(Vec::new());
-            handle_second_launch(&argv, "", &mut seen);
-            let mut expected = vec!["raise".to_string()];
-            expected.extend(argv.iter().cloned());
-            assert_eq!(seen.0, expected);
+            assert!(run(&nothing).steps.is_empty(), "{nothing:?} raised the app");
         }
+        let batch = run(&["aeroftp", "--desktop-open", "gopher://host/p", &file]);
+        assert_eq!(batch.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(batch.delivered[0].kind, open_request::OpenKind::Local);
+        assert_eq!(run(&["aeroftp"]).steps, ["ensure", "raise", "deliver:0"]);
     }
 
     // The macOS Opened split: a file URL is read as its path, any other URL
     // goes to the remote-link parser; a file path is never an untrusted link.
     #[test]
     fn an_opened_url_splits_file_paths_from_remote_links() {
-        // An empty data root: the scheme gate reads no settings file (every
-        // catalog scheme enabled) instead of the developer's real one.
         let _guard = crate::test_env::lock();
-        let root = tempfile::tempdir().unwrap();
-        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
-        struct Restore(Option<std::path::PathBuf>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = crate::portable::set_test_data_root(self.0.take());
-            }
-        }
-        let _restore = Restore(previous);
+        let (_root, _restore) = empty_data_root();
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("a b.txt");
         std::fs::write(&file, b"x").unwrap();
@@ -41753,6 +42250,30 @@ mod start_refusal_tests {
         let link = url::Url::parse("sftp://host/a.zip").unwrap();
         let request = opened_url_request(&link).unwrap();
         assert_eq!(request.kind, open_request::OpenKind::RemoteUrl);
+    }
+
+    // The scheme decides, not whether a path can be read out of the URL:
+    // `ftp://localhost/<path>` also converts to a local path, and must stay a
+    // remote link for the confirmation; only the `file:` URL of the same path
+    // opens the local file.
+    #[test]
+    fn a_url_of_another_scheme_is_never_read_as_a_local_path() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let ftp_url = url::Url::parse(&format!("ftp://localhost{}", file_url.path())).unwrap();
+        assert!(ftp_url.to_file_path().is_ok(), "the trap this guards");
+        let local = opened_url_request(&file_url).unwrap();
+        assert_eq!(local.kind, open_request::OpenKind::Local);
+        assert_eq!(local.name, "a.txt");
+        let remote = opened_url_request(&ftp_url).unwrap();
+        assert_eq!(remote.kind, open_request::OpenKind::RemoteUrl);
+        assert_eq!(remote.origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(remote.protocol.as_deref(), Some("ftp"));
+        assert_eq!(remote.server.as_deref(), Some("localhost"));
     }
 
     // #1519 review: a launch that arrived during the ownership check queued an
@@ -41787,7 +42308,7 @@ mod start_refusal_tests {
             .expect("refusal");
         let verified = after.find("Verified AeroFTP UI server").expect("verified");
         let own = after
-            .find("second_launch_gate().own()")
+            .find("own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE)")
             .expect("owned once verified");
         assert!(refuse < refusal && refusal < verified && verified < own);
         assert_eq!(production.matches(".own()").count(), 1);

@@ -208,6 +208,92 @@ describe('FileAssociationsPanel protocol links (URL handlers)', () => {
         expect(toggles().map(t => t.checked)).toEqual([true, true, false]);
     });
 
+    const clickRefresh = async () => {
+        await act(async () => { (host.querySelector('button[aria-label="settings.fileAssociationRefresh"]') as HTMLButtonElement).click(); });
+    };
+    /** url_handlers_status answers from a queue of deferred reads, in call order. */
+    const queueStatusReads = () => {
+        const reads: Array<{ resolve: (v: UrlHandlerStatus[]) => void; reject: (e: Error) => void }> = [];
+        const normal = invoke.getMockImplementation()!;
+        invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+            if (command !== 'url_handlers_status') return normal(command, args);
+            return new Promise<UrlHandlerStatus[]>((resolve, reject) => { reads.push({ resolve, reject }); });
+        });
+        return reads;
+    };
+    const applyError = () => host.querySelector('[data-url-handlers-error="apply"]')?.textContent ?? null;
+    const statusError = () => host.querySelector('[data-url-handlers-error="status"]')?.textContent ?? null;
+
+    it('an older Refresh that fails after a newer one succeeded cannot replace its result', async () => {
+        await render();
+        const reads = queueStatusReads();
+        await clickRefresh();
+        await clickRefresh();
+        expect(reads).toHaveLength(2);
+        const newer = structuredClone(handlers);
+        newer[1].enabled = true;
+        // Settled in reverse order: the newer read first, then the older fails.
+        await act(async () => { reads[1].resolve(newer); });
+        expect(toggles().map(t => t.checked)).toEqual([true, true, false]);
+        await act(async () => { reads[0].reject(new Error('older status read failed')); });
+        expect(host.textContent).not.toContain('older status read failed');
+        expect(statusError()).toBeNull();
+        expect(toggles().map(t => t.checked)).toEqual([true, true, false]);
+    });
+
+    it('an older Refresh that succeeds after a newer one failed cannot clear the newer error', async () => {
+        await render();
+        const reads = queueStatusReads();
+        await clickRefresh();
+        await clickRefresh();
+        await act(async () => { reads[1].reject(new Error('newer status read failed')); });
+        expect(statusError()).toBe('newer status read failed');
+        await act(async () => { reads[0].resolve(structuredClone(handlers)); });
+        expect(statusError()).toBe('newer status read failed');
+    });
+
+    it('a Refresh started during the failed-apply recovery leaves the apply error visible when it lands after it', async () => {
+        await render();
+        const reads = queueStatusReads();
+        const normal = invoke.getMockImplementation()!;
+        invoke.mockImplementation((command: string, args?: Record<string, unknown>) =>
+            command === 'url_handlers_apply' ? Promise.reject(new Error('xdg-mime failed')) : normal(command, args));
+        // The apply fails and its recovery read stays pending...
+        await act(async () => { toggles()[1].click(); });
+        expect(reads).toHaveLength(1);
+        // ...a Refresh starts during the recovery...
+        await clickRefresh();
+        expect(reads).toHaveLength(2);
+        // ...the recovery read settles and the apply error is reported...
+        await act(async () => { reads[0].resolve(structuredClone(handlers)); });
+        expect(applyError()).toBe('xdg-mime failed');
+        // ...and the Refresh succeeding afterwards keeps it.
+        await act(async () => { reads[1].resolve(structuredClone(handlers)); });
+        expect(applyError()).toBe('xdg-mime failed');
+        expect(statusError()).toBeNull();
+        expect(rows()).toHaveLength(3);
+
+        // An explicit Refresh started after the recovery ended clears it.
+        await clickRefresh();
+        expect(applyError()).toBeNull();
+        await act(async () => { reads[2].resolve(structuredClone(handlers)); });
+        expect(applyError()).toBeNull();
+    });
+
+    it('the next apply clears a previous apply error', async () => {
+        await render();
+        const normal = invoke.getMockImplementation()!;
+        let fail = true;
+        invoke.mockImplementation((command: string, args?: Record<string, unknown>) =>
+            command === 'url_handlers_apply' && fail ? Promise.reject(new Error('xdg-mime failed')) : normal(command, args));
+        await act(async () => { toggles()[1].click(); });
+        expect(applyError()).toBe('xdg-mime failed');
+        fail = false;
+        await act(async () => { toggles()[1].click(); });
+        expect(applyError()).toBeNull();
+        expect(toggles().map(t => t.checked)).toEqual([true, true, false]);
+    });
+
     it('reports an apply failure and shows the reloaded real state', async () => {
         const normal = invoke.getMockImplementation()!;
         invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {

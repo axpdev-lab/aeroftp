@@ -6790,7 +6790,8 @@
             "enabled": "Godta lenker",
             "saved": "Bruk lagrede påloggingsopplysninger",
             "makeDefault": "Angi som standard",
-            "enableFirst": "Slå på \"Godta lenker\" først for å angi AeroFTP som standard"
+            "enableFirst": "Slå på \"Godta lenker\" først for å angi AeroFTP som standard",
+            "regionConflict": "Verten ligger i regionen {hostRegion}, men lenken ber om regionen {region}"
         }
     }
 }
