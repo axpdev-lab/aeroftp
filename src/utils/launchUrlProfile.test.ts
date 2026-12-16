@@ -617,7 +617,9 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain("if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;");
     expect(remote).toContain('options: launchOptions,');
     expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
-    expect(remote).toContain('openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined)');
+    // Matched on the request with the endpoint the connect goes to (the
+    // matched profile's when it supplies one), the branch and the region.
+    expect(remote).toMatch(/openSessionMatchesLaunch\(s\.connectionParams,\s*\(params\.options\?\.endpoint \?\? ''\) === \(req\.options\?\.endpoint \?\? ''\) \? req : \{ \.\.\.req, options: \{ \.\.\.req\.options, endpoint: params\.options\?\.endpoint \} \},\s*params\.options\?\.githubBranch, launchRegion \?\? undefined\)/);
     expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');

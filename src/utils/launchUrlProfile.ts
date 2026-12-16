@@ -295,6 +295,18 @@ export const launchS3RegionConflict = (req: OpenRequest): { hostRegion: string; 
   return { hostRegion, region };
 };
 
+/** A launch link's options as the connect takes them: a blank endpoint
+ *  (`?endpoint=`) names none, so a matched profile's endpoint applies. The
+ *  matcher, the dialog, the region and the connect all read it so
+ *  (`openRemoteUrlSession` drops it before the profile merge). */
+export const launchLinkOptions = (req: Pick<OpenRequest, 'options'>): OpenRequest['options'] => {
+  const options = req.options;
+  if (!options || typeof options.endpoint !== 'string' || options.endpoint.trim()) return options;
+  const rest = { ...options };
+  delete rest.endpoint;
+  return rest;
+};
+
 /** Endpoint and signing region the connect of an S3 launch link uses, from
  *  the shared resolver (`resolveProfileS3Location`) over the same inputs
  *  `openRemoteUrlSession` hands `connectToFtp`: the link's server, its options
@@ -304,7 +316,7 @@ export const launchS3Location = (
   profile?: Pick<ServerProfile, 'providerId' | 'options'> | null,
 ) => resolveProfileS3Location(
   profile ? (profile.providerId ?? req.providerId) : req.providerId,
-  profile ? { ...profile.options, ...req.options } : req.options,
+  profile ? { ...profile.options, ...launchLinkOptions(req) } : launchLinkOptions(req),
   req.server,
 );
 
@@ -342,8 +354,7 @@ export const s3EffectiveRegionsMatch = (
  *  that endpoint is where it goes. Null when the link names one or the
  *  profile has none. */
 export const launchProfileEndpoint = (req: Pick<OpenRequest, 'options'>, profile?: Pick<ServerProfile, 'options'> | null): string | null => {
-    const linkEndpoint = req.options?.endpoint;
-    if (typeof linkEndpoint === 'string' && linkEndpoint.trim()) return null;
+    if (launchLinkOptions(req)?.endpoint) return null;
     const endpoint = profile?.options?.endpoint;
     return typeof endpoint === 'string' && endpoint.trim() ? endpoint : null;
 };

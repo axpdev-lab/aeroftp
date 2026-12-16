@@ -20596,7 +20596,12 @@ const App: React.FC = () => {
     // that profile's session. A tab with no saved profile keeps the match.
     const existingSession = reuseOpenTab
       ? sessions.find(s => (!urlHandlerAnswer || !s.connectionParams?.savedServerId || s.connectionParams.savedServerId === urlHandlerAnswer.profileId)
-        && openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined))
+        // Matched on the destination the connect goes to: the endpoint a
+        // matched profile supplies counts, so a tab on the bare host is not
+        // taken for a link confirmed to that profile's endpoint.
+        && openSessionMatchesLaunch(s.connectionParams,
+          (params.options?.endpoint ?? '') === (req.options?.endpoint ?? '') ? req : { ...req, options: { ...req.options, endpoint: params.options?.endpoint } },
+          params.options?.githubBranch, launchRegion ?? undefined))
       : undefined;
 
     if (existingSession) {

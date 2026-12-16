@@ -4,10 +4,16 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 import { connectStartFolder } from './usernameTemplate';
+import {
+    CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
+    isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
+} from './connectCancel';
+import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
 import type { OpenRequest } from '../types';
 import { ConnectScope } from '../gui/connectScope';
+import { resolveProfileS3Location } from '../providers/registry';
 
 // The external-link confirmation wiring of App.tsx, run with stand-ins for
 // what it calls: an OS url-handler link (`origin: 'urlHandler'`) is confirmed
@@ -299,6 +305,78 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         await openBlank(blank);
         expect(connectToFtp).toHaveBeenCalledTimes(2);
         expect((connectToFtp.mock.calls[1][0] as { options: Record<string, string> }).options.endpoint).toBe('https://beta.example.com');
+    });
+
+    it('never takes a tab on the bare host for a link confirmed to the endpoint its profile supplies', async () => {
+        const s3Link = req({ protocol: 's3', server: 'alpha', username: 'KEY', password: undefined, initialPath: undefined, options: { bucket: 'b1' } });
+        const profile = { id: 'p1', name: 'Alpha', protocol: 's3', host: 'alpha', port: 443, username: 'KEY', options: { bucket: 'b1', endpoint: 'https://beta.example.com' } };
+        const tabOn = (endpoint?: string) => ({ id: 'tab-alpha', connectionParams: {
+            protocol: 's3', server: 'alpha', port: 443, username: 'KEY', savedServerId: 'p1',
+            options: { bucket: 'b1', ...(endpoint ? { endpoint } : {}) },
+        } });
+        const run = async (tab: object) => {
+            const switchSession = vi.fn(async () => true);
+            const connectToFtp = vi.fn(async (_params: Record<string, unknown>, _opts?: unknown) => undefined);
+            const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+                sessions: [tab], launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+                loadSavedServerProfiles: async () => [profile],
+                enqueueExternalUrlConfirm: async () => answer({
+                    profileId: 'p1', username: 'KEY', folder: '/', profileEndpoint: 'https://beta.example.com',
+                    s3SigningRegion: launchS3Location(s3Link, profile as never).signingRegion,
+                }),
+                switchSession, connectToFtp,
+            }));
+            await open(s3Link);
+            return { switchSession, connectToFtp };
+        };
+        // The tab on alpha itself: the dialog confirmed beta, so it is not
+        // taken; the connect goes to beta.
+        const bare = await run(tabOn());
+        expect(bare.switchSession).not.toHaveBeenCalled();
+        expect(bare.connectToFtp).toHaveBeenCalledTimes(1);
+        expect((bare.connectToFtp.mock.calls[0][0] as { options: Record<string, string> }).options.endpoint).toBe('https://beta.example.com');
+        // A tab of the same profile on beta is the confirmed destination.
+        expect((await run(tabOn('https://beta.example.com'))).switchSession).toHaveBeenCalledWith('tab-alpha', expect.any(ConnectScope));
+    });
+
+    it('signs a blank-endpoint link with the region of the profile endpoint it connects to, in the dialog and the connect', async () => {
+        const wasabi = { id: 'pw', name: 'Wasabi', protocol: 's3', providerId: 'wasabi', host: 'alpha', port: 443, username: 'KEY',
+            options: { bucket: 'b1', endpoint: 'https://s3.eu-central-2.wasabisys.com' } };
+        const blank = req({ protocol: 's3', server: 'alpha', username: 'KEY', password: undefined, initialPath: undefined, options: { bucket: 'b1', endpoint: '' } });
+        expect(launchLinkOptions(blank)).toEqual({ bucket: 'b1' });
+        // The dialog: the region shown is the one of the endpoint the connect uses.
+        const pending: { current: { resolve: (answer: unknown) => void } | null } = { current: null };
+        const setExternalUrlConfirm = vi.fn();
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', {
+            externalUrlConfirmChainRef: { current: Promise.resolve() }, pendingExternalUrlConfirmRef: pending,
+            setExternalUrlConfirm, latestOpenRequestsReady: () => true,
+            loadSavedServerProfiles: async () => [wasabi],
+            savedProfileMatchesLaunch, launchStartFolder, launchS3Location, launchProfileEndpoint,
+        });
+        const dialog = enqueue(blank);
+        await tick(); await tick();
+        const shown = setExternalUrlConfirm.mock.calls[0][0] as { s3SigningRegion: string; matchedProfileEndpoint: string };
+        expect(shown.matchedProfileEndpoint).toBe('https://s3.eu-central-2.wasabisys.com');
+        pending.current!.resolve(null);
+        await dialog;
+        // The connect: with that answer it goes on, and its effective
+        // parameters resolve the same region.
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>, _opts?: unknown) => undefined);
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            loadSavedServerProfiles: async () => [wasabi],
+            enqueueExternalUrlConfirm: async () => answer({
+                profileId: 'pw', username: 'KEY', folder: '/', profileEndpoint: shown.matchedProfileEndpoint, s3SigningRegion: shown.s3SigningRegion,
+            }),
+            connectToFtp,
+        }));
+        await open(blank);
+        expect(connectToFtp).toHaveBeenCalledTimes(1);
+        const params = connectToFtp.mock.calls[0][0] as { providerId?: string; server: string; options: Record<string, string> };
+        expect(params.options.endpoint).toBe('https://s3.eu-central-2.wasabisys.com');
+        const effective = resolveProfileS3Location(params.providerId ?? 'wasabi', params.options, params.server).signingRegion;
+        expect(effective).toBe('eu-central-2');
+        expect(shown.s3SigningRegion).toBe(effective);
     });
 
     it('a profile that matches only after the dialog confirmed none fails closed', async () => {
@@ -798,31 +876,106 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         expect(trusted.kit.supersedeOlderConnects).not.toHaveBeenCalled();
     });
 
-    it('a lock during the preparation means the connect is never sent', async () => {
-        const phase = { current: 5 };
-        const ready = { value: true };
-        const kit = lockKit(phase, ready);
-        const lock = await loadLock(kit);
-        const { code } = await transformWithOxc(`${slice('trackedConnect')}\nreturn trackedConnect;`, 'tracked.ts');
-        const tracked = new Function('remoteConnectPhaseVersionRef', 'inFlightConnectsRef', 'supersededConnectsRef', 'supersedeCancelsRef',
-            'uncancelledOlderConnectRuns', 'earlierConnectNotStopped', 'CONNECT_SUPERSEDED_MARKER', 'undeliveredCancelsRef', code)(
-            phase, { current: new Map() }, { current: new Set() }, { current: Promise.resolve() },
-            () => false, () => new Error('earlier'), 'CONNECT_SUPERSEDED', { current: new Set() },
-        ) as (run: (token: string) => Promise<unknown>, token: string, beganAt?: number) => Promise<unknown>;
-        const send = vi.fn(async () => 'connected');
-        // Not locked: the connect of phase 5 is sent.
-        kit.launchConnectPhaseRef.current = 5;
-        expect(await tracked(send, 't1', 5)).toBe('connected');
-        // Locked during the preparation (dav probe, parameters): the connect
-        // carries its phase and is refused before it is sent.
-        ready.value = false;
-        lock.dropOpenRequestWork();
-        await expect(tracked(send, 't2', 5)).rejects.toThrow('CONNECT_SUPERSEDED');
-        expect(send).toHaveBeenCalledTimes(1);
-        // A connect that already lost its phase to a newer one is left alone.
-        kit.launchConnectPhaseRef.current = 4;
-        lock.supersedeLaunchConnect();
-        expect(phase.current).toBe(6);
+    it('a lock during a suspended preparation sends no connect, releases the held probe and clears loading', async () => {
+        // The real provider connect of connectToFtpImpl, from its host-key
+        // step to its catch and finally, over the real connect machinery
+        // (holdConnectAttempt, runConnect, cancellableConnect, trackedConnect,
+        // supersedeOlderConnects) and the real lock handling. A name neither
+        // given nor global reads as a recorded stub.
+        const span = (from: string, to: string) => {
+            const a = app.indexOf(from);
+            const b = app.indexOf(to, a);
+            if (a < 0 || b < 0) throw new Error(`App.tsx has no ${from}`);
+            return app.slice(a, b + to.length);
+        };
+        const machinery = span('  const cancelConnectAttempt = useCallback(', '  // Esc aborts an in-progress connection');
+        const provider = span('      let heldProbeToken: string | null = null;\n\n      try {\n        // SEC-P1-06',
+            '      finally {\n        if (heldProbeToken) releaseHeldAttempt(heldProbeToken);\n        setLoading(false);\n      }\n');
+        const lock = [slice('supersedeLaunchConnect'), slice('dropOpenRequestWork')].join('\n');
+        const { code } = await transformWithOxc(`${machinery}\n${lock}\nconst __connect = async () => {\n${provider}\nreturn 'went on';\n};\nreturn { __connect, dropOpenRequestWork, supersedeLaunchConnect, activeConnectTokenRef };`, 'provider-connect.ts');
+        const run = async (lockDuringPreparation: boolean) => {
+            const sentCommands: string[] = [];
+            const preparation = { release: () => {}, heldToken: null as string | null };
+            const setLoading = vi.fn();
+            const humanLog = { updateEntry: vi.fn(), logStart: vi.fn(), log: vi.fn() };
+            const notify = { info: vi.fn(), error: vi.fn(), warning: vi.fn(), success: vi.fn() };
+            const stubs = new Set<string>();
+            let n = 0;
+            const given: Record<string, unknown> = {
+                useCallback: <F,>(f: F) => f, useRef: <V,>(current: V) => ({ current }), useLatestCallback: <F,>(f: F) => f,
+                activeConnectTokenRef: { current: null }, connectCancelledRef: { current: false }, stillConnectingTimerRef: { current: null }, extendHardTimeoutRef: { current: null },
+                remoteConnectPhaseVersionRef: { current: 5 }, launchConnectPhaseRef: { current: 5 }, remoteConnectPhaseRef: { current: 'connect' },
+                openRequestScopesRef: { current: new Set() }, settleExternalUrlConfirm: vi.fn(), releaseRemoteNavigation: vi.fn(),
+                makeConnectToken: () => `token-${++n}`, STILL_CONNECTING_DELAY_MS: 8000, CONNECT_HARD_TIMEOUT_MS: 120000,
+                replacingBackend: () => () => undefined, setStillConnecting: vi.fn(),
+                CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
+                isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
+                resolveSavedKeepWritten, connectEndpoint, scanCaptureOf, startAndScope, ConnectScope,
+                connectPhase: 5, protocol: 'webdav', isSshProtocol: () => false, logId: 'log-1', humanLog, notify, setLoading,
+                t: (key: string) => key, logger: { debug: vi.fn() }, maskedProviderName: 'dav', providerStartFolder: '/dav/',
+                effectiveParams: { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' },
+                accountAtStart: 0, accountChangeGeneration: () => 0,
+                loadSavedServerProfilesStrict: async () => [{ id: 'srv_dav', host: 'https://dav.jianguoyun.com/dav', providerId: 'jianguoyun', initialPath: '/dav/', username: 'a@b.c', jianguoyunDavFolder: 'present' }],
+                parkActiveSession: vi.fn(), setConnectionParams: vi.fn(), getProviderHostFallback: () => 'dav.jianguoyun.com',
+                logConnectionSteps: async () => ({ resolvedIp: null, connectingLogId: 'row-1' }),
+                connectUnderRow: <T,>(_row: string, go: () => Promise<T>) => go(),
+                totpRetryCountRef: { current: 0 },
+                invoke: async (command: string) => {
+                    sentCommands.push(command);
+                    if (command === 'settle_saved_jianguoyun_dav_folder') return true;
+                    if (command === 'provider_connect') return { message: 'ok', warnings: [] };
+                    return undefined;
+                },
+                // The preparation (`buildProviderParams`) suspends until released.
+                buildProviderParams: (params: Record<string, unknown>, start: string, _scope: unknown, heldToken: string | null) => {
+                    preparation.heldToken = heldToken;
+                    return new Promise(resolve => { preparation.release = () => resolve({ effectiveParams: params, providerParams: { protocol: 'webdav', initial_path: start } }); });
+                },
+            };
+            const scope = new Proxy(given, {
+                has: (_target, key) => typeof key === 'string' && !(key in globalThis),
+                get: (target, key) => {
+                    if (typeof key !== 'string') return undefined;
+                    if (key in target) return target[key];
+                    stubs.add(key);
+                    return (target[key] = vi.fn());
+                },
+            });
+            const kit = new Function('__scope', `with (__scope) { ${code} }`)(scope) as {
+                __connect: () => Promise<unknown>; dropOpenRequestWork: () => void; activeConnectTokenRef: { current: string | null };
+            };
+            const connecting = kit.__connect();
+            for (let k = 0; k < 10 && !preparation.heldToken; k++) await tick();
+            // Suspended in the preparation, holding the probe's attempt.
+            expect(preparation.heldToken).toMatch(/^token-/);
+            expect(kit.activeConnectTokenRef.current).toBe(preparation.heldToken);
+            expect(sentCommands).toEqual(['provider_disconnect', 'disconnect_ftp', 'settle_saved_jianguoyun_dav_folder']);
+            if (lockDuringPreparation) kit.dropOpenRequestWork();
+            preparation.release();
+            const outcome = await connecting;
+            return { outcome, sentCommands, setLoading, humanLog, notify, kit, given, stubs };
+        };
+        const locked = await run(true);
+        // The connect is refused on its receipt's phase before it is sent:
+        // no provider_connect, no failure toast, the entry reads cancelled.
+        expect(locked.sentCommands).not.toContain('provider_connect');
+        expect(locked.outcome).toBeUndefined();
+        expect(locked.humanLog.updateEntry).toHaveBeenCalledWith('log-1', { status: 'cancelled' });
+        expect(locked.notify.error).not.toHaveBeenCalled();
+        // The finally released the held probe attempt and cleared the loading state.
+        expect(locked.kit.activeConnectTokenRef.current).toBeNull();
+        expect(locked.setLoading).toHaveBeenLastCalledWith(false);
+        expect((locked.given.remoteConnectPhaseVersionRef as { current: number }).current).toBe(6);
+        expect((locked.given.launchConnectPhaseRef as { current: number | null }).current).toBeNull();
+        // A connect whose phase a newer one already owns is left alone.
+        (locked.given.launchConnectPhaseRef as { current: number | null }).current = 4;
+        locked.kit.dropOpenRequestWork();
+        expect((locked.given.remoteConnectPhaseVersionRef as { current: number }).current).toBe(6);
+        // The same connect with no lock sends provider_connect, under the probe's token.
+        const plain = await run(false);
+        expect(plain.sentCommands).toContain('provider_connect');
+        // No stand-in was needed before the connect was sent.
+        expect([...locked.stubs]).toEqual([]);
     });
 
     it('records the phase of an OS link connect while it runs, and only for an OS link', async () => {
@@ -917,15 +1070,15 @@ describe('an OS link reuses only a tab of the profile its dialog confirmed', () 
 });
 
 describe('a saved relative start opens where a fresh connection opens it', () => {
-    it('takes a fresh connection for a relative start, and the open tab for a placed one', async () => {
+    it('opens a relative start with the same fresh connection whether or not a tab is open there', async () => {
         const tab = { id: 'T', connectionParams: { protocol: 'sftp', server: 'example.com', port: 22, username: 'alice', savedServerId: 'p1' } };
-        const run = async (start: string) => {
+        const run = async (start: string, sessions: object[]) => {
             const profile = { id: 'p1', name: 'Prod', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice', initialPath: start };
             const switchSession = vi.fn(async () => true);
             const navigateAfterLaunch = vi.fn(async () => undefined);
             const connectToFtp = vi.fn(async (_params: unknown, _opts?: unknown) => undefined);
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+                sessions, loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
                 launchStartFolder,
                 // The link names no folder: the dialog showed the profile's start.
                 enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: start, folder: start }),
@@ -934,22 +1087,32 @@ describe('a saved relative start opens where a fresh connection opens it', () =>
             await open(req({ initialPath: undefined, password: undefined }));
             return { switchSession, navigateAfterLaunch, connectToFtp };
         };
-        // Relative: the open tab (left in /var/log, say) is not taken, so `www`
-        // never becomes /var/log/www; the fresh connection opens it against the
-        // login folder, and the connect reuses no tab either.
-        const relative = await run('www');
-        expect(relative.switchSession).not.toHaveBeenCalled();
-        expect(relative.navigateAfterLaunch).not.toHaveBeenCalled();
-        expect(relative.connectToFtp).toHaveBeenCalledTimes(1);
-        expect((relative.connectToFtp.mock.calls[0] as unknown[])[1]).toMatchObject({ initialRemotePath: 'www', reuseOpenTab: false });
-        // Placed: the same tab is reused and moved to that one folder, the
-        // folder a fresh connection opens too.
-        const placed = await run('/home/alice/www');
+        for (const start of ['www', '~/www']) {
+            // The same relative start, with no tab open and with a tab of that
+            // profile open (left in /var/log, say): the same fresh connection,
+            // the same parameters, the start resolved against the login
+            // folder; neither the outer switch nor the connect's own reuse
+            // (`reuseOpenTab: false`) takes the tab, so it never becomes
+            // /var/log/www.
+            const fresh = await run(start, []);
+            const withTab = await run(start, [tab]);
+            for (const outcome of [fresh, withTab]) {
+                expect(outcome.switchSession).not.toHaveBeenCalled();
+                expect(outcome.navigateAfterLaunch).not.toHaveBeenCalled();
+                expect(outcome.connectToFtp).toHaveBeenCalledTimes(1);
+                expect((outcome.connectToFtp.mock.calls[0] as unknown[])[1]).toMatchObject({ initialRemotePath: start, reuseOpenTab: false });
+            }
+            // Each run has its own readiness check: compared by kind, the rest by value.
+            const call = (o: typeof fresh) => {
+                const [params, opts] = o.connectToFtp.mock.calls[0] as [unknown, Record<string, unknown>];
+                return [params, { ...opts, launchReady: typeof opts.launchReady }];
+            };
+            expect(call(withTab)).toEqual(call(fresh));
+        }
+        // A placed start still reuses the open tab, moved to that one folder.
+        const placed = await run('/home/alice/www', [tab]);
         expect(placed.switchSession).toHaveBeenCalledWith('T', expect.any(ConnectScope));
         expect(placed.navigateAfterLaunch).toHaveBeenCalledWith('/home/alice/www', 'sftp', 'T', expect.any(Function));
         expect(placed.connectToFtp).not.toHaveBeenCalled();
-        // `~/www` is relative to the login folder too.
-        expect((await run('~/www')).switchSession).not.toHaveBeenCalled();
     });
 });
-
