@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} ir nepieciešama saglabātā pierakstīšanās",
             "signInNeedsProfile": "{provider} pierakstās ar savu autorizāciju pārlūkā, ko saite nevar pārnest. Pievienojiet un autorizējiet kontu sadaļā Mani serveri, pēc tam atveriet {scheme}://<profila nosaukums>/mape/.",
             "signInNameTheProfile": "Saglabāti vairāki {provider} konti. Norādiet, kuru atvērt: {scheme}://<profila nosaukums>/mape/."
+        },
+        "urlHandlers": {
+            "title": "Protokola saites",
+            "confirm": "Cita lietotne vēlas atvērt šo saiti",
+            "insecure": "Šis savienojums, iespējams, nav šifrēts",
+            "enabled": "Pieņemt saites",
+            "saved": "Izmantot saglabātos piekļuves datus",
+            "makeDefault": "Iestatīt kā noklusējumu",
+            "enableFirst": "Vispirms ieslēdziet “Pieņemt saites”, lai iestatītu AeroFTP kā noklusējumu",
+            "regionConflict": "Resursdators atrodas reģionā {hostRegion}, bet saite pieprasa reģionu {region}"
         }
     }
 }

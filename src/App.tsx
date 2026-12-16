@@ -33,7 +33,7 @@ import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
 import { connectionProtocol, getConnectionPreset } from './providers/connectionManifest';
-import { launchFolderToOpen, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
+import { launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
 import { protocolDisplayName } from './utils/protocolDisplayName';
 import { pickFile } from './utils/pickPath';
 import { homeDir, downloadDir } from '@tauri-apps/api/path';
@@ -388,6 +388,7 @@ import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
 import { ShareLinkModal } from './components/ShareLinkModal';
 import { ConnectUrlModal } from './components/ConnectUrlModal';
+import { ExternalUrlConfirm, type ExternalUrlConfirmAnswer } from './components/ExternalUrlConfirm';
 import CryptomatorCreateDialog from './components/CryptomatorCreateDialog';
 import { CloudPanel } from './components/CloudPanel';
 import { OverwriteDialog } from './components/OverwriteDialog';
@@ -9144,7 +9145,7 @@ const App: React.FC = () => {
   // FTP operations
   const connectToFtpImpl = async (
     overrideParams?: ConnectionParams,
-    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string },
+    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string; reusedTabFolder?: string | null; launchReady?: () => boolean; reuseOpenTab?: boolean },
   ) => {
     // Snapshot the abort epoch: a Cancel on the connect listing bumps it, and
     // the branches below that swallow a failed listing (rather than throwing out
@@ -9450,7 +9451,9 @@ const App: React.FC = () => {
       // account alive, re-activate the cached tab from its snapshot and skip the
       // reconnect entirely. A genuine auto-retry (isAutoRetry), a crypt-overlay
       // tab, or a different account falls through to the normal reconnect below.
-      if (!opts?.isAutoRetry) {
+      // A launch that must sign in with the credentials it carries (an OS
+      // link whose dialog matched no profile) never takes over an open tab.
+      if (!opts?.isAutoRetry && opts?.reuseOpenTab !== false) {
         const reusable = sessions.find(s => {
           if (s.cryptOverlay) return false;
           const p = s.connectionParams;
@@ -9471,6 +9474,9 @@ const App: React.FC = () => {
           // installed already, under an identity the probe cannot tell apart
           // (a GitHub branch), so the tab is not reused on its answer.
           if (backendTeardownsRef.current !== 0) alive = false;
+          // An OS link that the app locked for during the probe takes no tab
+          // and starts no request.
+          if (alive && opts?.launchReady && !opts.launchReady()) return;
           if (alive) {
             logger.debug('[connectToFtp] #128-C: backend session still alive, reusing tab without reconnect (no 2FA)');
             setActiveSessionId(reusable.id);
@@ -9496,6 +9502,14 @@ const App: React.FC = () => {
             } catch { /* keep the current local pane on failure */ }
             setCurrentLocalPath(reusable.localPath);
             fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true, tab: quotaTabOf(reusable) });
+            // A launch reusing this tab opens the folder it would open on a
+            // tab it found itself (`openRemoteUrlSession`): an OS link's
+            // confirmed folder, not the folder the tab was left in. An OS link
+            // re-checks readiness after the local read and after the commit
+            // barrier: a lock that landed meanwhile opens no remote folder.
+            if (opts?.reusedTabFolder && (opts.launchReady?.() ?? true)) {
+              await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id, opts.launchReady);
+            }
             return;
           }
         }
@@ -20294,11 +20308,19 @@ const App: React.FC = () => {
   const latestChangeRemoteDirectory = useLatestCallback((path: string, protocol?: string) =>
     changeRemoteDirectory(path, protocol));
   const latestActiveSessionId = useLatestCallback(() => activeSessionId);
-  const navigateAfterLaunch = async (path: string, protocol: string | undefined, sessionId?: string) => {
+  // An OS link passes `stillReady` (its readiness check): a lock that lands
+  // during the wait (the app lock, or an account switch that asks for its
+  // passphrase) changes no phase, so it is read again after the barrier. A
+  // trusted launch passes none.
+  const navigateAfterLaunch = async (path: string, protocol: string | undefined, sessionId?: string, stillReady?: () => boolean) => {
     const phase = remoteConnectPhaseVersionRef.current;
     await afterCommit();
     if (phase !== remoteConnectPhaseVersionRef.current || (sessionId !== undefined && latestActiveSessionId() !== sessionId)) {
       logger.debug('[navigateAfterLaunch] another tab or connect took the workspace: the link folder is not opened');
+      return null;
+    }
+    if (stillReady && !stillReady()) {
+      logger.debug('[navigateAfterLaunch] the app locked before the link folder opened: it is not opened');
       return null;
     }
     return latestChangeRemoteDirectory(path, protocol);
@@ -20363,7 +20385,157 @@ const App: React.FC = () => {
   // (src/shared/connection-manifest.json), the table the backend reads too.
   const manifestDefaultPort = (protocol: string) => connectionProtocol(protocol)?.defaultPort || 21;
 
+  // === Confirmation for OS url-handler links (`--url-handler URL`) ===
+  // A protocol link another application handed to the OS is untrusted:
+  // nothing runs for it (no network, focus, navigation or secret lookup)
+  // until the user consents in ExternalUrlConfirm, even when a session
+  // already matches the link. CLI (`aeroftp <url>`) and Connect-to-URL
+  // launches are trusted and keep the direct path.
+  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null; matchedProfileStart: string | null; s3SigningRegion: string | null; matchedProfileEndpoint: string | null } | null>(null);
+  // One dialog at a time: every external request chains onto this promise,
+  // so a second link waits for the first one's answer.
+  const externalUrlConfirmChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingExternalUrlConfirmRef = useRef<{ resolve: (answer: ExternalUrlConfirmAnswer | null) => void } | null>(null);
+  const latestOpenRequestsReady = useLatestCallback(() =>
+    vaultBootComplete && !isAppLocked && accountLockState === 'ready' && localFilesBootstrapped);
+
+  // Settles the open dialog: the user's answer, or null when it was
+  // cancelled (button, Escape, X, lock, account change).
+  const settleExternalUrlConfirm = useCallback((answer: ExternalUrlConfirmAnswer | null) => {
+    setExternalUrlConfirm(null);
+    const pending = pendingExternalUrlConfirmRef.current;
+    pendingExternalUrlConfirmRef.current = null;
+    pending?.resolve(answer);
+  }, []);
+
+  // The scopes of OS-link tab switches still running: a lock cancels them,
+  // which also closes a host-key prompt they opened (`checkSftpHostKey`).
+  const openRequestScopesRef = useRef(new Set<ConnectScope>());
+  // A scope for one OS-link step: cancelled when the app locks, and every
+  // checkpoint re-reads readiness, so neither an accepted prompt nor a later
+  // step runs for a link the lock dropped.
+  const openRequestScope = () => {
+    const scope = new ConnectScope(() => {
+      if (!latestOpenRequestsReady()) throw new Error(CONNECT_CANCELLED_MARKER);
+    });
+    openRequestScopesRef.current.add(scope);
+    return scope;
+  };
+
+  // The connect phase of an OS link's connect while it runs (null otherwise).
+  const launchConnectPhaseRef = useRef<number | null>(null);
+  // A lock takes the workspace from an OS link's connect, as a newer connect
+  // would: its phase is superseded, so every check that phase already guards
+  // stops it (after the host-key prompt, before the tab is parked; before the
+  // dav probe; `trackedConnect` before the connect is sent, and the cancel of
+  // one already sent) and its held attempt is released by its own finally.
+  // A connect that no longer owns the phase is left alone.
+  const supersedeLaunchConnect = () => {
+    const phase = launchConnectPhaseRef.current;
+    launchConnectPhaseRef.current = null;
+    if (phase === null || phase !== remoteConnectPhaseVersionRef.current) return;
+    releaseRemoteNavigation();
+    const next = ++remoteConnectPhaseVersionRef.current;
+    void supersedeOlderConnects(next);
+    remoteConnectPhaseRef.current = false;
+  };
+
+  // A lock or an account change cancels a pending confirmation: the link is
+  // dropped, never auto-confirmed. It also cancels an OS link's running
+  // switch and supersedes its running connect.
+  const dropOpenRequestWork = () => {
+    settleExternalUrlConfirm(null);
+    for (const scope of openRequestScopesRef.current) scope.cancel(new Error(CONNECT_CANCELLED_MARKER));
+    openRequestScopesRef.current.clear();
+    supersedeLaunchConnect();
+  };
+  useEffect(() => {
+    if (accountLockState === 'needed' || isAppLocked) dropOpenRequestWork();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on the lock transition only; the work it drops is read through refs
+  }, [accountLockState, isAppLocked, settleExternalUrlConfirm]);
+  useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) settleExternalUrlConfirm(null);
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [settleExternalUrlConfirm]);
+
+  // Shows the confirmation for one external link and resolves with the
+  // user's answer (null on cancel). The saved-profile match is determined
+  // HERE, by the exact `savedProfileMatchesLaunch` check, BEFORE the modal
+  // opens: the dialog only displays it and never picks a profile itself. No
+  // secret is read before the consent. The resolver is installed BEFORE the
+  // profile read, so a lock or an account change during the read settles it
+  // (null) like an open dialog, and the dialog never opens for a link that
+  // cancellation dropped, even when the app is ready again by then.
+  const enqueueExternalUrlConfirm = (req: OpenRequest): Promise<ExternalUrlConfirmAnswer | null> => {
+    const answer = externalUrlConfirmChainRef.current.then(() => {
+      if (!latestOpenRequestsReady()) return null;
+      return new Promise<ExternalUrlConfirmAnswer | null>(resolve => {
+        const pending = { resolve };
+        pendingExternalUrlConfirmRef.current = pending;
+        // A read that fails drops the link (null): an unreadable profile list
+        // is not an empty one, where the dialog would offer credentials for a
+        // link a saved profile may cover. A successful empty list is kept.
+        void loadSavedServerProfiles().then(profiles => profiles, () => null).then(profiles => {
+          // Settled during the read: a lock or an account change cancelled it.
+          if (pendingExternalUrlConfirmRef.current !== pending) return;
+          const drop = () => {
+            pendingExternalUrlConfirmRef.current = null;
+            resolve(null);
+          };
+          if (profiles === null || !latestOpenRequestsReady()) {
+            drop();
+            return;
+          }
+          // A profile the matchers cannot read drops this link (null), never
+          // the queue: an unsettled promise would hold every later request.
+          try {
+            const match = profiles.find(s => savedProfileMatchesLaunch(s, req));
+            setExternalUrlConfirm({
+              request: req,
+              matchedProfileName: match?.name ?? null,
+              matchedProfileId: match?.id ?? null,
+              matchedProfileStart: match ? launchStartFolder(undefined, match) : null,
+              // The region the connect signs with, over the same profile.
+              s3SigningRegion: req.protocol === 's3' ? launchS3Location(req, match).signingRegion : null,
+              // The endpoint it goes to when the profile supplies it.
+              matchedProfileEndpoint: launchProfileEndpoint(req, match),
+            });
+          } catch (error) {
+            logger.debug('[enqueueExternalUrlConfirm] the saved profiles could not be matched: the link is dropped', error);
+            drop();
+          }
+        });
+      });
+    });
+    externalUrlConfirmChainRef.current = answer.catch(() => null);
+    return answer;
+  };
+
   const openRemoteUrlSession = async (req: OpenRequest) => {
+    // An OS url-handler link is confirmed before anything else, even when a
+    // session already matches: no network,
+    // focus, navigation or secret lookup happens until the user consents.
+    // The answer carries the profile id matched BEFORE the dialog opened
+    // (null when none matched) plus, for an unmatched link, the credentials
+    // typed into the dialog; null means the user cancelled.
+    let urlHandlerAnswer: ExternalUrlConfirmAnswer | null = null;
+    if (req.origin === 'urlHandler') {
+      // Rust never builds a secret handle or a sign-in target for an OS
+      // link: a payload that carries either is not trusted, and is dropped.
+      if (req.options?.launchSecret || req.signIn) return;
+      urlHandlerAnswer = await enqueueExternalUrlConfirm(req);
+      if (!urlHandlerAnswer) return;
+      // Consent is not a stale ticket: re-check readiness once the dialog
+      // closed, and again after every later await, right before the connect.
+      if (!latestOpenRequestsReady()) return;
+      // The dialog may answer an S3 access key id the link lacked: the rest
+      // of the launch (profile match, open tab, connect) reads the confirmed
+      // username, on a copy of the request.
+      if (urlHandlerAnswer.username !== (req.username || '')) req = { ...req, username: urlHandlerAnswer.username };
+    }
     if (req.signIn) {
       await openSignInUrlSession(req);
       return;
@@ -20378,10 +20550,17 @@ const App: React.FC = () => {
 
     const launchOptions = { ...req.options };
     if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;
+    // A blank endpoint (`?endpoint=`) names none: the matcher and the dialog
+    // read it so, and a matched profile's endpoint then applies. Kept, it
+    // would blank that endpoint in the merge below and send the connect to
+    // the host the dialog did not show.
+    if (typeof launchOptions.endpoint === 'string' && !launchOptions.endpoint.trim()) delete launchOptions.endpoint;
     const params: ConnectionParams = {
       server: req.server,
       username: targetUser,
-      password: req.password || '',
+      // An OS link connects only with what the user typed in the dialog
+      // (blank stays blank); a matched profile's secret comes from the vault.
+      password: urlHandlerAnswer ? urlHandlerAnswer.password : (req.password || ''),
       protocol: targetProtocol,
       port: targetPort,
       displayName: req.server,
@@ -20396,8 +20575,17 @@ const App: React.FC = () => {
     let needsSavedPassword = false;
     if (!params.password && !req.options?.launchSecret) {
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
+      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
       const match = all.find(s => savedProfileMatchesLaunch(s, req));
       matchedProfile = match;
+      // An OS link reuses only the profile the user confirmed: none when the
+      // dialog showed none, the same one again on the fresh list otherwise.
+      // A profile that vanished, changed or appeared meanwhile fails closed,
+      // and so does one whose start folder moved since the dialog showed it.
+      if (urlHandlerAnswer && (match?.id ?? null) !== urlHandlerAnswer.profileId) return;
+      if (urlHandlerAnswer && match && launchStartFolder(undefined, match) !== urlHandlerAnswer.profileStart) return;
+      // And so does one whose endpoint changed since the dialog showed it.
+      if (urlHandlerAnswer && launchProfileEndpoint(req, match) !== urlHandlerAnswer.profileEndpoint) return;
       if (match) {
         params.savedServerId = match.id;
         params.profileStart = match.initialPath ?? '';
@@ -20419,16 +20607,65 @@ const App: React.FC = () => {
       }
     }
 
+    // The region an S3 connect signs with, over the profile matched now; an
+    // OS link refuses it when it is not the one its dialog showed (a profile
+    // edited while the dialog was open), and an open tab is reused only when
+    // it signs with it.
+    const launchRegion = targetProtocol === 's3' ? launchS3Location(req, matchedProfile).signingRegion : null;
+    if (urlHandlerAnswer && launchRegion !== urlHandlerAnswer.s3SigningRegion) return;
     if (launchPhase !== remoteConnectPhaseVersionRef.current) return;
-    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch));
+    // An OS link opens the folder its dialog showed, even in a tab that is
+    // elsewhere; a trusted launch that names none leaves the tab there. The
+    // same folder when the connect below finds an open tab itself (one that
+    // connected while the dialog was open).
+    const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
+    // An OS link keeps its readiness check through every later wait.
+    const launchReady = urlHandlerAnswer ? latestOpenRequestsReady : undefined;
+    // An OS link whose dialog matched no profile signs in with what was typed
+    // there (blank stays blank): an open tab for the same destination was
+    // authenticated otherwise, so it is never reused, here or by the connect.
+    // A matched profile and a trusted launch keep reusing their tab. A
+    // folder that is not absolute (a saved relative start such as `www` or
+    // `~/www`) is resolved by a fresh connection against the login folder;
+    // navigated in an open tab it would land under the folder that tab is
+    // on, so it takes no open tab, here or in the connect.
+    const reuseOpenTab = (!urlHandlerAnswer || urlHandlerAnswer.profileId !== null)
+      && (!reusedTabFolder || reusedTabFolder.startsWith('/'));
+    // An OS link reuses only a tab of the profile its dialog confirmed: a
+    // tab saved under another profile with the same endpoint and user is
+    // that profile's session. A tab with no saved profile keeps the match.
+    const existingSession = reuseOpenTab
+      ? sessions.find(s => (!urlHandlerAnswer || !s.connectionParams?.savedServerId || s.connectionParams.savedServerId === urlHandlerAnswer.profileId)
+        // Matched on the destination the connect goes to: the endpoint a
+        // matched profile supplies counts, so a tab on the bare host is not
+        // taken for a link confirmed to that profile's endpoint.
+        && openSessionMatchesLaunch(s.connectionParams,
+          (params.options?.endpoint ?? '') === (req.options?.endpoint ?? '') ? req : { ...req, options: { ...req.options, endpoint: params.options?.endpoint } },
+          params.options?.githubBranch, launchRegion ?? undefined))
+      : undefined;
 
     if (existingSession) {
       setShowConnectionScreen(false);
       setShowRemotePanel(true);
       setShowLocalPreview(false);
-      if (!await switchSession(existingSession.id)) return;
-      const folder = launchFolderToOpen(req.initialPath);
-      if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
+      // An OS link switches under a scope the lock cancels: a host-key prompt
+      // open at the lock closes, and an accepted one activates nothing. A
+      // trusted launch switches as before.
+      const switchScope = urlHandlerAnswer ? openRequestScope() : null;
+      let switched = false;
+      try {
+        switched = switchScope ? await switchSession(existingSession.id, switchScope) : await switchSession(existingSession.id);
+      } catch (error) {
+        if (!switchScope) throw error;
+      } finally {
+        if (switchScope) openRequestScopesRef.current.delete(switchScope);
+      }
+      if (!switched) return;
+      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+      // A trusted launch navigates exactly as before; an OS link keeps its
+      // readiness check through the wait.
+      if (reusedTabFolder && launchReady) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id, launchReady);
+      else if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
       return;
     }
 
@@ -20440,7 +20677,25 @@ const App: React.FC = () => {
         // Vault lookup failed or no stored password
       }
     }
-    await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });
+    // The connect is the first real action after the awaits above: an OS
+    // link re-checks readiness once more, so a lock that arrived meanwhile
+    // stops it.
+    if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+    const connecting = connectToFtp(params, {
+      initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile),
+      reusedTabFolder,
+      launchReady,
+      reuseOpenTab,
+    });
+    // The connect took its phase synchronously: an OS link records it, so a
+    // lock while it runs supersedes it (`supersedeLaunchConnect`).
+    const ownPhase = urlHandlerAnswer ? remoteConnectPhaseVersionRef.current : null;
+    if (ownPhase !== null) launchConnectPhaseRef.current = ownPhase;
+    try {
+      await connecting;
+    } finally {
+      if (ownPhase !== null && launchConnectPhaseRef.current === ownPhase) launchConnectPhaseRef.current = null;
+    }
   };
 
   const handleOpenRequests = async (requests: OpenRequest[]) => {
@@ -22169,6 +22424,18 @@ const App: React.FC = () => {
         )}
         {showConnectUrlModal && (
           <ConnectUrlModal onClose={() => setShowConnectUrlModal(false)} />
+        )}
+        {externalUrlConfirm && (
+          <ExternalUrlConfirm
+            request={externalUrlConfirm.request}
+            matchedProfileName={externalUrlConfirm.matchedProfileName}
+            matchedProfileId={externalUrlConfirm.matchedProfileId}
+            matchedProfileStart={externalUrlConfirm.matchedProfileStart}
+            s3SigningRegion={externalUrlConfirm.s3SigningRegion}
+            matchedProfileEndpoint={externalUrlConfirm.matchedProfileEndpoint}
+            onConfirm={(answer) => settleExternalUrlConfirm(answer)}
+            onCancel={() => settleExternalUrlConfirm(null)}
+          />
         )}
         {shareLinkDialog && (
           <ShareLinkModal

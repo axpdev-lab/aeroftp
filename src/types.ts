@@ -622,6 +622,12 @@ export interface OpenRequest {
   options?: ProviderOptions;
   /** A sign-in provider: `server` names the saved profile or account. */
   signIn?: boolean;
+  /** Where the request came from: an OS-registered protocol handler
+   *  (`--url-handler URL`), the CLI (`aeroftp <url>`), or the in-app
+   *  Connect to URL dialog. Only `urlHandler` is untrusted: the app confirms
+   *  it before any network, focus, navigation or secret lookup. Absent for
+   *  requests from older backends: treated as trusted like the CLI. */
+  origin?: 'urlHandler' | 'commandLine' | 'connectDialog';
 }
 
 // Transfer progress event from backend

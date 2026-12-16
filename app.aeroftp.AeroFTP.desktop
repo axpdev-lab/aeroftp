@@ -2,12 +2,16 @@
 Name=AeroFTP
 GenericName=File Transfer Client
 Comment=Modern Multi-Protocol File Client with AI, Encryption and Cloud Storage
-Exec=aeroftp %f
+# One desktop entry for every Linux package. --desktop-open marks a launch that
+# comes from the shell, and %U carries both file paths and URL schemes. The URL
+# schemes are the catalog in src-tauri/installer/url-schemes.json; AeroFTP is a
+# candidate handler only and never forces itself as the default.
+Exec=aeroftp --desktop-open %U
 Icon=app.aeroftp.AeroFTP
 Terminal=false
 Type=Application
 Categories=Network;FileTransfer;
 Keywords=ftp;sftp;ftps;webdav;s3;transfer;file;sync;cloud;encryption;
-MimeType=application/x-aerovault;application/x-aeroftp;application/x-aeroftp-keystore;application/x-aerozip;application/x-aeroftp-script;application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar-compressed;application/x-tar;application/x-compressed-tar;application/gzip;application/x-xz;application/x-bzip2;x-scheme-handler/ftp;x-scheme-handler/ftps;x-scheme-handler/sftp;x-scheme-handler/scp;
+MimeType=application/x-aerovault;application/x-aeroftp;application/x-aeroftp-keystore;application/x-aerozip;application/x-aeroftp-script;application/zip;application/x-7z-compressed;application/vnd.rar;application/x-rar-compressed;application/x-tar;application/x-compressed-tar;application/gzip;application/x-xz;application/x-bzip2;x-scheme-handler/ftp;x-scheme-handler/ftps;x-scheme-handler/ftpes;x-scheme-handler/sftp;x-scheme-handler/scp;x-scheme-handler/webdav;x-scheme-handler/webdavs;x-scheme-handler/dav;x-scheme-handler/davs;x-scheme-handler/s3;
 StartupNotify=true
 StartupWMClass=AeroFTP

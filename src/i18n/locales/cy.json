@@ -6782,6 +6782,16 @@
             "signInNeedsProfileTitle": "Mae {provider} angen ei fewngofnodi wedi'i gadw",
             "signInNeedsProfile": "Mae {provider} yn mewngofnodi trwy ei awdurdodiad porwr ei hun, na all dolen ei gario. Ychwanegwch ac awdurdodwch y cyfrif yn Fy Ngweinyddion, yna agorwch {scheme}://<enw'r proffil>/ffolder/.",
             "signInNameTheProfile": "Mae sawl cyfrif {provider} wedi'u cadw. Enwch yr un i'w agor: {scheme}://<enw'r proffil>/ffolder/."
+        },
+        "urlHandlers": {
+            "title": "Dolenni protocol",
+            "confirm": "Mae cais arall eisiau agor y ddolen hon",
+            "insecure": "Efallai nad yw'r cysylltiad hwn wedi'i amgryptio",
+            "enabled": "Derbyn dolenni",
+            "saved": "Defnyddio manylion mewngofnodi wedi'u cadw",
+            "makeDefault": "Gosod yn ddiofyn",
+            "enableFirst": "Trowch \"Derbyn dolenni\" ymlaen yn gyntaf i osod AeroFTP yn ddiofyn",
+            "regionConflict": "Mae'r gwesteiwr yn rhanbarth {hostRegion}, ond mae'r ddolen yn gofyn am ranbarth {region}"
         }
     }
 }

@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} necesită autentificarea salvată",
             "signInNeedsProfile": "{provider} se autentifică prin propria autorizare în browser, pe care un link nu o poate transporta. Adăugați și autorizați contul în Serverele mele, apoi deschideți {scheme}://<nume profil>/folder/.",
             "signInNameTheProfile": "Sunt salvate mai multe conturi {provider}. Indicați-l pe cel de deschis: {scheme}://<nume profil>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Linkuri de protocol",
+            "confirm": "O altă aplicație dorește să deschidă acest link",
+            "insecure": "Această conexiune poate fi necriptată",
+            "enabled": "Acceptă linkuri",
+            "saved": "Folosește acreditările salvate",
+            "makeDefault": "Setează ca implicit",
+            "enableFirst": "Activați mai întâi „Acceptă linkuri” pentru a seta AeroFTP ca implicit",
+            "regionConflict": "Gazda se află în regiunea {hostRegion}, dar linkul solicită regiunea {region}"
         }
     }
 }
