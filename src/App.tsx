@@ -590,6 +590,7 @@ import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } fr
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { serverCopySource } from './utils/serverCopySource';
 import type { BackendMark, ConnectReceipt } from './utils/backendMark';
+import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './utils/connectLogHost';
 import { connectEndpoint, liveProfileScanRoot, profileStartAndScope, resolveSavedKeepWritten, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, type ScanCapture } from './utils/legacyStartFolder';
 import { asLocalFileEntry, deepestLocalRowsFirst, focusedLocalPanel, localClipboardEntries, localRowFolder, localRowFolderKey, localRowName, localRowNameClashes, localPanelShows, selectedLocalRows, selectedLocalTrees } from './utils/localSelection';
 import { useEscapeCancelsConnect } from './hooks/useEscapeCancelsConnect';
@@ -8762,34 +8763,45 @@ const App: React.FC = () => {
     void refreshGitHubContext(true);
   }, [activeSessionId, getActiveProviderProtocol, isConnected, refreshGitHubContext]);
 
+  // `attemptToken` is the connect attempt already armed for this connect:
+  // Escape on it stops the wait for the lookup at once.
   const logConnectionSteps = async (
     server: string,
     port: number,
     protocol: string,
-  ): Promise<{ resolvedIp: string | null; connectingLogId: string | null }> => {
-    if (!server || CLOUD_API_PROTOCOLS.includes(protocol)) return { resolvedIp: null, connectingLogId: null };
-    // Extract pure hostname for DNS resolution
-    // Full URLs: "https://webdav.cloudme.com/path/" → "webdav.cloudme.com"
-    // Path-style: "nas.example.net/user/dav" → "nas.example.net"
-    let hostname = server;
-    try { hostname = new URL(server).hostname; } catch {
-      // Not a full URL: strip path and port for DNS lookup
-      const slashIdx = hostname.indexOf('/');
-      if (slashIdx > 0) hostname = hostname.substring(0, slashIdx);
-      const colonIdx = hostname.indexOf(':');
-      if (colonIdx > 0) hostname = hostname.substring(0, colonIdx);
+    attemptToken?: string | null,
+  ): Promise<{ resolvedIp: string | null; connectingLogId: string | null; hostname: string | null }> => {
+    if (!server || CLOUD_API_PROTOCOLS.includes(protocol)) return { resolvedIp: null, connectingLogId: null, hostname: null };
+    // The bare host, from a full URL, a host with a path or query, a port or
+    // an IPv6 literal, without credentials (see dnsLogHostname). The rows
+    // name this host and nothing else; with no host they are not written.
+    const hostname = dnsLogHostname(server);
+    if (!hostname) return { resolvedIp: null, connectingLogId: null, hostname: null };
+    // A local bridge is never looked up and gets no DNS row (isLocalBridge).
+    if (isLocalBridge(server, port)) {
+      const connectingLogId = humanLog.logRaw('activity.connecting_to', 'CONNECT', { ip: hostname, port: String(port) }, 'running');
+      return { resolvedIp: null, connectingLogId, hostname };
     }
     const dnsLogId = humanLog.logRaw('activity.dns_resolving', 'INFO', { hostname }, 'running');
     let resolvedIp: string | null = null;
-    try {
-      resolvedIp = await invoke<string>('resolve_hostname', { hostname, port });
+    // The lookup only feeds this row: it may hold the connect at most
+    // DNS_LOG_TIMEOUT_MS, before the connect's own hard timeout is armed.
+    const outcome = await settleDnsLookup(
+      invoke<string>('resolve_hostname', { hostname, port }),
+      () => !!attemptToken && attemptCancelled(attemptToken),
+    );
+    if (outcome.kind === 'resolved') {
+      resolvedIp = outcome.ip;
       humanLog.updateEntry(dnsLogId, { status: 'success', message: t('activity.dns_resolved', { hostname, ip: resolvedIp }) });
-    } catch (e) {
-      humanLog.updateEntry(dnsLogId, { status: 'error', message: t('activity.dns_failed', { hostname, error: String(e) }) });
+    } else if (outcome.kind === 'stopped') {
+      humanLog.updateEntry(dnsLogId, { status: 'cancelled' });
+    } else {
+      const error = outcome.kind === 'failed' ? outcome.error : t('ai.coding.timedOutAfter', { seconds: DNS_LOG_TIMEOUT_MS / 1000 });
+      humanLog.updateEntry(dnsLogId, { status: 'error', message: t('activity.dns_failed', { hostname, error }) });
     }
     const connectingLogId = humanLog.logRaw('activity.connecting_to', 'CONNECT',
       { ip: resolvedIp || hostname, port: String(port) }, 'running');
-    return { resolvedIp, connectingLogId };
+    return { resolvedIp, connectingLogId, hostname };
   };
 
   // Runs the connect that a "Connecting to" row announced and closes that row
@@ -9635,8 +9647,19 @@ const App: React.FC = () => {
 
 
         logger.debug('[connectToFtp] provider protocol:', providerParams.protocol);
-        const connHost = effectiveParams.server || getProviderHostFallback(protocol, effectiveParams.username);
-        const { resolvedIp: connIp, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol);
+        // Armed before the DNS row so Escape reaches its lookup; the connect
+        // below takes the attempt over (a saved profile's probe armed it already).
+        if (!heldProbeToken) {
+          // A newer connect began meanwhile: it owns the live attempt, which
+          // holding this one would replace (review 4612).
+          if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+            humanLog.updateEntry(logId, { status: 'cancelled' });
+            return;
+          }
+          heldProbeToken = holdConnectAttempt();
+        }
+        const connHost = connectLogHost(protocol, effectiveParams.server, providerParams, () => getProviderHostFallback(protocol, effectiveParams.username));
+        const { resolvedIp: connIp, hostname: connLogHost, connectingLogId } = await logConnectionSteps(connHost, effectiveParams.port || 443, protocol, heldProbeToken);
         const providerReceipt: ConnectReceipt = { phase: connectPhase };
         await connectUnderRow(connectingLogId, () => runConnect('provider_connect', providerParams, undefined, providerReceipt, heldProbeToken));
         const providerReplacedAt = providerReceipt.mark!;
@@ -9651,7 +9674,7 @@ const App: React.FC = () => {
           : null;
         // 2FA accepted: clear the saved-secret auto-retry budget (issue #128).
         totpRetryCountRef.current = 0;
-        if (connectingLogId) humanLog.updateEntry(connectingLogId, { status: 'success', message: t('activity.connected_to', { ip: connIp || connHost, port: String(effectiveParams.port || 443) }) });
+        if (connectingLogId) humanLog.updateEntry(connectingLogId, { status: 'success', message: t('activity.connected_to', { ip: connIp || (connLogHost ?? ''), port: String(effectiveParams.port || 443) }) });
         // Flip the My Servers card health dot to green immediately on a confirmed
         // connect, so users don't see a stale "unknown" indicator while waiting
         // for the next batched health scan to refresh the cache.
@@ -9838,6 +9861,8 @@ const App: React.FC = () => {
     // Navigation Sync is reset by parkActiveSession, which keeps the old tab's.
     const protocolLabel = connectionViaLabel(effectiveParams);
     const logId = humanLog.logStart('CONNECT', { server: effectiveParams.server, protocol: protocolLabel });
+    // The attempt armed before the DNS row, which the connect takes over.
+    let ftpHeldToken: string | null = null;
     try {
       // Refused before any state change or request (connectStartFolder).
       const ftpStartFolder = connectStartFolder(remoteDirInput, effectiveParams.username);
@@ -9850,15 +9875,22 @@ const App: React.FC = () => {
         // Ignore if not connected to OAuth
       }
       const ftpProto = effectiveParams.protocol || 'ftp';
-      const { resolvedIp: ftpIp, connectingLogId: ftpConnLogId } = await logConnectionSteps(effectiveParams.server, effectiveParams.port || 21, ftpProto);
+      // Armed before the DNS row so Escape reaches its lookup, unless a newer
+      // connect owns the live attempt (review 4612).
+      if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+        humanLog.updateEntry(logId, { status: 'cancelled' });
+        return;
+      }
+      ftpHeldToken = holdConnectAttempt();
+      const { resolvedIp: ftpIp, hostname: ftpLogHost, connectingLogId: ftpConnLogId } = await logConnectionSteps(effectiveParams.server, effectiveParams.port || 21, ftpProto, ftpHeldToken);
       const ftpReceipt: ConnectReceipt = { phase: connectPhase };
       await connectUnderRow(ftpConnLogId, () => runConnect('connect_ftp', {
         ...(effectiveParams as unknown as Record<string, unknown>),
         // #1506 Requested 188: the PASV address opt-in rides with the legacy command.
         trustPasvAddress: loadedOptionOn(effectiveParams.options, 'trustPasvAddress'),
-      }, undefined, ftpReceipt));
+      }, undefined, ftpReceipt, ftpHeldToken));
       const ftpReplacedAt = ftpReceipt.mark!;
-      if (ftpConnLogId) humanLog.updateEntry(ftpConnLogId, { status: 'success', message: t('activity.connected_to', { ip: ftpIp || effectiveParams.server, port: String(effectiveParams.port || 21) }) });
+      if (ftpConnLogId) humanLog.updateEntry(ftpConnLogId, { status: 'success', message: t('activity.connected_to', { ip: ftpIp || (ftpLogHost ?? ''), port: String(effectiveParams.port || 21) }) });
       // Clear the standalone connect-failure marker on a confirmed FTP/SFTP
       // login (#180 / 4486730822). Separate signal from health.
       if (effectiveParams.savedServerId) {
@@ -9906,8 +9938,13 @@ const App: React.FC = () => {
         ftpReplacedAt,
       ) === 'stale') return;
     } catch (error) {
-      // W3.1: user-cancelled connect, not a failure (see runConnect).
-      if (isConnectCancelledError(error)) return;
+      // W3.1: user-cancelled connect, not a failure (see runConnect). Its
+      // CONNECT row is settled as cancelled, not left running (Escape during
+      // the DNS row reaches here too).
+      if (isConnectCancelledError(error)) {
+        humanLog.updateEntry(logId, { status: 'cancelled' });
+        return;
+      }
       // Nor is a listing the user aborted from the panel spinner's Cancel.
       if (isListingCancelled(error)) return;
       // A 550 after a successful login is a Remote Path problem, not a
@@ -9927,7 +9964,10 @@ const App: React.FC = () => {
         void recordProfileConnectFailure(effectiveParams.savedServerId, error);
       }
     }
-    finally { setLoading(false); }
+    finally {
+      if (ftpHeldToken) releaseHeldAttempt(ftpHeldToken);
+      setLoading(false);
+    }
   };
 
   // A connect owns the remote panel from its first byte to its last setState, so
@@ -22651,8 +22691,17 @@ const App: React.FC = () => {
                     const providerParams = providerPayload.providerParams;
 
                     logger.debug('[onSavedServerConnect] provider protocol:', providerParams.protocol);
-                    const savedConnHost = connectedParams.server || getProviderHostFallback(connectedParams.protocol, connectedParams.username);
-                    const { resolvedIp: savedIp, connectingLogId: savedConnLogId } = await connectScope.step(() => logConnectionSteps(savedConnHost, connectedParams.port || 443, connectedParams.protocol || 'ftp'));
+                    // Armed before the DNS row, as on the Quick Connect path,
+                    // unless a newer connect owns the live attempt.
+                    if (!savedHeldProbeToken) {
+                      if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+                        humanLog.updateEntry(logId, { status: 'cancelled' });
+                        return 'failed' as const;
+                      }
+                      savedHeldProbeToken = holdConnectAttempt();
+                    }
+                    const savedConnHost = connectLogHost(connectedParams.protocol, connectedParams.server, providerParams, () => getProviderHostFallback(connectedParams.protocol, connectedParams.username));
+                    const { resolvedIp: savedIp, hostname: savedConnLogHost, connectingLogId: savedConnLogId } = await connectScope.step(() => logConnectionSteps(savedConnHost, connectedParams.port || 443, connectedParams.protocol || 'ftp', savedHeldProbeToken));
                       const savedProviderReceipt: ConnectReceipt = { phase: connectPhase };
                       await connectUnderRow(savedConnLogId, () => connectScope.step(() => runConnect('provider_connect', providerParams, connectScope, savedProviderReceipt, savedHeldProbeToken)));
                       const savedProviderReplacedAt = savedProviderReceipt.mark!;
@@ -22681,7 +22730,7 @@ const App: React.FC = () => {
                           // best-effort badge enrichment only
                         }
                       }
-                    if (savedConnLogId) humanLog.updateEntry(savedConnLogId, { status: 'success', message: t('activity.connected_to', { ip: savedIp || savedConnHost, port: String(connectedParams.port || 443) }) });
+                    if (savedConnLogId) humanLog.updateEntry(savedConnLogId, { status: 'success', message: t('activity.connected_to', { ip: savedIp || (savedConnLogHost ?? ''), port: String(connectedParams.port || 443) }) });
                     logConnectionSuccess(connectedParams.protocol || 'ftp', connectedParams.username, {
                       tlsMode: connectedParams.options?.tlsMode,
                       private_key_path: connectedParams.options?.private_key_path || undefined,
@@ -22834,6 +22883,8 @@ const App: React.FC = () => {
                 // Navigation Sync is reset by parkActiveSession, which keeps the old tab's.
                 const protocolLabel = connectionViaLabel(params);
                 const logId = humanLog.logStart('CONNECT', { server: params.server, protocol: protocolLabel });
+                // The attempt armed before the DNS row, which the connect takes over.
+                let savedFtpHeldToken: string | null = null;
                 try {
                   // Refused before any state change or request (connectStartFolder).
                   const savedFtpStartFolder = connectStartFolder(initialPath, params.username);
@@ -22843,11 +22894,18 @@ const App: React.FC = () => {
                   try { await connectScope.step(() => invoke('provider_disconnect')); } catch { connectScope.assert(); }
 
                   const savedFtpProto = params.protocol || 'ftp';
-                  const { resolvedIp: savedFtpIp, connectingLogId: savedFtpConnLogId } = await connectScope.step(() => logConnectionSteps(params.server, params.port || 21, savedFtpProto));
+                  // Armed before the DNS row, as on the Quick Connect path,
+                  // unless a newer connect owns the live attempt.
+                  if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+                    humanLog.updateEntry(logId, { status: 'cancelled' });
+                    return 'failed' as const;
+                  }
+                  savedFtpHeldToken = holdConnectAttempt();
+                  const { resolvedIp: savedFtpIp, hostname: savedFtpLogHost, connectingLogId: savedFtpConnLogId } = await connectScope.step(() => logConnectionSteps(params.server, params.port || 21, savedFtpProto, savedFtpHeldToken));
                   const savedFtpReceipt: ConnectReceipt = { phase: connectPhase };
-                  await connectUnderRow(savedFtpConnLogId, () => connectScope.step(() => runConnect('connect_ftp', params as unknown as Record<string, unknown>, connectScope, savedFtpReceipt)));
+                  await connectUnderRow(savedFtpConnLogId, () => connectScope.step(() => runConnect('connect_ftp', params as unknown as Record<string, unknown>, connectScope, savedFtpReceipt, savedFtpHeldToken)));
                   const savedFtpReplacedAt = savedFtpReceipt.mark!;
-                  if (savedFtpConnLogId) humanLog.updateEntry(savedFtpConnLogId, { status: 'success', message: t('activity.connected_to', { ip: savedFtpIp || params.server, port: String(params.port || 21) }) });
+                  if (savedFtpConnLogId) humanLog.updateEntry(savedFtpConnLogId, { status: 'success', message: t('activity.connected_to', { ip: savedFtpIp || (savedFtpLogHost ?? ''), port: String(params.port || 21) }) });
                   // Clear standalone connect-failure marker (#180 / 4486730822).
                   if (params.savedServerId) {
                     void clearProfileConnectFailure(params.savedServerId);
@@ -22900,7 +22958,11 @@ const App: React.FC = () => {
                   // report 'failed': a bare return reaches performConnect as
                   // undefined, which it maps to 'connected', leaving the GUI
                   // controller waiting on a commit that will never happen.
-                  if (isConnectCancelledError(error)) return 'failed' as const;
+                  // Its CONNECT row is settled as cancelled, not left running.
+                  if (isConnectCancelledError(error)) {
+                    humanLog.updateEntry(logId, { status: 'cancelled' });
+                    return 'failed' as const;
+                  }
                   // Nor is a listing the user aborted from the panel spinner:
                   // the login worked, so no failure marker on the card (the
                   // marker is recorded below, and these returns skip it).
@@ -22922,6 +22984,7 @@ const App: React.FC = () => {
                     void recordProfileConnectFailure(params.savedServerId, error);
                   }
                 } finally {
+                  if (savedFtpHeldToken) releaseHeldAttempt(savedFtpHeldToken);
                   setLoading(false);
                 }
                 return 'failed' as const;

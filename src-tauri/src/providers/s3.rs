@@ -675,6 +675,22 @@ struct RetiredTokens {
     lost: bool,
 }
 
+/// Appended to a ListBuckets `AccessDenied`. Credentials limited to some
+/// buckets (a Cloudflare R2 "Object Read & Write" token, an AWS IAM policy on
+/// one bucket) connect to their bucket but may not list the account, so the
+/// refusal reads as wrong credentials when only the discovery is out of scope.
+const LIST_BUCKETS_SCOPE_HINT: &str =
+    ". If these credentials are limited to specific buckets, they cannot list the buckets of \
+     the account: type the bucket name instead of using Fetch";
+
+/// Whether a ListBuckets answer is the `AccessDenied` a bucket-scoped key gets.
+/// Only 403 with that code: a bad signature or an unknown key has its own
+/// code (`SignatureDoesNotMatch`, `InvalidAccessKeyId`) and is a real
+/// credentials error.
+fn list_buckets_denied_by_scope(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::FORBIDDEN && body.contains("<Code>AccessDenied</Code>")
+}
+
 fn format_s3_error(
     prefix: &str,
     status: reqwest::StatusCode,
@@ -2194,6 +2210,34 @@ impl S3Provider {
         } else {
             format!("https://s3.{}.amazonaws.com", self.config.region)
         }
+    }
+
+    /// Refuses a profile with no endpoint whose region is `auto` or empty.
+    /// `endpoint()` then builds `https://s3.{region}.amazonaws.com`, which is
+    /// only a host for real AWS regions: every S3-compatible service (R2,
+    /// Backblaze B2, MinIO, Storj, ...) needs its endpoint, and the fallback
+    /// surfaced as an opaque DNS error on `s3.auto.amazonaws.com`. Called by
+    /// `connect` and by `discover_buckets`, which runs before any connect
+    /// (the Quick Connect Fetch on an R2 form whose Account ID was empty).
+    fn require_endpoint_for_placeholder_region(&self) -> Result<(), ProviderError> {
+        let endpoint_missing = self
+            .config
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        let region = self.config.region.trim();
+        if endpoint_missing && (region.is_empty() || region.eq_ignore_ascii_case("auto")) {
+            return Err(ProviderError::InvalidConfig(
+                "S3 endpoint required: this profile has no endpoint and the region is \
+                 'auto'/empty (which has no AWS endpoint). Set the Endpoint field (for \
+                 Cloudflare R2, fill in the Account ID; for Backblaze B2, e.g. \
+                 s3.<region>.backblazeb2.com), or use the native provider preset."
+                    .to_string(),
+            ));
+        }
+        Ok(())
     }
 
     /// The bucket as URL path data, for path-style URLs and
@@ -4086,6 +4130,7 @@ impl S3Provider {
         // Entry-count bound for the same reason, applied after parsing.
         const MAX_DISCOVERED_BUCKETS: usize = 10_000;
 
+        self.require_endpoint_for_placeholder_region()?;
         self.ensure_fresh_credentials().await?;
         let url = format!("{}/", self.endpoint().trim_end_matches('/'));
         let payload_hash = hex::encode(Sha256::digest(b""));
@@ -4125,13 +4170,16 @@ impl S3Provider {
             if let Some(message) = self.fastly_region_mismatch_hint(status.as_u16(), &body) {
                 return Err(ProviderError::InvalidConfig(message));
             }
-            let message = format_s3_error(
+            let mut message = format_s3_error(
                 "ListBuckets failed",
                 status,
                 &body,
                 None,
                 &self.sent_secrets(),
             );
+            if list_buckets_denied_by_scope(status, &body) {
+                message.push_str(LIST_BUCKETS_SCOPE_HINT);
+            }
             return if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 Err(ProviderError::AuthenticationFailed(message))
             } else {
@@ -6811,34 +6859,9 @@ impl StorageProvider for S3Provider {
         // requests re-check freshness and re-assume before expiry (Fase 3).
         self.ensure_fresh_credentials().await?;
 
-        // Guard against the silent AWS auto-region fallback. With no endpoint
-        // configured, `endpoint()` builds `https://s3.{region}.amazonaws.com`,
-        // which is only correct for real AWS regions. Every other S3-compatible
-        // provider (Backblaze B2, R2, MinIO, Storj, ...) needs an explicit
-        // endpoint. A profile saved without the endpoint field and with a
-        // non-AWS placeholder region (`auto` or empty) would otherwise dial
-        // `s3.auto.amazonaws.com` and surface an opaque DNS/network error
-        // (observed on a Backblaze profile saved without the endpoint). Fail
-        // fast with an actionable message instead.
-        let endpoint_missing = self
-            .config
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-        if endpoint_missing {
-            let region = self.config.region.trim();
-            if region.is_empty() || region.eq_ignore_ascii_case("auto") {
-                return Err(ProviderError::InvalidConfig(
-                    "S3 endpoint required: this profile has no endpoint and the \
-                     region is 'auto'/empty (which has no AWS endpoint). Set the \
-                     Endpoint field, e.g. s3.<region>.backblazeb2.com for \
-                     Backblaze B2, or use the native provider preset."
-                        .to_string(),
-                ));
-            }
-        }
+        // No silent fallback to `s3.auto.amazonaws.com` (Backblaze profile
+        // saved without its endpoint): see the method.
+        self.require_endpoint_for_placeholder_region()?;
 
         // Reset clock offset for fresh connection
         self.clock_offset_secs = 0;
@@ -11886,6 +11909,99 @@ mod tests {
             matches!(err, ProviderError::NetworkError(_)),
             "with consent the failure must come from the network, got {err:?}"
         );
+    }
+
+    /// The Quick Connect Fetch on a Cloudflare R2 form whose Account ID is
+    /// still empty: no endpoint and region `auto`. Discovery runs before any
+    /// connect, so it skipped the guard `connect` has and dialed
+    /// `s3.auto.amazonaws.com`, a DNS error naming AWS. It must refuse before
+    /// any I/O, with the config error that names the field.
+    #[tokio::test]
+    async fn bucket_discovery_refuses_auto_region_without_endpoint() {
+        let mut provider = cleartext_test_provider("http://unused.invalid", false, None);
+        provider.config.endpoint = None;
+        provider.config.region = "auto".to_string();
+        let err = provider
+            .discover_buckets()
+            .await
+            .expect_err("no endpoint and region auto has no host to ask");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ProviderError::InvalidConfig(_)),
+            "the refusal must be the config one, not a network error: {err:?}"
+        );
+        assert!(msg.contains("Account ID"), "names the R2 field: {msg}");
+        assert!(
+            !msg.contains("amazonaws"),
+            "an AWS host means the request was attempted: {msg}"
+        );
+    }
+
+    /// A loopback endpoint that answers every request with `status` and `body`.
+    async fn spawn_fixed_answer_server(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An R2 "Object Read & Write" token limited to one bucket connects to it
+    /// but may not list the account: R2 answers ListBuckets with 403
+    /// AccessDenied, and the error read as wrong credentials. The message now
+    /// says the scope is the cause and what to do instead.
+    #[tokio::test]
+    async fn bucket_discovery_access_denied_names_the_bucket_scope() {
+        let endpoint = spawn_fixed_answer_server(
+            403,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code>\
+             <Message>Access Denied</Message></Error>",
+        )
+        .await;
+        let provider = cleartext_test_provider(&endpoint, true, None);
+        let err = provider
+            .discover_buckets()
+            .await
+            .expect_err("403 is a refusal");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ProviderError::AuthenticationFailed(_)),
+            "{err:?}"
+        );
+        assert!(msg.contains("AccessDenied"), "keeps the server code: {msg}");
+        assert!(
+            msg.contains("type the bucket name"),
+            "says what to do: {msg}"
+        );
+    }
+
+    /// A wrong secret is a real credentials error: no scope hint on it.
+    #[tokio::test]
+    async fn bucket_discovery_bad_signature_gets_no_scope_hint() {
+        let endpoint = spawn_fixed_answer_server(
+            403,
+            "<Error><Code>SignatureDoesNotMatch</Code><Message>bad</Message></Error>",
+        )
+        .await;
+        let provider = cleartext_test_provider(&endpoint, true, None);
+        let msg = provider
+            .discover_buckets()
+            .await
+            .expect_err("403 is a refusal")
+            .to_string();
+        assert!(msg.contains("SignatureDoesNotMatch"), "{msg}");
+        assert!(!msg.contains("type the bucket name"), "{msg}");
     }
 
     /// A role profile reaches the STS exchange before anything is signed for

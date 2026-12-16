@@ -14,7 +14,7 @@
 // list and the preparation steps are scripted.
 
 import { transformWithOxc } from 'vite';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
 import { noteSavedAccountStamp, savedAccountStamp } from './savedAccountStamps';
 import { ConnectScope } from '../gui/connectScope';
@@ -23,6 +23,7 @@ import {
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
 import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
+import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './connectLogHost';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -36,6 +37,8 @@ const MACHINERY = slice(
     '  // Esc aborts an in-progress connection (see useEscapeCancelsConnect).',
 );
 // Each saved-connect path, from the probe to its `runConnect` call.
+// The DNS row of a connect, as written.
+const LOG_STEPS = slice('  const logConnectionSteps = async (', '  // Runs the connect that a "Connecting to" row announced');
 const PATHS = [
     {
         name: 'connectToFtp',
@@ -63,28 +66,35 @@ interface Script {
     loadProfiles: () => Promise<unknown[]>;
     /** The preparation (`buildProviderParams`), with the held token it got. */
     prepare: (heldToken: string | null) => Promise<void>;
+    /** A profile with no `dav` probe (every S3 connect): no attempt is held
+     *  in its preparation. */
+    noProbe?: boolean;
+    /** The host the DNS row gave the connect's rows. */
+    logHost?: (host: string | null) => void;
     /** The start folder capture the connect made for its tab. */
     captured?: (capture: { root: string } | null) => void;
 }
 
 const invoke = vi.fn();
 const notify = { info: vi.fn(), error: vi.fn(), warning: vi.fn() };
-const humanLog = { updateEntry: vi.fn(), log: vi.fn() };
+const humanLog = { updateEntry: vi.fn(), log: vi.fn(), logRaw: vi.fn((key: string) => (key === 'activity.dns_resolving' ? 'dns-row' : 'connecting-row')) };
+// What `resolve_hostname` answers; null answers at once.
+let dnsLookup: Promise<string> | null = null;
 let calls: { command: string; token?: string; expectedEndpoint?: unknown }[];
 let accountGeneration = 0;
 let pendingSettles: Map<string, ReturnType<typeof deferred<boolean | null>>>;
 
-const flowSource = (block: string) => `async (connectPhase, s) => {
+const flowSource = (block: string, savedServerId: string | null, server: string, endpoint: string | null) => `async (connectPhase, s) => {
   const outerInvoke = invoke;
   const invokeForFlow = (command, args) => outerInvoke(command, command === 'settle_saved_jianguoyun_dav_folder' ? { ...args, settle: s.settle } : args);
-  let effectiveParams = { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' };
+  let effectiveParams = { savedServerId: s.noProbe ? null : ${JSON.stringify(savedServerId)}, providerId: 'jianguoyun', server: ${JSON.stringify(server)}, port: 443, username: 'a@b.c' };
   const normalizedParams = effectiveParams;
   const connectScope = new ConnectScope();
   const loadSavedServerProfiles = () => s.loadProfiles();
   const loadSavedServerProfilesStrict = () => s.loadProfiles();
   const buildProviderParams = async (params, _start, _scope, heldToken) => {
     await s.prepare(heldToken ?? null);
-    return { effectiveParams: params, providerParams: { protocol: 'webdav', initial_path: _start, use_saved_credential: true, profile_id: params.savedServerId } };
+    return { effectiveParams: params, providerParams: { protocol: 'webdav', endpoint: ${JSON.stringify(endpoint)}, initial_path: _start, use_saved_credential: true, profile_id: params.savedServerId } };
   };
   let heldProbeToken = null;
   let savedHeldProbeToken = null;
@@ -95,6 +105,7 @@ const flowSource = (block: string) => `async (connectPhase, s) => {
 ${block}
       // Each path names its tab's capture differently.
       s.captured?.(typeof providerScanCapture !== 'undefined' ? providerScanCapture : savedScanCapture);
+      s.logHost?.(typeof connLogHost !== 'undefined' ? connLogHost : savedConnLogHost);
     }
     return 'connected';
   } catch (error) {
@@ -108,9 +119,13 @@ ${block}
 
 type Flow = (connectPhase: number, script: Script) => Promise<unknown>;
 
-async function build() {
+/** The flows on the App's machinery. `realDns` runs the App's own DNS row
+ *  (`logConnectionSteps`) instead of a stub; `savedServerId: null` is a
+ *  profile with no `dav` probe, as every S3 connect. */
+async function build({ realDns = false, savedServerId = 'srv_dav' as string | null, server = 'https://dav.jianguoyun.com/dav', endpoint = null as string | null } = {}) {
     const body = `${MACHINERY}
-const flows = [${PATHS.map((p) => flowSource(p.block)).join(',\n')}];
+${realDns ? LOG_STEPS : ''}
+const flows = [${PATHS.map((p) => flowSource(p.block, savedServerId, server, endpoint)).join(',\n')}];
 return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, remoteConnectPhaseVersionRef };`;
     const { code } = await transformWithOxc(body, 'connect-attempt-hold.ts');
     let n = 0;
@@ -131,7 +146,8 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         logger: { debug: vi.fn() },
         humanLog,
         logId: 'log-1',
-        invoke, notify, noteSavedAccountStamp, t: (key: string) => key,
+        // The params ride in the text, so a test can read what a row names.
+        invoke, notify, noteSavedAccountStamp, t: (key: string, params?: unknown) => (params === undefined ? key : `${key} ${JSON.stringify(params)}`),
         CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
         isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
         resolveSavedKeepWritten,
@@ -150,10 +166,15 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         initialPath: '/dav/',
         setConnectionParams: vi.fn(),
         getProviderHostFallback: () => 'dav.jianguoyun.com',
+        connectLogHost,
+        dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup,
+        CLOUD_API_PROTOCOLS: [],
         protocol: 'webdav',
         logConnectionSteps: async () => ({ resolvedIp: null, connectingLogId: 'row-1' }),
         connectUnderRow: <T,>(_row: string, run: () => Promise<T>) => run(),
     };
+    // The App's own DNS row declares this name.
+    if (realDns) delete context.logConnectionSteps;
     return new Function(...Object.keys(context), code)(...Object.values(context)) as {
         flows: Flow[];
         cancellableConnect: <T>(run: (token: string) => Promise<T>, receipt?: unknown, held?: { token: string; keep?: boolean }) => Promise<T>;
@@ -174,6 +195,8 @@ beforeEach(() => {
     pendingSettles = new Map();
     notify.info.mockReset();
     humanLog.updateEntry.mockReset();
+    dnsLookup = null;
+    humanLog.logRaw.mockClear();
     invoke.mockReset();
     invoke.mockImplementation(async (command: string, args: { token?: string; connectToken?: string; params?: { connectToken: string; use_saved_credential?: boolean }; settle?: () => Promise<boolean | null>; expectedEndpoint?: unknown }) => {
         const token = args?.token ?? args?.connectToken ?? args?.params?.connectToken;
@@ -189,6 +212,7 @@ beforeEach(() => {
             args.settle!().then(gate.resolve, gate.reject);
             try { return await gate.promise; } finally { pendingSettles.delete(token!); }
         }
+        if (command === 'resolve_hostname') return dnsLookup ?? '203.0.113.7';
         if (command === 'provider_connect') return { message: 'ok', warnings: [], ...(args?.params?.use_saved_credential ? { account_stamp: 'login-' + token } : {}) };
         throw new Error(`unexpected ${command}`);
     });
@@ -376,6 +400,34 @@ describe.each(PAIRS)('older $older, newer $newer: each held attempt has one owne
         expect(built.activeConnectTokenRef.current).toBeNull();
     });
 
+    it('an older connect with no probe, overtaken in its preparation, never arms over the live attempt', async () => {
+        // A has no `dav` probe (an S3 profile), so it would arm its attempt
+        // only before its DNS row, after B already held the live one.
+        const built = await build();
+        const prepA = deferred<void>();
+        const prepB = deferred<void>();
+        let tokenB: string | null = null;
+        const doneA = built.flows[ai](1, {
+            noProbe: true, settle: async () => null, loadProfiles: async () => [],
+            prepare: async () => { await prepA.promise; },
+        });
+        await tick();
+        built.remoteConnectPhaseVersionRef.current = 2;
+        const doneB = built.flows[bi](2, {
+            settle: async () => true, loadProfiles: async () => PROFILES,
+            prepare: async (held) => { tokenB = held; await prepB.promise; },
+        });
+        await tick();
+        prepA.resolve();
+        expect(await doneA, 'A ends without connecting').not.toBe('connected');
+        expect(built.activeConnectTokenRef.current, 'B is still the live attempt').toBe(tokenB);
+        await built.cancelActiveConnect();
+        prepB.resolve();
+        expect(await doneB, 'Escape reached B').toBe('cancelled');
+        expect(sent('provider_connect')).toHaveLength(0);
+        expect(built.activeConnectTokenRef.current).toBeNull();
+    });
+
     it('an older connect that reaches the probe after B held never re-arms the live attempt', async () => {
         const built = await build();
         const gateA = deferred<void>();
@@ -485,6 +537,30 @@ ${MEGA_PREFLIGHT}
     });
 });
 
+// The FTP/SFTP paths arm their attempt before the DNS row, so Escape during
+// the lookup cancels their connect too: their CONNECT row is settled like the
+// provider paths' (CodeRabbit CLI on #1736), never left running.
+describe('a cancelled FTP connect settles its CONNECT row', () => {
+    it.each([
+        { path: 'connectToFtp', settle: `      if (isConnectCancelledError(error)) {
+        humanLog.updateEntry(logId, { status: 'cancelled' });
+        return;
+      }
+      // Nor is a listing the user aborted from the panel spinner's Cancel.` },
+        { path: 'saved FTP connect', settle: `                  if (isConnectCancelledError(error)) {
+                    humanLog.updateEntry(logId, { status: 'cancelled' });
+                    return 'failed' as const;
+                  }
+                  // Nor is a listing the user aborted from the panel spinner:` },
+    ])('$path', ({ settle }) => {
+        expect(app).toContain(settle);
+    });
+
+    it('no connect catch returns on a cancel without settling its row', () => {
+        expect(app).not.toMatch(/if \(isConnectCancelledError\(error\)\) return( 'failed' as const)?;\n\s*\/\/ Nor is a listing/);
+    });
+});
+
 describe('a cancelled saved connect settles its CONNECT row', () => {
     it('both saved-connect paths mark the row cancelled when the connect was cancelled after the probe', () => {
         // The cancel `runConnect` reports reaches each path's outer catch; the
@@ -526,5 +602,155 @@ describe('a cancelled saved connect settles its CONNECT row', () => {
         const quiet = vi.fn();
         await expect(run(new ConnectScope(), { updateEntry: quiet }, 'log-10', false)).resolves.toBe('reached the cancel branch');
         expect(quiet).not.toHaveBeenCalled();
+    });
+});
+
+// The DNS row only feeds the activity log, but both provider paths await it
+// before their connect, whose hard timeout is armed later. A lookup that never
+// answers (an S3 endpoint host that does not resolve) may hold the connect for
+// DNS_LOG_TIMEOUT_MS at most, and Escape stops the wait at once. The connect
+// attempt is armed before the lookup also for a profile with no `dav` probe
+// (every S3 connect), or Escape would find no attempt to cancel.
+describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: a pending DNS lookup', ({ index }) => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    it('holds the connect at most DNS_LOG_TIMEOUT_MS, then connects', async () => {
+        vi.useFakeTimers();
+        dnsLookup = new Promise<string>(() => {});
+        const { flows } = await build({ realDns: true, savedServerId: null });
+        const done = flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} });
+        await vi.advanceTimersByTimeAsync(DNS_LOG_TIMEOUT_MS - 100);
+        expect(sent('resolve_hostname')).toHaveLength(1);
+        expect(sent('provider_connect')).toHaveLength(0);
+        await vi.advanceTimersByTimeAsync(200);
+        expect(await done).toBe('connected');
+        expect(sent('provider_connect')).toHaveLength(1);
+        expect(humanLog.updateEntry).toHaveBeenCalledWith('dns-row', expect.objectContaining({ status: 'error' }));
+    });
+
+    it('Escape during the lookup stops the wait and the connect', async () => {
+        vi.useFakeTimers();
+        dnsLookup = new Promise<string>(() => {});
+        const { flows, cancelActiveConnect, activeConnectTokenRef } = await build({ realDns: true, savedServerId: null });
+        const done = flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(sent('resolve_hostname')).toHaveLength(1);
+        expect(activeConnectTokenRef.current, 'an attempt Escape can cancel').not.toBeNull();
+        await cancelActiveConnect();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(await done).toBe('cancelled');
+        expect(sent('provider_connect')).toHaveLength(0);
+        expect(humanLog.updateEntry).toHaveBeenCalledWith('dns-row', { status: 'cancelled' });
+        expect(activeConnectTokenRef.current).toBeNull();
+    });
+
+    it('a lookup that answers logs the address and connects under the same attempt', async () => {
+        const { flows } = await build({ realDns: true, savedServerId: null });
+        expect(await flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} })).toBe('connected');
+        expect(invoke).toHaveBeenCalledWith('resolve_hostname', { hostname: 'dav.jianguoyun.com', port: 443 });
+        expect(humanLog.updateEntry).toHaveBeenCalledWith('dns-row', expect.objectContaining({ status: 'success' }));
+        expect(sent('provider_connect')).toHaveLength(1);
+    });
+
+    it('names only the bare host on every row of a connect whose endpoint carries secrets', async () => {
+        // An S3 profile: no server, the endpoint holds userinfo and a signed
+        // query, and the lookup fails, so the success row falls back to the host.
+        dnsLookup = Promise.reject(new Error('DNS resolution failed'));
+        dnsLookup.catch(() => {});
+        const { flows } = await build({
+            realDns: true, savedServerId: null, server: '',
+            endpoint: 'https://alice:s3cr3t@acct.r2.cloudflarestorage.com/bucket?X-Amz-Signature=deadbeef',
+        });
+        let logHost: string | null | undefined;
+        expect(await flows[index](1, {
+            settle: async () => null, loadProfiles: async () => [], prepare: async () => {},
+            logHost: (host) => { logHost = host; },
+        })).toBe('connected');
+        const written = JSON.stringify([humanLog.logRaw.mock.calls, humanLog.updateEntry.mock.calls]);
+        expect(written).not.toContain('s3cr3t');
+        expect(written).not.toContain('deadbeef');
+        expect(written).not.toContain('alice');
+        expect(humanLog.logRaw).toHaveBeenCalledWith('activity.connecting_to', 'CONNECT', { ip: 'acct.r2.cloudflarestorage.com', port: '443' }, 'running');
+        // What the success row falls back to when the lookup failed.
+        expect(logHost).toBe('acct.r2.cloudflarestorage.com');
+    });
+
+    it.each([
+        // A bracketed IPv6 endpoint with its port: cutting at the first `:` made the host `[`.
+        { server: '[::1]:7480', hostname: '::1' },
+        { server: 'http://[2001:db8::5]:9000/bucket', hostname: '2001:db8::5' },
+        // A schemeless endpoint with a query: the query never reaches the log or the lookup.
+        { server: 's3.example.com?X-Amz-Credential=secret', hostname: 's3.example.com' },
+        { server: 'minio.lan:9000/bucket#frag', hostname: 'minio.lan' },
+        // Credentials before the host stay out of the lookup and the log.
+        { server: 'alice:p@ss@minio.lan:9000', hostname: 'minio.lan' },
+        // A WebDAV server URL with credentials and a token query.
+        { server: 'https://user:pw-secret@example.test/dav?token=private', hostname: 'example.test' },
+    ])('resolves and logs the bare host of $server', async ({ server, hostname }) => {
+        const { flows } = await build({ realDns: true, savedServerId: null, server });
+        expect(await flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} })).toBe('connected');
+        expect(invoke).toHaveBeenCalledWith('resolve_hostname', { hostname, port: 443 });
+        expect(humanLog.logRaw).toHaveBeenCalledWith('activity.dns_resolving', 'INFO', { hostname }, 'running');
+        expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('secret');
+        expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('p@ss');
+        expect(JSON.stringify([humanLog.logRaw.mock.calls, humanLog.updateEntry.mock.calls])).not.toMatch(/pw-secret|private|user:/);
+    });
+
+    // A local bridge is never sent to the system resolver, and no row claims
+    // an address the backend has not probed: no DNS row, the bridge's name.
+    it.each([
+        { server: 'https://local.s3.filen.io:1800', hostname: 'local.s3.filen.io' },
+        { server: 'http://local.webdav.filen.io:1900/', hostname: 'local.webdav.filen.io' },
+    ])('writes no lookup and no DNS row for the local bridge $server', async ({ server, hostname }) => {
+        dnsLookup = new Promise<string>(() => {});
+        const { flows } = await build({ realDns: true, savedServerId: null, server });
+        expect(await flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} })).toBe('connected');
+        expect(sent('resolve_hostname')).toHaveLength(0);
+        expect(humanLog.logRaw).not.toHaveBeenCalledWith('activity.dns_resolving', expect.anything(), expect.anything(), expect.anything());
+        expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('127.0.0.1');
+        expect(humanLog.logRaw).toHaveBeenCalledWith('activity.connecting_to', 'CONNECT', { ip: hostname, port: '443' }, 'running');
+    });
+});
+
+// Every connect that writes a DNS row arms its attempt first, passes it to the
+// row, and hands the same attempt to its connect: a path that skipped it would
+// leave Escape without an attempt to cancel while the lookup runs (the four
+// paths: provider and FTP, Quick Connect and saved profile).
+describe('every connect DNS row runs under an armed attempt', () => {
+    const rows = [...app.matchAll(/await (?:connectScope\.step\(\(\) => )?logConnectionSteps\((.*), (\w+)\)\)?;\n/g)];
+
+    it('finds the four connect paths', () => {
+        expect(rows).toHaveLength(4);
+    });
+
+    it.each(rows.map((row) => ({ token: row[2], at: row.index! })))('$token is armed before its DNS row and taken over by the connect', ({ token, at }) => {
+        const before = app.slice(Math.max(0, at - 700), at);
+        const arm = before.lastIndexOf(`${token} = holdConnectAttempt();`);
+        expect(arm, 'armed before the DNS row').toBeGreaterThan(0);
+        // Only while this connect still owns the phase: a newer connect's live
+        // attempt is never replaced (review 4612).
+        expect(before.slice(0, arm)).toContain('if (connectPhase !== remoteConnectPhaseVersionRef.current) {');
+        // The connect call, up to the close of its argument list.
+        const start = app.indexOf('runConnect(', at);
+        const connect = app.slice(start, app.indexOf('));', start) + 3);
+        expect(connect).toContain(`, ${token}))`);
+    });
+});
+
+// The "Connected to" row of every connect names the resolved address or the
+// host the DNS row gave back (dnsLogHostname: no credentials, no query), never
+// the server field or the endpoint as typed.
+describe('every connected row names a sanitized host', () => {
+    const rows = [...app.matchAll(/hostname: (\w+), connectingLogId(?:: (\w+))? \} = await/g)];
+
+    it('finds the four connect paths', () => {
+        expect(rows).toHaveLength(4);
+    });
+
+    it.each(rows.map((row) => ({ host: row[1], logId: row[2] ?? 'connectingLogId', at: row.index! })))('$logId names $host', ({ host, logId, at }) => {
+        const start = app.indexOf(`if (${logId}) humanLog.updateEntry(${logId}, { status: 'success', message: t('activity.connected_to'`, at);
+        expect(start, 'the success row of this connect').toBeGreaterThan(at);
+        const row = app.slice(start, app.indexOf('\n', start));
+        expect(row).toMatch(new RegExp(`\\{ ip: \\w+ \\|\\| \\(${host} \\?\\? ''\\), port`));
     });
 });
