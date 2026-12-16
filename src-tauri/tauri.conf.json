@@ -234,7 +234,7 @@
                 "template": "installer/main.wxs",
                 "bannerPath": "installer/banner.bmp",
                 "dialogImagePath": "installer/dialog.bmp",
-                "fragmentPaths": ["installer/associations.wxs"],
+                "fragmentPaths": ["installer/associations.wxs", "installer/url-handlers.wxs"],
                 "featureRefs": ["AeroFTPOwnedAssociations", "AeroFTPArchiveAssociations"]
             },
             "nsis": {

@@ -6763,6 +6763,14 @@
             "signInNeedsProfileTitle": "{provider} nécessite sa connexion enregistrée",
             "signInNeedsProfile": "{provider} utilise sa propre autorisation dans le navigateur, qu'un lien ne peut pas transporter. Ajoutez et autorisez le compte dans Mes serveurs, puis ouvrez {scheme}://<nom du profil>/dossier/.",
             "signInNameTheProfile": "Plusieurs comptes {provider} sont enregistrés. Indiquez celui à ouvrir : {scheme}://<nom du profil>/dossier/."
+        },
+        "urlHandlers": {
+            "title": "Liens de protocole",
+            "confirm": "Une autre application souhaite ouvrir ce lien",
+            "insecure": "Cette connexion n'est peut-être pas chiffrée",
+            "enabled": "Accepter les liens",
+            "saved": "Utiliser les identifiants enregistrés",
+            "makeDefault": "Définir par défaut"
         }
     }
 }

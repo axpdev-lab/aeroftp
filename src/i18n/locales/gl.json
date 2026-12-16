@@ -6782,6 +6782,14 @@
             "signInNeedsProfileTitle": "{provider} necesita o seu inicio de sesión gardado",
             "signInNeedsProfile": "{provider} inicia sesión mediante a súa propia autorización no navegador, que unha ligazón non pode levar. Engade e autoriza a conta en Os meus servidores e despois abre {scheme}://<nome do perfil>/cartafol/.",
             "signInNameTheProfile": "Hai varias contas de {provider} gardadas. Indica cal abrir: {scheme}://<nome do perfil>/cartafol/."
+        },
+        "urlHandlers": {
+            "title": "Ligazóns de protocolo",
+            "confirm": "Outra aplicación quere abrir esta ligazón",
+            "insecure": "Esta conexión pode non estar cifrada",
+            "enabled": "Aceptar ligazóns",
+            "saved": "Usar credenciais gardadas",
+            "makeDefault": "Establecer como predeterminado"
         }
     }
 }

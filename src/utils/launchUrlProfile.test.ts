@@ -408,7 +408,7 @@ describe('launchFolderToOpen', () => {
     const remote = body('openRemoteUrlSession');
     // The open tab reads the link's own path: a link with no folder carries
     // none (open_request.rs) and leaves the tab where it is.
-    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*const folder = launchFolderToOpen\(req\.initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*const folder = launchFolderToOpen\(req\.initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, targetProtocol, existingSession\.id\);/);
     expect(remote).toContain('await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });');
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);

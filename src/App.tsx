@@ -388,6 +388,7 @@ import { FilenNotesPanel } from './components/FilenNotesPanel';
 import { CompressDialog, CompressOptions } from './components/CompressDialog';
 import { ShareLinkModal } from './components/ShareLinkModal';
 import { ConnectUrlModal } from './components/ConnectUrlModal';
+import { ExternalUrlConfirm, type ExternalUrlConfirmAnswer } from './components/ExternalUrlConfirm';
 import CryptomatorCreateDialog from './components/CryptomatorCreateDialog';
 import { CloudPanel } from './components/CloudPanel';
 import { OverwriteDialog } from './components/OverwriteDialog';
@@ -20323,7 +20324,88 @@ const App: React.FC = () => {
   // (src/shared/connection-manifest.json), the table the backend reads too.
   const manifestDefaultPort = (protocol: string) => connectionProtocol(protocol)?.defaultPort || 21;
 
+  // === Confirmation for OS url-handler links (`--url-handler URL`) ===
+  // A protocol link another application handed to the OS is untrusted:
+  // nothing runs for it (no network, focus, navigation or secret lookup)
+  // until the user consents in ExternalUrlConfirm, even when a session
+  // already matches the link. CLI (`aeroftp <url>`) and Connect-to-URL
+  // launches are trusted and keep the direct path.
+  const [externalUrlConfirm, setExternalUrlConfirm] = useState<{ request: OpenRequest; matchedProfileName: string | null; matchedProfileId: string | null } | null>(null);
+  // One dialog at a time: every external request chains onto this promise,
+  // so a second link waits for the first one's answer.
+  const externalUrlConfirmChainRef = useRef<Promise<unknown>>(Promise.resolve());
+  const pendingExternalUrlConfirmRef = useRef<{ resolve: (answer: ExternalUrlConfirmAnswer | null) => void } | null>(null);
+  const latestOpenRequestsReady = useLatestCallback(() =>
+    vaultBootComplete && !isAppLocked && accountLockState === 'ready' && localFilesBootstrapped);
+
+  // Settles the open dialog: the user's answer, or null when it was
+  // cancelled (button, Escape, X, lock, account change).
+  const settleExternalUrlConfirm = useCallback((answer: ExternalUrlConfirmAnswer | null) => {
+    setExternalUrlConfirm(null);
+    const pending = pendingExternalUrlConfirmRef.current;
+    pendingExternalUrlConfirmRef.current = null;
+    pending?.resolve(answer);
+  }, []);
+
+  // A lock or an account change cancels a pending confirmation: the link is
+  // dropped, never auto-confirmed.
+  useEffect(() => {
+    if (accountLockState === 'needed' || isAppLocked) settleExternalUrlConfirm(null);
+  }, [accountLockState, isAppLocked, settleExternalUrlConfirm]);
+  useEffect(() => {
+    const onProfilesChanged = (event: Event) => {
+      if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) settleExternalUrlConfirm(null);
+    };
+    window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+  }, [settleExternalUrlConfirm]);
+
+  // Shows the confirmation for one external link and resolves with the
+  // user's answer (null on cancel). The saved-profile match is determined
+  // HERE, by the exact `savedProfileMatchesLaunch` check, BEFORE the modal
+  // opens: the dialog only displays it and never picks a profile itself. No
+  // secret is read before the consent.
+  const enqueueExternalUrlConfirm = (req: OpenRequest): Promise<ExternalUrlConfirmAnswer | null> => {
+    const answer = externalUrlConfirmChainRef.current.then(async () => {
+      if (!latestOpenRequestsReady()) return null;
+      const profiles = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
+      if (!latestOpenRequestsReady()) return null;
+      const match = profiles.find(s => savedProfileMatchesLaunch(s, req));
+      return await new Promise<ExternalUrlConfirmAnswer | null>(resolve => {
+        pendingExternalUrlConfirmRef.current = { resolve };
+        setExternalUrlConfirm({
+          request: req,
+          matchedProfileName: match?.name ?? null,
+          matchedProfileId: match?.id ?? null,
+        });
+      });
+    });
+    externalUrlConfirmChainRef.current = answer.catch(() => null);
+    return answer;
+  };
+
   const openRemoteUrlSession = async (req: OpenRequest) => {
+    // An OS url-handler link is confirmed before anything else, even when a
+    // session already matches: no network,
+    // focus, navigation or secret lookup happens until the user consents.
+    // The answer carries the profile id matched BEFORE the dialog opened
+    // (null when none matched) plus, for an unmatched link, the credentials
+    // typed into the dialog; null means the user cancelled.
+    let urlHandlerAnswer: ExternalUrlConfirmAnswer | null = null;
+    if (req.origin === 'urlHandler') {
+      // Rust never builds a secret handle or a sign-in target for an OS
+      // link: a payload that carries either is not trusted, and is dropped.
+      if (req.options?.launchSecret || req.signIn) return;
+      urlHandlerAnswer = await enqueueExternalUrlConfirm(req);
+      if (!urlHandlerAnswer) return;
+      // Consent is not a stale ticket: re-check readiness once the dialog
+      // closed, and again after every later await, right before the connect.
+      if (!latestOpenRequestsReady()) return;
+      // The dialog may answer an S3 access key id the link lacked: the rest
+      // of the launch (profile match, open tab, connect) reads the confirmed
+      // username, on a copy of the request.
+      if (urlHandlerAnswer.username !== (req.username || '')) req = { ...req, username: urlHandlerAnswer.username };
+    }
     if (req.signIn) {
       await openSignInUrlSession(req);
       return;
@@ -20341,7 +20423,9 @@ const App: React.FC = () => {
     const params: ConnectionParams = {
       server: req.server,
       username: targetUser,
-      password: req.password || '',
+      // An OS link connects only with what the user typed in the dialog
+      // (blank stays blank); a matched profile's secret comes from the vault.
+      password: urlHandlerAnswer ? urlHandlerAnswer.password : (req.password || ''),
       protocol: targetProtocol,
       port: targetPort,
       displayName: req.server,
@@ -20356,8 +20440,13 @@ const App: React.FC = () => {
     let needsSavedPassword = false;
     if (!params.password && !req.options?.launchSecret) {
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
+      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
       const match = all.find(s => savedProfileMatchesLaunch(s, req));
       matchedProfile = match;
+      // An OS link reuses only the profile the user confirmed: none when the
+      // dialog showed none, the same one again on the fresh list otherwise.
+      // A profile that vanished, changed or appeared meanwhile fails closed.
+      if (urlHandlerAnswer && (match?.id ?? null) !== urlHandlerAnswer.profileId) return;
       if (match) {
         params.savedServerId = match.id;
         params.profileStart = match.initialPath ?? '';
@@ -20387,6 +20476,7 @@ const App: React.FC = () => {
       setShowRemotePanel(true);
       setShowLocalPreview(false);
       if (!await switchSession(existingSession.id)) return;
+      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
       const folder = launchFolderToOpen(req.initialPath);
       if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
       return;
@@ -20400,6 +20490,10 @@ const App: React.FC = () => {
         // Vault lookup failed or no stored password
       }
     }
+    // The connect is the first real action after the awaits above: an OS
+    // link re-checks readiness once more, so a lock that arrived meanwhile
+    // stops it.
+    if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
     await connectToFtp(params, { initialRemotePath: launchStartFolder(req.initialPath, matchedProfile) });
   };
 
@@ -22129,6 +22223,15 @@ const App: React.FC = () => {
         )}
         {showConnectUrlModal && (
           <ConnectUrlModal onClose={() => setShowConnectUrlModal(false)} />
+        )}
+        {externalUrlConfirm && (
+          <ExternalUrlConfirm
+            request={externalUrlConfirm.request}
+            matchedProfileName={externalUrlConfirm.matchedProfileName}
+            matchedProfileId={externalUrlConfirm.matchedProfileId}
+            onConfirm={(answer) => settleExternalUrlConfirm(answer)}
+            onCancel={() => settleExternalUrlConfirm(null)}
+          />
         )}
         {shareLinkDialog && (
           <ShareLinkModal

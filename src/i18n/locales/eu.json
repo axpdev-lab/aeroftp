@@ -6782,6 +6782,14 @@
             "signInNeedsProfileTitle": "{provider}(e)k gordetako saio-hasiera behar du",
             "signInNeedsProfile": "{provider}(e)k bere nabigatzaile-baimenaren bidez hasten du saioa, eta esteka batek ezin du hori eraman. Gehitu eta baimendu kontua Nire zerbitzariak atalean, gero ireki {scheme}://<profilaren izena>/karpeta/.",
             "signInNameTheProfile": "{provider} kontu bat baino gehiago gordeta daude. Adierazi zein ireki: {scheme}://<profilaren izena>/karpeta/."
+        },
+        "urlHandlers": {
+            "title": "Protokoloestekak",
+            "confirm": "Beste aplikazio batek esteka hau ireki nahi du",
+            "insecure": "Konexio hau enkriptatu gabe egon daiteke",
+            "enabled": "Onartu estekak",
+            "saved": "Erabili gordetako kredentzialak",
+            "makeDefault": "Ezarri lehenetsi gisa"
         }
     }
 }

@@ -6763,6 +6763,14 @@
             "signInNeedsProfileTitle": "{provider} treba svoju spremljenu prijavu",
             "signInNeedsProfile": "{provider} se prijavljuje vlastitom autorizacijom u pregledniku, koju poveznica ne može prenijeti. Dodajte i autorizirajte račun u Moji poslužitelji, zatim otvorite {scheme}://<naziv profila>/mapa/.",
             "signInNameTheProfile": "Spremljeno je više računa za {provider}. Navedite koji otvoriti: {scheme}://<naziv profila>/mapa/."
+        },
+        "urlHandlers": {
+            "title": "Poveznice protokola",
+            "confirm": "Druga aplikacija želi otvoriti ovu poveznicu",
+            "insecure": "Ova veza možda nije šifrirana",
+            "enabled": "Prihvati poveznice",
+            "saved": "Koristi spremljene vjerodajnice",
+            "makeDefault": "Postavi kao zadano"
         }
     }
 }

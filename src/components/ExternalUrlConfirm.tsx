@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import * as React from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Link2, X } from 'lucide-react';
+import { useTranslation } from '../i18n';
+import { useGuardedClose } from '../hooks/useGuardedClose';
+import { useDraggableModal } from '../hooks/useDraggableModal';
+import { connectionProtocol } from '../providers/connectionManifest';
+import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
+import type { OpenRequest } from '../types';
+
+/** The user's answer to the confirmation. `profileId` is the saved profile
+ *  matched in `enqueueExternalUrlConfirm` BEFORE this dialog opened (null
+ *  when the link matches none); the dialog never picks one itself.
+ *  `password` and `username` are what the connect will use for an unmatched
+ *  link: the password is only what the user typed here (blank stays blank),
+ *  the username is the one typed here or the link's own. Nothing here is
+ *  saved. */
+export interface ExternalUrlConfirmAnswer {
+  profileId: string | null;
+  password: string;
+  username: string;
+}
+
+export interface ExternalUrlConfirmProps {
+  /** The launch request as the backend parsed it. The dialog only displays
+   *  it: it never re-parses the URL through the trusted commands
+   *  (`parse_launch_url` / `open_launch_url`). */
+  request: OpenRequest;
+  /** Name of the saved profile the link matches exactly
+   *  (`savedProfileMatchesLaunch`), when one does. Profile metadata only:
+   *  no secret is read to show it. */
+  matchedProfileName?: string | null;
+  /** Id of that same matched profile, determined before the dialog opened.
+   *  Carried back in the answer so the caller can reuse only this profile. */
+  matchedProfileId?: string | null;
+  onConfirm: (answer: ExternalUrlConfirmAnswer) => void;
+  onCancel: () => void;
+}
+
+/** Whether the transport a launch request pins is unencrypted: a cleartext
+ *  S3 endpoint, a WebDAV link that is not HTTPS, or FTP without explicit or
+ *  implicit TLS (the `ftps` token is implicit TLS by the manifest default).
+ *  The dialog warns about these before anything connects. */
+export const externalUrlTransportInsecure = (request: OpenRequest): boolean => {
+    const protocol = (request.protocol || '').toLowerCase();
+    const options = request.options || {};
+    const endpoint = typeof options.endpoint === 'string' ? options.endpoint.trim() : '';
+    if (/^http:\/\//i.test(endpoint)) return true;
+    if (protocol === 'webdav') {
+        const scheme = (typeof options.webdavScheme === 'string' ? options.webdavScheme : '').trim().toLowerCase();
+        if (scheme !== 'https') return true;
+    }
+    if (protocol === 'ftp' || protocol === 'ftps') {
+        const rawTls = options.tlsMode ?? options.ftpsMode;
+        const tlsMode = (typeof rawTls === 'string' ? rawTls : '').trim().toLowerCase();
+        if (protocol === 'ftps') {
+            if (tlsMode === 'none') return true;
+        } else if (tlsMode !== 'explicit' && tlsMode !== 'implicit') {
+            return true;
+        }
+    }
+    return false;
+};
+
+/**
+ * Confirmation for an OS-registered protocol link (`--url-handler URL`).
+ * Another application asked AeroFTP to open the link, so nothing runs until
+ * the user consents here: no network, no focus change, no navigation, no
+ * secret lookup happened before this dialog. The destination is shown
+ * readonly, exactly as the parsed request describes it.
+ *
+ * When no saved profile matches, the password is a real masked input the
+ * user can fill or correct (for S3, an access key ID input appears too when
+ * the link supplies none). The field starts empty and only what the user
+ * types is used: an external link never supplies a password, and a blank
+ * field connects with no password. When a saved profile matches, there is no
+ * credential input at all: the saved secret stays in the vault.
+ *
+ * There is no save option and nothing is re-parsed: confirming answers with
+ * the confirmed profile id (or null) and the credentials typed here.
+ * Cancel is the default action (it holds focus, Escape answers it), and
+ * Enter inside an input never submits.
+ */
+export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, onConfirm, onCancel }: ExternalUrlConfirmProps) {
+    const t = useTranslation();
+    const modalDrag = useDraggableModal();
+    const cancelRef = useRef<HTMLButtonElement>(null);
+    // Cancel is the default focus, never the Open button.
+    useEffect(() => { cancelRef.current?.focus(); }, []);
+    // An account switch while the dialog is open cancels it: the link was
+    // presented under the previous account.
+    useEffect(() => {
+        const onProfilesChanged = (event: Event) => {
+            if ((event as CustomEvent<{ accountChanged?: boolean }>).detail?.accountChanged) onCancel();
+        };
+        window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+        return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
+    }, [onCancel]);
+    const { requestClose, onBackdropClick } = useGuardedClose({ guard: null, onClose: onCancel, backdrop: 'never', escape: true });
+
+    const [password, setPassword] = useState('');
+    const [accessKeyId, setAccessKeyId] = useState('');
+
+    const protocol = request.protocol || '';
+    const port = request.port || connectionProtocol(protocol)?.defaultPort;
+    const options = request.options || {};
+    const bucket = typeof options.bucket === 'string' ? options.bucket : '';
+    const endpoint = typeof options.endpoint === 'string' ? options.endpoint : '';
+    const insecure = externalUrlTransportInsecure(request);
+    const hasMatchedProfile = matchedProfileId != null || matchedProfileName != null;
+    const showAccessKeyInput = !hasMatchedProfile && protocol.toLowerCase() === 's3' && !request.username;
+
+    const confirm = () => {
+        onConfirm({
+            profileId: matchedProfileId ?? null,
+            // A matched profile supplies its secret from the vault later;
+            // never a typed one. Unmatched: only what the user typed.
+            password: hasMatchedProfile ? '' : password,
+            username: showAccessKeyInput ? accessKeyId : (request.username || ''),
+        });
+    };
+
+    const rows: Array<[string, string]> = [
+        [t('connection.protocol'), protocol || '-'],
+        [t('settings.host'), request.server || '-'],
+        [t('connection.port'), port ? String(port) : '-'],
+        [t('common.path'), request.initialPath || '/'],
+        [t('connection.username'), request.username || '-'],
+    ];
+    if (bucket) rows.push([t('settings.bucket'), bucket]);
+    if (endpoint) rows.push([t('connection.endpointUrl'), endpoint]);
+
+    return (
+        <div
+            className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] bg-black/50 backdrop-blur-sm animate-fade-in"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="external-url-confirm-title"
+            // Keyboard island: keys pressed on a dialog button stay inside
+            // the dialog and never reach the global shortcut handlers.
+            data-keyboard-island
+            onClick={onBackdropClick}
+            onKeyDown={(e) => {
+                // Enter in an input never submits this dialog; only the Open
+                // button confirms.
+                if (e.key === 'Enter' && (e.target as HTMLElement).tagName === 'INPUT') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                }
+            }}
+        >
+            <div
+                {...modalDrag.panelProps}
+                className="w-full max-w-lg bg-white dark:bg-gray-800 rounded-lg shadow-2xl border border-gray-200 dark:border-gray-700 animate-scale-in"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <div
+                    {...modalDrag.dragHandleProps}
+                    className="flex items-center justify-between px-5 py-4 border-b border-gray-200 dark:border-gray-700 rounded-t-lg cursor-grab active:cursor-grabbing select-none"
+                >
+                    <div className="flex items-center gap-3 min-w-0">
+                        <div className="p-2 bg-amber-100 dark:bg-amber-900/40 rounded-lg shrink-0">
+                            <Link2 size={18} className="text-amber-600 dark:text-amber-400" />
+                        </div>
+                        <h2 id="external-url-confirm-title" className="text-base font-semibold truncate">
+                            {t('urlHandlers.confirm')}
+                        </h2>
+                    </div>
+                    <button
+                        onClick={requestClose}
+                        className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors cursor-pointer"
+                        aria-label={t('common.close')}
+                    >
+                        <X size={16} />
+                    </button>
+                </div>
+                <div className="px-5 py-4 space-y-3">
+                    <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+                        {rows.map(([label, value]) => (
+                            <React.Fragment key={label}>
+                                <dt className="text-gray-500 dark:text-gray-400 shrink-0">{label}</dt>
+                                <dd className="font-mono text-gray-800 dark:text-gray-100 break-all select-text">{value}</dd>
+                            </React.Fragment>
+                        ))}
+                    </dl>
+                    {insecure && (
+                        <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                            <span>{t('urlHandlers.insecure')}</span>
+                        </p>
+                    )}
+                    {matchedProfileName && (
+                        <p className="text-xs text-gray-600 dark:text-gray-300">
+                            {t('urlHandlers.saved')}: <span className="font-medium">{matchedProfileName}</span>
+                        </p>
+                    )}
+                    {!hasMatchedProfile && (
+                        <div className="space-y-2">
+                            {showAccessKeyInput && (
+                                <div>
+                                    <label
+                                        htmlFor="external-url-access-key-id"
+                                        className="block text-xs font-medium text-gray-600 dark:text-gray-300"
+                                    >
+                                        {t('connection.accessKeyId')}
+                                    </label>
+                                    <input
+                                        id="external-url-access-key-id"
+                                        type="text"
+                                        value={accessKeyId}
+                                        onChange={(e) => setAccessKeyId(e.target.value)}
+                                        autoComplete="off"
+                                        className="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-100"
+                                    />
+                                </div>
+                            )}
+                            <div>
+                                <label
+                                    htmlFor="external-url-password"
+                                    className="block text-xs font-medium text-gray-600 dark:text-gray-300"
+                                >
+                                    {t('common.password')}
+                                </label>
+                                <input
+                                    id="external-url-password"
+                                    type="password"
+                                    value={password}
+                                    onChange={(e) => setPassword(e.target.value)}
+                                    autoComplete="off"
+                                    className="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-800 dark:text-gray-100"
+                                />
+                            </div>
+                        </div>
+                    )}
+                </div>
+                <div className="flex justify-end gap-2 px-5 py-3 border-t border-gray-200 dark:border-gray-700 rounded-b-lg">
+                    <button
+                        ref={cancelRef}
+                        autoFocus
+                        onClick={requestClose}
+                        className="px-4 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+                    >
+                        {t('common.cancel')}
+                    </button>
+                    <button
+                        onClick={confirm}
+                        className="px-4 py-2 text-sm rounded-lg bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                    >
+                        {t('common.open')}
+                    </button>
+                </div>
+            </div>
+        </div>
+    );
+}

@@ -921,6 +921,7 @@ pub mod profile_import_plan;
 pub mod profile_secret_copy;
 pub mod profile_security;
 mod trash_guard;
+mod url_handlers;
 // The CLI's import listings mark a profile whose endpoint would need cleartext
 // consent, and they share the predicate with the S3 provider rather than
 // re-deciding it. The module stays private; only the predicate is re-exported.
@@ -16755,6 +16756,19 @@ fn handle_second_launch(argv: &[String], cwd: &str, to: &mut impl SecondLaunch) 
     }
     to.raise_main();
     to.deliver(argv, cwd);
+}
+
+/// One URL of a macOS `Opened` event, split pure so the test runs on every
+/// platform: a `file://` URL is a local path and is read as a path only, never
+/// parsed as an untrusted link; any other URL is a remote link for the one
+/// launch-URL parser.
+#[cfg(any(target_os = "macos", test))]
+fn opened_url_request(url: &Url) -> Option<open_request::OpenRequest> {
+    if let Ok(path) = url.to_file_path() {
+        open_request::classify(&path.to_string_lossy(), None)
+    } else {
+        open_request::external_url(url.as_str())
+    }
 }
 
 /// How long a refusal to start may wait for its answer before the process
@@ -34842,6 +34856,9 @@ pub fn run() {
             parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // OS URL-scheme handler registration (native protocol handlers)
+            url_handlers::url_handlers_status,
+            url_handlers::url_handlers_apply,
             // Microsoft Store (MSIX) autostart via the manifest StartupTask
             store_startup_task::store_startup_task_state,
             store_startup_task::store_startup_task_enable,
@@ -35675,14 +35692,11 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_app, _event| {
             // macOS hands files to a running app as an open event, not argv:
-            // a Finder double-click or "Open With" lands here, cold or warm.
+            // a Finder double-click, "Open With" or a registered URL scheme
+            // lands here, cold or warm.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &_event {
-                let requests: Vec<_> = urls
-                    .iter()
-                    .filter_map(|url| url.to_file_path().ok())
-                    .filter_map(|path| open_request::classify(&path.to_string_lossy(), None))
-                    .collect();
+                let requests: Vec<_> = urls.iter().filter_map(opened_url_request).collect();
                 if !requests.is_empty() {
                     // A window hidden to the tray must come back to show it.
                     open_request::raise_main_window(_app);
@@ -41426,6 +41440,65 @@ mod start_refusal_tests {
         assert!(gate.pending.is_none());
         assert!(gate.offer((open, String::new())).is_none());
         assert!(!gate.owned);
+    }
+
+    // An OS handler launch (`--url-handler <url>`, `--desktop-open
+    // <target>...`) is no extract verb and no autostart flag: the second
+    // launch is raised and its argv forwarded to delivery exactly as
+    // received, flags included.
+    #[test]
+    fn a_url_handler_launch_is_forwarded_intact() {
+        struct Forwarded(Vec<String>);
+        impl SecondLaunch for Forwarded {
+            fn open_extract(&mut self, _mode: &str, _path: &str) {
+                self.0.push("extract".to_string());
+            }
+            fn raise_main(&mut self) {
+                self.0.push("raise".to_string());
+            }
+            fn deliver(&mut self, argv: &[String], _cwd: &str) {
+                self.0.extend(argv.iter().cloned());
+            }
+        }
+        for argv in [
+            vec!["aeroftp", "--url-handler", "ftp://host/path"],
+            vec!["aeroftp", "--desktop-open", "sftp://host/p", "/tmp/a.txt"],
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+            let mut seen = Forwarded(Vec::new());
+            handle_second_launch(&argv, "", &mut seen);
+            let mut expected = vec!["raise".to_string()];
+            expected.extend(argv.iter().cloned());
+            assert_eq!(seen.0, expected);
+        }
+    }
+
+    // The macOS Opened split: a file URL is read as its path, any other URL
+    // goes to the remote-link parser; a file path is never an untrusted link.
+    #[test]
+    fn an_opened_url_splits_file_paths_from_remote_links() {
+        // An empty data root: the scheme gate reads no settings file (every
+        // catalog scheme enabled) instead of the developer's real one.
+        let _guard = crate::test_env::lock();
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
+        struct Restore(Option<std::path::PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = crate::portable::set_test_data_root(self.0.take());
+            }
+        }
+        let _restore = Restore(previous);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let request = opened_url_request(&file_url).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::Local);
+        assert_eq!(request.name, "a b.txt");
+        let link = url::Url::parse("sftp://host/a.zip").unwrap();
+        let request = opened_url_request(&link).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::RemoteUrl);
     }
 
     // #1519 review: a launch that arrived during the ownership check queued an

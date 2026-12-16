@@ -6763,6 +6763,14 @@
             "signInNeedsProfileTitle": "{provider} inahitaji kuingia kwake kulikohifadhiwa",
             "signInNeedsProfile": "{provider} huingia kupitia idhini yake yenyewe kwenye kivinjari, ambayo kiungo hakiwezi kubeba. Ongeza na uidhinishe akaunti katika Seva Zangu, kisha fungua {scheme}://<jina la wasifu>/folda/.",
             "signInNameTheProfile": "Akaunti kadhaa za {provider} zimehifadhiwa. Taja ile ya kufungua: {scheme}://<jina la wasifu>/folda/."
+        },
+        "urlHandlers": {
+            "title": "Viungo vya itifaki",
+            "confirm": "Programu nyingine inataka kufungua kiungo hiki",
+            "insecure": "Muunganisho huu huenda haujasimbwa",
+            "enabled": "Kubali viungo",
+            "saved": "Tumia vitambulisho vilivyohifadhiwa",
+            "makeDefault": "Weka kama chaguo-msingi"
         }
     }
 }

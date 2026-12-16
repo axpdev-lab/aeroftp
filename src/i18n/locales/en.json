@@ -6763,6 +6763,14 @@
             "sessionNotReconnected": "The session could not be re-established.",
             "sessionReset": "The server sent more than one reply; the session was re-established so the next command reads its own.",
             "sessionStateNote": "This command changes how the server treats this connection only: transfers use their own connections, and the file list may look different."
+        },
+        "urlHandlers": {
+            "title": "Protocol links",
+            "confirm": "Another application wants to open this link",
+            "insecure": "This connection may be unencrypted",
+            "enabled": "Accept links",
+            "saved": "Use saved credentials",
+            "makeDefault": "Make default"
         }
     }
 }

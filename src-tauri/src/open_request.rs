@@ -31,6 +31,16 @@ const MAX_PENDING: usize = 256;
 
 static PENDING: Mutex<Vec<OpenRequest>> = Mutex::new(Vec::new());
 
+/// OS-handler deliveries (`origin` [`LaunchOrigin::UrlHandler`]) sit in
+/// their own queue, bounded so a burst of links cannot grow it without
+/// end, with a link delivered again within [`EXTERNAL_DEDUP_WINDOW`]
+/// dropped. It never trims [`PENDING`]: queued files stay protected from
+/// external deliveries.
+const MAX_EXTERNAL_PENDING: usize = 8;
+const EXTERNAL_DEDUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+static EXTERNAL_PENDING: Mutex<Vec<(OpenRequest, std::time::Instant)>> = Mutex::new(Vec::new());
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum OpenKind {
@@ -87,6 +97,24 @@ pub struct OpenRequest {
     /// profile or account to open, and no secret is carried.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sign_in: bool,
+    /// Where the request came from: the process command line (the default),
+    /// the Connect to URL... dialog, or an OS URL handler.
+    pub origin: LaunchOrigin,
+}
+
+/// The surface a launch request arrives through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LaunchOrigin {
+    /// `aeroftp <path-or-url>` and a second-instance handoff.
+    #[default]
+    CommandLine,
+    /// The Connect to URL... dialog (`open_launch_url` / `parse_launch_url`).
+    ConnectDialog,
+    /// An OS URL handler: `--url-handler URL`, a desktop entry's `%U` link,
+    /// a macOS open event. These sit in their own bounded queue and never
+    /// resolve ambient secrets (see [`external_url`]).
+    UrlHandler,
 }
 
 /// The surface for a file name. Matching is case-insensitive, and `.aeroftp`
@@ -177,8 +205,8 @@ fn frontend_options(
     // could fall back to plain HTTP and send its password in the clear.
     if target.token() == "webdav" {
         let transport = match target.scheme.scheme {
-            "https" | "webdavs" => Some("https"),
-            "http" => Some("http"),
+            "https" | "webdavs" | "davs" => Some("https"),
+            "http" | "dav" => Some("http"),
             _ => None,
         };
         if let Some(transport) = transport {
@@ -236,8 +264,8 @@ pub(crate) fn launch_destination(
 /// with plain WebDAV on 80 and FTPS of the `ftps` scheme on 990.
 fn default_port(target: &crate::launch_url::LaunchTarget) -> u16 {
     match target.scheme.scheme {
-        "webdav" | "http" => 80,
-        "webdavs" | "https" => 443,
+        "webdav" | "http" | "dav" => 80,
+        "webdavs" | "https" | "davs" => 443,
         _ => crate::connection_manifest::connection_spec(target.token())
             .map_or(443, |spec| spec.default_port),
     }
@@ -430,6 +458,60 @@ pub fn parse_remote_url(raw: &str) -> Option<OpenRequest> {
         provider_id,
         options: (!options.is_empty()).then_some(options),
         sign_in: false,
+        origin: LaunchOrigin::CommandLine,
+    })
+}
+
+/// Read an OS-handler URL into an OpenRequest: `--url-handler URL`, a
+/// desktop entry's `%U` link, a macOS open event. Only a scheme the
+/// installer catalog lists and the user left enabled is taken, checked on
+/// the scheme as written, before the alias table resolves it (`dav` gates
+/// on `dav`, not on `webdav`); anything else fails closed to `None`.
+///
+/// The external route never resolves ambient secrets: no environment
+/// variable, no AWS chain, and no password written in the URL, so no
+/// `launchSecret` handle either. The URL's own user name still names the
+/// account (an access key id in the link is a user name, not a secret),
+/// and the request's `path` is the redacted URL, so neither the webview nor
+/// a log line ever sees a secret.
+pub fn external_url(raw: &str) -> Option<OpenRequest> {
+    let (scheme, _) = raw.split_once("://")?;
+    if !crate::url_handlers::enabled(scheme) {
+        return None;
+    }
+    let target = crate::launch_url::parse(raw).ok()?;
+    if target.scheme.auth != crate::launch_url::LaunchAuth::Server {
+        return None;
+    }
+    let protocol = target.token();
+    let (initial_path, folder, name, is_dir) = split_remote_path(&target.path);
+    let initial_path = target.path_given.then_some(initial_path);
+    // The URL's own user name only: the environment and the AWS files are
+    // never read here, so an external S3 link gets no access key from them.
+    let username = if target.username.is_empty() && matches!(protocol, "ftp" | "ftps") {
+        "anonymous".to_string()
+    } else {
+        target.username.clone()
+    };
+    let port =
+        (!target.endpoint_given()).then(|| target.port.unwrap_or_else(|| default_port(&target)));
+    let options = frontend_options(&target);
+    Some(OpenRequest {
+        kind: OpenKind::RemoteUrl,
+        path: crate::launch_url::redact(raw),
+        folder,
+        name,
+        is_dir,
+        protocol: Some(protocol.to_string()),
+        server: Some(target.host.clone()),
+        port,
+        username: (!username.is_empty()).then_some(username),
+        password: None,
+        initial_path,
+        provider_id: (protocol == "s3").then(|| target.s3_provider_id().to_string()),
+        options: (!options.is_empty()).then_some(options),
+        origin: LaunchOrigin::UrlHandler,
+        ..Default::default()
     })
 }
 
@@ -549,6 +631,8 @@ pub fn launch_url_request(raw: &str, password: Option<&str>) -> Result<OpenReque
         }
         _ => {}
     }
+    // The dialog's own surface, not the command line the parser shared.
+    request.origin = LaunchOrigin::ConnectDialog;
     Ok(request)
 }
 
@@ -606,10 +690,46 @@ const INTERNAL_OPTIONS_WITH_VALUE: &[&str] =
 /// order: `%U` passes one argument per file of a multi-selection. The
 /// extract verbs are handled before this; the app's own options are skipped
 /// with their value.
+///
+/// The OS handler forms are strict: `--url-handler URL` takes exactly one
+/// URL and any extra argv fails closed (opens nothing), and
+/// `--desktop-open` takes the rest of the arguments as desktop-entry
+/// targets: local files through the normal classification, a legacy URL
+/// through the external route ([`external_url`]) only. Neither form ever
+/// honors `--profile` or any other flag. Either flag anywhere but first
+/// fails the whole argv closed, as main.rs does before startup.
 pub fn from_argv<S: AsRef<str>>(argv: &[S], cwd: Option<&Path>) -> Vec<OpenRequest> {
+    let handler_flag = |arg: &str| {
+        ["--url-handler", "--desktop-open"]
+            .iter()
+            .any(|flag| arg == *flag || arg.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
+    };
+    if argv.iter().skip(2).any(|arg| handler_flag(arg.as_ref())) {
+        return Vec::new();
+    }
     let mut requests = Vec::new();
     let mut args = argv.iter().skip(1).map(AsRef::as_ref);
     while let Some(arg) = args.next() {
+        if arg == "--url-handler" {
+            // The OS handler command is `--url-handler URL` and nothing
+            // else; main.rs already exits on a malformed form, this is the
+            // same rule again where the queue is built.
+            let rest: Vec<&str> = args.collect();
+            return match rest.as_slice() {
+                [url] => external_url(url).into_iter().collect(),
+                _ => Vec::new(),
+            };
+        }
+        if arg == "--desktop-open" {
+            for target in args.by_ref() {
+                if is_remote_url(target) {
+                    requests.extend(external_url(target));
+                } else {
+                    requests.extend(classify(target, cwd));
+                }
+            }
+            break;
+        }
         if arg == "--profile" {
             if let Some(name) = args.next() {
                 if !name.is_empty() {
@@ -658,6 +778,35 @@ fn enqueue(pending: &mut Vec<OpenRequest>, batch: Vec<OpenRequest>) {
     pending.extend(batch);
 }
 
+/// Add one OS-handler delivery to the external queue: a request whose
+/// redacted path is already queued within the dedup window is dropped, and
+/// the bound keeps only the newest [`MAX_EXTERNAL_PENDING`] entries.
+fn enqueue_external(
+    pending: &mut Vec<(OpenRequest, std::time::Instant)>,
+    batch: Vec<OpenRequest>,
+    now: std::time::Instant,
+) {
+    for request in batch {
+        let duplicate = pending.iter().any(|(queued, at)| {
+            queued.path == request.path && now.duration_since(*at) < EXTERNAL_DEDUP_WINDOW
+        });
+        if !duplicate {
+            pending.push((request, now));
+        }
+    }
+    let overflow = pending.len().saturating_sub(MAX_EXTERNAL_PENDING);
+    pending.drain(..overflow);
+}
+
+/// Split a delivery into the external queue's entries and the normal
+/// queue's: every file and command-line request stays in the normal queue,
+/// whatever the external half holds.
+fn partition_external(requests: Vec<OpenRequest>) -> (Vec<OpenRequest>, Vec<OpenRequest>) {
+    requests
+        .into_iter()
+        .partition(|request| request.origin == LaunchOrigin::UrlHandler)
+}
+
 /// Queue requests and tell the main window once, which drains them now if
 /// it is ready, or at the end of its boot or unlock otherwise.
 pub fn deliver(app: &AppHandle, requests: Vec<OpenRequest>) {
@@ -679,10 +828,20 @@ pub fn deliver(app: &AppHandle, requests: Vec<OpenRequest>) {
         };
         log::info!("OS open request: {:?} ({shown})", request.kind);
     }
-    enqueue(
-        &mut PENDING.lock().unwrap_or_else(|e| e.into_inner()),
-        requests,
-    );
+    let (external, normal) = partition_external(requests);
+    if !normal.is_empty() {
+        enqueue(
+            &mut PENDING.lock().unwrap_or_else(|e| e.into_inner()),
+            normal,
+        );
+    }
+    if !external.is_empty() {
+        enqueue_external(
+            &mut EXTERNAL_PENDING.lock().unwrap_or_else(|e| e.into_inner()),
+            external,
+            std::time::Instant::now(),
+        );
+    }
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.emit(OPEN_REQUEST_EVENT, ());
     }
@@ -701,10 +860,14 @@ pub fn raise_main_window(app: &AppHandle) {
 }
 
 /// Drain the queue. Called by the main window when it can act on the
-/// entries; each entry is returned exactly once.
+/// entries; each entry is returned exactly once. Normal entries come
+/// first, then the OS-handler deliveries of the external queue.
 #[tauri::command]
 pub async fn take_open_requests() -> Vec<OpenRequest> {
-    std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut taken = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut external = EXTERNAL_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    taken.extend(external.drain(..).map(|(request, _)| request));
+    taken
 }
 
 #[cfg(test)]
@@ -1883,5 +2046,279 @@ mod tests {
         assert_eq!(req.password, None);
         assert!(is_handle(&req.options.clone().unwrap()["launchSecret"]));
         assert_never_serialized(&req, &["hunter2"]);
+    }
+
+    /// Pin an empty data root for the run, so `url_handlers::enabled` reads
+    /// no settings file (every catalog scheme defaults to enabled) instead of
+    /// the developer's real one. Callers hold `test_env::lock()`.
+    struct DataRootGuard(Option<PathBuf>);
+    impl Drop for DataRootGuard {
+        fn drop(&mut self) {
+            let _ = crate::portable::set_test_data_root(self.0.take());
+        }
+    }
+    fn isolated_data_root() -> (tempfile::TempDir, DataRootGuard) {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = crate::portable::set_test_data_root(Some(dir.path().to_path_buf()));
+        (dir, DataRootGuard(prev))
+    }
+
+    #[test]
+    fn the_origin_serializes_camel_case_on_every_surface() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        let json = serde_json::to_string(&OpenRequest::default()).unwrap();
+        assert!(json.contains("\"origin\":\"commandLine\""), "{json}");
+        with_env(SFTP_SECRET_VARS, &[], || {
+            let req = launch_url_request("sftp://bob@example.com/", None).unwrap();
+            let json = serde_json::to_string(&req).unwrap();
+            assert!(json.contains("\"origin\":\"connectDialog\""), "{json}");
+        });
+        let req = external_url("sftp://bob@example.com/").unwrap();
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"origin\":\"urlHandler\""), "{json}");
+    }
+
+    #[test]
+    fn dav_and_davs_keep_their_transport_and_port() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        let dav = parse_remote_url("dav://dav.example.com:8080/dav/files/u/").unwrap();
+        assert_eq!(dav.protocol.as_deref(), Some("webdav"));
+        assert_eq!(dav.port, Some(8080));
+        assert_eq!(dav.options.as_ref().unwrap()["webdavScheme"], "http");
+        assert_eq!(dav.origin, LaunchOrigin::CommandLine);
+        let davs = parse_remote_url("davs://dav.example.com/").unwrap();
+        assert_eq!(davs.port, Some(443));
+        assert_eq!(davs.options.as_ref().unwrap()["webdavScheme"], "https");
+        // A nonstandard port on the HTTPS alias is kept.
+        let davs = parse_remote_url("davs://dav.example.com:8443/").unwrap();
+        assert_eq!(davs.port, Some(8443));
+        assert_eq!(davs.options.as_ref().unwrap()["webdavScheme"], "https");
+        // The external route takes them too, gated on the scheme as written.
+        let req = external_url("davs://dav.example.com:8443/x/").unwrap();
+        assert_eq!(req.origin, LaunchOrigin::UrlHandler);
+        assert_eq!(req.protocol.as_deref(), Some("webdav"));
+        assert_eq!(req.port, Some(8443));
+        assert_eq!(req.options.as_ref().unwrap()["webdavScheme"], "https");
+    }
+
+    #[test]
+    fn an_external_url_is_gated_by_the_catalog_and_carries_no_secret() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        with_env(
+            SFTP_SECRET_VARS,
+            &[("SFTP_PASSWORD", "env_sftp_secret")],
+            || {
+                let req =
+                    external_url("sftp://bob:hunter2@example.com:2222/var/www/f.txt").unwrap();
+                assert_eq!(req.kind, OpenKind::RemoteUrl);
+                assert_eq!(req.origin, LaunchOrigin::UrlHandler);
+                assert_eq!(req.protocol.as_deref(), Some("sftp"));
+                assert_eq!(req.server.as_deref(), Some("example.com"));
+                assert_eq!(req.port, Some(2222));
+                // The URL's user name names the account; the inline password and
+                // the environment secret are never captured, not even as a handle.
+                assert_eq!(req.username.as_deref(), Some("bob"));
+                assert_eq!(req.password, None);
+                assert!(!req
+                    .options
+                    .clone()
+                    .unwrap_or_default()
+                    .contains_key("launchSecret"));
+                assert_never_serialized(&req, &["hunter2", "env_sftp_secret"]);
+                assert_eq!(req.path, "sftp://bob:***@example.com:2222/var/www/f.txt");
+                assert_eq!(req.folder, "/var/www");
+                assert_eq!(req.name, "f.txt");
+            },
+        );
+        // Scheme case does not matter for the gate.
+        assert!(external_url("SFTP://example.com/").is_some());
+        // Outside the installer catalog the gate fails closed, whatever the
+        // launch table says; an account scheme is not a handler target either.
+        assert_eq!(external_url("gopher://host/"), None);
+        assert_eq!(external_url("dropbox:///work"), None);
+        assert_eq!(external_url("file:///tmp/x"), None);
+        assert_eq!(external_url("not-a-url"), None);
+    }
+
+    #[test]
+    fn an_external_url_of_a_disabled_scheme_is_refused_before_alias_resolution() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        let config = crate::portable::cli_app_config_dir().unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("url-handlers.json"), r#"{"sftp": false}"#).unwrap();
+        assert_eq!(external_url("sftp://bob@example.com/"), None);
+        // Another catalog scheme stays enabled.
+        assert!(external_url("ftp://example.com/").is_some());
+        // The gate reads the scheme as written: `davs` is refused when `davs`
+        // is off, even though the alias resolves to the enabled `webdav`.
+        std::fs::write(config.join("url-handlers.json"), r#"{"davs": false}"#).unwrap();
+        assert_eq!(external_url("davs://dav.example.com/"), None);
+        assert!(external_url("dav://dav.example.com/").is_some());
+    }
+
+    #[test]
+    fn an_external_s3_url_reads_no_access_key_and_no_secret_from_the_environment() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        with_aws_files(
+            "[default]\naws_access_key_id = FILEKEY\naws_secret_access_key = filesecret\n",
+            "[default]\nregion = eu-west-3\n",
+            &[
+                ("AWS_ACCESS_KEY_ID", "ENVKEY"),
+                ("AWS_SECRET_ACCESS_KEY", "envsecret"),
+                ("AEROFTP_PASSWORD", "aeroftpsecret"),
+            ],
+            || {
+                let req = external_url("s3://minio.lan:9000/?bucket=b1").unwrap();
+                assert_eq!(req.kind, OpenKind::RemoteUrl);
+                assert_eq!(req.protocol.as_deref(), Some("s3"));
+                assert_eq!(req.server.as_deref(), Some("minio.lan"));
+                assert_eq!(req.port, Some(9000));
+                // No ambient identity: the URL names no access key id, so
+                // none comes from the variables or the AWS files, and no
+                // secret becomes a handle.
+                assert_eq!(req.username, None);
+                assert_eq!(req.password, None);
+                let options = req.options.clone().unwrap();
+                assert_eq!(options["bucket"], "b1");
+                assert!(!options.contains_key("launchSecret"));
+                assert!(!options.contains_key("region"));
+                assert_never_serialized(
+                    &req,
+                    &[
+                        "ENVKEY",
+                        "FILEKEY",
+                        "envsecret",
+                        "filesecret",
+                        "aeroftpsecret",
+                    ],
+                );
+                // A key id written in the URL itself is the user name; its
+                // secret access key is still not captured.
+                let req = external_url("s3://URLKEY:urlsecret@minio.lan:9000/?bucket=b1").unwrap();
+                assert_eq!(req.username.as_deref(), Some("URLKEY"));
+                assert_eq!(req.password, None);
+                assert!(!req.options.clone().unwrap().contains_key("launchSecret"));
+                assert_never_serialized(&req, &["urlsecret"]);
+                assert_eq!(req.path, "s3://URLKEY:***@minio.lan:9000/?bucket=b1");
+            },
+        );
+    }
+
+    #[test]
+    fn handler_flags_route_through_the_external_path() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.to_string_lossy().to_string();
+
+        // `--url-handler URL` exactly: one external request.
+        let argv = ["aeroftp", "--url-handler", "sftp://bob@h.example:2222/x/"];
+        let reqs = from_argv(&argv, None);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].origin, LaunchOrigin::UrlHandler);
+        assert_eq!(reqs[0].kind, OpenKind::RemoteUrl);
+        assert_eq!(reqs[0].server.as_deref(), Some("h.example"));
+        assert_eq!(reqs[0].port, Some(2222));
+
+        // Extra argv after the URL fails closed: nothing opens.
+        let argv = ["aeroftp", "--url-handler", "sftp://h.example/x", "extra"];
+        assert!(from_argv(&argv, None).is_empty());
+        let argv = ["aeroftp", "--url-handler"];
+        assert!(from_argv(&argv, None).is_empty());
+        // A scheme outside the catalog is refused.
+        let argv = ["aeroftp", "--url-handler", "gopher://h/x"];
+        assert!(from_argv(&argv, None).is_empty());
+        // A handler flag anywhere but first fails the whole argv closed:
+        // nothing before it opens either.
+        for flag in ["--url-handler", "--desktop-open", "--url-handler=x"] {
+            let argv = ["aeroftp", file.as_str(), flag, "sftp://h.example/x"];
+            assert!(from_argv(&argv, None).is_empty(), "{flag}");
+        }
+
+        // `--desktop-open`: local files through the normal classification,
+        // a legacy URL through the external route only; a profile flag is
+        // never honored in this form.
+        let argv = [
+            "aeroftp",
+            "--desktop-open",
+            file.as_str(),
+            "davs://dav.example.com:8443/x/",
+            "--profile",
+            "Prod",
+        ];
+        let reqs = from_argv(&argv, None);
+        assert_eq!(reqs.len(), 2, "{reqs:?}");
+        assert_eq!(reqs[0].kind, OpenKind::Local);
+        assert_eq!(reqs[0].origin, LaunchOrigin::CommandLine);
+        assert_eq!(reqs[0].name, "notes.txt");
+        assert_eq!(reqs[1].kind, OpenKind::RemoteUrl);
+        assert_eq!(reqs[1].origin, LaunchOrigin::UrlHandler);
+        assert_eq!(reqs[1].protocol.as_deref(), Some("webdav"));
+        assert_eq!(reqs[1].port, Some(8443));
+        assert!(reqs.iter().all(|r| r.kind != OpenKind::Profile));
+
+        // A plain URL on the command line keeps the full launch route.
+        with_env(SFTP_SECRET_VARS, &[], || {
+            let argv = ["aeroftp", "sftp://bob:secret@h.example/x/"];
+            let reqs = from_argv(&argv, None);
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].origin, LaunchOrigin::CommandLine);
+            assert!(is_handle(&reqs[0].options.clone().unwrap()["launchSecret"]));
+        });
+    }
+
+    #[test]
+    fn the_external_queue_is_bounded_and_dedups_within_two_seconds() {
+        let entry = |n: usize| OpenRequest {
+            kind: OpenKind::RemoteUrl,
+            path: format!("sftp://h.example/{n}"),
+            origin: LaunchOrigin::UrlHandler,
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let mut pending: Vec<(OpenRequest, std::time::Instant)> = Vec::new();
+        // The same link delivered twice within the window: one entry.
+        enqueue_external(&mut pending, vec![entry(1)], t0);
+        enqueue_external(
+            &mut pending,
+            vec![entry(1)],
+            t0 + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(pending.len(), 1);
+        // Past the window the same link is delivered again.
+        enqueue_external(
+            &mut pending,
+            vec![entry(1)],
+            t0 + std::time::Duration::from_secs(3),
+        );
+        assert_eq!(pending.len(), 2);
+        // The bound keeps the newest entries.
+        enqueue_external(
+            &mut pending,
+            (10..10 + MAX_EXTERNAL_PENDING + 2).map(entry).collect(),
+            t0 + std::time::Duration::from_secs(4),
+        );
+        assert_eq!(pending.len(), MAX_EXTERNAL_PENDING);
+        assert_eq!(pending[0].0.path, "sftp://h.example/12");
+        // The partition keeps every normal file beside external entries.
+        let mixed = vec![
+            entry(99),
+            OpenRequest {
+                kind: OpenKind::Local,
+                path: "/f".into(),
+                ..Default::default()
+            },
+        ];
+        let (external, normal) = partition_external(mixed);
+        assert_eq!(external.len(), 1);
+        assert_eq!(normal.len(), 1);
+        assert_eq!(normal[0].path, "/f");
     }
 }

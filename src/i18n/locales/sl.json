@@ -6763,6 +6763,14 @@
             "signInNeedsProfileTitle": "{provider} potrebuje shranjeno prijavo",
             "signInNeedsProfile": "{provider} se prijavi z lastno avtorizacijo v brskalniku, ki je povezava ne more prenesti. Dodajte in avtorizirajte račun v Moji strežniki, nato odprite {scheme}://<ime profila>/mapa/.",
             "signInNameTheProfile": "Shranjenih je več računov {provider}. Navedite, katerega odpreti: {scheme}://<ime profila>/mapa/."
+        },
+        "urlHandlers": {
+            "title": "Povezave protokola",
+            "confirm": "Druga aplikacija želi odpreti to povezavo",
+            "insecure": "Ta povezava morda ni šifrirana",
+            "enabled": "Sprejmi povezave",
+            "saved": "Uporabi shranjene poverilnice",
+            "makeDefault": "Nastavi kot privzeto"
         }
     }
 }

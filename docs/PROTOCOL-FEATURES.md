@@ -13,6 +13,16 @@
 
 ---
 
+## Opening AeroFTP from a link (URL handlers)
+
+AeroFTP can register itself as the handler for these schemes: `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3`. When the operating system hands AeroFTP a link for one of them, AeroFTP does not connect silently: it shows a confirmation first, and nothing is connected or saved until you approve it there. A password or token embedded in the link itself (`scheme://user:password@host/...`) is discarded, never used and never stored, so enter credentials in AeroFTP instead. A saved profile is created from such a link only after you approve it in that confirmation.
+
+Accepting a scheme and being the operating system's default handler for it are two separate switches. In Settings, enabling a scheme controls whether AeroFTP accepts links for it at all; making AeroFTP the default handler in the operating system is a separate, explicit action and is not implied by enabling it. A link typed or pasted by you directly on the AeroFTP command line is a trusted local invocation and keeps connecting directly, without the operating system handler confirmation.
+
+The operating system invokes the handler as `aeroftp --url-handler <URL>`; on Linux the packaged desktop entry passes opened files and links as `aeroftp --desktop-open %U`. Third-party packages that rewrite the desktop entry or the handler registration must preserve that flag exactly: an invocation without it, or with extra options inserted, is not treated as an operating system handler invocation.
+
+---
+
 ## AeroShare peer-to-peer transport (Beta, v4.1.0 preview)
 
 In addition to the cloud transports above, AeroFTP v4.1.0 previews **AeroShare**, an end-to-end-encrypted peer-to-peer user-to-user transfer path built on iroh 1.0. Peers discover each other through the Mainline DHT and connect over federated relays, with no central AeroFTP server in the path. It is a Beta preview in v4.1.0.

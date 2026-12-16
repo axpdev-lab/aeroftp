@@ -13735,7 +13735,7 @@ fn url_to_provider_config(url: &str, cli: &Cli) -> Result<(ProviderConfig, Strin
     }
     let host_str = target.host.clone();
     let (provider_type, effective_host) = match scheme.scheme {
-        "webdav" | "http" => {
+        "webdav" | "dav" | "http" => {
             let port_str = url_obj
                 .port()
                 .map(|p| format!(":{}", p))
@@ -13760,7 +13760,7 @@ fn url_to_provider_config(url: &str, cli: &Cli) -> Result<(ProviderConfig, Strin
                 format!("http://{}{}{}", host_str, port_str, base_path),
             )
         }
-        "webdavs" | "https" => {
+        "webdavs" | "davs" | "https" => {
             let port_str = url_obj
                 .port()
                 .map(|p| format!(":{}", p))
@@ -101256,6 +101256,25 @@ mod tests {
             url_to_provider_config("webdavs://user:test@cloud.example.com/dav", &cli).unwrap();
         assert_eq!(config.provider_type, ProviderType::WebDav);
         assert!(config.host.starts_with("https://"));
+        // The dav/davs aliases ride the same launch table and land on the
+        // same http/https WebDAV arms.
+        for scheme in ["dav", "webdav", "http"] {
+            let (config, _path) =
+                url_to_provider_config(&format!("{scheme}://cloud.example.com/dav"), &cli).unwrap();
+            assert_eq!(config.provider_type, ProviderType::WebDav);
+            assert!(config.host.starts_with("http://"), "{scheme}");
+        }
+        for scheme in ["davs", "webdavs", "https"] {
+            let (config, _path) =
+                url_to_provider_config(&format!("{scheme}://cloud.example.com/dav"), &cli).unwrap();
+            assert_eq!(config.provider_type, ProviderType::WebDav);
+            assert!(config.host.starts_with("https://"), "{scheme}");
+        }
+        // https on a nonstandard port keeps the port in the base URL.
+        let (config, _path) =
+            url_to_provider_config("davs://cloud.example.com:8443/dav/", &cli).unwrap();
+        assert_eq!(config.provider_type, ProviderType::WebDav);
+        assert_eq!(config.host, "https://cloud.example.com:8443/dav/");
     }
 
     #[test]

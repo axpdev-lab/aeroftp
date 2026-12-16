@@ -2,6 +2,34 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <!-- Candidate URL handlers only: macOS shows AeroFTP in the
+                 "Open with" list. The role is Viewer, so the bundle never
+                 claims a default scheme and never edits another app's
+                 handler. The scheme list is mirrored from
+                 src-tauri/installer/url-schemes.json and checked by
+                 scripts/check-url-schemes.mjs. -->
+            <key>CFBundleURLName</key>
+            <string>app.aeroftp.AeroFTP</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>ftp</string>
+                <string>ftps</string>
+                <string>ftpes</string>
+                <string>sftp</string>
+                <string>scp</string>
+                <string>webdav</string>
+                <string>webdavs</string>
+                <string>dav</string>
+                <string>davs</string>
+                <string>s3</string>
+            </array>
+        </dict>
+    </array>
     <key>NSLocalNetworkUsageDescription</key>
     <string>AeroFTP requires access to the local network to connect to local servers (FTP, SFTP, WebDAV, SMB) and discover nearby AeroShare peers.</string>
 </dict>

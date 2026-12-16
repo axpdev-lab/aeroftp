@@ -109,6 +109,10 @@ pub static LAUNCH_SCHEMES: &[LaunchScheme] = &[
     server("webdavs", "webdav", WEBDAV_ENV),
     alias("http", "webdav", WEBDAV_ENV),
     alias("https", "webdav", WEBDAV_ENV),
+    // The short WebDAV spellings the installer catalog registers as OS URL
+    // handlers: `dav` is plain HTTP, `davs` HTTPS, a port in either is kept.
+    alias("dav", "webdav", WEBDAV_ENV),
+    alias("davs", "webdav", WEBDAV_ENV),
     LaunchScheme {
         scheme: "s3",
         token: "s3",
@@ -1126,6 +1130,26 @@ mod tests {
             target.options.get("tls_mode").map(String::as_str),
             Some("explicit")
         );
+    }
+
+    #[test]
+    fn dav_and_davs_are_webdav_aliases_that_keep_their_port() {
+        let dav = parse("dav://user@dav.example.com:8080/remote.php/dav/").unwrap();
+        assert_eq!(dav.token(), "webdav");
+        assert_eq!(dav.scheme.scheme, "dav");
+        assert!(dav.scheme.alias);
+        assert_eq!(dav.port, Some(8080));
+        assert_eq!(port_rule(dav.scheme), Some(PortRule::Native));
+        // `davs` is HTTPS: a nonstandard port on it is kept, not folded.
+        let davs = parse("davs://dav.example.com:8443/").unwrap();
+        assert_eq!(davs.token(), "webdav");
+        assert_eq!(davs.scheme.scheme, "davs");
+        assert_eq!(davs.port, Some(8443));
+        assert_eq!(parse("davs://dav.example.com/").unwrap().port, None);
+        assert!(is_launch_url("DAVS://dav.example.com/"));
+        // Aliases stay out of the listed schemes, like http and https.
+        assert!(!listed_schemes().contains(&"dav"));
+        assert!(!listed_schemes().contains(&"davs"));
     }
 
     #[test]

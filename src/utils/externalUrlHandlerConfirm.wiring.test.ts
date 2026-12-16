@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+import { transformWithOxc } from 'vite';
+import { describe, expect, it, vi } from 'vitest';
+import app from '../App.tsx?raw';
+import { launchFolderToOpen, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
+import type { OpenRequest } from '../types';
+
+// The external-link confirmation wiring of App.tsx, run with stand-ins for
+// what it calls: an OS url-handler link (`origin: 'urlHandler'`) is confirmed
+// before anything else, even when a
+// session already matches, and CLI or Connect-to-URL launches keep the direct
+// path. The confirmation resolves null on cancel, else the answer
+// `{ profileId, password, username }`; the profile id is the exact
+// `savedProfileMatchesLaunch` match made BEFORE the modal, and only that
+// same id is reused after matching again on a fresh list (fail closed on a
+// missing, changed or newly appeared match). A link with no confirmed
+// profile never auto-selects one, even when its password is empty, and a
+// payload carrying a sign-in target or a secret handle is dropped unasked.
+
+function slice(name: string, end = '\n  };\n'): string {
+    const start = app.indexOf(`  const ${name} =`);
+    const stop = app.indexOf(end, start);
+    if (start < 0 || stop < 0) throw new Error(`App.tsx has no ${name}`);
+    return app.slice(start, stop + end.length);
+}
+
+async function load<T>(name: string, context: Record<string, unknown>): Promise<T> {
+    const { code } = await transformWithOxc(slice(name), `${name}.ts`);
+    return new Function(...Object.keys(context), `${code}\nreturn ${name};`)(...Object.values(context));
+}
+
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+
+const req = (extra: Partial<OpenRequest> = {}): OpenRequest => ({
+    kind: 'remoteUrl', path: 'sftp://alice@example.com/reports', folder: '/reports', name: '',
+    isDir: true, protocol: 'sftp', server: 'example.com', username: 'alice', initialPath: '/reports',
+    origin: 'urlHandler', ...extra,
+});
+
+interface Answer { profileId: string | null; password: string; username: string }
+const answer = (extra: Partial<Answer> = {}): Answer => ({ profileId: null, password: '', username: 'alice', ...extra });
+
+const baseContext = (overrides: Record<string, unknown> = {}) => ({
+    setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn(),
+    sessions: [] as Array<{ id: string; connectionParams: object }>,
+    manifestDefaultPort: () => 22, remoteConnectPhaseVersionRef: { current: 1 },
+    loadSavedServerProfiles: async () => [], savedProfileMatchesLaunch, openSessionMatchesLaunch,
+    savedPasswordStaysInRust: () => false, getCredentialWithRetry: vi.fn(async () => ''),
+    switchSession: vi.fn(async () => true), launchFolderToOpen, navigateAfterLaunch: vi.fn(),
+    connectToFtp: vi.fn(async () => {}), launchStartFolder: (path?: string) => path || '/',
+    openSignInUrlSession: vi.fn(async () => {}),
+    enqueueExternalUrlConfirm: vi.fn(async () => answer()),
+    latestOpenRequestsReady: () => true,
+    ...overrides,
+});
+
+describe('openRemoteUrlSession confirms OS url-handler links first', () => {
+    it.each([
+        ['a sign-in target', { signIn: true, protocol: 'dropbox', server: 'Work' }],
+        ['a secret handle', { options: { launchSecret: 'h1' } }],
+    ] as const)('a url-handler payload carrying %s is dropped before the dialog', async (_label, extra) => {
+        const enqueueExternalUrlConfirm = vi.fn(async () => answer());
+        const openSignInUrlSession = vi.fn(async () => {});
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm, openSignInUrlSession, connectToFtp,
+        }));
+        await open(req(extra as Partial<OpenRequest>));
+        expect(enqueueExternalUrlConfirm).not.toHaveBeenCalled();
+        expect(openSignInUrlSession).not.toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+
+    it('consent is re-checked: a lock while the dialog was open drops the link', async () => {
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const loadSavedServerProfiles = vi.fn(async () => []);
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer(),
+            latestOpenRequestsReady: () => false,
+            connectToFtp, loadSavedServerProfiles,
+        }));
+        await open(req());
+        expect(loadSavedServerProfiles).not.toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+
+    it.each([[undefined], ['commandLine'], ['connectDialog']] as const)(
+        'origin %s is trusted: no confirmation, direct path', async (origin) => {
+            const enqueueExternalUrlConfirm = vi.fn(async () => answer());
+            const openSignInUrlSession = vi.fn(async () => {});
+            const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+                enqueueExternalUrlConfirm, openSignInUrlSession,
+            }));
+            await open(req({ signIn: true, protocol: 'dropbox', server: 'Work', origin }));
+            expect(enqueueExternalUrlConfirm).not.toHaveBeenCalled();
+            expect(openSignInUrlSession).toHaveBeenCalledTimes(1);
+        });
+
+    it('an existing matching session still waits for consent before any switch or navigation', async () => {
+        const tab = { id: 'S1', connectionParams: { protocol: 'sftp', server: 'example.com', port: 22, username: 'alice' } };
+        const switchSession = vi.fn(async () => true);
+        const navigateAfterLaunch = vi.fn();
+        const refused = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], openSessionMatchesLaunch: () => true,
+            enqueueExternalUrlConfirm: async () => null,
+            switchSession, navigateAfterLaunch,
+        }));
+        await refused(req());
+        expect(switchSession).not.toHaveBeenCalled();
+        expect(navigateAfterLaunch).not.toHaveBeenCalled();
+
+        const accepted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], openSessionMatchesLaunch: () => true,
+            enqueueExternalUrlConfirm: async () => answer(),
+            switchSession, navigateAfterLaunch,
+        }));
+        await accepted(req());
+        expect(switchSession).toHaveBeenCalledWith('S1');
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1');
+    });
+
+    it('a refused link triggers no secret lookup and no connect', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn();
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => null,
+            getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req({ password: undefined }));
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+});
+
+describe('only the profile id confirmed in the dialog is reused', () => {
+    const profile = {
+        id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice',
+    };
+
+    it('reuses the confirmed profile after matching again on a fresh list', async () => {
+        const getCredentialWithRetry = vi.fn(async () => 'vault-pw');
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => [profile],
+            getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req());
+        expect(getCredentialWithRetry).toHaveBeenCalledWith('server_p1', 2);
+        expect(connectToFtp).toHaveBeenCalledTimes(1);
+        const params = connectToFtp.mock.calls[0][0] as Record<string, unknown>;
+        expect(params.savedServerId).toBe('p1');
+        expect(params.displayName).toBe('Production');
+        expect(params.password).toBe('vault-pw');
+    });
+
+    it('fails closed when the confirmed profile no longer matches (missing)', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => [],
+            getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req());
+        expect(connectToFtp).not.toHaveBeenCalled();
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+    });
+
+    it('fails closed when a different profile matches now (changed)', async () => {
+        const other = { ...profile, id: 'p2', name: 'Production 2' };
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => [other],
+            getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req());
+        expect(connectToFtp).not.toHaveBeenCalled();
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+    });
+
+    it('a profile that matches only after the dialog confirmed none fails closed', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: null, password: '', username: 'alice' }),
+            loadSavedServerProfiles: async () => [profile], getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req({ password: undefined }));
+        // The dialog confirmed no profile: a match on the fresh list is
+        // never auto-selected, the link is dropped and no secret is read.
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+
+    it('an unmatched link with a blank password connects without any saved profile', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: null, password: '', username: 'alice' }),
+            loadSavedServerProfiles: async () => [], getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req({ password: 'carried-pw' }));
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        expect(connectToFtp).toHaveBeenCalledTimes(1);
+        const params = connectToFtp.mock.calls[0][0];
+        expect(params.savedServerId).toBeUndefined();
+        expect(params.password).toBe('');
+    });
+
+    it('the open-tab match and the connect read the confirmed S3 access key id, on a copy', async () => {
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const openSessionMatchesLaunchSpy = vi.fn(() => false);
+        const request = req({ protocol: 's3', server: 's3.amazonaws.com', username: undefined, options: { bucket: 'data' } });
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [{ id: 'S3', connectionParams: {} }],
+            enqueueExternalUrlConfirm: async () => answer({ password: 's3-secret', username: 'AKIA-TYPED' }),
+            openSessionMatchesLaunch: openSessionMatchesLaunchSpy, connectToFtp,
+        }));
+        await open(request);
+        expect(request.username).toBeUndefined();
+        expect((openSessionMatchesLaunchSpy.mock.calls[0] as unknown[])[1]).toMatchObject({ username: 'AKIA-TYPED' });
+        expect(connectToFtp.mock.calls[0][0]).toMatchObject({ username: 'AKIA-TYPED', password: 's3-secret' });
+    });
+
+    it('connects an unmatched link with the credentials answered in the dialog', async () => {
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: null, password: 'typed-pw', username: 'bob' }),
+            connectToFtp,
+        }));
+        await open(req());
+        const params = connectToFtp.mock.calls[0][0] as Record<string, unknown>;
+        expect(params.password).toBe('typed-pw');
+        expect(params.username).toBe('bob');
+    });
+
+    it('a matched profile whose password stays in Rust connects with useSavedCredential and no vault read', async () => {
+        const getCredentialWithRetry = vi.fn();
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => [profile],
+            savedPasswordStaysInRust: () => true,
+            getCredentialWithRetry, connectToFtp,
+        }));
+        await open(req());
+        expect(getCredentialWithRetry).not.toHaveBeenCalled();
+        const params = connectToFtp.mock.calls[0][0] as Record<string, unknown>;
+        expect(params.useSavedCredential).toBe(true);
+        expect(params.password).toBe('');
+        expect(params.savedServerId).toBe('p1');
+    });
+
+    it('re-checks readiness after the profile-list await, before anything else', async () => {
+        let ready = true;
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => { ready = false; return [profile]; },
+            latestOpenRequestsReady: () => ready,
+            connectToFtp,
+        }));
+        await open(req());
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+
+    it('re-checks readiness after the vault await, right before the actual connect', async () => {
+        let ready = true;
+        const getCredentialWithRetry = vi.fn(async () => { ready = false; return 'vault-pw'; });
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            loadSavedServerProfiles: async () => [profile],
+            getCredentialWithRetry,
+            latestOpenRequestsReady: () => ready,
+            connectToFtp,
+        }));
+        await open(req());
+        expect(getCredentialWithRetry).toHaveBeenCalled();
+        expect(connectToFtp).not.toHaveBeenCalled();
+    });
+});
+
+describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => {
+    const profile = {
+        id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice',
+    };
+    const setup = () => {
+        const chain = { current: Promise.resolve() as Promise<unknown> };
+        const pending: { current: { resolve: (answer: unknown) => void } | null } = { current: null };
+        const setExternalUrlConfirm = vi.fn();
+        let ready = true;
+        const context = {
+            externalUrlConfirmChainRef: chain, pendingExternalUrlConfirmRef: pending,
+            setExternalUrlConfirm,
+            latestOpenRequestsReady: () => ready,
+            loadSavedServerProfiles: async () => [profile],
+            savedProfileMatchesLaunch,
+        };
+        return { chain, pending, setExternalUrlConfirm, context, lock: () => { ready = false; } };
+    };
+
+    it('one dialog at a time, each naming the exact matched profile id before the modal opens', async () => {
+        const { pending, setExternalUrlConfirm, context } = setup();
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', context);
+        const first = enqueue(req());
+        await tick(); await tick();
+        expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
+        expect(setExternalUrlConfirm.mock.calls[0][0]).toEqual({
+            request: req(), matchedProfileName: 'Production', matchedProfileId: 'p1',
+        });
+        // A second link queues behind the unanswered first one.
+        const second = enqueue(req({ initialPath: '/other' }));
+        await tick(); await tick();
+        expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
+        const firstAnswer = answer({ profileId: 'p1', username: 'alice' });
+        pending.current!.resolve(firstAnswer);
+        expect(await first).toBe(firstAnswer);
+        await tick(); await tick();
+        expect(setExternalUrlConfirm).toHaveBeenCalledTimes(2);
+        pending.current!.resolve(null);
+        expect(await second).toBeNull();
+    });
+
+    it('a lock while the request waits in the queue drops it with null, without a dialog', async () => {
+        const { setExternalUrlConfirm, context, lock } = setup();
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', context);
+        lock();
+        expect(await enqueue(req())).toBeNull();
+        expect(setExternalUrlConfirm).not.toHaveBeenCalled();
+    });
+
+    it('no matching profile reports null name and null id, never a guessed one', async () => {
+        const { pending, setExternalUrlConfirm, context } = setup();
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', context);
+        const result = enqueue(req({ server: 'other.example', username: 'bob' }));
+        await tick(); await tick();
+        expect(setExternalUrlConfirm.mock.calls[0][0].matchedProfileName).toBeNull();
+        expect(setExternalUrlConfirm.mock.calls[0][0].matchedProfileId).toBeNull();
+        const given = answer();
+        pending.current!.resolve(given);
+        expect(await result).toBe(given);
+    });
+});

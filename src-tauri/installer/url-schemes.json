@@ -1,0 +1,12 @@
+[
+  "ftp",
+  "ftps",
+  "ftpes",
+  "sftp",
+  "scp",
+  "webdav",
+  "webdavs",
+  "dav",
+  "davs",
+  "s3"
+]
