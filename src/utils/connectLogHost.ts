@@ -59,44 +59,38 @@ const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : i
  * always ends the host (`minio.lan?token=a@b` is `minio.lan`), and so does
  * the first `/` (`nas.example.net/dav@x` is `nas.example.net`). Credentials
  * in the authority end at its last `@`, since an unencoded password may hold
- * `@`; a `user:password` start whose password holds an unencoded `/`
- * (`alice:p/ss@minio.lan`) is read past that `/` only when exactly one `@`
- * follows, so an `@` in a path never names the host. An `@` on both sides of
- * the first `/` leaves the end of the credentials unknown, and names none. `null` when what is left is not a
+ * `@`. Nothing past the first `/` ever names the host: `alice:p/ss@minio.lan`
+ * (a password with an unencoded `/`) cannot be told apart from
+ * `minio.lan:bad/dav/user@token.example` (a malformed port, then a path), so
+ * both name none, and so does an `@` on both sides of the first `/`. `null` when what is left is not a
  * DNS name or an IP literal: the log then names no host at all, so nothing it
  * does not recognize (a fragment of a malformed credential) is ever written.
  */
 export function dnsLogHostname(server: string): string | null {
+    // The scheme is dropped and a query or fragment cut, so that a URL the
+    // parser refuses (a port over 65535) reads like any other server text.
+    const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+    const afterScheme = server.replace(scheme, '');
+    // The authority ends where the URL parser ends it: at the first `/`, `\`,
+    // `?` or `#`. An `@` after it is path, query or fragment.
+    const authority = afterScheme.split(/[/\\?#]/, 1)[0];
+    // `alice:p@x/y@minio.lan`, `alice:p@x?y@minio.lan`: the password may run
+    // past that delimiter, so where the credentials end is unknown, with a
+    // scheme or without one.
+    if (authority.includes('@') && afterScheme.slice(authority.length).includes('@')) return null;
     let host: string | undefined;
-    try {
-        // `host:9000` parses as a URL whose scheme is `host:` and whose
-        // hostname is empty: that form falls through to the authority rule.
-        const hostname = new URL(server).hostname;
-        if (hostname) host = hostname.replace(/^\[(.*)\]$/, '$1');
-    } catch {
-        // Not a full URL.
+    // Only text with an explicit `scheme://` is a URL: `ftp:2121` (a host
+    // named `ftp` on port 2121) would otherwise parse as the address 0.0.8.73.
+    if (scheme.test(server)) {
+        try {
+            const hostname = new URL(server).hostname;
+            if (hostname) host = hostname.replace(/^\[(.*)\]$/, '$1');
+        } catch {
+            // A URL the parser refuses: read by its authority below.
+        }
     }
     if (host === undefined) {
-        // A URL the parser refused (a port over 65535) is read past its scheme
-        // like any other authority, never by the last `@` of its path.
-        const beforeQuery = server.replace(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//, '').split(/[?#]/, 1)[0];
-        // The authority ends at the first `/` (an `@` in the path is path).
-        const authority = beforeQuery.split('/', 1)[0];
-        if (authority.includes('@')) {
-            // `alice:p@x/y@minio.lan`: the password may run past the `/`.
-            if (beforeQuery.indexOf('@', authority.length) !== -1) return null;
-            host = serverHost(authority.slice(authority.lastIndexOf('@') + 1));
-        } else {
-            const named = logHost(serverHost(authority));
-            if (named !== null) return named;
-            // No host there: only a `user:password` start (`alice:p/ss@...`,
-            // a password with an unencoded `/`) is read on, and only when one
-            // `@` alone can end it. Anything else (`bad host/x@y`, or two
-            // `@` that leave the end of the credentials unknown) names none.
-            const ats = beforeQuery.split('@').length - 1;
-            if (ats !== 1 || !/^[^\s:]*:\S*$/.test(authority)) return null;
-            host = serverHost(beforeQuery.slice(beforeQuery.indexOf('@') + 1).split('/', 1)[0]);
-        }
+        host = serverHost(authority.slice(authority.lastIndexOf('@') + 1));
     }
     return logHost(host);
 }

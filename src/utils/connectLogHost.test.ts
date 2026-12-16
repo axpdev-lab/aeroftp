@@ -44,7 +44,8 @@ describe('dnsLogHostname', () => {
         ['ftp.example.org', 'ftp.example.org'],
         // Credentials before the host never reach the DNS row, cut at the last `@`.
         ['alice:p@ss@minio.lan:9000', 'minio.lan'],
-        ['alice:p/ss@minio.lan:9000/bucket', 'minio.lan'],
+        // A `/` in an unencoded password looks like a malformed port and a path: no host.
+        ['alice:p/ss@minio.lan:9000/bucket', null],
         ['https://alice:p@ss@minio.lan/bucket', 'minio.lan'],
         ['alice@[::1]:7480', '::1'],
         // A query or fragment always ends the host, `@` in it included.
@@ -59,10 +60,10 @@ describe('dnsLogHostname', () => {
         ['https://user:pw@[2001:db8::1]:8443/dav?access_token=private-value', '2001:db8::1'],
         // Hex digits and colons are an IPv6 address only when complete: a hex
         // user and the start of a password before a `/` are not the host.
-        ['ab:cdef/x@minio.lan:9000/bucket', 'minio.lan'],
+        ['ab:cdef/x@minio.lan:9000/bucket', null],
         ['ab:cd:ef', null],
         // A `]` must not close the brackets early and pass a path as the host.
-        ['ab::cd]\\pw-secret/x@minio.lan:9000/bucket', 'minio.lan'],
+        ['ab::cd]\\pw-secret/x@minio.lan:9000/bucket', null],
         ['ab::cd]\\pw-secret', null],
         ['ab::cd]/x', null],
         // The zone id is free text: the log names the address without it.
@@ -70,12 +71,23 @@ describe('dnsLogHostname', () => {
         ['ab::1%pw-secret/x@minio.lan', 'ab::1'],
         // A URL the parser refuses is still read by its authority, not by an `@` in its path.
         ['https://minio.lan:70000/dav/user@private-token.example', 'minio.lan'],
-        ['https://alice:p/ss@minio.lan:70000/b', 'minio.lan'],
+        ['https://alice:p/ss@minio.lan:70000/b', null],
+        ['https://minio.lan:invalid/dav/user@private-token.example', null],
+        ['minio.lan:invalid/dav/user@private-token.example', null],
         // An `@` in a path never names the host, whatever the authority holds.
         ['https://bad host/dav/user@private-token.example', null],
         // An `@` on both sides of the first `/`: where the credentials end is unknown.
         ['alice@minio.lan/p@evil.example', null],
         ['alice:p@private-token/rest@minio.lan:9000/bucket', null],
+        ['https://alice:p@private-token/rest@minio.lan/bucket', null],
+        ['https://alice:p@private-token?rest@minio.lan', null],
+        ['https://alice:p@private-token#rest@minio.lan', null],
+        ['alice:p@private-token?rest@minio.lan', null],
+        // `scheme:port` without `//` is a host and a port, never a URL.
+        ['ftp:2121', 'ftp'],
+        ['http:9000', 'http'],
+        ['minio:9000/bucket', 'minio'],
+        ['https://alice:p@private-token\\rest@minio.lan/bucket', null],
         ['alice:p/s@s@minio.lan/bucket', null],
         ['::ffff:192.0.2.1', '::ffff:192.0.2.1'],
         // What is left is not a host: no host is named rather than a fragment.
