@@ -41288,6 +41288,14 @@ async fn cmd_put_recursive(
         }
     }
 
+    // Queue the files in remote path order (byte order), not in the order the
+    // filesystem lists a directory (hashed on ext4, reversed on tmpfs): the
+    // same set of files starts from the same queue on every machine, and a
+    // retry run is reproducible. This fixes the queue, not the order of
+    // completion: workers, bulk grouping and retries still reorder transfers.
+    // The sort runs on the kept files only; a sorting walker would read and
+    // sort each whole directory before the entry cap above could stop it.
+    files.sort_by(|left, right| left.1.cmp(&right.1));
     let total_bytes: u64 = files.iter().map(|(_, _, s)| *s).sum();
     let total_files = files.len();
 
@@ -111323,6 +111331,37 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         // Attempt 1 dialled a successor after the lost session, attempt 2
         // its scan connection; a third attempt would dial once more.
         assert_eq!(st.dials, 2, "two attempts: {:?}", st.served);
+    }
+
+    /// A recursive put queues the local tree in path order, whatever order the
+    /// filesystem lists the directory in, so the retry tests above see the
+    /// same queue on every machine. With one worker the queue is the upload
+    /// order. On a filesystem that already lists f1 to f5 in order this test
+    /// passes without the sort: the order it pins is the product's, not proof
+    /// that every host shuffles.
+    #[test]
+    fn put_recursive_uploads_in_name_order() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, cli) = local_batch(&dir, 1);
+        let state = WorkerFake::state();
+        let code = run_on_fake(&state, || async {
+            cmd_put_recursive(
+                "memory://",
+                &local_dir,
+                Some("/root"),
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let st = state.lock().unwrap();
+        assert_eq!(code, 0);
+        let order: Vec<&str> = st.served.iter().map(|(_, path)| path.as_str()).collect();
+        let expected: Vec<String> = (1..=5).map(|i| format!("/root/f{i}.txt")).collect();
+        assert_eq!(order, expected);
     }
 
     /// Under `--immutable` a remote file of 0 bytes on a provider whose sizes
