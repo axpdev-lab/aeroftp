@@ -117,14 +117,20 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         expect(switchSession).not.toHaveBeenCalled();
         expect(navigateAfterLaunch).not.toHaveBeenCalled();
 
+        // Confirmed for its saved profile, the link reuses the tab and keeps
+        // its readiness check through the folder's navigation.
+        const profile = { id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice' };
+        const ready = () => true;
         const accepted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], openSessionMatchesLaunch: () => true,
-            enqueueExternalUrlConfirm: async () => answer(),
+            loadSavedServerProfiles: async () => [profile],
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
+            latestOpenRequestsReady: ready,
             switchSession, navigateAfterLaunch,
         }));
-        await accepted(req());
+        await accepted(req({ password: undefined }));
         expect(switchSession).toHaveBeenCalledWith('S1');
-        expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1');
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1', ready);
     });
 
     it('an open tab that is elsewhere moves to the folder the dialog showed, not the one it is on', async () => {
@@ -145,7 +151,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         }));
         await open(req({ initialPath: undefined, password: undefined }));
         expect(switchSession).toHaveBeenCalledWith('S1');
-        expect(navigateAfterLaunch).toHaveBeenCalledWith('/srv/start', 'sftp', 'S1');
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/srv/start', 'sftp', 'S1', expect.any(Function));
         expect(connectToFtp).not.toHaveBeenCalled();
 
         // A trusted launch naming no folder still leaves the tab where it is.
@@ -158,6 +164,9 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         navigateAfterLaunch.mockClear();
         await trusted(req({ initialPath: undefined, password: undefined, origin: 'commandLine' }));
         expect(navigateAfterLaunch).not.toHaveBeenCalled();
+        // A trusted launch that names a folder navigates without a readiness check.
+        await trusted(req({ password: undefined, origin: 'commandLine' }));
+        expect(navigateAfterLaunch).toHaveBeenLastCalledWith('/reports', 'sftp', 'S1');
     });
 
     it('a refused link triggers no secret lookup and no connect', async () => {
@@ -244,7 +253,9 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         }));
         await same(req({ password: undefined, initialPath: undefined }));
         expect(connectToFtp).toHaveBeenCalledTimes(1);
-        expect(connectToFtp.mock.calls[0][1]).toEqual({ initialRemotePath: '/srv/other', reusedTabFolder: '/srv/other' });
+        expect(connectToFtp.mock.calls[0][1]).toEqual({
+            initialRemotePath: '/srv/other', reusedTabFolder: '/srv/other', launchReady: expect.any(Function), reuseOpenTab: true,
+        });
     });
 
     it('a profile that matches only after the dialog confirmed none fails closed', async () => {
@@ -276,7 +287,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         expect(params.password).toBe('');
     });
 
-    it('the open-tab match and the connect read the confirmed S3 access key id, on a copy', async () => {
+    it('the connect reads the confirmed S3 access key id, on a copy, and reuses no open tab for it', async () => {
         const connectToFtp = vi.fn(async (_params: Record<string, unknown>) => {});
         const openSessionMatchesLaunchSpy = vi.fn(() => false);
         const request = req({ protocol: 's3', server: 's3.amazonaws.com', username: undefined, options: { bucket: 'data' } });
@@ -287,8 +298,11 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         }));
         await open(request);
         expect(request.username).toBeUndefined();
-        expect((openSessionMatchesLaunchSpy.mock.calls[0] as unknown[])[1]).toMatchObject({ username: 'AKIA-TYPED' });
+        // No profile was confirmed: the key typed in the dialog signs in, so
+        // no open tab (authenticated with another secret) is even looked at.
+        expect(openSessionMatchesLaunchSpy).not.toHaveBeenCalled();
         expect(connectToFtp.mock.calls[0][0]).toMatchObject({ username: 'AKIA-TYPED', password: 's3-secret' });
+        expect((connectToFtp.mock.calls[0] as unknown[])[1]).toMatchObject({ reuseOpenTab: false });
     });
 
     it('connects an unmatched link with the credentials answered in the dialog', async () => {
@@ -400,6 +414,73 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
         expect(setExternalUrlConfirm).not.toHaveBeenCalled();
     });
 
+    it('an account change during the profile read drops the link, even when the app is ready again', async () => {
+        const { pending, setExternalUrlConfirm, context } = setup();
+        let finishRead: (profiles: object[]) => void = () => undefined;
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', {
+            ...context,
+            loadSavedServerProfiles: () => new Promise<object[]>(resolve => { finishRead = resolve; }),
+        });
+        const result = enqueue(req());
+        await tick(); await tick();
+        // The account-change handler settles the pending confirmation as it
+        // does an open dialog (settleExternalUrlConfirm(null)).
+        expect(pending.current).not.toBeNull();
+        const cancelled = pending.current!;
+        pending.current = null;
+        cancelled.resolve(null);
+        // The read lands under the new account, with the app ready.
+        finishRead([profile]);
+        await tick(); await tick();
+        expect(await result).toBeNull();
+        expect(setExternalUrlConfirm).not.toHaveBeenCalled();
+        // The next link is shown as usual.
+        const next = enqueue(req({ initialPath: '/next' }));
+        await tick(); await tick();
+        finishRead([profile]);
+        await tick(); await tick();
+        expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
+        pending.current!.resolve(null);
+        expect(await next).toBeNull();
+    });
+
+    it('a lock that lands during the profile read drops the link without a dialog', async () => {
+        const { pending, setExternalUrlConfirm, context, lock } = setup();
+        let finishRead: (profiles: object[]) => void = () => undefined;
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', {
+            ...context,
+            loadSavedServerProfiles: () => new Promise<object[]>(resolve => { finishRead = resolve; }),
+        });
+        const result = enqueue(req());
+        await tick();
+        lock();
+        finishRead([profile]);
+        expect(await result).toBeNull();
+        expect(setExternalUrlConfirm).not.toHaveBeenCalled();
+        expect(pending.current).toBeNull();
+    });
+
+    it('a saved profile the matchers cannot read drops that link, never the queue behind it', async () => {
+        const { pending, setExternalUrlConfirm, context } = setup();
+        let broken = true;
+        const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', {
+            ...context, logger: { debug: () => undefined },
+            savedProfileMatchesLaunch: (...args: Parameters<typeof savedProfileMatchesLaunch>) => {
+                if (broken) throw new TypeError('endpoint.trim is not a function');
+                return savedProfileMatchesLaunch(...args);
+            },
+        });
+        expect(await enqueue(req())).toBeNull();
+        expect(setExternalUrlConfirm).not.toHaveBeenCalled();
+        expect(pending.current).toBeNull();
+        broken = false;
+        const next = enqueue(req({ initialPath: '/next' }));
+        await tick(); await tick();
+        expect(setExternalUrlConfirm).toHaveBeenCalledTimes(1);
+        pending.current!.resolve(null);
+        expect(await next).toBeNull();
+    });
+
     it('no matching profile reports null name and null id, never a guessed one', async () => {
         const { pending, setExternalUrlConfirm, context } = setup();
         const enqueue = await load<(r: OpenRequest) => Promise<unknown>>('enqueueExternalUrlConfirm', context);
@@ -477,9 +558,12 @@ describe('an OS link opens the folder and region its dialog showed', () => {
     it('hands the confirmed folder to the connect, for a tab that connected while the dialog was open', async () => {
         // The tab is not in the sessions the launch read: only the connect sees it.
         const sftpLink = { kind: 'remoteUrl', origin: 'urlHandler', protocol: 'sftp', server: 'h.example', port: 22, username: 'u', initialPath: '/new' };
-        const late = await launchWith({ sessions: [], profiles: [], answer: { profileId: null, profileStart: null, folder: '/new', s3SigningRegion: null, password: 'pw', username: 'u' } });
+        const sftpProfile = { id: 'p', name: 'H', protocol: 'sftp', host: 'h.example', port: 22, username: 'u' };
+        const late = await launchWith({ sessions: [], profiles: [sftpProfile], answer: { profileId: 'p', profileStart: '/', folder: '/new', s3SigningRegion: null, password: '', username: 'u' } });
         await late.open(sftpLink);
-        expect(late.connectToFtp).toHaveBeenCalledWith(expect.anything(), { initialRemotePath: '/new', reusedTabFolder: '/new' });
+        expect(late.connectToFtp).toHaveBeenCalledWith(expect.anything(), {
+            initialRemotePath: '/new', reusedTabFolder: '/new', launchReady: expect.any(Function), reuseOpenTab: true,
+        });
     });
 
     it('opens the confirmed folder on the tab the connect reuses, not the folder the tab was left in', async () => {
@@ -489,8 +573,20 @@ describe('an OS link opens the folder and region its dialog showed', () => {
         };
         const order: string[] = [];
         const setter = (name: string) => (value: unknown) => { if (name === 'setCurrentRemotePath') order.push(`tab at ${value}`); };
-        const run = async (opts: object) => {
+        // Where a lock lands: during the local-file read, or during the
+        // commit barrier navigateAfterLaunch waits for.
+        let lockDuring: 'probe' | 'localRead' | 'barrier' | null = null;
+        let ready = true;
+        const phase = { current: 3 };
+        const navigateAfterLaunch = await load<(path: string, protocol: string, id: string, stillReady?: () => boolean) => Promise<unknown>>('navigateAfterLaunch', {
+            remoteConnectPhaseVersionRef: phase, latestActiveSessionId: () => 'T', logger: { debug: () => undefined },
+            afterCommit: async () => { if (lockDuring === 'barrier') ready = false; },
+            latestChangeRemoteDirectory: async (path: string, protocol: string) => { order.push(`open ${path} ${protocol} on T`); },
+        });
+        const run = async (opts: object, lock: typeof lockDuring = null) => {
             order.length = 0;
+            lockDuring = lock;
+            ready = true;
             const connect = await load<(params: object, opts: object) => Promise<void>>('connectToFtpImpl', {
                 connectAbortEpochRef: { current: 0 }, accountChangeGeneration: () => 0, remoteConnectPhaseVersionRef: { current: 3 },
                 setTotpAutoRetry: () => undefined, totpRetryCountRef: { current: 0 }, connectionParams: {}, quickConnectDirs: { remoteDir: '', localDir: '' },
@@ -500,20 +596,74 @@ describe('an OS link opens the folder and region its dialog showed', () => {
                 usesProviderApi: () => true, loadedOptionOn: () => false, notify: { error: () => order.push('error') }, t: (k: string) => k,
                 connectStartFolder, sessions: [reusable], reusesOpenTab: () => true,
                 backendReplacementSeqRef: { current: 0 }, backendTeardownsRef: { current: 0 },
-                probeAliveArgs: () => ({}), invoke: async (cmd: string) => (cmd === 'provider_probe_alive' ? true : []),
+                probeAliveArgs: () => ({}),
+                invoke: async (cmd: string) => {
+                    if (cmd === 'provider_probe_alive') {
+                        order.push('probe');
+                        if (lockDuring === 'probe') ready = false;
+                        return true;
+                    }
+                    if (cmd === 'get_local_files' && lockDuring === 'localRead') ready = false;
+                    return [];
+                },
                 setActiveSessionId: setter('setActiveSessionId'), setSessions: () => undefined,
                 confirmBackendConnection: () => undefined, setIsConnected: () => undefined, setShowRemotePanel: () => undefined,
                 setShowLocalPreview: () => undefined, setShowConnectionScreen: () => undefined, setIsSyncNavigation: () => undefined,
                 setSyncBasePaths: () => undefined, setRemoteFiles: () => undefined, setCurrentRemotePath: setter('setCurrentRemotePath'),
                 setSelectedRemoteFiles: () => undefined, showHiddenFiles: false, setLocalFiles: () => undefined,
                 setCurrentLocalPath: () => undefined, fetchStorageQuota: () => undefined, quotaTabOf: () => null,
-                navigateAfterLaunch: async (path: string, protocol: string, id: string) => { order.push(`open ${path} ${protocol} on ${id}`); },
+                navigateAfterLaunch,
             });
-            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, opts);
+            // The fall-through reconnect is not modelled: it fails on its
+            // first missing stand-in, after the reuse decision.
+            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, opts).catch(() => order.push('reconnect'));
             return [...order];
         };
-        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['tab at /old', 'open /new sftp on T']);
+        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
         // A connect that names no launch folder restores the tab as it was (#128-C).
-        expect(await run({})).toEqual(['tab at /old']);
+        expect(await run({})).toEqual(['probe', 'tab at /old']);
+        // An OS link keeps its readiness check: a lock during the local read,
+        // or during the commit barrier, opens no remote folder.
+        const osLink = { initialRemotePath: '/new', reusedTabFolder: '/new', launchReady: () => ready };
+        expect(await run(osLink)).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
+        expect(await run(osLink, 'probe')).toEqual(['probe']);
+        expect(await run(osLink, 'localRead')).toEqual(['probe', 'tab at /old']);
+        expect(await run(osLink, 'barrier')).toEqual(['probe', 'tab at /old']);
+        // A trusted launch (no check) navigates as before.
+        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' }, 'localRead')).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
+        // A launch that must sign in with its own credentials never takes the tab over.
+        expect(await run({ ...osLink, reuseOpenTab: false })).toEqual(['reconnect']);
+    });
+
+    it('an unmatched OS link signs in with its dialog answer, never on an open tab for the same destination', async () => {
+        const sftpLink = { kind: 'remoteUrl', origin: 'urlHandler', protocol: 'sftp', server: 'h.example', port: 22, username: 'u', initialPath: '/new' };
+        const openTab = { id: 'S', connectionParams: { protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: 'other-pw' } };
+        const unmatched = (password: string) => ({ profileId: null, profileStart: null, folder: '/new', s3SigningRegion: null, password, username: 'u' });
+        for (const password of ['typed-pw', '']) {
+            const run = await launchWith({ sessions: [openTab], profiles: [], answer: unmatched(password) });
+            await run.open(sftpLink);
+            expect(run.switchSession).not.toHaveBeenCalled();
+            expect(run.navigateAfterLaunch).not.toHaveBeenCalled();
+            expect(run.connectToFtp).toHaveBeenCalledTimes(1);
+            const [params, opts] = run.connectToFtp.mock.calls[0] as unknown as [Record<string, unknown>, Record<string, unknown>];
+            expect(params.password).toBe(password);
+            expect(params.savedServerId).toBeUndefined();
+            expect(opts.reuseOpenTab).toBe(false);
+        }
+        // The profile the dialog confirmed keeps reusing its open tab.
+        const sftpProfile = { id: 'p', name: 'H', protocol: 'sftp', host: 'h.example', port: 22, username: 'u' };
+        const matched = await launchWith({
+            sessions: [openTab], profiles: [sftpProfile],
+            answer: { profileId: 'p', profileStart: '/', folder: '/new', s3SigningRegion: null, password: '', username: 'u' },
+        });
+        await matched.open(sftpLink);
+        expect(matched.switchSession).toHaveBeenCalledWith('S');
+        expect(matched.navigateAfterLaunch).toHaveBeenCalledWith('/new', 'sftp', 'S', expect.any(Function));
+        expect(matched.connectToFtp).not.toHaveBeenCalled();
+        // So does a trusted launch.
+        const trusted = await launchWith({ sessions: [openTab], profiles: [], answer: unmatched('') });
+        await trusted.open({ ...sftpLink, origin: 'commandLine' });
+        expect(trusted.switchSession).toHaveBeenCalledWith('S');
+        expect(trusted.navigateAfterLaunch).toHaveBeenCalledWith('/new', 'sftp', 'S');
     });
 });

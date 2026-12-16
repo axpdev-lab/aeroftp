@@ -591,9 +591,9 @@ describe('launchFolderToOpen', () => {
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
-    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/await connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*\}\);/);
+    expect(remote).toMatch(/await connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);

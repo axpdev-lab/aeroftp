@@ -9133,7 +9133,7 @@ const App: React.FC = () => {
   // FTP operations
   const connectToFtpImpl = async (
     overrideParams?: ConnectionParams,
-    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string; reusedTabFolder?: string | null },
+    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string; reusedTabFolder?: string | null; launchReady?: () => boolean; reuseOpenTab?: boolean },
   ) => {
     // Snapshot the abort epoch: a Cancel on the connect listing bumps it, and
     // the branches below that swallow a failed listing (rather than throwing out
@@ -9439,7 +9439,9 @@ const App: React.FC = () => {
       // account alive, re-activate the cached tab from its snapshot and skip the
       // reconnect entirely. A genuine auto-retry (isAutoRetry), a crypt-overlay
       // tab, or a different account falls through to the normal reconnect below.
-      if (!opts?.isAutoRetry) {
+      // A launch that must sign in with the credentials it carries (an OS
+      // link whose dialog matched no profile) never takes over an open tab.
+      if (!opts?.isAutoRetry && opts?.reuseOpenTab !== false) {
         const reusable = sessions.find(s => {
           if (s.cryptOverlay) return false;
           const p = s.connectionParams;
@@ -9460,6 +9462,9 @@ const App: React.FC = () => {
           // installed already, under an identity the probe cannot tell apart
           // (a GitHub branch), so the tab is not reused on its answer.
           if (backendTeardownsRef.current !== 0) alive = false;
+          // An OS link that the app locked for during the probe takes no tab
+          // and starts no request.
+          if (alive && opts?.launchReady && !opts.launchReady()) return;
           if (alive) {
             logger.debug('[connectToFtp] #128-C: backend session still alive, reusing tab without reconnect (no 2FA)');
             setActiveSessionId(reusable.id);
@@ -9487,8 +9492,12 @@ const App: React.FC = () => {
             fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true, tab: quotaTabOf(reusable) });
             // A launch reusing this tab opens the folder it would open on a
             // tab it found itself (`openRemoteUrlSession`): an OS link's
-            // confirmed folder, not the folder the tab was left in.
-            if (opts?.reusedTabFolder) await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id);
+            // confirmed folder, not the folder the tab was left in. An OS link
+            // re-checks readiness after the local read and after the commit
+            // barrier: a lock that landed meanwhile opens no remote folder.
+            if (opts?.reusedTabFolder && (opts.launchReady?.() ?? true)) {
+              await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id, opts.launchReady);
+            }
             return;
           }
         }
@@ -20259,11 +20268,19 @@ const App: React.FC = () => {
   const latestChangeRemoteDirectory = useLatestCallback((path: string, protocol?: string) =>
     changeRemoteDirectory(path, protocol));
   const latestActiveSessionId = useLatestCallback(() => activeSessionId);
-  const navigateAfterLaunch = async (path: string, protocol: string | undefined, sessionId?: string) => {
+  // An OS link passes `stillReady` (its readiness check): a lock that lands
+  // during the wait (the app lock, or an account switch that asks for its
+  // passphrase) changes no phase, so it is read again after the barrier. A
+  // trusted launch passes none.
+  const navigateAfterLaunch = async (path: string, protocol: string | undefined, sessionId?: string, stillReady?: () => boolean) => {
     const phase = remoteConnectPhaseVersionRef.current;
     await afterCommit();
     if (phase !== remoteConnectPhaseVersionRef.current || (sessionId !== undefined && latestActiveSessionId() !== sessionId)) {
       logger.debug('[navigateAfterLaunch] another tab or connect took the workspace: the link folder is not opened');
+      return null;
+    }
+    if (stillReady && !stillReady()) {
+      logger.debug('[navigateAfterLaunch] the app locked before the link folder opened: it is not opened');
       return null;
     }
     return latestChangeRemoteDirectory(path, protocol);
@@ -20368,22 +20385,43 @@ const App: React.FC = () => {
   // user's answer (null on cancel). The saved-profile match is determined
   // HERE, by the exact `savedProfileMatchesLaunch` check, BEFORE the modal
   // opens: the dialog only displays it and never picks a profile itself. No
-  // secret is read before the consent.
+  // secret is read before the consent. The resolver is installed BEFORE the
+  // profile read, so a lock or an account change during the read settles it
+  // (null) like an open dialog, and the dialog never opens for a link that
+  // cancellation dropped, even when the app is ready again by then.
   const enqueueExternalUrlConfirm = (req: OpenRequest): Promise<ExternalUrlConfirmAnswer | null> => {
-    const answer = externalUrlConfirmChainRef.current.then(async () => {
+    const answer = externalUrlConfirmChainRef.current.then(() => {
       if (!latestOpenRequestsReady()) return null;
-      const profiles = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
-      if (!latestOpenRequestsReady()) return null;
-      const match = profiles.find(s => savedProfileMatchesLaunch(s, req));
-      return await new Promise<ExternalUrlConfirmAnswer | null>(resolve => {
-        pendingExternalUrlConfirmRef.current = { resolve };
-        setExternalUrlConfirm({
-          request: req,
-          matchedProfileName: match?.name ?? null,
-          matchedProfileId: match?.id ?? null,
-          matchedProfileStart: match ? launchStartFolder(undefined, match) : null,
-          // The region the connect signs with, over the same profile.
-          s3SigningRegion: req.protocol === 's3' ? launchS3Location(req, match).signingRegion : null,
+      return new Promise<ExternalUrlConfirmAnswer | null>(resolve => {
+        const pending = { resolve };
+        pendingExternalUrlConfirmRef.current = pending;
+        void loadSavedServerProfiles().catch(() => [] as ServerProfile[]).then(profiles => {
+          // Settled during the read: a lock or an account change cancelled it.
+          if (pendingExternalUrlConfirmRef.current !== pending) return;
+          const drop = () => {
+            pendingExternalUrlConfirmRef.current = null;
+            resolve(null);
+          };
+          if (!latestOpenRequestsReady()) {
+            drop();
+            return;
+          }
+          // A profile the matchers cannot read drops this link (null), never
+          // the queue: an unsettled promise would hold every later request.
+          try {
+            const match = profiles.find(s => savedProfileMatchesLaunch(s, req));
+            setExternalUrlConfirm({
+              request: req,
+              matchedProfileName: match?.name ?? null,
+              matchedProfileId: match?.id ?? null,
+              matchedProfileStart: match ? launchStartFolder(undefined, match) : null,
+              // The region the connect signs with, over the same profile.
+              s3SigningRegion: req.protocol === 's3' ? launchS3Location(req, match).signingRegion : null,
+            });
+          } catch (error) {
+            logger.debug('[enqueueExternalUrlConfirm] the saved profiles could not be matched: the link is dropped', error);
+            drop();
+          }
         });
       });
     });
@@ -20489,7 +20527,16 @@ const App: React.FC = () => {
     // same folder when the connect below finds an open tab itself (one that
     // connected while the dialog was open).
     const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
-    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined));
+    // An OS link keeps its readiness check through every later wait.
+    const launchReady = urlHandlerAnswer ? latestOpenRequestsReady : undefined;
+    // An OS link whose dialog matched no profile signs in with what was typed
+    // there (blank stays blank): an open tab for the same destination was
+    // authenticated otherwise, so it is never reused, here or by the connect.
+    // A matched profile and a trusted launch keep reusing their tab.
+    const reuseOpenTab = !urlHandlerAnswer || urlHandlerAnswer.profileId !== null;
+    const existingSession = reuseOpenTab
+      ? sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined))
+      : undefined;
 
     if (existingSession) {
       setShowConnectionScreen(false);
@@ -20497,7 +20544,10 @@ const App: React.FC = () => {
       setShowLocalPreview(false);
       if (!await switchSession(existingSession.id)) return;
       if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
-      if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
+      // A trusted launch navigates exactly as before; an OS link keeps its
+      // readiness check through the wait.
+      if (reusedTabFolder && launchReady) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id, launchReady);
+      else if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
       return;
     }
 
@@ -20516,6 +20566,8 @@ const App: React.FC = () => {
     await connectToFtp(params, {
       initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile),
       reusedTabFolder,
+      launchReady,
+      reuseOpenTab,
     });
   };
 

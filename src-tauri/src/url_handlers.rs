@@ -530,12 +530,7 @@ fn desktop_exec_aeroftp_args<'a>(
     args: &'a [String],
     own: &[String],
 ) -> Option<(&'a [String], bool)> {
-    let (first, rest) = args.split_first()?;
-    let (program, rest) = if file_name_of(first) == "env" {
-        env_command(rest)?.split_first()?
-    } else {
-        (first, rest)
-    };
+    let (program, rest) = exec_program(args)?;
     let name = file_name_of(program).to_ascii_lowercase();
     if name == "flatpak" {
         return flatpak_run_aeroftp_args(rest);
@@ -547,6 +542,20 @@ fn desktop_exec_aeroftp_args<'a>(
             .iter()
             .any(|path| Some(path.as_str()) == literal.as_deref());
     aeroftp.then_some((rest, false))
+}
+
+/// The program an `Exec` command line starts and the arguments it gets: the
+/// first argument, or the command after an `env [OPTION]... [NAME=VALUE]...`
+/// prefix (see [`env_command`]). `None` for an empty line or an `env` prefix
+/// that is not interpreted.
+#[cfg(target_os = "linux")]
+fn exec_program(args: &[String]) -> Option<(&String, &[String])> {
+    let (first, rest) = args.split_first()?;
+    if file_name_of(first) == "env" {
+        env_command(rest)?.split_first()
+    } else {
+        Some((first, rest))
+    }
 }
 
 /// The command and its arguments after the operands of `env`: the options
@@ -628,10 +637,11 @@ fn file_name_of(path: &str) -> &str {
 }
 
 /// Whether the effective entry of an installed desktop id passes URLs to
-/// this installed copy: [`desktop_entry_handles_urls`], except an entry
-/// that starts an `AeroFTP*.AppImage` other than this process's own file,
-/// which hands the links to that AppImage (a local entry shadowing the
-/// package's id with an AppImage's `Exec`).
+/// this installed copy: [`desktop_entry_handles_urls`], except an entry that
+/// starts another installation of AeroFTP ([`exec_starts_another_install`]),
+/// which hands the links to that installation: the Flatpak's export, which
+/// sits at the package's own id, or a local entry shadowing the package's id
+/// with an AppImage's `Exec`.
 #[cfg(target_os = "linux")]
 fn effective_entry_opens_this_install(id: &str, dirs: &[PathBuf]) -> bool {
     let own = own_executables();
@@ -640,32 +650,34 @@ fn effective_entry_opens_this_install(id: &str, dirs: &[PathBuf]) -> bool {
         .is_some_and(|content| {
             desktop_entry_handles_urls_for(&content, &own)
                 && !desktop_main_exec_args(&content)
-                    .is_some_and(|args| exec_starts_another_appimage(&args, &own))
+                    .is_some_and(|args| exec_starts_another_install(&args, &own))
         })
 }
 
-/// Whether an `Exec` line (split into arguments) starts an `AeroFTP*.AppImage`
-/// file, directly or after an `env` prefix, that is not one of `own`.
+/// Whether an `Exec` line (split into arguments) starts, directly or after
+/// an `env` prefix, an AeroFTP installation other than this process: a
+/// Flatpak (`flatpak run`, which runs the sandboxed copy), a Snap launcher
+/// under `/snap/`, or an `AeroFTP*.AppImage` file, unless the program is one
+/// of `own`. The installed ids are read only outside a sandbox (a sandboxed
+/// install reports `sandbox` and never assigns a default, see
+/// [`linux_os_info`]), so `flatpak run` and `/snap/` there always launch
+/// another copy. [`desktop_exec_aeroftp_args`] still reads every one of these
+/// forms as AeroFTP's, for the checks that must never replace an AeroFTP
+/// entry.
 #[cfg(target_os = "linux")]
-fn exec_starts_another_appimage(args: &[String], own: &[String]) -> bool {
-    let Some((first, rest)) = args.split_first() else {
+fn exec_starts_another_install(args: &[String], own: &[String]) -> bool {
+    let Some((program, _)) = exec_program(args) else {
         return false;
     };
-    let program = if file_name_of(first) == "env" {
-        match env_command(rest).and_then(<[String]>::first) {
-            Some(program) => program,
-            None => return false,
-        }
-    } else {
-        first
-    };
     let literal = desktop_exec_literal(program);
-    file_name_of(program)
-        .to_ascii_lowercase()
-        .ends_with(".appimage")
-        && !own
-            .iter()
-            .any(|path| Some(path.as_str()) == literal.as_deref())
+    if own
+        .iter()
+        .any(|path| Some(path.as_str()) == literal.as_deref())
+    {
+        return false;
+    }
+    let name = file_name_of(program).to_ascii_lowercase();
+    name == "flatpak" || program.starts_with("/snap/") || name.ends_with(".appimage")
 }
 
 /// Our installed desktop ids whose effective entry passes URLs to this
@@ -924,14 +936,29 @@ fn handler_opens_this_copy(
 
 #[cfg(target_os = "linux")]
 fn os_info_for_scheme(scheme: &str) -> OsInfo {
-    let current_handler = xdg_mime_query_default(scheme);
-    let dirs = linux_application_dirs();
-    let verified = verified_linux_desktop_ids(&dirs);
-    let appimage = current_appimage();
-    let is_default = current_handler.as_deref().is_some_and(|handler| {
-        handler_opens_this_copy(handler, appimage.as_deref(), &dirs, &verified)
-    });
-    if linux_is_sandbox() {
+    linux_os_info(
+        xdg_mime_query_default(scheme),
+        linux_is_sandbox(),
+        current_appimage().as_deref(),
+        &linux_application_dirs(),
+    )
+}
+
+/// The status of one scheme from what the OS reports: the desktop id the
+/// XDG default names (`current_handler`), whether this process runs in a
+/// sandbox, the AppImage it runs from, and the applications search order.
+#[cfg(target_os = "linux")]
+fn linux_os_info(
+    current_handler: Option<String>,
+    sandbox: bool,
+    appimage: Option<&Path>,
+    dirs: &[PathBuf],
+) -> OsInfo {
+    let verified = verified_linux_desktop_ids(dirs);
+    let is_default = current_handler
+        .as_deref()
+        .is_some_and(|handler| handler_opens_this_copy(handler, appimage, dirs, &verified));
+    if sandbox {
         // A sandboxed install cannot change the host default, and its exports
         // are not offered as a make-default target from inside the sandbox.
         OsInfo {
@@ -972,14 +999,26 @@ fn make_default_for_scheme(scheme: &str) -> Result<(), String> {
             xdg_mime_set_default,
         );
     }
-    let dirs = linux_application_dirs();
-    let verified = verified_linux_desktop_ids(&dirs);
+    make_installed_default(scheme, &linux_application_dirs(), xdg_mime_set_default)
+}
+
+/// Make this installed copy the handler of `x-scheme-handler/<scheme>`: the
+/// first of its verified desktop ids in the search order `dirs` (see
+/// [`verified_linux_desktop_ids`]) is assigned through `set_default(desktop_id,
+/// scheme)` (`xdg_mime_set_default` in production).
+#[cfg(target_os = "linux")]
+fn make_installed_default(
+    scheme: &str,
+    dirs: &[PathBuf],
+    set_default: impl FnOnce(&str, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    let verified = verified_linux_desktop_ids(dirs);
     let desktop_id = verified.first().copied().ok_or_else(|| {
         "No installed AeroFTP desktop entry that handles URLs was found; \
          install AeroFTP to make it the default handler"
             .to_string()
     })?;
-    xdg_mime_set_default(desktop_id, scheme)
+    set_default(desktop_id, scheme)
 }
 
 // ---------------------------------------------------------------------------
@@ -2644,16 +2683,120 @@ mod tests {
         // This process's own file still counts, whatever its name.
         let own = vec!["/opt/AeroFTP.AppImage".to_string()];
         let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
-        assert!(!exec_starts_another_appimage(
+        assert!(!exec_starts_another_install(
             &args("/opt/AeroFTP.AppImage %U"),
             &own
         ));
-        assert!(exec_starts_another_appimage(
+        assert!(exec_starts_another_install(
             &args("/home/u/AeroFTP-4.AppImage %U"),
             &own
         ));
-        assert!(!exec_starts_another_appimage(&args("aeroftp %U"), &own));
+        assert!(!exec_starts_another_install(&args("aeroftp %U"), &own));
         assert_eq!(effective_desktop_path("missing.desktop", &dirs), None);
+    }
+
+    // A native install that also sees the Flatpak's export: the export sits
+    // at the first of the package ids and its `flatpak run` passes URLs to
+    // AeroFTP, but to the sandboxed copy. Status and assignment both go by
+    // the native entry; the parser still reads the export as AeroFTP's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_native_install_never_takes_the_flatpak_export_for_its_own() {
+        let user = tempfile::tempdir().unwrap();
+        let exports = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let dirs = vec![
+            user.path().to_path_buf(),
+            exports.path().to_path_buf(),
+            system.path().to_path_buf(),
+        ];
+        let flatpak_id = "app.aeroftp.AeroFTP.desktop";
+        let native_id = "AeroFTP.desktop";
+        let export = "[Desktop Entry]\nName=AeroFTP\nExec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=aeroftp --file-forwarding app.aeroftp.AeroFTP --desktop-open @@u %U @@\n";
+        std::fs::write(exports.path().join(flatpak_id), export).unwrap();
+        std::fs::write(
+            system.path().join(native_id),
+            "[Desktop Entry]\nName=AeroFTP\nExec=aeroftp --desktop-open %U\n",
+        )
+        .unwrap();
+        assert!(
+            desktop_entry_handles_urls(export),
+            "the parser keeps Flatpak"
+        );
+        // Status: with the Flatpak as the default this copy is not the
+        // default and still offers Make default. Assignment: the native id,
+        // not the export listed before it. Both are read together, so a
+        // failure shows what each chose.
+        let status = |handler: &str| linux_os_info(Some(handler.to_string()), false, None, &dirs);
+        let flatpak = status(flatpak_id);
+        let assigned = std::cell::RefCell::new(Vec::new());
+        make_installed_default("ftp", &dirs, |id, scheme| {
+            assigned
+                .borrow_mut()
+                .push((id.to_string(), scheme.to_string()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            (flatpak.is_default, assigned.into_inner()),
+            (false, vec![(native_id.to_string(), "ftp".to_string())])
+        );
+        assert!(flatpak.can_make_default);
+        assert_eq!(flatpak.managed_by, "xdg-mime");
+        assert!(status(native_id).is_default);
+        assert_eq!(verified_linux_desktop_ids(&dirs), [native_id]);
+        // With the export alone, this copy has nothing of its own to assign.
+        std::fs::remove_file(system.path().join(native_id)).unwrap();
+        assert!(!status(flatpak_id).is_default);
+        assert!(!status(flatpak_id).can_make_default);
+        assert!(make_installed_default("ftp", &dirs, |_, _| panic!("assigned")).is_err());
+        // A sandboxed install reports the sandbox whatever the default.
+        let sandboxed = linux_os_info(Some(flatpak_id.to_string()), true, None, &dirs);
+        assert!(!sandboxed.is_default && !sandboxed.can_make_default);
+        assert_eq!(sandboxed.managed_by, "sandbox");
+    }
+
+    // The same holds for a Snap launcher at one of the package ids (snapd
+    // exports its own entry as `aeroftp_aeroftp.desktop`, so only a local
+    // copy lands there) and for a Flatpak behind `env`: each starts another
+    // install, while this copy's own program is still this install.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_snap_launcher_or_a_wrapped_flatpak_is_another_install() {
+        let user = tempfile::tempdir().unwrap();
+        let dirs = vec![user.path().to_path_buf()];
+        let id = "AeroFTP.desktop";
+        for exec in [
+            "/snap/bin/aeroftp --desktop-open %U",
+            "env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/aeroftp_aeroftp.desktop /snap/bin/aeroftp --desktop-open %U",
+            "env FOO=1 flatpak run app.aeroftp.AeroFTP --desktop-open %U",
+            "flatpak run app.aeroftp.AeroFTP --desktop-open %U",
+        ] {
+            let entry = format!("[Desktop Entry]\nExec={exec}\n");
+            assert!(desktop_entry_handles_urls(&entry), "the parser keeps {exec}");
+            std::fs::write(user.path().join(id), entry).unwrap();
+            assert!(verified_linux_desktop_ids(&dirs).is_empty(), "{exec}");
+        }
+        std::fs::write(
+            user.path().join(id),
+            "[Desktop Entry]\nExec=/usr/bin/aeroftp --desktop-open %U\n",
+        )
+        .unwrap();
+        assert_eq!(verified_linux_desktop_ids(&dirs), [id]);
+        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let own = vec!["/usr/bin/aeroftp".to_string()];
+        assert!(!exec_starts_another_install(
+            &args("/usr/bin/aeroftp %U"),
+            &own
+        ));
+        assert!(exec_starts_another_install(
+            &args("/usr/bin/flatpak run app.aeroftp.AeroFTP %U"),
+            &own
+        ));
+        assert!(exec_starts_another_install(
+            &args("/snap/bin/aeroftp %U"),
+            &own
+        ));
     }
 
     #[cfg(target_os = "linux")]

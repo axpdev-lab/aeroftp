@@ -18380,6 +18380,19 @@ fn should_create_splash(
     should_show_splash(autostart_launch) && !splash_created && !startup_finish_claimed
 }
 
+/// Whether a boot attempt shows the main window it has just built, at once:
+/// a `rebuild` does, and so does any attempt once the startup finisher was
+/// claimed (`startup_finish_claimed`), as after a first boot that failed
+/// after its main window existed, whose page then ran `app_ready`. Only that
+/// finisher shows a first start's window (hidden on an autostart launch), and
+/// it never runs again, so a window built later would stay hidden with the
+/// link or file that asked for it. Every such attempt was asked for by a
+/// link or a file (`BootFrom::OnDemand`), so the window is shown, as a
+/// rebuild shows it.
+fn presents_built_main_window(rebuild: bool, startup_finish_claimed: bool) -> bool {
+    rebuild || startup_finish_claimed
+}
+
 #[cfg(test)]
 mod startup_splash_tests {
     #[test]
@@ -18446,6 +18459,38 @@ mod startup_splash_tests {
             .find("app.manage(std::sync::Mutex::new(Some(menu)));")
             .expect("a missing slot is created with the menu");
         assert!(keep < manage && manage < deferred.find("relabel_installed_menu").unwrap());
+    }
+
+    #[test]
+    fn a_main_window_built_after_the_startup_finished_is_shown_at_once() {
+        // A first start's window waits for the finisher; a rebuild, or any
+        // attempt once the finisher was claimed, shows its own.
+        assert!(!super::presents_built_main_window(false, false));
+        assert!(super::presents_built_main_window(true, false));
+        assert!(super::presents_built_main_window(false, true));
+        assert!(super::presents_built_main_window(true, true));
+        // `boot_app` decides with the process's own finisher state, right
+        // after it builds a missing main window, and answers the raise that
+        // asked for it.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let built = boot
+            .find("let main = build_main_window(app)?;")
+            .expect("boot_app builds a missing main window");
+        let block = &boot[built..built + boot[built..].find("\n    }\n").unwrap()];
+        let decided = block
+            .find("if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {")
+            .expect("boot_app decides through presents_built_main_window");
+        let raise = block
+            .find("open_request::take_deferred_raise();")
+            .expect("the raise is answered");
+        let shown = block
+            .find("present_main_window(&main, true,")
+            .expect("the window is shown");
+        assert!(decided < raise && raise < shown, "{block}");
     }
 
     #[test]
@@ -35397,7 +35442,9 @@ fn build_main_window(
 /// `rebuild` (an earlier boot completed, and its main window was closed
 /// since) builds the main window again and shows it at once, since the
 /// startup sequence that shows the first one does not run twice; the splash,
-/// menus and tray it left are kept. The main window, the splash and the
+/// menus and tray it left are kept. A retried boot after the startup
+/// finished shows the main window it builds the same way (see
+/// [`presents_built_main_window`]). The main window, the splash and the
 /// tray are not built again when an earlier failed attempt built them, so
 /// the boot can be retried.
 fn boot_app(
@@ -35411,7 +35458,7 @@ fn boot_app(
     use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
     if app.get_webview_window("main").is_none() {
         let main = build_main_window(app)?;
-        if rebuild {
+        if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {
             // The open that rebuilt it raised a window that did not exist:
             // that raise is answered here.
             open_request::take_deferred_raise();
@@ -42103,6 +42150,110 @@ mod start_refusal_tests {
         );
         // The first start still builds its splash.
         assert!(should_create_splash(false, false, false));
+    }
+
+    // A first boot that fails after its main window was built leaves the
+    // boot not completed, so the next one is a first boot again, not a
+    // rebuild. Its page runs `app_ready`, which claims the finisher and
+    // shows that window; the user closes it. A later link queues the retry,
+    // which builds a new main window: nothing else will ever show it, so the
+    // retry shows it at once and answers the link's raise, as a rebuild does.
+    // The fixture follows `boot_app`: the main window and its presentation
+    // through the same `presents_built_main_window`, then the splash.
+    #[test]
+    fn a_main_window_built_by_a_retry_after_app_ready_is_shown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        // Each attempt's `rebuild` flag, and for each window shown at once
+        // whether a raise was waiting for it.
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let boot = |host: &TestHost| {
+            let (host, splash_fails, finish_claimed, attempts, presented) = (
+                host.clone(),
+                splash_fails.clone(),
+                finish_claimed.clone(),
+                attempts.clone(),
+                presented.clone(),
+            );
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        attempts.lock().unwrap().push(rebuild);
+                        if !host.main.swap(true, Ordering::SeqCst)
+                            && presents_built_main_window(
+                                rebuild,
+                                finish_claimed.load(Ordering::SeqCst),
+                            )
+                        {
+                            presented
+                                .lock()
+                                .unwrap()
+                                .push(open_request::take_deferred_raise());
+                        }
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(false, false, finish_claimed.load(Ordering::SeqCst))
+                            && splash_fails.load(Ordering::SeqCst)
+                        {
+                            return Err("the splash could not be built");
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window hidden (the finisher
+        // shows it), then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window());
+        assert!(
+            presented.lock().unwrap().is_empty(),
+            "the finisher shows it"
+        );
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // Its page runs `app_ready`, which claims the finisher; the user
+        // closes the window, and the extraction keeps the process alive.
+        finish_claimed.store(true, Ordering::SeqCst);
+        splash_fails.store(false, Ordering::SeqCst);
+        host.main.store(false, Ordering::SeqCst);
+        // A link: the boot is queued on the main thread, the raise finds no
+        // window and waits, and the link waits in the queue.
+        host.hold.store(true, Ordering::SeqCst);
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, requests, |_| {
+            schedule_app_boot(&host, state, boot(&host))
+        });
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "the retry is queued");
+        for task in held {
+            task();
+        }
+        // The retry is a first boot, not a rebuild, and it completes.
+        assert_eq!(*attempts.lock().unwrap(), [false, false]);
+        assert!(state.booted.load(Ordering::SeqCst));
+        assert!(host.has_main_window());
+        // Its new main window is shown at once, and the raise the link left
+        // is answered by it, so nothing is left waiting.
+        assert_eq!(*presented.lock().unwrap(), [true], "shown, with the raise");
+        assert!(!open_request::take_deferred_raise());
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
     }
 
     // After the promotion, closing the main window leaves the extraction
