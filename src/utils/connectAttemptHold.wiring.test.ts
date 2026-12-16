@@ -23,7 +23,7 @@ import {
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
 } from './connectCancel';
 import { connectEndpoint, resolveSavedKeepWritten, scanCaptureOf, startAndScope } from './legacyStartFolder';
-import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, localBridgeAddress, settleDnsLookup } from './connectLogHost';
+import { connectLogHost, dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup } from './connectLogHost';
 
 const slice = (start: string, end: string, include = false): string => {
     const from = app.indexOf(start);
@@ -167,7 +167,7 @@ return { flows, cancellableConnect, cancelActiveConnect, activeConnectTokenRef, 
         setConnectionParams: vi.fn(),
         getProviderHostFallback: () => 'dav.jianguoyun.com',
         connectLogHost,
-        dnsLogHostname, DNS_LOG_TIMEOUT_MS, localBridgeAddress, settleDnsLookup,
+        dnsLogHostname, DNS_LOG_TIMEOUT_MS, isLocalBridge, settleDnsLookup,
         CLOUD_API_PROTOCOLS: [],
         protocol: 'webdav',
         logConnectionSteps: async () => ({ resolvedIp: null, connectingLogId: 'row-1' }),
@@ -696,18 +696,19 @@ describe.each(PATHS.map((p, index) => ({ ...p, index })))('$name: a pending DNS 
         expect(JSON.stringify([humanLog.logRaw.mock.calls, humanLog.updateEntry.mock.calls])).not.toMatch(/pw-secret|private|user:/);
     });
 
-    // A local bridge the backend reaches on loopback is never sent to the
-    // system resolver: its rows name the loopback address at once.
+    // A local bridge is never sent to the system resolver, and no row claims
+    // an address the backend has not probed: no DNS row, the bridge's name.
     it.each([
-        { server: 'https://local.s3.filen.io:1800' },
-        { server: 'http://local.webdav.filen.io:1900/' },
-    ])('names the loopback of the local bridge $server without a lookup', async ({ server }) => {
+        { server: 'https://local.s3.filen.io:1800', hostname: 'local.s3.filen.io' },
+        { server: 'http://local.webdav.filen.io:1900/', hostname: 'local.webdav.filen.io' },
+    ])('writes no lookup and no DNS row for the local bridge $server', async ({ server, hostname }) => {
         dnsLookup = new Promise<string>(() => {});
         const { flows } = await build({ realDns: true, savedServerId: null, server });
         expect(await flows[index](1, { settle: async () => null, loadProfiles: async () => [], prepare: async () => {} })).toBe('connected');
         expect(sent('resolve_hostname')).toHaveLength(0);
-        expect(humanLog.updateEntry).toHaveBeenCalledWith('dns-row', { status: 'success', message: expect.stringContaining('127.0.0.1') });
-        expect(humanLog.logRaw).toHaveBeenCalledWith('activity.connecting_to', 'CONNECT', { ip: '127.0.0.1', port: '443' }, 'running');
+        expect(humanLog.logRaw).not.toHaveBeenCalledWith('activity.dns_resolving', expect.anything(), expect.anything(), expect.anything());
+        expect(JSON.stringify(humanLog.logRaw.mock.calls)).not.toContain('127.0.0.1');
+        expect(humanLog.logRaw).toHaveBeenCalledWith('activity.connecting_to', 'CONNECT', { ip: hostname, port: '443' }, 'running');
     });
 });
 

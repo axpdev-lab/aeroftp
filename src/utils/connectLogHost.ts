@@ -51,6 +51,16 @@ const ipv6Address = (host: string): string | null => {
 /** The host as the log names it: a DNS name, an IPv6 address, or `null`. */
 const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : ipv6Address(host));
 
+/** `text` without the U+0000 to U+0020 characters at its two ends, in one
+ *  linear pass (a trailing-space regex retries at every inner space). */
+const trimControl = (text: string): string => {
+    let start = 0;
+    let end = text.length;
+    while (start < end && text.charCodeAt(start) <= 0x20) start += 1;
+    while (end > start && text.charCodeAt(end - 1) <= 0x20) end -= 1;
+    return text.slice(start, end);
+};
+
 /** The host and the port written in a server text, as the log reads them. */
 interface LogAuthority {
     host: string | null;
@@ -61,7 +71,7 @@ function logAuthority(server: string): LogAuthority {
     const none: LogAuthority = { host: null, port: null };
     // The text as the URL parser reads it: tabs and newlines removed, spaces
     // and control characters trimmed at both ends.
-    const text = server.replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    const text = trimControl(server.replace(/[\t\n\r]/g, ''));
     // `scheme://` and every further `/` or `\` the parser skips before the
     // authority (`https:///alice@x` has the authority `alice@x`) are dropped,
     // so that a URL the parser refuses (a port over 65535) reads like any
@@ -130,16 +140,17 @@ const LOCAL_BRIDGE_PORTS: ReadonlyMap<string, number> = new Map([
 ]);
 
 /**
- * The loopback address of a local bridge the server text names, or `null`.
- * The connect log names it without a lookup: the backend never resolves it,
- * and a lookup would only tell the resolver the bridge is in use and could
- * hold the connect for the whole DNS wait. The port written in the text
- * wins over `port`, the one the connect was given.
+ * Whether the server text names a local bridge. The connect log looks it up
+ * not at all and writes no DNS row for it: the backend reaches the bridge on
+ * loopback when the bridge answers, so a lookup would only tell the resolver
+ * the bridge is in use and could hold the connect for the whole DNS wait,
+ * and a row claiming loopback before the backend has probed it would assert
+ * what nobody checked. The port written in the text wins over `port`, the
+ * one the connect was given.
  */
-export function localBridgeAddress(server: string, port: number): string | null {
+export function isLocalBridge(server: string, port: number): boolean {
     const { host, port: written } = logAuthority(server);
-    if (host === null) return null;
-    return LOCAL_BRIDGE_PORTS.get(host.toLowerCase()) === (written ?? port) ? '127.0.0.1' : null;
+    return host !== null && LOCAL_BRIDGE_PORTS.get(host.toLowerCase()) === (written ?? port);
 }
 
 /** How long the DNS row may hold a connect before it gives up waiting. */

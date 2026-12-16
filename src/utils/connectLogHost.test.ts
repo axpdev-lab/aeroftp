@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { connectLogHost, dnsLogHostname, localBridgeAddress, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './connectLogHost';
+import { connectLogHost, dnsLogHostname, isLocalBridge, DNS_LOG_TIMEOUT_MS, settleDnsLookup } from './connectLogHost';
 
 const fallback = () => 'localhost';
 
@@ -196,25 +196,36 @@ describe('settleDnsLookup', () => {
     });
 });
 
-describe('localBridgeAddress', () => {
+describe('isLocalBridge', () => {
     it.each([
         // The Filen Desktop bridges on their own ports, as the backend matches them.
-        ['https://local.s3.filen.io:1800', 443, '127.0.0.1'],
-        ['local.s3.filen.io', 1800, '127.0.0.1'],
-        ['https://LOCAL.WEBDAV.FILEN.IO:1900/dav', 443, '127.0.0.1'],
+        ['https://local.s3.filen.io:1800', 443, true],
+        ['local.s3.filen.io', 1800, true],
+        ['https://LOCAL.WEBDAV.FILEN.IO:1900/dav', 443, true],
         // The port written in the text wins over the one the connect was given.
-        ['https://local.s3.filen.io:1801', 1800, null],
-        ['https://local.webdav.filen.io:1800', 1800, null],
-        ['https://local.s3.filen.io', 443, null],
+        ['https://local.s3.filen.io:1801', 1800, false],
+        ['https://local.webdav.filen.io:1800', 1800, false],
+        ['https://local.s3.filen.io', 443, false],
         // A default port written out is still the port the text names.
-        ['https://local.s3.filen.io:443', 1800, null],
-        ['http://local.webdav.filen.io:80', 1900, null],
+        ['https://local.s3.filen.io:443', 1800, false],
+        ['http://local.webdav.filen.io:80', 1900, false],
         // Any other host on a bridge port is an ordinary host.
-        ['https://minio.lan:1800', 1800, null],
-        ['127.0.0.1:1800', 1800, null],
+        ['https://minio.lan:1800', 1800, false],
+        ['127.0.0.1:1800', 1800, false],
         // A text whose host is unknown names no bridge either.
-        ['https://alice:p@local.s3.filen.io/x@y', 1800, null],
+        ['https://alice:p@local.s3.filen.io/x@y', 1800, false],
     ] as const)('%s on port %s -> %s', (server, port, expected) => {
-        expect(localBridgeAddress(server, port)).toBe(expected);
+        expect(isLocalBridge(server, port)).toBe(expected);
+    });
+});
+
+describe('dnsLogHostname on long inner whitespace', () => {
+    // The end trim is one linear pass: a trailing-space regex retried at
+    // every inner space and took seconds on 64000 of them.
+    it('reads 200000 inner spaces at once and keeps them inner', () => {
+        const started = performance.now();
+        expect(dnsLogHostname(`a${' '.repeat(200000)}b`)).toBeNull();
+        expect(dnsLogHostname(` \u0000minio.lan\u0007 `)).toBe('minio.lan');
+        expect(performance.now() - started).toBeLessThan(500);
     });
 });
