@@ -34,6 +34,10 @@ export interface ExternalUrlConfirmAnswer {
    *  other protocol): the caller refuses the link if the fresh profile now
    *  resolves another one, and reuses only a session that signs with it. */
   s3SigningRegion: string | null;
+  /** The endpoint the matched profile supplies for a link that names none,
+   *  as the dialog showed it (null otherwise): the caller refuses the link
+   *  if the fresh profile now names another one. */
+  profileEndpoint: string | null;
   password: string;
   username: string;
 }
@@ -57,6 +61,9 @@ export interface ExternalUrlConfirmProps {
    *  the caller with `launchS3Location` over the matched profile. Absent, the
    *  dialog resolves it the same way over the link alone (no profile). */
   s3SigningRegion?: string | null;
+  /** The endpoint the matched profile supplies when the link names none
+   *  (`launchProfileEndpoint`): the connection goes there, so it is shown. */
+  matchedProfileEndpoint?: string | null;
   onConfirm: (answer: ExternalUrlConfirmAnswer) => void;
   onCancel: () => void;
 }
@@ -110,7 +117,7 @@ export const externalUrlTransportInsecure = (request: OpenRequest): boolean => {
  * its own section, while the warning, the credential inputs and the
  * Cancel / Open footer stay visible.
  */
-export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, matchedProfileStart, s3SigningRegion, onConfirm, onCancel }: ExternalUrlConfirmProps) {
+export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfileId, matchedProfileStart, s3SigningRegion, matchedProfileEndpoint, onConfirm, onCancel }: ExternalUrlConfirmProps) {
     const t = useTranslation();
     const modalDrag = useDraggableModal();
     const panelRef = useRef<HTMLDivElement>(null);
@@ -136,7 +143,12 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const port = request.port || connectionProtocol(protocol)?.defaultPort;
     const options = request.options || {};
     const bucket = typeof options.bucket === 'string' ? options.bucket : '';
-    const endpoint = typeof options.endpoint === 'string' ? options.endpoint : '';
+    const linkEndpoint = typeof options.endpoint === 'string' ? options.endpoint : '';
+    // The endpoint the connection uses: the link's, else the one the matched
+    // profile supplies (the matcher accepts that profile for a link that
+    // names none), so the destination never hides where the link goes.
+    const profileEndpoint = linkEndpoint ? null : (matchedProfileEndpoint || null);
+    const endpoint = linkEndpoint || profileEndpoint || '';
     const insecure = externalUrlTransportInsecure(request);
     const hasMatchedProfile = matchedProfileId != null || matchedProfileName != null;
     const isS3 = protocol.toLowerCase() === 's3';
@@ -156,6 +168,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
             profileStart: matchedProfileStart ?? null,
             folder,
             s3SigningRegion: s3Region,
+            profileEndpoint,
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,

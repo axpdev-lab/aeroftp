@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderMatchesProfile, launchFolderToOpen, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchFolderMatchesProfile, launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -591,9 +591,9 @@ describe('launchFolderToOpen', () => {
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
-    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/await connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    expect(remote).toMatch(/const connecting = connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);
@@ -645,4 +645,20 @@ describe('a link that names no folder', () => {
     expect(launchStartFolder(bare.initialPath)).toBe('/');
     expect(launchStartFolder('/Photos/', start)).toBe('/Photos/');
   });
+});
+
+describe('launchProfileEndpoint', () => {
+    it('is the matched profile endpoint for a link that names none, and nothing otherwise', () => {
+        const profile = { options: { endpoint: ' https://beta.example.com ' } };
+        expect(launchProfileEndpoint({ options: { bucket: 'b1' } }, profile)).toBe(' https://beta.example.com ');
+        // A blank link endpoint names none.
+        expect(launchProfileEndpoint({ options: { endpoint: ' ' } }, profile)).toBe(' https://beta.example.com ');
+        expect(launchProfileEndpoint({ options: { endpoint: 'https://gamma.example.com' } }, profile)).toBeNull();
+        expect(launchProfileEndpoint({ options: {} }, { options: {} })).toBeNull();
+        expect(launchProfileEndpoint({}, undefined)).toBeNull();
+        // The matcher is unchanged: a link with no endpoint still matches the profile that supplies one.
+        const link = { kind: 'remoteUrl', path: 's3://KEY@alpha/', protocol: 's3', server: 'alpha', username: 'KEY', options: { bucket: 'b1' } };
+        const saved = { id: 'p', name: 'Alpha', protocol: 's3', host: 'alpha', port: 443, username: 'KEY', options: { bucket: 'b1', endpoint: 'https://beta.example.com' } };
+        expect(savedProfileMatchesLaunch(saved as never, link as never)).toBe(true);
+    });
 });

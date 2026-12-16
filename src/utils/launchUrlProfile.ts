@@ -337,6 +337,17 @@ export const s3EffectiveRegionsMatch = (
   return effectiveRegion(left) === effectiveRegion(right);
 };
 
+/** The endpoint a matched profile supplies to a launch whose link names
+ *  none: the connection takes the profile's options under the link's, so
+ *  that endpoint is where it goes. Null when the link names one or the
+ *  profile has none. */
+export const launchProfileEndpoint = (req: Pick<OpenRequest, 'options'>, profile?: Pick<ServerProfile, 'options'> | null): string | null => {
+    const linkEndpoint = req.options?.endpoint;
+    if (typeof linkEndpoint === 'string' && linkEndpoint.trim()) return null;
+    const endpoint = profile?.options?.endpoint;
+    return typeof endpoint === 'string' && endpoint.trim() ? endpoint : null;
+};
+
 /** The signing region an open S3 session connected with, from the shared
  *  resolver over the parameters it connected with. */
 const sessionS3SigningRegion = (params: ConnectionParams): string =>

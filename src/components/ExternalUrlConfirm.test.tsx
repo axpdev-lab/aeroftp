@@ -136,7 +136,7 @@ describe('ExternalUrlConfirm', () => {
         expect(host.textContent).not.toContain('secret-pw');
         await clickOpen();
         expect(onConfirm).toHaveBeenCalledTimes(1);
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', s3SigningRegion: null, password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
     });
 
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
@@ -146,7 +146,7 @@ describe('ExternalUrlConfirm', () => {
         });
         expect(host.textContent).toContain('/srv/www');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', s3SigningRegion: null, password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
     });
 
     it('an unmatched link gets a real controlled masked password input; the carried secret never reaches the DOM', async () => {
@@ -161,7 +161,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(input!, 'hunter2');
         expect(input!.value).toBe('hunter2');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', s3SigningRegion: null, password: 'hunter2', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', s3SigningRegion: null, profileEndpoint: null, password: 'hunter2', username: 'alice' });
     });
 
     it('a blank password field answers no password, never one the payload carries', async () => {
@@ -361,6 +361,31 @@ describe('ExternalUrlConfirm', () => {
             await render({ request: s3Request(url) });
             expect(rowValue('settings.region')).toBe(region);
             expect(conflictFlag()).toBeNull();
+        });
+
+        it('shows the endpoint a matched profile supplies for a link that names none, and answers it', async () => {
+            // `s3://KEY@alpha/?bucket=b1` matches a profile on host alpha whose
+            // endpoint is beta: the connection goes to beta, so beta is shown.
+            const s3Link = (options: Record<string, string>): OpenRequest => ({
+                kind: 'remoteUrl', path: 's3://KEY@alpha/', folder: '/', name: '', isDir: true,
+                protocol: 's3', server: 'alpha', username: 'KEY', options, origin: 'urlHandler',
+            } as OpenRequest);
+            const request = s3Link({ bucket: 'b1' });
+            const { onConfirm } = await render({
+                request, matchedProfileName: 'Alpha', matchedProfileId: 'p-alpha',
+                matchedProfileEndpoint: 'https://beta.example.com',
+            });
+            expect(rowValue('settings.host')).toBe('alpha');
+            expect(rowValue('connection.endpointUrl')).toBe('https://beta.example.com');
+            await clickOpen();
+            expect(lastAnswer(onConfirm)).toMatchObject({ profileId: 'p-alpha', profileEndpoint: 'https://beta.example.com' });
+            // A link that names its own endpoint shows that one, never the profile's.
+            await act(async () => root.render(createElement('div')));
+            await render({
+                request: s3Link({ bucket: 'b1', endpoint: 'https://gamma.example.com' }),
+                matchedProfileName: 'Alpha', matchedProfileId: 'p-alpha', matchedProfileEndpoint: 'https://beta.example.com',
+            });
+            expect(rowValue('connection.endpointUrl')).toBe('https://gamma.example.com');
         });
 
         it('shows the region the caller resolved over the matched profile, not the link alone', async () => {

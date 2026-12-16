@@ -20,6 +20,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+/// The dispatcher's own routing and target lookup, so the Linux ownership
+/// check follows a packaged `/usr/bin/aeroftp` to the GUI it starts with the
+/// code the dispatcher runs (see [`exec_launches_this_install`]).
+#[cfg(target_os = "linux")]
+#[path = "cli_dispatch.rs"]
+mod cli_dispatch;
+
 const CATALOG_JSON: &str = include_str!("../installer/url-schemes.json");
 const SETTINGS_FILENAME: &str = "url-handlers.json";
 
@@ -275,6 +282,13 @@ const LINUX_DESKTOP_IDS: &[&str] = &[
     "aeroftp.desktop",
 ];
 
+/// The dispatcher the .deb, .rpm and AUR packages install. It starts the GUI
+/// that `cli_dispatch::resolve_target` finds next to it
+/// (`/usr/lib/aeroftp/aeroftp.bin`), so the packaged entries' `Exec` names
+/// this path and not the GUI.
+#[cfg(target_os = "linux")]
+const SHIPPED_DISPATCHER: &str = "/usr/bin/aeroftp";
+
 /// Prefix of the desktop ids AeroFTP writes for AppImages.
 #[cfg(target_os = "linux")]
 const APPIMAGE_DESKTOP_ID_PREFIX: &str = "app.aeroftp.AeroFTP.appimage-";
@@ -375,6 +389,70 @@ fn own_executables() -> Vec<String> {
         own.push(appimage.to_string_lossy().into_owned());
     }
     own
+}
+
+/// What an `Exec` line must start to open links in this process (see
+/// [`exec_launches_this_install`]).
+#[cfg(target_os = "linux")]
+struct ThisInstall {
+    /// The paths this process runs from, as written ([`own_executables`]).
+    own: Vec<String>,
+    /// The absolute ones among them, resolved with symlinks followed.
+    resolved: Vec<PathBuf>,
+    /// The `PATH` the desktop launcher looks a bare program name up in.
+    search_path: Option<std::ffi::OsString>,
+    /// Dispatchers, resolved, that start the GUI `cli_dispatch` finds next
+    /// to them rather than being the GUI themselves.
+    dispatchers: Vec<PathBuf>,
+}
+
+/// `path` with symlinks followed. A package update replaces the binary of a
+/// running copy: Linux then reports `current_exe` as `<path> (deleted)`, a
+/// file that does not exist, while the update sits at `<path>`. That is the
+/// same install (the same path the launchers start), so it is resolved there
+/// and the running copy still knows its own entries until it restarts.
+#[cfg(target_os = "linux")]
+fn resolve_own_executable(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().or_else(|| {
+        let replaced = path.to_str()?.strip_suffix(" (deleted)")?;
+        std::fs::canonicalize(replaced).ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+impl ThisInstall {
+    fn new(
+        own: Vec<String>,
+        search_path: Option<std::ffi::OsString>,
+        dispatchers: &[&Path],
+    ) -> Self {
+        let resolved = own
+            .iter()
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+            .filter_map(resolve_own_executable)
+            .collect();
+        let dispatchers = dispatchers
+            .iter()
+            .filter_map(|path| std::fs::canonicalize(path).ok())
+            .collect();
+        Self {
+            own,
+            resolved,
+            search_path,
+            dispatchers,
+        }
+    }
+
+    /// This process, the launcher's `PATH` it inherited, and the packaged
+    /// dispatcher.
+    fn current() -> Self {
+        Self::new(
+            own_executables(),
+            std::env::var_os("PATH"),
+            &[Path::new(SHIPPED_DISPATCHER)],
+        )
+    }
 }
 
 /// The main group's `Exec` starts AeroFTP (see [`desktop_exec_aeroftp_args`])
@@ -564,6 +642,13 @@ fn exec_program(args: &[String]) -> Option<(&String, &[String])> {
 /// interpreted here and fails closed.
 #[cfg(target_os = "linux")]
 fn env_command(args: &[String]) -> Option<&[String]> {
+    env_split(args).map(|(_, command)| command)
+}
+
+/// The operands of `env` (options and assignments) and the command after
+/// them, read as [`env_command`] describes.
+#[cfg(target_os = "linux")]
+fn env_split(args: &[String]) -> Option<(&[String], &[String])> {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         match arg.as_str() {
@@ -583,7 +668,80 @@ fn env_command(args: &[String]) -> Option<&[String]> {
     while args.get(index).is_some_and(|arg| arg.contains('=')) {
         index += 1;
     }
-    args.get(index..).filter(|command| !command.is_empty())
+    let command = args.get(index..).filter(|command| !command.is_empty())?;
+    Some((&args[..index], command))
+}
+
+/// The `PATH` an `Exec` line looks its program up in: `inherited` (the
+/// launcher's), as an `env` prefix leaves it. `-i` and `-u PATH` clear it, a
+/// `PATH=` assignment sets it; coreutils applies the options before the
+/// assignments, which is also their order on the line. `None` when the line
+/// runs with no `PATH`.
+#[cfg(target_os = "linux")]
+fn exec_search_path(
+    args: &[String],
+    inherited: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut path = inherited.map(std::ffi::OsStr::to_os_string);
+    let Some((first, rest)) = args.split_first() else {
+        return path;
+    };
+    if file_name_of(first) != "env" {
+        return path;
+    }
+    let (operands, _) = env_split(rest)?;
+    let mut operands = operands.iter();
+    while let Some(arg) = operands.next() {
+        match arg.as_str() {
+            "-i" | "--ignore-environment" | "--unset=PATH" => path = None,
+            "-u" | "--unset" => {
+                if operands.next().is_some_and(|name| name == "PATH") {
+                    path = None;
+                }
+            }
+            "-C" | "--chdir" => {
+                operands.next();
+            }
+            other => {
+                if let Some(value) = other.strip_prefix("PATH=") {
+                    path = Some(value.into());
+                }
+            }
+        }
+    }
+    path
+}
+
+/// The file a launcher runs for an `Exec` program (already a literal, see
+/// [`desktop_exec_literal`]): an absolute path as written, or a bare name
+/// looked up in `search_path` as GLib and `execvp` do, the first directory
+/// that holds an executable file of that name. Fails closed with `None` for
+/// a relative path with a slash, no `PATH`, or a relative or empty `PATH`
+/// entry reached before a match, which would resolve against a working
+/// directory this check does not know.
+#[cfg(target_os = "linux")]
+fn resolve_exec_program(program: &str, search_path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if program.contains('/') {
+        return Path::new(program)
+            .is_absolute()
+            .then(|| PathBuf::from(program));
+    }
+    if program.is_empty() {
+        return None;
+    }
+    for dir in std::env::split_paths(search_path?) {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let candidate = dir.join(program);
+        if std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The arguments `flatpak [GLOBAL-OPTION]... run [OPTION]... APP-ID [ARG]...`
@@ -637,57 +795,76 @@ fn file_name_of(path: &str) -> &str {
 }
 
 /// Whether the effective entry of an installed desktop id passes URLs to
-/// this installed copy: [`desktop_entry_handles_urls`], except an entry that
-/// starts another installation of AeroFTP ([`exec_starts_another_install`]),
-/// which hands the links to that installation: the Flatpak's export, which
-/// sits at the package's own id, or a local entry shadowing the package's id
-/// with an AppImage's `Exec`.
+/// this installed copy: [`desktop_entry_handles_urls_for`] reads it as
+/// AeroFTP's, and its `Exec` starts this process
+/// ([`exec_launches_this_install`]). An entry that starts another
+/// installation hands the links to that installation: the Flatpak's export,
+/// which sits at the package's own id, a local entry shadowing the package's
+/// id with an AppImage's, a Snap's or another native install's `Exec`.
 #[cfg(target_os = "linux")]
-fn effective_entry_opens_this_install(id: &str, dirs: &[PathBuf]) -> bool {
-    let own = own_executables();
+fn effective_entry_opens_this_install(id: &str, dirs: &[PathBuf], this: &ThisInstall) -> bool {
     effective_desktop_path(id, dirs)
         .and_then(|path| std::fs::read_to_string(path).ok())
         .is_some_and(|content| {
-            desktop_entry_handles_urls_for(&content, &own)
-                && !desktop_main_exec_args(&content)
-                    .is_some_and(|args| exec_starts_another_install(&args, &own))
+            desktop_entry_handles_urls_for(&content, &this.own)
+                && desktop_main_exec_args(&content)
+                    .is_some_and(|args| exec_launches_this_install(&args, this))
         })
 }
 
-/// Whether an `Exec` line (split into arguments) starts, directly or after
-/// an `env` prefix, an AeroFTP installation other than this process: a
-/// Flatpak (`flatpak run`, which runs the sandboxed copy), a Snap launcher
-/// under `/snap/`, or an `AeroFTP*.AppImage` file, unless the program is one
-/// of `own`. The installed ids are read only outside a sandbox (a sandboxed
-/// install reports `sandbox` and never assigns a default, see
-/// [`linux_os_info`]), so `flatpak run` and `/snap/` there always launch
-/// another copy. [`desktop_exec_aeroftp_args`] still reads every one of these
-/// forms as AeroFTP's, for the checks that must never replace an AeroFTP
-/// entry.
+/// Whether an `Exec` line (split into arguments) starts this process,
+/// directly or after an `env` prefix. Its program is one of `this.own` as
+/// written, or resolves ([`resolve_exec_program`], a bare name through the
+/// `PATH` the line runs with, [`exec_search_path`]) to a file that is this
+/// process, or to one of `this.dispatchers` that routes these arguments to
+/// the GUI and whose GUI target, found by `cli_dispatch::resolve_target` as
+/// the dispatcher itself finds it, is this process. Everything else fails
+/// closed, whatever the program's name: a Flatpak (`flatpak run`), a Snap
+/// launcher, another AppImage, another native `aeroftp`, or a program that
+/// does not resolve. [`desktop_exec_aeroftp_args`] still reads all of these
+/// as AeroFTP's, for the checks that must never replace an AeroFTP entry.
 #[cfg(target_os = "linux")]
-fn exec_starts_another_install(args: &[String], own: &[String]) -> bool {
-    let Some((program, _)) = exec_program(args) else {
+fn exec_launches_this_install(args: &[String], this: &ThisInstall) -> bool {
+    use cli_dispatch::DispatchRoute;
+    let Some((program, rest)) = exec_program(args) else {
         return false;
     };
-    let literal = desktop_exec_literal(program);
-    if own
-        .iter()
-        .any(|path| Some(path.as_str()) == literal.as_deref())
-    {
+    let Some(literal) = desktop_exec_literal(program) else {
+        return false;
+    };
+    if this.own.contains(&literal) {
+        return true;
+    }
+    let search_path = exec_search_path(args, this.search_path.as_deref());
+    let Some(program_path) = resolve_exec_program(&literal, search_path.as_deref())
+        .and_then(|path| std::fs::canonicalize(path).ok())
+    else {
+        return false;
+    };
+    if this.resolved.contains(&program_path) {
+        return true;
+    }
+    if !this.dispatchers.contains(&program_path) {
         return false;
     }
-    let name = file_name_of(program).to_ascii_lowercase();
-    name == "flatpak" || program.starts_with("/snap/") || name.ends_with(".appimage")
+    let argv: Vec<std::ffi::OsString> = std::iter::once(&literal)
+        .chain(rest)
+        .map(std::ffi::OsString::from)
+        .collect();
+    cli_dispatch::route_from_argv(&argv) == DispatchRoute::Gui
+        && cli_dispatch::resolve_target(&program_path, DispatchRoute::Gui)
+            .and_then(|target| std::fs::canonicalize(target).ok())
+            .is_some_and(|target| this.resolved.contains(&target))
 }
 
 /// Our installed desktop ids whose effective entry passes URLs to this
 /// installed copy ([`effective_entry_opens_this_install`]).
 #[cfg(target_os = "linux")]
-fn verified_linux_desktop_ids(dirs: &[PathBuf]) -> Vec<&'static str> {
+fn verified_linux_desktop_ids(dirs: &[PathBuf], this: &ThisInstall) -> Vec<&'static str> {
     LINUX_DESKTOP_IDS
         .iter()
         .copied()
-        .filter(|id| effective_entry_opens_this_install(id, dirs))
+        .filter(|id| effective_entry_opens_this_install(id, dirs, this))
         .collect()
 }
 
@@ -941,20 +1118,23 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
         linux_is_sandbox(),
         current_appimage().as_deref(),
         &linux_application_dirs(),
+        &ThisInstall::current(),
     )
 }
 
 /// The status of one scheme from what the OS reports: the desktop id the
 /// XDG default names (`current_handler`), whether this process runs in a
-/// sandbox, the AppImage it runs from, and the applications search order.
+/// sandbox, the AppImage it runs from, the applications search order, and
+/// what launches this process ([`ThisInstall`]).
 #[cfg(target_os = "linux")]
 fn linux_os_info(
     current_handler: Option<String>,
     sandbox: bool,
     appimage: Option<&Path>,
     dirs: &[PathBuf],
+    this: &ThisInstall,
 ) -> OsInfo {
-    let verified = verified_linux_desktop_ids(dirs);
+    let verified = verified_linux_desktop_ids(dirs, this);
     let is_default = current_handler
         .as_deref()
         .is_some_and(|handler| handler_opens_this_copy(handler, appimage, dirs, &verified));
@@ -999,20 +1179,26 @@ fn make_default_for_scheme(scheme: &str) -> Result<(), String> {
             xdg_mime_set_default,
         );
     }
-    make_installed_default(scheme, &linux_application_dirs(), xdg_mime_set_default)
+    make_installed_default(
+        scheme,
+        &linux_application_dirs(),
+        &ThisInstall::current(),
+        xdg_mime_set_default,
+    )
 }
 
 /// Make this installed copy the handler of `x-scheme-handler/<scheme>`: the
-/// first of its verified desktop ids in the search order `dirs` (see
-/// [`verified_linux_desktop_ids`]) is assigned through `set_default(desktop_id,
-/// scheme)` (`xdg_mime_set_default` in production).
+/// first of its verified desktop ids in the search order `dirs` for `this`
+/// (see [`verified_linux_desktop_ids`]) is assigned through
+/// `set_default(desktop_id, scheme)` (`xdg_mime_set_default` in production).
 #[cfg(target_os = "linux")]
 fn make_installed_default(
     scheme: &str,
     dirs: &[PathBuf],
+    this: &ThisInstall,
     set_default: impl FnOnce(&str, &str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let verified = verified_linux_desktop_ids(dirs);
+    let verified = verified_linux_desktop_ids(dirs, this);
     let desktop_id = verified.first().copied().ok_or_else(|| {
         "No installed AeroFTP desktop entry that handles URLs was found; \
          install AeroFTP to make it the default handler"
@@ -2645,6 +2831,9 @@ mod tests {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
         let dirs = vec![first.path().to_path_buf(), second.path().to_path_buf()];
+        let root = tempfile::tempdir().unwrap();
+        let layout = NativeLayout::new(root.path());
+        let this = layout.running(&layout.gui, &[&layout.bin]);
         let id = "app.aeroftp.AeroFTP.desktop";
         // The second copy handles URLs, but the first existing file shadows
         // it, so the id is not verified and the effective path is the first.
@@ -2658,14 +2847,14 @@ mod tests {
             effective_desktop_path(id, &dirs),
             Some(first.path().join(id))
         );
-        assert!(!verified_linux_desktop_ids(&dirs).contains(&id));
+        assert!(!verified_linux_desktop_ids(&dirs, &this).contains(&id));
         // Once the effective entry passes URLs, it verifies.
         std::fs::write(
             first.path().join(id),
             "[Desktop Entry]\nExec=aeroftp --desktop-open %U\n",
         )
         .unwrap();
-        assert!(verified_linux_desktop_ids(&dirs).contains(&id));
+        assert!(verified_linux_desktop_ids(&dirs, &this).contains(&id));
         // A local entry at the package's id that starts an AeroFTP AppImage
         // hands links to that AppImage: the id is not this install's then,
         // directly or behind `env`.
@@ -2678,20 +2867,26 @@ mod tests {
                 format!("[Desktop Entry]\nExec={exec}\n"),
             )
             .unwrap();
-            assert!(!verified_linux_desktop_ids(&dirs).contains(&id), "{exec}");
+            assert!(
+                !verified_linux_desktop_ids(&dirs, &this).contains(&id),
+                "{exec}"
+            );
         }
         // This process's own file still counts, whatever its name.
-        let own = vec!["/opt/AeroFTP.AppImage".to_string()];
-        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
-        assert!(!exec_starts_another_install(
+        let appimage = ThisInstall::new(
+            vec!["/opt/AeroFTP.AppImage".to_string()],
+            Some(layout.bin.clone().into_os_string()),
+            &[],
+        );
+        assert!(exec_launches_this_install(
             &args("/opt/AeroFTP.AppImage %U"),
-            &own
+            &appimage
         ));
-        assert!(exec_starts_another_install(
+        assert!(!exec_launches_this_install(
             &args("/home/u/AeroFTP-4.AppImage %U"),
-            &own
+            &appimage
         ));
-        assert!(!exec_starts_another_install(&args("aeroftp %U"), &own));
+        assert!(exec_launches_this_install(&args("aeroftp %U"), &this));
         assert_eq!(effective_desktop_path("missing.desktop", &dirs), None);
     }
 
@@ -2710,6 +2905,9 @@ mod tests {
             exports.path().to_path_buf(),
             system.path().to_path_buf(),
         ];
+        let root = tempfile::tempdir().unwrap();
+        let layout = NativeLayout::new(root.path());
+        let this = layout.running(&layout.gui, &[&layout.bin]);
         let flatpak_id = "app.aeroftp.AeroFTP.desktop";
         let native_id = "AeroFTP.desktop";
         let export = "[Desktop Entry]\nName=AeroFTP\nExec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=aeroftp --file-forwarding app.aeroftp.AeroFTP --desktop-open @@u %U @@\n";
@@ -2727,10 +2925,11 @@ mod tests {
         // default and still offers Make default. Assignment: the native id,
         // not the export listed before it. Both are read together, so a
         // failure shows what each chose.
-        let status = |handler: &str| linux_os_info(Some(handler.to_string()), false, None, &dirs);
+        let status =
+            |handler: &str| linux_os_info(Some(handler.to_string()), false, None, &dirs, &this);
         let flatpak = status(flatpak_id);
         let assigned = std::cell::RefCell::new(Vec::new());
-        make_installed_default("ftp", &dirs, |id, scheme| {
+        make_installed_default("ftp", &dirs, &this, |id, scheme| {
             assigned
                 .borrow_mut()
                 .push((id.to_string(), scheme.to_string()));
@@ -2744,14 +2943,14 @@ mod tests {
         assert!(flatpak.can_make_default);
         assert_eq!(flatpak.managed_by, "xdg-mime");
         assert!(status(native_id).is_default);
-        assert_eq!(verified_linux_desktop_ids(&dirs), [native_id]);
+        assert_eq!(verified_linux_desktop_ids(&dirs, &this), [native_id]);
         // With the export alone, this copy has nothing of its own to assign.
         std::fs::remove_file(system.path().join(native_id)).unwrap();
         assert!(!status(flatpak_id).is_default);
         assert!(!status(flatpak_id).can_make_default);
-        assert!(make_installed_default("ftp", &dirs, |_, _| panic!("assigned")).is_err());
+        assert!(make_installed_default("ftp", &dirs, &this, |_, _| panic!("assigned")).is_err());
         // A sandboxed install reports the sandbox whatever the default.
-        let sandboxed = linux_os_info(Some(flatpak_id.to_string()), true, None, &dirs);
+        let sandboxed = linux_os_info(Some(flatpak_id.to_string()), true, None, &dirs, &this);
         assert!(!sandboxed.is_default && !sandboxed.can_make_default);
         assert_eq!(sandboxed.managed_by, "sandbox");
     }
@@ -2765,6 +2964,9 @@ mod tests {
     fn a_snap_launcher_or_a_wrapped_flatpak_is_another_install() {
         let user = tempfile::tempdir().unwrap();
         let dirs = vec![user.path().to_path_buf()];
+        let root = tempfile::tempdir().unwrap();
+        let layout = NativeLayout::new(root.path());
+        let this = layout.running(&layout.gui, &[&layout.bin]);
         let id = "AeroFTP.desktop";
         for exec in [
             "/snap/bin/aeroftp --desktop-open %U",
@@ -2775,28 +2977,277 @@ mod tests {
             let entry = format!("[Desktop Entry]\nExec={exec}\n");
             assert!(desktop_entry_handles_urls(&entry), "the parser keeps {exec}");
             std::fs::write(user.path().join(id), entry).unwrap();
-            assert!(verified_linux_desktop_ids(&dirs).is_empty(), "{exec}");
+            assert!(verified_linux_desktop_ids(&dirs, &this).is_empty(), "{exec}");
         }
         std::fs::write(
             user.path().join(id),
-            "[Desktop Entry]\nExec=/usr/bin/aeroftp --desktop-open %U\n",
+            format!(
+                "[Desktop Entry]\nExec={} --desktop-open %U\n",
+                layout.dispatcher.display()
+            ),
         )
         .unwrap();
-        assert_eq!(verified_linux_desktop_ids(&dirs), [id]);
-        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
-        let own = vec!["/usr/bin/aeroftp".to_string()];
-        assert!(!exec_starts_another_install(
+        assert_eq!(verified_linux_desktop_ids(&dirs, &this), [id]);
+        // A Flatpak or Snap launcher is another install even when listed as
+        // this process's own path: only the path itself counts, not its
+        // name.
+        let own = ThisInstall::new(
+            vec!["/usr/bin/aeroftp".to_string()],
+            Some(layout.bin.clone().into_os_string()),
+            &[],
+        );
+        assert!(exec_launches_this_install(
             &args("/usr/bin/aeroftp %U"),
             &own
         ));
-        assert!(exec_starts_another_install(
+        assert!(!exec_launches_this_install(
             &args("/usr/bin/flatpak run app.aeroftp.AeroFTP %U"),
             &own
         ));
-        assert!(exec_starts_another_install(
+        assert!(!exec_launches_this_install(
             &args("/snap/bin/aeroftp %U"),
             &own
         ));
+    }
+
+    /// A native layout under `root`: the packaged dispatcher at
+    /// `usr/bin/aeroftp` with the GUI it starts at
+    /// `usr/lib/aeroftp/aeroftp.bin`, and a second, standalone native
+    /// install at `opt/other/aeroftp`. Every file is an empty executable.
+    #[cfg(target_os = "linux")]
+    struct NativeLayout {
+        bin: PathBuf,
+        dispatcher: PathBuf,
+        gui: PathBuf,
+        other_dir: PathBuf,
+        other: PathBuf,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl NativeLayout {
+        fn new(root: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("usr/bin");
+            let other_dir = root.join("opt/other");
+            let layout = Self {
+                dispatcher: bin.join("aeroftp"),
+                gui: root.join("usr/lib/aeroftp/aeroftp.bin"),
+                other: other_dir.join("aeroftp"),
+                bin,
+                other_dir,
+            };
+            for file in [&layout.dispatcher, &layout.gui, &layout.other] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"").unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            layout
+        }
+
+        /// The process running from `exe`, with `path` as the launcher's
+        /// `PATH` and this layout's dispatcher as the packaged one.
+        fn running(&self, exe: &Path, path: &[&PathBuf]) -> ThisInstall {
+            ThisInstall::new(
+                vec![exe.to_string_lossy().into_owned()],
+                Some(std::env::join_paths(path).unwrap()),
+                &[&self.dispatcher],
+            )
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    // Two native installs on one system: the packaged one (dispatcher to
+    // GUI) and another under /opt, whose user-local entry sits at the first
+    // package id. Each running copy reports Default and assigns only for the
+    // entry that starts itself, whatever the other entry's basename.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_running_native_install_is_default_or_assigned() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = NativeLayout::new(root.path());
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let dirs = vec![user.path().to_path_buf(), system.path().to_path_buf()];
+        let other_id = "app.aeroftp.AeroFTP.desktop";
+        let packaged_id = "AeroFTP.desktop";
+        let entry = |program: &Path| {
+            format!(
+                "[Desktop Entry]\nName=AeroFTP\nExec={} --desktop-open %U\n",
+                program.display()
+            )
+        };
+        std::fs::write(user.path().join(other_id), entry(&layout.other)).unwrap();
+        std::fs::write(system.path().join(packaged_id), entry(&layout.dispatcher)).unwrap();
+        let packaged = layout.running(&layout.gui, &[&layout.bin]);
+        let other = layout.running(&layout.other, &[&layout.bin]);
+        for (this, own_id, foreign_id) in [
+            (&packaged, packaged_id, other_id),
+            (&other, other_id, packaged_id),
+        ] {
+            let status = |handler: &str| {
+                let info = linux_os_info(Some(handler.to_string()), false, None, &dirs, this);
+                (info.is_default, info.can_make_default)
+            };
+            let assigned = std::cell::RefCell::new(Vec::new());
+            make_installed_default("sftp", &dirs, this, |id, scheme| {
+                assigned
+                    .borrow_mut()
+                    .push((id.to_string(), scheme.to_string()));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                (
+                    status(own_id),
+                    status(foreign_id),
+                    assigned.into_inner(),
+                    verified_linux_desktop_ids(&dirs, this),
+                ),
+                (
+                    (true, true),
+                    (false, true),
+                    vec![(own_id.to_string(), "sftp".to_string())],
+                    vec![own_id],
+                ),
+                "running {own_id}"
+            );
+        }
+    }
+
+    // The packaged dispatcher counts as this install only through the GUI it
+    // resolves, and a bare `aeroftp` only through the file the launcher's
+    // PATH (or an `env` prefix's) finds.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_dispatcher_and_a_bare_name_resolve_to_the_running_install() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = NativeLayout::new(root.path());
+        let packaged = layout.running(&layout.gui, &[&layout.bin]);
+        let other = layout.running(&layout.other, &[&layout.bin]);
+        let dispatcher = format!("{} --desktop-open %U", layout.dispatcher.display());
+        assert!(exec_launches_this_install(&args(&dispatcher), &packaged));
+        assert!(!exec_launches_this_install(&args(&dispatcher), &other));
+        // Through a symlinked directory, as `/bin` on a merged-usr system.
+        std::os::unix::fs::symlink(&layout.bin, root.path().join("bin")).unwrap();
+        let merged = format!(
+            "{}/aeroftp --desktop-open %U",
+            root.path().join("bin").display()
+        );
+        assert!(exec_launches_this_install(&args(&merged), &packaged));
+        // A dispatcher-shaped file that is not the packaged dispatcher is
+        // only itself, so it does not map to the GUI.
+        let unlisted = ThisInstall::new(packaged.own.clone(), packaged.search_path.clone(), &[]);
+        assert!(!exec_launches_this_install(&args(&dispatcher), &unlisted));
+        // The standalone install never maps to the packaged GUI, even though
+        // the dispatcher's last fallback is /usr/lib/aeroftp.
+        let standalone = format!("{} --desktop-open %U", layout.other.display());
+        assert!(!exec_launches_this_install(&args(&standalone), &packaged));
+        assert!(exec_launches_this_install(&args(&standalone), &other));
+        // A bare name is the first match in PATH order.
+        let bare = args("aeroftp --desktop-open %U");
+        let with_path = |dirs: &[&PathBuf]| layout.running(&layout.gui, dirs);
+        assert!(exec_launches_this_install(
+            &bare,
+            &with_path(&[&layout.bin, &layout.other_dir])
+        ));
+        assert!(!exec_launches_this_install(
+            &bare,
+            &with_path(&[&layout.other_dir, &layout.bin])
+        ));
+        // An `env` prefix sets, clears or keeps the PATH the name is looked
+        // up in; a line that runs with no PATH fails closed.
+        let shadowed = with_path(&[&layout.other_dir]);
+        let env_path = format!(
+            "env PATH={} aeroftp --desktop-open %U",
+            layout.bin.display()
+        );
+        assert!(exec_launches_this_install(&args(&env_path), &shadowed));
+        assert!(!exec_launches_this_install(
+            &args("env FOO=1 aeroftp --desktop-open %U"),
+            &shadowed
+        ));
+        for no_path in [
+            "env -i aeroftp --desktop-open %U",
+            "env -u PATH aeroftp --desktop-open %U",
+        ] {
+            assert!(
+                !exec_launches_this_install(&args(no_path), &packaged),
+                "{no_path}"
+            );
+        }
+        assert!(!exec_launches_this_install(
+            &bare,
+            &ThisInstall::new(packaged.own.clone(), None, &[&layout.dispatcher])
+        ));
+        // A relative PATH entry before the match, or a relative program,
+        // fails closed.
+        assert!(!exec_launches_this_install(
+            &bare,
+            &ThisInstall::new(
+                packaged.own.clone(),
+                Some(
+                    std::env::join_paths([
+                        std::ffi::OsStr::new("relative"),
+                        layout.bin.as_os_str()
+                    ])
+                    .unwrap()
+                ),
+                &[&layout.dispatcher],
+            )
+        ));
+        assert!(!exec_launches_this_install(
+            &args("usr/bin/aeroftp --desktop-open %U"),
+            &packaged
+        ));
+    }
+
+    // A running copy whose binary a package update replaced resolves to the
+    // updated file at the same path: the same install.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_running_copy_whose_binary_an_update_replaced_still_knows_its_install() {
+        let root = tempfile::tempdir().unwrap();
+        let gui = root.path().join("aeroftp.bin");
+        std::fs::write(&gui, b"").unwrap();
+        let canonical = std::fs::canonicalize(&gui).unwrap();
+        // What /proc/self/exe reads once the package manager replaced the file.
+        let deleted = format!("{} (deleted)", gui.display());
+        let this = ThisInstall::new(vec![deleted.clone()], None, &[]);
+        assert_eq!(this.resolved, vec![canonical.clone()]);
+        assert_eq!(resolve_own_executable(Path::new(&deleted)), Some(canonical));
+        // Only that suffix is read so; a missing file stays unresolved.
+        let missing = root.path().join("gone (removed)");
+        assert_eq!(resolve_own_executable(&missing), None);
+        std::fs::remove_file(&gui).unwrap();
+        assert_eq!(resolve_own_executable(Path::new(&deleted)), None);
+    }
+
+    // The production identity names the packaged dispatcher, whose GUI
+    // target is the packaged GUI path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_shipped_dispatcher_maps_to_the_packaged_gui() {
+        use cli_dispatch::{candidate_targets, DispatchRoute};
+        assert_eq!(SHIPPED_DISPATCHER, "/usr/bin/aeroftp");
+        let dispatcher = Path::new(SHIPPED_DISPATCHER);
+        let first = candidate_targets(
+            dispatcher.parent().unwrap(),
+            DispatchRoute::Gui.target_name(),
+        )
+        .into_iter()
+        .next()
+        .unwrap();
+        assert_eq!(first, Path::new("/usr/bin/../lib/aeroftp/aeroftp.bin"));
+        let route = cli_dispatch::route_from_argv(&[
+            SHIPPED_DISPATCHER.into(),
+            "--desktop-open".into(),
+            "%U".into(),
+        ]);
+        assert_eq!(route, DispatchRoute::Gui);
     }
 
     #[cfg(target_os = "linux")]
