@@ -97,6 +97,10 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   // True from the start of an apply until its failure is reported, the
   // recovery read included: a Refresh started meanwhile does not clear it.
   const urlHandlerApplyPending = useRef(false);
+  // True from an apply failure until a status read lands as the latest one:
+  // the rows shown until then may not be the OS state (the recovery read, or
+  // a Refresh that superseded it, is still running), so no row is actionable.
+  const [urlHandlersAwaitingRead, setUrlHandlersAwaitingRead] = useState(false);
   const urlHandlerIdBase = useId();
 
   const loadStatus = useCallback(async (isRefresh = false) => {
@@ -120,10 +124,12 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
       if (seq !== urlHandlersSeq.current) return;
       setUrlHandlers(Array.isArray(list) ? list : []);
       setUrlHandlersStatusError(null);
+      setUrlHandlersAwaitingRead(false);
     } catch (e: any) {
       if (seq !== urlHandlersSeq.current) return;
       setUrlHandlers([]);
       setUrlHandlersStatusError(String(e?.message || e || 'Failed to load protocol link status'));
+      setUrlHandlersAwaitingRead(false);
     }
   }, []);
 
@@ -154,8 +160,10 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
       urlHandlersSeq.current += 1;
       setUrlHandlers(Array.isArray(list) ? list : []);
       setUrlHandlersStatusError(null);
+      setUrlHandlersAwaitingRead(false);
     } catch (e: any) {
       urlHandlersSeq.current += 1;
+      setUrlHandlersAwaitingRead(true);
       // Show the real OS state with the failure: the recovery read has its
       // own slot, so it never clears the failure reported here.
       await loadUrlHandlers();
@@ -330,8 +338,9 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
 
   const renderUrlHandlerRow = (row: UrlHandlerStatus) => {
     // Disable every URL action while one apply is pending, so two
-    // url_handlers_apply calls cannot race each other.
-    const busy = applyingUrlScheme !== null;
+    // url_handlers_apply calls cannot race each other, and after a failed
+    // apply until the read that wins (recovery or a later Refresh) lands.
+    const busy = applyingUrlScheme !== null || urlHandlersAwaitingRead;
     // The backend refuses to make a scheme default while AeroFTP does not
     // accept its links, so the action waits for Accept links.
     const showMakeDefault = row.canMakeDefault && !row.isDefault;

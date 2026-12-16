@@ -136,7 +136,7 @@ describe('ExternalUrlConfirm', () => {
         expect(host.textContent).not.toContain('secret-pw');
         await clickOpen();
         expect(onConfirm).toHaveBeenCalledTimes(1);
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', s3SigningRegion: null, password: '', username: 'alice' });
     });
 
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
@@ -146,7 +146,7 @@ describe('ExternalUrlConfirm', () => {
         });
         expect(host.textContent).toContain('/srv/www');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', s3SigningRegion: null, password: '', username: 'alice' });
     });
 
     it('an unmatched link gets a real controlled masked password input; the carried secret never reaches the DOM', async () => {
@@ -161,7 +161,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(input!, 'hunter2');
         expect(input!.value).toBe('hunter2');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', password: 'hunter2', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', s3SigningRegion: null, password: 'hunter2', username: 'alice' });
     });
 
     it('a blank password field answers no password, never one the payload carries', async () => {
@@ -341,12 +341,15 @@ describe('ExternalUrlConfirm', () => {
         const conflictFlag = () => host.querySelector('[data-external-url-region-conflict]');
 
         it('flags a host whose region contradicts the stated one and shows the region the connect signs with', async () => {
-            await render({ request: s3Request('s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-central-1') });
+            const { onConfirm } = await render({ request: s3Request('s3://KEY@s3.eu-west-1.amazonaws.com/?bucket=b1&region=eu-central-1') });
             expect(rowValue('settings.host')).toBe('s3.eu-west-1.amazonaws.com');
             expect(rowValue('settings.region')).toBe('eu-central-1');
             expect(conflictFlag()?.textContent).toBe('urlHandlers.regionConflict {"hostRegion":"eu-west-1","region":"eu-central-1"}');
-            // The flag stays outside the scrolling destination, always visible.
-            expect(host.querySelector('[data-external-url-destination]')!.contains(conflictFlag())).toBe(false);
+            // The flag opens the scrolling destination: shown first, and a long
+            // region scrolls with the rest instead of pushing the action row away.
+            expect(host.querySelector('[data-external-url-destination]')!.firstElementChild).toBe(conflictFlag());
+            await clickOpen();
+            expect(lastAnswer(onConfirm)).toMatchObject({ s3SigningRegion: 'eu-central-1' });
         });
 
         it.each([

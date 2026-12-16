@@ -4,7 +4,8 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchFolderToOpen, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
+import { launchFolderToOpen, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { connectStartFolder } from './usernameTemplate';
 import type { OpenRequest } from '../types';
 
 // The external-link confirmation wiring of App.tsx, run with stand-ins for
@@ -39,11 +40,11 @@ const req = (extra: Partial<OpenRequest> = {}): OpenRequest => ({
     origin: 'urlHandler', ...extra,
 });
 
-interface Answer { profileId: string | null; profileStart: string | null; folder: string; password: string; username: string }
+interface Answer { profileId: string | null; profileStart: string | null; folder: string; s3SigningRegion: string | null; password: string; username: string }
 // A matched profile without a start folder opens on the root; the folder the
 // dialog showed is the link's own (`req()` names /reports).
 const answer = (extra: Partial<Answer> = {}): Answer => ({
-    profileId: null, password: '', username: 'alice', folder: '/reports',
+    profileId: null, password: '', username: 'alice', folder: '/reports', s3SigningRegion: null,
     profileStart: extra.profileId ? '/' : null, ...extra,
 });
 
@@ -243,7 +244,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         }));
         await same(req({ password: undefined, initialPath: undefined }));
         expect(connectToFtp).toHaveBeenCalledTimes(1);
-        expect(connectToFtp.mock.calls[0][1]).toEqual({ initialRemotePath: '/srv/other' });
+        expect(connectToFtp.mock.calls[0][1]).toEqual({ initialRemotePath: '/srv/other', reusedTabFolder: '/srv/other' });
     });
 
     it('a profile that matches only after the dialog confirmed none fails closed', async () => {
@@ -281,8 +282,8 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const request = req({ protocol: 's3', server: 's3.amazonaws.com', username: undefined, options: { bucket: 'data' } });
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [{ id: 'S3', connectionParams: {} }],
-            enqueueExternalUrlConfirm: async () => answer({ password: 's3-secret', username: 'AKIA-TYPED' }),
-            openSessionMatchesLaunch: openSessionMatchesLaunchSpy, connectToFtp,
+            enqueueExternalUrlConfirm: async () => answer({ password: 's3-secret', username: 'AKIA-TYPED', s3SigningRegion: 'us-east-1' }),
+            openSessionMatchesLaunch: openSessionMatchesLaunchSpy, connectToFtp, launchS3Location,
         }));
         await open(request);
         expect(request.username).toBeUndefined();
@@ -409,5 +410,110 @@ describe('enqueueExternalUrlConfirm serializes the confirmation dialogs', () => 
         const given = answer();
         pending.current!.resolve(given);
         expect(await result).toBe(given);
+    });
+});
+
+describe('an OS link opens the folder and region its dialog showed', () => {
+    const panels = { setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn() };
+    // openRemoteUrlSession with the real matchers, a confirmed dialog answer
+    // and stand-ins for the connect and the tab switch.
+    async function launchWith(context: { sessions: object[]; profiles: object[]; answer: object }) {
+        const connectToFtp = vi.fn(async () => undefined);
+        const switchSession = vi.fn(async () => true);
+        const navigateAfterLaunch = vi.fn();
+        const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+            ...panels, sessions: context.sessions, manifestDefaultPort: () => 443,
+            remoteConnectPhaseVersionRef: { current: 7 }, latestOpenRequestsReady: () => true,
+            enqueueExternalUrlConfirm: async () => context.answer,
+            loadSavedServerProfiles: async () => context.profiles,
+            savedProfileMatchesLaunch, openSessionMatchesLaunch, launchStartFolder, launchFolderToOpen, launchS3Location,
+            savedPasswordStaysInRust: () => true, getCredentialWithRetry: vi.fn(),
+            switchSession, navigateAfterLaunch, connectToFtp,
+        });
+        return { open, connectToFtp, switchSession, navigateAfterLaunch };
+    }
+    const s3Link = { kind: 'remoteUrl', origin: 'urlHandler', protocol: 's3', server: 'objects.example.test', port: 443, username: 'KEY', initialPath: '/', options: { bucket: 'b1' } };
+    const customProfile = (region: string) => ({
+        id: 'p1', name: 'Objects', protocol: 's3', host: 'objects.example.test', port: 443, username: 'KEY',
+        providerId: 'custom-s3', options: { bucket: 'b1', region },
+    });
+    const tabIn = (region: string) => ({
+        id: 'S', connectionParams: { protocol: 's3', server: 'objects.example.test', port: 443, username: 'KEY', providerId: 'custom-s3', options: { bucket: 'b1', region } },
+    });
+    const answer = (s3SigningRegion: string) => ({ profileId: 'p1', profileStart: '/', folder: '/', s3SigningRegion, password: '', username: 'KEY' });
+
+    it('never switches to an open tab that signs with another region than the one confirmed', async () => {
+        // The profile says us-east-1, the tab kept eu-west-1 after a profile edit.
+        const stale = await launchWith({ sessions: [tabIn('eu-west-1')], profiles: [customProfile('us-east-1')], answer: answer('us-east-1') });
+        await stale.open(s3Link);
+        expect(stale.switchSession).not.toHaveBeenCalled();
+        expect(stale.connectToFtp).toHaveBeenCalledTimes(1);
+        expect(launchS3Location(s3Link as never, customProfile('us-east-1') as never).signingRegion).toBe('us-east-1');
+        // The tab of the confirmed region is reused.
+        const same = await launchWith({ sessions: [tabIn('us-east-1')], profiles: [customProfile('us-east-1')], answer: answer('us-east-1') });
+        await same.open(s3Link);
+        expect(same.switchSession).toHaveBeenCalledWith('S');
+        expect(same.connectToFtp).not.toHaveBeenCalled();
+        // The region compared is the one resolved over the matched profile,
+        // not the link's alone (which names none and would read us-east-1).
+        const viaProfile = await launchWith({ sessions: [tabIn('eu-west-1')], profiles: [customProfile('eu-west-1')], answer: answer('eu-west-1') });
+        await viaProfile.open(s3Link);
+        expect(viaProfile.switchSession).toHaveBeenCalledWith('S');
+        expect(viaProfile.connectToFtp).not.toHaveBeenCalled();
+    });
+
+    it('refuses the link when the profile region changed while the dialog was open', async () => {
+        // The dialog showed us-east-1; the profile now resolves eu-west-1.
+        const changed = await launchWith({ sessions: [], profiles: [customProfile('eu-west-1')], answer: answer('us-east-1') });
+        await changed.open(s3Link);
+        expect(changed.connectToFtp).not.toHaveBeenCalled();
+        expect(changed.switchSession).not.toHaveBeenCalled();
+        // Unchanged: the connect runs with the confirmed region.
+        const kept = await launchWith({ sessions: [], profiles: [customProfile('us-east-1')], answer: answer('us-east-1') });
+        await kept.open(s3Link);
+        expect(kept.connectToFtp).toHaveBeenCalledTimes(1);
+    });
+
+    it('hands the confirmed folder to the connect, for a tab that connected while the dialog was open', async () => {
+        // The tab is not in the sessions the launch read: only the connect sees it.
+        const sftpLink = { kind: 'remoteUrl', origin: 'urlHandler', protocol: 'sftp', server: 'h.example', port: 22, username: 'u', initialPath: '/new' };
+        const late = await launchWith({ sessions: [], profiles: [], answer: { profileId: null, profileStart: null, folder: '/new', s3SigningRegion: null, password: 'pw', username: 'u' } });
+        await late.open(sftpLink);
+        expect(late.connectToFtp).toHaveBeenCalledWith(expect.anything(), { initialRemotePath: '/new', reusedTabFolder: '/new' });
+    });
+
+    it('opens the confirmed folder on the tab the connect reuses, not the folder the tab was left in', async () => {
+        const reusable = {
+            id: 'T', remotePath: '/old', localPath: '/home', remoteFiles: [],
+            connectionParams: { protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' },
+        };
+        const order: string[] = [];
+        const setter = (name: string) => (value: unknown) => { if (name === 'setCurrentRemotePath') order.push(`tab at ${value}`); };
+        const run = async (opts: object) => {
+            order.length = 0;
+            const connect = await load<(params: object, opts: object) => Promise<void>>('connectToFtpImpl', {
+                connectAbortEpochRef: { current: 0 }, accountChangeGeneration: () => 0, remoteConnectPhaseVersionRef: { current: 3 },
+                setTotpAutoRetry: () => undefined, totpRetryCountRef: { current: 0 }, connectionParams: {}, quickConnectDirs: { remoteDir: '', localDir: '' },
+                splitInlineHostPort, setConnectionParams: () => undefined, normalizeProviderConnectionParams: (p: object) => p,
+                logger: { debug: () => undefined }, redactServerForLog: (v: string) => v,
+                isOAuthProvider: () => false, isFourSharedProvider: () => false, backendMark: () => 0, parkActiveSession: () => undefined,
+                usesProviderApi: () => true, loadedOptionOn: () => false, notify: { error: () => order.push('error') }, t: (k: string) => k,
+                connectStartFolder, sessions: [reusable], reusesOpenTab: () => true,
+                backendReplacementSeqRef: { current: 0 }, backendTeardownsRef: { current: 0 },
+                probeAliveArgs: () => ({}), invoke: async (cmd: string) => (cmd === 'provider_probe_alive' ? true : []),
+                setActiveSessionId: setter('setActiveSessionId'), setSessions: () => undefined,
+                confirmBackendConnection: () => undefined, setIsConnected: () => undefined, setShowRemotePanel: () => undefined,
+                setShowLocalPreview: () => undefined, setShowConnectionScreen: () => undefined, setIsSyncNavigation: () => undefined,
+                setSyncBasePaths: () => undefined, setRemoteFiles: () => undefined, setCurrentRemotePath: setter('setCurrentRemotePath'),
+                setSelectedRemoteFiles: () => undefined, showHiddenFiles: false, setLocalFiles: () => undefined,
+                setCurrentLocalPath: () => undefined, fetchStorageQuota: () => undefined, quotaTabOf: () => null,
+                navigateAfterLaunch: async (path: string, protocol: string, id: string) => { order.push(`open ${path} ${protocol} on ${id}`); },
+            });
+            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, opts);
+            return [...order];
+        };
+        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['tab at /old', 'open /new sftp on T']);
+        // A connect that names no launch folder restores the tab as it was (#128-C).
+        expect(await run({})).toEqual(['tab at /old']);
     });
 });

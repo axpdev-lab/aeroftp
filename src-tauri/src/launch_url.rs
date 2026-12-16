@@ -776,8 +776,14 @@ fn endpoint_may_carry_secret(value: &str) -> bool {
     value.contains(['@', '?', '#'])
 }
 
-/// `raw` with its password and every secret-like query value masked, safe to
-/// log or show.
+/// `raw` with its password and every secret-like query value masked and its
+/// fragment removed, safe to log or show.
+///
+/// The fragment names nothing a connection uses ([`parse`] ignores it), but a
+/// link can carry a token there (`#access_token=...`). It is dropped rather
+/// than refused: every copy of a launch URL the app keeps, logs or hands the
+/// webview is this function's output, so one removal here covers every such
+/// surface, and an ordinary link with a harmless fragment still opens.
 pub fn redact(raw: &str) -> String {
     // The password is masked on the raw text first: a raw `?`, `#`, `/` or
     // `@` in it ends the authority early, and the parser then reads part of
@@ -804,6 +810,7 @@ pub fn redact(raw: &str) -> String {
                 .collect();
             url.query_pairs_mut().clear().extend_pairs(pairs);
         }
+        url.set_fragment(None);
         return url.to_string();
     }
     // Not a URL the parser takes: the password is already masked; drop the
@@ -1560,6 +1567,27 @@ mod tests {
             "{masked}"
         );
         assert_eq!(redact("sftp://u@h/p"), "sftp://u@h/p");
+        // The fragment of a URL that parses is dropped too: it may hold a
+        // token, and the link it came from still opens the same place.
+        assert_eq!(
+            redact("sftp://alice@example.com/#access_token=sentinel"),
+            "sftp://alice@example.com/"
+        );
+        assert_eq!(
+            redact("ftp://h/pub/?bucket=b#section"),
+            "ftp://h/pub/?bucket=b"
+        );
+        let with = parse("sftp://alice@example.com/srv/#access_token=sentinel").unwrap();
+        let without = parse("sftp://alice@example.com/srv/").unwrap();
+        assert_eq!(
+            (&with.host, &with.username, &with.path, with.path_given),
+            (
+                &without.host,
+                &without.username,
+                &without.path,
+                without.path_given
+            )
+        );
         // Not parseable: the user part is still masked and the query dropped.
         let masked = redact("sftp://u:hunter2@[bad/?token=x");
         assert!(

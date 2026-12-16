@@ -9133,7 +9133,7 @@ const App: React.FC = () => {
   // FTP operations
   const connectToFtpImpl = async (
     overrideParams?: ConnectionParams,
-    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string },
+    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string; reusedTabFolder?: string | null },
   ) => {
     // Snapshot the abort epoch: a Cancel on the connect listing bumps it, and
     // the branches below that swallow a failed listing (rather than throwing out
@@ -9485,6 +9485,10 @@ const App: React.FC = () => {
             } catch { /* keep the current local pane on failure */ }
             setCurrentLocalPath(reusable.localPath);
             fetchStorageQuota(protocol, reusable.connectionParams, { newConnection: true, tab: quotaTabOf(reusable) });
+            // A launch reusing this tab opens the folder it would open on a
+            // tab it found itself (`openRemoteUrlSession`): an OS link's
+            // confirmed folder, not the folder the tab was left in.
+            if (opts?.reusedTabFolder) await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id);
             return;
           }
         }
@@ -20473,8 +20477,19 @@ const App: React.FC = () => {
       }
     }
 
+    // The region an S3 connect signs with, over the profile matched now; an
+    // OS link refuses it when it is not the one its dialog showed (a profile
+    // edited while the dialog was open), and an open tab is reused only when
+    // it signs with it.
+    const launchRegion = targetProtocol === 's3' ? launchS3Location(req, matchedProfile).signingRegion : null;
+    if (urlHandlerAnswer && launchRegion !== urlHandlerAnswer.s3SigningRegion) return;
     if (launchPhase !== remoteConnectPhaseVersionRef.current) return;
-    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch));
+    // An OS link opens the folder its dialog showed, even in a tab that is
+    // elsewhere; a trusted launch that names none leaves the tab there. The
+    // same folder when the connect below finds an open tab itself (one that
+    // connected while the dialog was open).
+    const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
+    const existingSession = sessions.find(s => openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined));
 
     if (existingSession) {
       setShowConnectionScreen(false);
@@ -20482,10 +20497,7 @@ const App: React.FC = () => {
       setShowLocalPreview(false);
       if (!await switchSession(existingSession.id)) return;
       if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
-      // An OS link opens the folder its dialog showed, even in a tab that
-      // is elsewhere; a trusted launch that names none leaves the tab there.
-      const folder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
-      if (folder) await navigateAfterLaunch(folder, targetProtocol, existingSession.id);
+      if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
       return;
     }
 
@@ -20501,7 +20513,10 @@ const App: React.FC = () => {
     // link re-checks readiness once more, so a lock that arrived meanwhile
     // stops it.
     if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
-    await connectToFtp(params, { initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile) });
+    await connectToFtp(params, {
+      initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile),
+      reusedTabFolder,
+    });
   };
 
   const handleOpenRequests = async (requests: OpenRequest[]) => {

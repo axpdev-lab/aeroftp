@@ -340,7 +340,12 @@ describe('an AWS S3 profile with an empty host field matches a launch URL by its
     const session = { protocol: 's3', server: 's3.eu-west-1.amazonaws.com', port: 443, username: 'AKID', password: 'x', options: { bucket: 'b1', region: 'eu-central-1' } } as ConnectionParams;
     expect(openSessionMatchesLaunch(session, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
     const agreeing = { ...session, options: { bucket: 'b1', region: 'eu-west-1' } } as ConnectionParams;
-    expect(openSessionMatchesLaunch(agreeing, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(true);
+    // The request as the backend builds it for `s3://AKID@s3.eu-west-1.amazonaws.com/?bucket=b1`
+    // (externalS3LaunchRequests.fixture.json): the host's region and preset filled in.
+    expect(openSessionMatchesLaunch(agreeing, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1', region: 'eu-west-1' }, { providerId: 'amazon-s3' }))).toBe(true);
+    // Without them the link would connect, and the dialog would show, us-east-1:
+    // the eu-west-1 session is not the one it opens.
+    expect(openSessionMatchesLaunch(agreeing, awsReq('s3.eu-west-1.amazonaws.com', { bucket: 'b1' }))).toBe(false);
   });
 
   it('a regional host of any preset whose template spells the region conflicts with another explicit region', () => {
@@ -448,6 +453,59 @@ describe('an AWS S3 profile with an empty host field matches a launch URL by its
   });
 });
 
+describe('an S3 link is matched by the endpoint and region it connects with', () => {
+  const link = (server: string, options: OpenRequest['options'], providerId?: string): OpenRequest => ({
+    kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+    protocol: 's3', server, username: 'KEY', port: 443, providerId, options,
+  } as OpenRequest);
+  const open = (server: string, options: ConnectionParams['options'], providerId?: string): ConnectionParams => ({
+    protocol: 's3', server, port: 443, username: 'KEY', password: 'x', providerId, options,
+  } as ConnectionParams);
+  const stored = (host: string, options: ServerProfile['options'], providerId?: string): ServerProfile => ({
+    id: 'w', name: 'W', protocol: 's3', host, port: 443, username: 'KEY', providerId, options,
+  } as ServerProfile);
+
+  it('reads the region of an explicit endpoint, not of the inactive server host', () => {
+    // The backend fills `region` from the endpoint (`s3_endpoint_region`), not from the server.
+    const viaEndpoint = link('s3.eu-central-2.wasabisys.com', { bucket: 'b1', endpoint: 'https://s3.eu-west-1.wasabisys.com', region: 'eu-west-1' }, 'wasabi');
+    expect(launchS3RegionConflict(viaEndpoint)).toBeNull();
+    const profileOptions = { bucket: 'b1', endpoint: 'https://s3.eu-west-1.wasabisys.com', region: 'eu-west-1' };
+    expect(savedProfileMatchesLaunch(stored('s3.eu-central-2.wasabisys.com', profileOptions, 'wasabi'), viaEndpoint)).toBe(true);
+    expect(openSessionMatchesLaunch(open('s3.eu-central-2.wasabisys.com', profileOptions, 'wasabi'), viaEndpoint)).toBe(true);
+    // An AWS regional endpoint behind the global server reads the same way.
+    const awsEndpoint = link('s3.amazonaws.com', { bucket: 'b1', endpoint: 'https://s3.eu-west-1.amazonaws.com', region: 'eu-west-1' }, 'amazon-s3');
+    expect(launchS3RegionConflict(awsEndpoint)).toBeNull();
+  });
+
+  it('still flags a link whose active host and explicit region disagree', () => {
+    // The endpoint is the active host: its region against the stated one.
+    const endpointConflict = link('s3.eu-central-2.wasabisys.com', { bucket: 'b1', endpoint: 'https://s3.eu-west-1.wasabisys.com', region: 'us-east-1' }, 'wasabi');
+    expect(launchS3RegionConflict(endpointConflict)).toEqual({ hostRegion: 'eu-west-1', region: 'us-east-1' });
+    const profileOptions = { bucket: 'b1', endpoint: 'https://s3.eu-west-1.wasabisys.com', region: 'us-east-1' };
+    expect(savedProfileMatchesLaunch(stored('s3.eu-central-2.wasabisys.com', profileOptions, 'wasabi'), endpointConflict)).toBe(false);
+    expect(openSessionMatchesLaunch(open('s3.eu-central-2.wasabisys.com', profileOptions, 'wasabi'), endpointConflict)).toBe(false);
+    // Without an endpoint the server host is the active one, as before.
+    const hostConflict = link('s3.eu-central-2.wasabisys.com', { bucket: 'b1', region: 'us-east-1' }, 'wasabi');
+    expect(launchS3RegionConflict(hostConflict)).toEqual({ hostRegion: 'eu-central-2', region: 'us-east-1' });
+    expect(savedProfileMatchesLaunch(stored('s3.eu-central-2.wasabisys.com', { bucket: 'b1' }, 'wasabi'), hostConflict)).toBe(false);
+  });
+
+  it('never reuses an open custom-S3 session that signs with another region than the launch', () => {
+    // A custom host names no region: the host alone cannot tell the two apart.
+    const req = link('objects.example.test', { bucket: 'b1' });
+    expect(launchS3Location(req).signingRegion).toBe('us-east-1');
+    expect(openSessionMatchesLaunch(open('objects.example.test', { bucket: 'b1', region: 'eu-west-1' }), req)).toBe(false);
+    expect(openSessionMatchesLaunch(open('objects.example.test', { bucket: 'b1' }), req)).toBe(true);
+    expect(openSessionMatchesLaunch(open('objects.example.test', { bucket: 'b1', region: 'us-east-1' }), req)).toBe(true);
+    // The region the caller confirmed over the matched profile is the one compared.
+    expect(openSessionMatchesLaunch(open('objects.example.test', { bucket: 'b1', region: 'eu-west-1' }), req, undefined, 'eu-west-1')).toBe(true);
+    expect(openSessionMatchesLaunch(open('objects.example.test', { bucket: 'b1' }), req, undefined, 'eu-west-1')).toBe(false);
+    // Other protocols carry no region.
+    const sftp = { kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true, protocol: 'sftp', server: 'h.example', username: 'u' } as OpenRequest;
+    expect(openSessionMatchesLaunch({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '' } as ConnectionParams, sftp, undefined, 'eu-west-1')).toBe(true);
+  });
+});
+
 describe('a shared AWS region never makes two hosts one endpoint', () => {
   // Hosts that spell the same region are still distinct endpoints unless both
   // are the S3 service endpoint of that region: two virtual-hosted buckets,
@@ -532,8 +590,10 @@ describe('launchFolderToOpen', () => {
     // with no folder carries none (open_request.rs) and leaves the tab where
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
-    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;(\s*\/\/[^\n]*)*\s*const folder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchFolderToOpen\(req\.initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, targetProtocol, existingSession\.id\);/);
-    expect(remote).toContain('await connectToFtp(params, { initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile) });');
+    expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
+    expect(remote).toMatch(/if \(!await switchSession\(existingSession\.id\)\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    // The same folder for a tab the connect itself finds and reuses.
+    expect(remote).toMatch(/await connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*\}\);/);
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);
@@ -557,7 +617,7 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain("if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;");
     expect(remote).toContain('options: launchOptions,');
     expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
-    expect(remote).toContain('openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch)');
+    expect(remote).toContain('openSessionMatchesLaunch(s.connectionParams, req, params.options?.githubBranch, launchRegion ?? undefined)');
     expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');

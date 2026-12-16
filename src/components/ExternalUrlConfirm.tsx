@@ -30,6 +30,10 @@ export interface ExternalUrlConfirmAnswer {
    *  launch opens: on the fresh connection's start and in an already open
    *  tab alike, so consent never covers a folder other than the one shown. */
   folder: string;
+  /** For an S3 link, the signing region the dialog showed (null for any
+   *  other protocol): the caller refuses the link if the fresh profile now
+   *  resolves another one, and reuses only a session that signs with it. */
+  s3SigningRegion: string | null;
   password: string;
   username: string;
 }
@@ -151,6 +155,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
             profileId: matchedProfileId ?? null,
             profileStart: matchedProfileStart ?? null,
             folder,
+            s3SigningRegion: s3Region,
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,
@@ -216,7 +221,10 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                     </button>
                 </div>
                 {/* A focusable named region, so a keyboard user can scroll a
-                    long destination with the arrow and page keys. */}
+                    long destination with the arrow and page keys. Everything
+                    whose length comes from the link or a profile (the region
+                    a link states, a profile's name) lives in here, so it can
+                    never push the action row out of a short viewport. */}
                 <div
                     data-external-url-destination
                     role="region"
@@ -224,6 +232,12 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                     aria-labelledby="external-url-confirm-title"
                     className="flex-1 min-h-0 overflow-y-auto px-5 pt-4 pb-3"
                 >
+                    {regionConflict && (
+                        <p data-external-url-region-conflict className="flex items-start gap-1.5 mb-3 text-xs text-amber-600 dark:text-amber-400">
+                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+                            <span className="min-w-0 break-all">{t('urlHandlers.regionConflict', { hostRegion: regionConflict.hostRegion, region: regionConflict.region })}</span>
+                        </p>
+                    )}
                     <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
                         {rows.map(([label, value]) => (
                             <React.Fragment key={label}>
@@ -232,23 +246,17 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
                             </React.Fragment>
                         ))}
                     </dl>
+                    {matchedProfileName && (
+                        <p className="mt-3 text-xs text-gray-600 dark:text-gray-300 break-all">
+                            {t('urlHandlers.saved')}: <span className="font-medium">{matchedProfileName}</span>
+                        </p>
+                    )}
                 </div>
                 <div className="shrink-0 px-5 pb-4 space-y-3 empty:hidden">
                     {insecure && (
                         <p className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
                             <AlertTriangle size={13} className="mt-0.5 shrink-0" />
                             <span>{t('urlHandlers.insecure')}</span>
-                        </p>
-                    )}
-                    {regionConflict && (
-                        <p data-external-url-region-conflict className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
-                            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
-                            <span>{t('urlHandlers.regionConflict', { hostRegion: regionConflict.hostRegion, region: regionConflict.region })}</span>
-                        </p>
-                    )}
-                    {matchedProfileName && (
-                        <p className="text-xs text-gray-600 dark:text-gray-300">
-                            {t('urlHandlers.saved')}: <span className="font-medium">{matchedProfileName}</span>
                         </p>
                     )}
                     {!hasMatchedProfile && (

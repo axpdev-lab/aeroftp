@@ -356,8 +356,9 @@ fn desktop_main_value<'a>(content: &'a str, key: &str) -> Option<&'a str> {
 
 /// True when the main group's `Exec` runs AeroFTP and passes it URLs: the
 /// shell-open flag with the `%U` field code, or the URL-handler flag with a
-/// URL code.
-#[cfg(target_os = "linux")]
+/// URL code. The installed-copy check is
+/// [`effective_entry_opens_this_install`]; this form is what the tests read.
+#[cfg(all(target_os = "linux", test))]
 fn desktop_entry_handles_urls(content: &str) -> bool {
     desktop_entry_handles_urls_for(content, &own_executables())
 }
@@ -626,20 +627,55 @@ fn file_name_of(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Whether the effective entry of an installed desktop id passes URLs to
+/// this installed copy: [`desktop_entry_handles_urls`], except an entry
+/// that starts an `AeroFTP*.AppImage` other than this process's own file,
+/// which hands the links to that AppImage (a local entry shadowing the
+/// package's id with an AppImage's `Exec`).
 #[cfg(target_os = "linux")]
-fn effective_entry_handles_urls(id: &str, dirs: &[PathBuf]) -> bool {
+fn effective_entry_opens_this_install(id: &str, dirs: &[PathBuf]) -> bool {
+    let own = own_executables();
     effective_desktop_path(id, dirs)
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .is_some_and(|content| desktop_entry_handles_urls(&content))
+        .is_some_and(|content| {
+            desktop_entry_handles_urls_for(&content, &own)
+                && !desktop_main_exec_args(&content)
+                    .is_some_and(|args| exec_starts_another_appimage(&args, &own))
+        })
 }
 
-/// Our installed desktop ids whose effective entry passes URLs to AeroFTP.
+/// Whether an `Exec` line (split into arguments) starts an `AeroFTP*.AppImage`
+/// file, directly or after an `env` prefix, that is not one of `own`.
+#[cfg(target_os = "linux")]
+fn exec_starts_another_appimage(args: &[String], own: &[String]) -> bool {
+    let Some((first, rest)) = args.split_first() else {
+        return false;
+    };
+    let program = if file_name_of(first) == "env" {
+        match env_command(rest).and_then(<[String]>::first) {
+            Some(program) => program,
+            None => return false,
+        }
+    } else {
+        first
+    };
+    let literal = desktop_exec_literal(program);
+    file_name_of(program)
+        .to_ascii_lowercase()
+        .ends_with(".appimage")
+        && !own
+            .iter()
+            .any(|path| Some(path.as_str()) == literal.as_deref())
+}
+
+/// Our installed desktop ids whose effective entry passes URLs to this
+/// installed copy ([`effective_entry_opens_this_install`]).
 #[cfg(target_os = "linux")]
 fn verified_linux_desktop_ids(dirs: &[PathBuf]) -> Vec<&'static str> {
     LINUX_DESKTOP_IDS
         .iter()
         .copied()
-        .filter(|id| effective_entry_handles_urls(id, dirs))
+        .filter(|id| effective_entry_opens_this_install(id, dirs))
         .collect()
 }
 
@@ -860,15 +896,40 @@ fn make_appimage_default(
     set_default(&desktop_id, scheme)
 }
 
+/// Whether `handler`, the desktop id the XDG default names for a scheme,
+/// opens links in this copy of AeroFTP. A running AppImage counts only its
+/// own id ([`appimage_desktop_id`]) whose effective entry launches exactly
+/// this file ([`desktop_entry_launches_appimage`], the check registration
+/// uses): another AppImage's entry passes URLs to AeroFTP too, but to that
+/// copy, so this one still offers Make default. Any other install counts
+/// only its verified installed ids: an AppImage's entry opens that AppImage,
+/// not this install, which then still offers Make default as well.
+#[cfg(target_os = "linux")]
+fn handler_opens_this_copy(
+    handler: &str,
+    appimage: Option<&Path>,
+    dirs: &[PathBuf],
+    verified: &[&str],
+) -> bool {
+    match appimage {
+        Some(appimage) => {
+            handler == appimage_desktop_id(appimage)
+                && effective_desktop_path(handler, dirs)
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_some_and(|content| desktop_entry_launches_appimage(&content, appimage))
+        }
+        None => verified.contains(&handler),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn os_info_for_scheme(scheme: &str) -> OsInfo {
     let current_handler = xdg_mime_query_default(scheme);
     let dirs = linux_application_dirs();
     let verified = verified_linux_desktop_ids(&dirs);
+    let appimage = current_appimage();
     let is_default = current_handler.as_deref().is_some_and(|handler| {
-        verified.contains(&handler)
-            || (handler.starts_with(APPIMAGE_DESKTOP_ID_PREFIX)
-                && effective_entry_handles_urls(handler, &dirs))
+        handler_opens_this_copy(handler, appimage.as_deref(), &dirs, &verified)
     });
     if linux_is_sandbox() {
         // A sandboxed install cannot change the host default, and its exports
@@ -879,7 +940,7 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
             managed_by: "sandbox".to_string(),
             can_make_default: false,
         }
-    } else if current_appimage().is_some() {
+    } else if appimage.is_some() {
         OsInfo {
             current_handler,
             is_default,
@@ -1177,19 +1238,26 @@ fn aumid_in_family(aumid: &str, family: &str) -> bool {
         .is_some_and(|(owner, app)| owner.eq_ignore_ascii_case(family) && !app.is_empty())
 }
 
-/// Whether a UserChoice ProgID is AeroFTP's: one of the classic ProgIDs
-/// ([`windows_prog_id_is_ours`]), or, in a packaged build whose package
-/// family is `msix_family`, the ProgID MSIX generated for it, recognized by
-/// the `Application\AppUserModelID` that `read_aumid` returns for it. A
+/// Whether a UserChoice ProgID opens links in this build. A classic build
+/// (`packaged` false) recognizes its own ProgIDs
+/// ([`windows_prog_id_is_ours`]). A packaged (MSIX) build recognizes only the
+/// ProgID MSIX generated for its package family `msix_family`, by the
+/// `Application\AppUserModelID` that `read_aumid` returns for it: the
+/// classic `AeroFTP.Url` launches the classic executable, not the package,
+/// and a packaged build whose family cannot be read recognizes nothing. A
 /// ProgID with a path separator would name another key and is not read.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_choice_is_ours(
     prog: &str,
+    packaged: bool,
     msix_family: Option<&str>,
     read_aumid: impl FnOnce(&str) -> Option<String>,
 ) -> bool {
-    if windows_prog_id_is_ours(prog) {
-        return true;
+    // A classic ProgID launches the classic executable: this build's only
+    // when it is not packaged, whatever its key says.
+    let classic = windows_prog_id_is_ours(prog);
+    if !packaged || classic {
+        return !packaged && classic;
     }
     let Some(family) = msix_family else {
         return false;
@@ -1205,21 +1273,23 @@ fn windows_choice_is_ours(
 /// the default only for a `portable` build whose registered command is
 /// exactly its own (`portable_command_is_current`, read only then): an
 /// installed or packaged build never counts it, whether that copy still
-/// runs or its executable is gone. The other AeroFTP ProgIDs
-/// ([`windows_choice_is_ours`]) launch an installed or packaged copy, never
-/// a portable one, so they do not count for a portable build.
+/// runs or its executable is gone. The other AeroFTP ProgIDs launch an
+/// installed copy (`AeroFTP.Url`) or the package (its MSIX ProgID), each
+/// counted only by that build ([`windows_choice_is_ours`], told apart by
+/// `packaged`), never by a portable one.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn windows_choice_is_default(
     prog: &str,
     portable: bool,
     portable_command_is_current: impl FnOnce() -> bool,
+    packaged: bool,
     msix_family: Option<&str>,
     read_aumid: impl FnOnce(&str) -> Option<String>,
 ) -> bool {
     if prog.eq_ignore_ascii_case(WINDOWS_PORTABLE_PROG_ID) {
         return portable && portable_command_is_current();
     }
-    !portable && windows_choice_is_ours(prog, msix_family, read_aumid)
+    !portable && windows_choice_is_ours(prog, packaged, msix_family, read_aumid)
 }
 
 /// The package family of the running executable when it is MSIX-packaged.
@@ -1325,6 +1395,7 @@ fn os_info_for_scheme(scheme: &str) -> OsInfo {
                         == PortableCommand::Current
                 })
             },
+            packaged,
             windows_msix_family().as_deref(),
             windows_prog_aumid,
         )
@@ -2011,21 +2082,43 @@ mod tests {
             registry(prog)
         };
         let family = Some(family.as_str());
-        assert!(windows_choice_is_ours(ours_prog, family, read));
-        assert!(!windows_choice_is_ours(foreign_prog, family, read));
-        assert!(!windows_choice_is_ours(no_aumid_prog, family, read));
+        assert!(windows_choice_is_ours(ours_prog, true, family, read));
+        assert!(!windows_choice_is_ours(foreign_prog, true, family, read));
+        assert!(!windows_choice_is_ours(no_aumid_prog, true, family, read));
         assert_eq!(*reads.borrow(), [ours_prog, foreign_prog, no_aumid_prog]);
-        // The classic ProgIDs are ours without a registry read.
+        // The classic ProgIDs are the classic build's, without a registry
+        // read.
         for classic in ["AeroFTP.Url", "AeroFTP.Url.Portable"] {
-            assert!(windows_choice_is_ours(classic, family, read));
-            assert!(windows_choice_is_ours(classic, None, read));
+            assert!(windows_choice_is_ours(classic, false, None, read));
+            assert!(windows_choice_is_ours(classic, false, family, read));
         }
         assert_eq!(reads.borrow().len(), 3);
-        // Outside a package, or for a ProgID naming another key, nothing is
-        // read and the generated ProgID is not ours.
-        assert!(!windows_choice_is_ours(ours_prog, None, read));
-        assert!(!windows_choice_is_ours(r"AppX\..\Other", family, read));
-        assert!(!windows_choice_is_ours("", family, read));
+        // The packaged build does not take them: `AeroFTP.Url` launches the
+        // classic executable, not the package, whether or not the family is
+        // known, and even if its key claimed the family's AUMID.
+        let claims_family = |_: &str| family.map(|family| format!("{family}!App"));
+        for classic in ["AeroFTP.Url", "aeroftp.url", "AeroFTP.Url.Portable"] {
+            assert!(!windows_choice_is_ours(
+                classic,
+                true,
+                family,
+                claims_family
+            ));
+            assert!(!windows_choice_is_ours(classic, true, None, claims_family));
+        }
+        // A classic build never takes the generated ProgID; a packaged build
+        // whose family cannot be read takes none; a ProgID naming another key
+        // is not read.
+        assert!(!windows_choice_is_ours(ours_prog, false, family, read));
+        assert!(!windows_choice_is_ours(ours_prog, false, None, read));
+        assert!(!windows_choice_is_ours(ours_prog, true, None, read));
+        assert!(!windows_choice_is_ours(
+            r"AppX\..\Other",
+            true,
+            family,
+            read
+        ));
+        assert!(!windows_choice_is_ours("", true, family, read));
         assert_eq!(reads.borrow().len(), 3);
     }
 
@@ -2046,12 +2139,12 @@ mod tests {
         // whether the portable executable still runs or was removed, and it
         // never reads the portable registration to decide.
         for prog in ["AeroFTP.Url.Portable", "aeroftp.url.portable"] {
-            for msix in [None, Some(family)] {
+            for (packaged, msix) in [(false, None), (true, Some(family))] {
                 assert!(!windows_choice_is_default(
-                    prog, false, stale, msix, no_aumid
+                    prog, false, stale, packaged, msix, no_aumid
                 ));
                 assert!(!windows_choice_is_default(
-                    prog, false, current, msix, no_aumid
+                    prog, false, current, packaged, msix, no_aumid
                 ));
             }
         }
@@ -2061,6 +2154,7 @@ mod tests {
             "AeroFTP.Url.Portable",
             true,
             current,
+            false,
             None,
             no_aumid
         ));
@@ -2068,16 +2162,18 @@ mod tests {
             "AeroFTP.Url.Portable",
             true,
             stale,
+            false,
             None,
             no_aumid
         ));
         assert_eq!(probes.get(), 2);
         // The installed ProgID launches the installed copy: the default for
-        // an installed build, not for a portable one.
+        // an installed build, not for a portable or a packaged one.
         assert!(windows_choice_is_default(
             "AeroFTP.Url",
             false,
             current,
+            false,
             None,
             no_aumid
         ));
@@ -2085,6 +2181,7 @@ mod tests {
             "AeroFTP.Url",
             true,
             current,
+            false,
             None,
             no_aumid
         ));
@@ -2095,16 +2192,29 @@ mod tests {
             msix_prog,
             false,
             current,
+            true,
             Some(family),
             aumid
         ));
         assert!(!windows_choice_is_default(
-            msix_prog, false, current, None, aumid
+            "AeroFTP.Url",
+            false,
+            current,
+            true,
+            Some(family),
+            aumid
+        ));
+        assert!(!windows_choice_is_default(
+            msix_prog, false, current, true, None, aumid
+        ));
+        assert!(!windows_choice_is_default(
+            msix_prog, false, current, false, None, aumid
         ));
         assert!(!windows_choice_is_default(
             "OtherApp.Url",
             false,
             current,
+            true,
             Some(family),
             no_aumid
         ));
@@ -2302,6 +2412,39 @@ mod tests {
             "\"/home/user/b/AeroFTP.AppImage\" --desktop-open %U"
         );
         assert_eq!(defaults.borrow().len(), 2);
+        // Each copy reports Default only for the scheme that opens in it:
+        // FTP opens the first copy, so the second offers Make default for
+        // it, though the first copy's entry passes URLs to AeroFTP too.
+        let reports_default = |appimage: &Path, scheme: &str| {
+            let handler = defaults.borrow()[&format!("x-scheme-handler/{scheme}")].clone();
+            handler_opens_this_copy(&handler, Some(appimage), &dirs, &[])
+        };
+        assert!(reports_default(first, "ftp"));
+        assert!(!reports_default(second, "ftp"));
+        assert!(reports_default(second, "sftp"));
+        assert!(!reports_default(first, "sftp"));
+        // Nor does an installed AeroFTP's id count for a running AppImage.
+        assert!(!handler_opens_this_copy(
+            "app.aeroftp.AeroFTP.desktop",
+            Some(first),
+            &dirs,
+            &["app.aeroftp.AeroFTP.desktop"]
+        ));
+        // An installed copy (no AppImage) counts its own verified id only:
+        // an AppImage's entry opens that AppImage, so the installed copy
+        // still offers Make default for the scheme.
+        assert!(!handler_opens_this_copy(
+            &ftp_id,
+            None,
+            &dirs,
+            &["app.aeroftp.AeroFTP.desktop"]
+        ));
+        assert!(handler_opens_this_copy(
+            "app.aeroftp.AeroFTP.desktop",
+            None,
+            &dirs,
+            &["app.aeroftp.AeroFTP.desktop"]
+        ));
         // The same copy keeps its id when it takes another scheme.
         make_appimage_default(first, "s3", &schemes, apps.path(), &dirs, set).unwrap();
         assert_eq!(defaults.borrow()["x-scheme-handler/s3"], ftp_id);
@@ -2315,6 +2458,9 @@ mod tests {
         assert!(make_appimage_default(first, "scp", &schemes, apps.path(), &dirs, set).is_err());
         assert!(!defaults.borrow().contains_key("x-scheme-handler/scp"));
         assert!(exec_for("ftp").1.starts_with("other"));
+        // The id alone is not enough: its effective entry now launches
+        // something else, so the first copy no longer reports Default.
+        assert!(!reports_default(first, "ftp"));
         // An entry shadowed earlier in the search order is not assigned.
         let earlier = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2481,6 +2627,32 @@ mod tests {
         )
         .unwrap();
         assert!(verified_linux_desktop_ids(&dirs).contains(&id));
+        // A local entry at the package's id that starts an AeroFTP AppImage
+        // hands links to that AppImage: the id is not this install's then,
+        // directly or behind `env`.
+        for exec in [
+            "/opt/AeroFTP.AppImage --desktop-open %U",
+            "env APPIMAGELAUNCHER_DISABLE=1 /opt/AeroFTP.AppImage --desktop-open %U",
+        ] {
+            std::fs::write(
+                first.path().join(id),
+                format!("[Desktop Entry]\nExec={exec}\n"),
+            )
+            .unwrap();
+            assert!(!verified_linux_desktop_ids(&dirs).contains(&id), "{exec}");
+        }
+        // This process's own file still counts, whatever its name.
+        let own = vec!["/opt/AeroFTP.AppImage".to_string()];
+        let args = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        assert!(!exec_starts_another_appimage(
+            &args("/opt/AeroFTP.AppImage %U"),
+            &own
+        ));
+        assert!(exec_starts_another_appimage(
+            &args("/home/u/AeroFTP-4.AppImage %U"),
+            &own
+        ));
+        assert!(!exec_starts_another_appimage(&args("aeroftp %U"), &own));
         assert_eq!(effective_desktop_path("missing.desktop", &dirs), None);
     }
 

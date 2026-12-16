@@ -267,11 +267,20 @@ describe('FileAssociationsPanel protocol links (URL handlers)', () => {
         // ...the recovery read settles and the apply error is reported...
         await act(async () => { reads[0].resolve(structuredClone(handlers)); });
         expect(applyError()).toBe('xdg-mime failed');
-        // ...and the Refresh succeeding afterwards keeps it.
-        await act(async () => { reads[1].resolve(structuredClone(handlers)); });
+        // ...while the rows shown are not yet the OS state: the Refresh that
+        // superseded the recovery read is still running, so nothing is actionable.
+        expect(toggles().every(t => t.disabled)).toBe(true);
+        expect(buttonIn(rowOf('sftp'), 'urlHandlers.makeDefault')!.disabled).toBe(true);
+        // ...and the Refresh succeeding afterwards, with a changed catalog,
+        // keeps the error and makes the rows it shows actionable again.
+        const changed = catalog().map(h => h.scheme === 'sftp' ? { ...h, enabled: true, currentHandler: 'Changed SSH app' } : h);
+        await act(async () => { reads[1].resolve(structuredClone(changed)); });
         expect(applyError()).toBe('xdg-mime failed');
         expect(statusError()).toBeNull();
         expect(rows()).toHaveLength(3);
+        expect(rowOf('sftp').textContent).toContain('Changed SSH app');
+        expect(toggles().map(t => t.disabled)).toEqual([false, false, false]);
+        expect(buttonIn(rowOf('sftp'), 'urlHandlers.makeDefault')!.disabled).toBe(false);
 
         // An explicit Refresh started after the recovery ended clears it.
         await clickRefresh();

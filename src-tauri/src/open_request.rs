@@ -2185,6 +2185,84 @@ mod tests {
         assert_eq!(external_url("not-a-url"), None);
     }
 
+    /// What this module logs, for the assertions on the lines [`deliver`]
+    /// writes. The process has one logger: the capture installs once and
+    /// keeps only this module's records, so a parallel test's lines do not
+    /// mix in. If another logger was installed first nothing is captured, and
+    /// the test that reads it fails on the line it expects instead of passing
+    /// on an empty capture.
+    static DELIVERY_LOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+    struct DeliveryLog;
+
+    impl log::Log for DeliveryLog {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.target() == module_path!().trim_end_matches("::tests") {
+                if let Ok(mut buffer) = DELIVERY_LOG.lock() {
+                    use std::fmt::Write;
+                    let _ = writeln!(buffer, "{}", record.args());
+                }
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    fn install_delivery_log_capture() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = log::set_logger(&DeliveryLog);
+            log::set_max_level(log::max_level().max(log::LevelFilter::Info));
+        });
+        DELIVERY_LOG.lock().unwrap().clear();
+    }
+
+    /// A link's fragment can carry a token (`#access_token=...`). Through
+    /// every builder that keeps the URL (the OS handler route, the command
+    /// line, the Connect to URL dialog) it reaches neither the line
+    /// [`deliver`] logs nor the JSON the webview drains with
+    /// [`take_open_requests`], and the link still opens its destination.
+    #[test]
+    fn a_launch_url_fragment_reaches_neither_the_delivery_log_nor_the_webview() {
+        let _guard = crate::test_env::lock();
+        let (_dir, _root) = isolated_data_root();
+        let sentinel = "fragment-sentinel-7c41";
+        let raw = format!("sftp://alice@fragment.example.com/srv/#access_token={sentinel}");
+        let requests = with_env(SFTP_SECRET_VARS, &[], || {
+            vec![
+                external_url(&raw).expect("an ordinary link with a fragment opens"),
+                parse_remote_url(&raw).expect("the command line opens it"),
+                launch_url_request(&raw, None).expect("the dialog opens it"),
+            ]
+        });
+        PENDING.lock().unwrap().clear();
+        EXTERNAL_PENDING.lock().unwrap().clear();
+        install_delivery_log_capture();
+        let app = tauri::test::mock_app();
+        deliver(app.handle(), requests);
+        let logged = DELIVERY_LOG.lock().unwrap().clone();
+        assert!(!logged.contains(sentinel), "{logged}");
+        assert_eq!(
+            logged
+                .matches("OS open request: RemoteUrl (sftp://alice@fragment.example.com/srv/")
+                .count(),
+            3,
+            "every delivery is logged: {logged}"
+        );
+        let taken = tauri::async_runtime::block_on(take_open_requests());
+        assert_eq!(taken.len(), 3);
+        let json = serde_json::to_string(&taken).unwrap();
+        assert!(!json.contains(sentinel), "{json}");
+        assert!(!json.contains("access_token"), "{json}");
+        for request in &taken {
+            assert_eq!(request.server.as_deref(), Some("fragment.example.com"));
+            assert_eq!(request.initial_path.as_deref(), Some("/srv/"));
+            assert_eq!(request.path, "sftp://alice@fragment.example.com/srv/");
+        }
+    }
+
     #[test]
     fn an_external_url_of_a_disabled_scheme_is_refused_before_alias_resolution() {
         let _guard = crate::test_env::lock();

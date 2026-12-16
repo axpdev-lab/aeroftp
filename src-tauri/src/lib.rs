@@ -18365,12 +18365,87 @@ fn should_show_splash(autostart_launch: bool) -> bool {
     !autostart_launch
 }
 
+/// Whether a boot attempt builds the splash: the first start does, unless it
+/// is an OS autostart launch ([`should_show_splash`]). A retried boot builds
+/// none once an earlier attempt built one (`splash_created`), nor once the
+/// startup finisher was claimed (`startup_finish_claimed`): an attempt that
+/// failed after the main window existed leaves that window free to run
+/// `app_ready`, and a splash built after it would wait on "Almost ready..."
+/// for a finisher that never runs again.
+fn should_create_splash(
+    autostart_launch: bool,
+    splash_created: bool,
+    startup_finish_claimed: bool,
+) -> bool {
+    should_show_splash(autostart_launch) && !splash_created && !startup_finish_claimed
+}
+
 #[cfg(test)]
 mod startup_splash_tests {
     #[test]
     fn autostart_never_creates_a_splash_window() {
         assert!(!super::should_show_splash(true));
         assert!(super::should_show_splash(false));
+    }
+
+    #[test]
+    fn a_splash_is_built_only_by_a_first_start_that_has_not_finished() {
+        assert!(super::should_create_splash(false, false, false));
+        assert!(!super::should_create_splash(true, false, false));
+        assert!(!super::should_create_splash(false, true, false));
+        assert!(!super::should_create_splash(false, false, true));
+        // `boot_app` decides with the process's own splash and finisher
+        // state, so the property the boot tests pin is the one it runs.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let decision = boot
+            .find("let show_splash = should_create_splash(")
+            .expect("boot_app decides the splash through should_create_splash");
+        let call = &boot[decision..decision + boot[decision..].find(");").unwrap()];
+        assert!(call.contains("is_autostart_launch()"), "{call}");
+        assert!(call.contains("SPLASH_CREATED_AT.get().is_some()"), "{call}");
+        assert!(
+            call.contains("STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)"),
+            "{call}"
+        );
+        // The menu such a retried boot builds is installed by the boot itself
+        // once the startup has finished, with the menu bar as Settings left it.
+        let kept = boot
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("boot_app keeps its menu aside");
+        let after = &boot[kept..kept + 1200];
+        let late = after
+            .find("if APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("boot_app checks whether the startup already finished");
+        let late = &after[late..];
+        assert!(late.contains("install_deferred_app_menu(app);"), "{late}");
+        assert!(
+            late.contains("MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst)"),
+            "{late}"
+        );
+        let finish = &src[src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup")..];
+        assert!(finish.contains("install_deferred_app_menu(&app_main);"));
+        // The labels the frontend sent before any boot kept a menu aside are
+        // kept, not dropped: rebuild_menu keeps that menu itself.
+        let rebuild = &src[src
+            .find(concat!("fn ", "rebuild_menu_on_main("))
+            .expect("rebuild_menu_on_main is defined")..];
+        let rebuild = &rebuild[..rebuild.find("\n}\n").unwrap()];
+        let deferred = &rebuild[rebuild
+            .find("if !APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("rebuild_menu_on_main defers before app_ready")..];
+        let keep = deferred
+            .find("*guard = Some(menu);")
+            .expect("an existing slot takes the menu");
+        let manage = deferred
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("a missing slot is created with the menu");
+        assert!(keep < manage && manage < deferred.find("relabel_installed_menu").unwrap());
     }
 
     #[test]
@@ -18617,17 +18692,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
             // 3. Splash is dead: safe to set the global app menu.
-            if let Some(deferred) =
-                app_main.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
-            {
-                if let Ok(mut guard) = deferred.lock() {
-                    if let Some(menu) = guard.take() {
-                        let _ = app_main.set_menu(menu);
-                        strip_menu_from_secondary_windows(&app_main);
-                        info!("App menu set (deferred)");
-                    }
-                }
-            }
+            install_deferred_app_menu(&app_main);
 
             // 4. Restore saved size/position/maximized state, then show the main
             // window without a menu unless Settings turned the bar on
@@ -18663,6 +18728,25 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
                 });
             }
         });
+    }
+}
+
+/// Step 3 of the startup: the app menu `boot_app` built and kept aside, set
+/// globally once the splash is gone, then taken off the secondary windows.
+/// Also run by a boot that keeps its menu aside after the startup already
+/// finished. Runs on the main thread; a menu already installed is not set
+/// again.
+fn install_deferred_app_menu(app: &tauri::AppHandle) {
+    if let Some(deferred) =
+        app.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
+    {
+        if let Ok(mut guard) = deferred.lock() {
+            if let Some(menu) = guard.take() {
+                let _ = app.set_menu(menu);
+                strip_menu_from_secondary_windows(app);
+                info!("App menu set (deferred)");
+            }
+        }
     }
 }
 
@@ -19068,6 +19152,12 @@ fn rebuild_menu_on_main(
             if let Ok(mut guard) = deferred.lock() {
                 *guard = Some(menu);
             }
+        } else {
+            // No boot has kept its menu aside yet (an on-demand boot that
+            // failed before that point): keep this one, with the labels the
+            // frontend sent. The finisher installs it, and a retried boot's
+            // own `manage` of its untranslated menu is then a no-op.
+            app.manage(std::sync::Mutex::new(Some(menu)));
         }
     } else {
         // The app menu is installed: give its items the new labels in place.
@@ -35513,9 +35603,13 @@ fn boot_app(
     // The main window was built earlier with `visible(false)` and stays
     // hidden until the frontend signals readiness via the `app_ready`
     // command. An OS autostart launch must not present the splash window,
-    // and a retried boot does not build a second one.
-    let show_splash =
-        should_show_splash(is_autostart_launch()) && SPLASH_CREATED_AT.get().is_none();
+    // and a retried boot builds none after an earlier one or after the
+    // startup was finished (see `should_create_splash`).
+    let show_splash = should_create_splash(
+        is_autostart_launch(),
+        SPLASH_CREATED_AT.get().is_some(),
+        STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst),
+    );
     if show_splash {
         let splash_url = {
             // In dev the splash follows the configured `devUrl`, joined the
@@ -35579,7 +35673,7 @@ fn boot_app(
         SPLASH_CREATED_AT.get_or_init(std::time::Instant::now);
         info!("Splash screen created");
     } else {
-        info!("Splash screen skipped for OS autostart launch");
+        info!("Splash screen skipped (OS autostart launch, or a retried boot)");
     }
 
     // Build menu but do NOT set it globally yet: GTK applies global menus
@@ -35603,6 +35697,19 @@ fn boot_app(
         ],
     )?;
     app.manage(std::sync::Mutex::new(Some(menu)));
+    // A boot retried after the startup already finished (an earlier attempt
+    // failed before this point, then app_ready ran with no menu to install)
+    // installs its menu itself: no finisher will run again. This boot runs on
+    // the main thread, as the finisher's install does, so the two never
+    // interleave: before the finisher ran, the finisher takes the menu.
+    if APP_READY_DONE.load(Ordering::SeqCst) {
+        install_deferred_app_menu(app);
+        if let Some(main_window) = app.get_webview_window("main") {
+            if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+                let _ = main_window.remove_menu();
+            }
+        }
+    }
 
     // Safety timeout: if the frontend does not signal app_ready within 10
     // seconds, finish the startup anyway through the same sequence as
@@ -41927,6 +42034,75 @@ mod start_refusal_tests {
         // Booted, with its main window: nothing more to do.
         assert!(!schedule_app_boot(&host, state, boot.run(state)));
         assert_eq!(boot.attempts().len(), 2);
+    }
+
+    // A boot that fails on its splash, after the main window was built: that
+    // window still loads and its `app_ready` claims the startup finisher.
+    // The retry the next link schedules completes the boot without a
+    // splash, since nothing would ever close one built then. The fixture
+    // follows `boot_app`: the main window first, then the splash decision
+    // through the same `should_create_splash`.
+    #[test]
+    fn a_boot_retried_after_app_ready_builds_no_splash_nobody_closes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let splashes = Arc::new(AtomicUsize::new(0));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        let boot = |host: &TestHost| {
+            let (splash_fails, splashes, finish_claimed) = (
+                splash_fails.clone(),
+                splashes.clone(),
+                finish_claimed.clone(),
+            );
+            let host = host.clone();
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        host.main.store(true, Ordering::SeqCst);
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(
+                            false,
+                            splashes.load(Ordering::SeqCst) > 0,
+                            finish_claimed.load(Ordering::SeqCst),
+                        ) {
+                            if splash_fails.load(Ordering::SeqCst) {
+                                return Err("the splash could not be built");
+                            }
+                            splashes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window, then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window(), "the failure came after the window");
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        assert_eq!(splashes.load(Ordering::SeqCst), 0);
+        // The surviving main window runs `app_ready`, which claims the
+        // finisher (`finish_startup`).
+        finish_claimed.store(true, Ordering::SeqCst);
+        // The next link retries, and the splash would build now: the retry
+        // completes the boot and builds none.
+        splash_fails.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(state.booted.load(Ordering::SeqCst), "the retry completed");
+        assert_eq!(
+            splashes.load(Ordering::SeqCst),
+            0,
+            "no splash after the startup finished"
+        );
+        // The first start still builds its splash.
+        assert!(should_create_splash(false, false, false));
     }
 
     // After the promotion, closing the main window leaves the extraction

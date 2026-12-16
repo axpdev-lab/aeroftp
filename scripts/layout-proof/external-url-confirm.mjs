@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-// Real-browser layout proof for ExternalUrlConfirm (long destination path).
+// Real-browser layout proof for ExternalUrlConfirm (long destination path,
+// and a long contradicting S3 region).
 //
 //   npm run proof:url-confirm-layout
 //   (= node scripts/layout-proof/external-url-confirm.mjs; CHROME_BIN overrides the browser)
@@ -24,7 +25,11 @@
 // then clicks both buttons with real CDP mouse events and checks the
 // component answered cancel and confirm. A negative control removes the
 // bound (max-height none, then 180vh) at runtime and requires the same
-// checks to FAIL, proving they can. Exit 0 only when everything holds (1 on a
+// checks to FAIL, proving they can. The region case (`?case=region`: an S3
+// link whose stated region is ~4,000 characters and contradicts its host)
+// also requires the region conflict warning inside the scrolling destination,
+// and its own negative control moves the warning back into the non-scrolling
+// section and requires Open to fail the same checks. Exit 0 only when everything holds (1 on a
 // failed check, 2 on a harness error); compact JSON of the measurements goes
 // to stdout, one line per viewport.
 //
@@ -50,6 +55,7 @@ const VIEWPORTS = [
     { width: 1280, height: 500 },
     { width: 1024, height: 400 },
 ];
+const CASES = ['path', 'region'];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -114,6 +120,13 @@ const MEASURE = `(() => {
     out.lastRowBottom = lastValue ? +lastValue.getBoundingClientRect().bottom.toFixed(1) : null;
     out.fail = fail;
     return out;
+})()`;
+
+// The region case: the conflict warning, its length and where it sits.
+const REGION_WARNING = `(() => {
+    const w = document.querySelector('[data-external-url-region-conflict]');
+    const dest = document.querySelector('[data-external-url-destination]');
+    return { shown: !!w, chars: w ? w.textContent.length : 0, insideDestination: !!w && !!dest && dest.contains(w), stated: window.__proof.regionLength };
 })()`;
 
 const evaluate = async (cdp, sessionId, expression) => {
@@ -279,16 +292,20 @@ async function main() {
         const results = [];
         let allOk = true;
         const url = `http://127.0.0.1:${vitePort}${harnessPath}`;
-        for (const vp of VIEWPORTS) {
+        for (const proofCase of CASES) for (const vp of VIEWPORTS) {
+            const caseUrl = proofCase === 'path' ? url : `${url}?case=${proofCase}`;
             const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
             const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
             await cdp.send('Runtime.enable', {}, sessionId);
             await cdp.send('Emulation.setDeviceMetricsOverride', { width: vp.width, height: vp.height, deviceScaleFactor: 1, mobile: false }, sessionId);
-            await cdp.send('Page.navigate', { url }, sessionId);
+            await cdp.send('Page.navigate', { url: caseUrl }, sessionId);
             await waitFor(cdp, sessionId, `!!document.querySelector('[data-external-url-actions] button') && document.fonts.status === 'loaded'`);
             await evaluate(cdp, sessionId, settle);
 
             const before = await evaluate(cdp, sessionId, MEASURE);
+            // The region case: the warning is shown, inside the scroller.
+            const region = proofCase === 'region' ? await evaluate(cdp, sessionId, REGION_WARNING) : null;
+            if (region && !region.insideDestination) before.fail.push('region warning not inside the destination');
             // Keyboard: Tab from the first control (the X) reaches the
             // destination region, PageDown scrolls it, End reaches its end.
             await evaluate(cdp, sessionId, FOCUS_FIRST);
@@ -328,13 +345,22 @@ async function main() {
                 const m = await evaluate(cdp, sessionId, MEASURE);
                 negative[maxHeight] = { panelHeight: m.panel.rect.height, openBottom: m.open.rect.bottom, openHit: m.open.hit, cancelHit: m.cancel.hit, fail: m.fail };
             }
+            if (region) {
+                // Back to the bound, then the warning where it used to be: in
+                // the non-scrolling section above the action row.
+                await evaluate(cdp, sessionId, `(() => { document.querySelector('[data-external-url-panel]').style.maxHeight = ''; const w = document.querySelector('[data-external-url-region-conflict]'); const fixed = document.querySelector('[data-external-url-actions]').previousElementSibling; fixed.prepend(w); return true; })()`);
+                await evaluate(cdp, sessionId, settle);
+                const m = await evaluate(cdp, sessionId, MEASURE);
+                negative.warningOutsideScroller = { panelHeight: m.panel.rect.height, openBottom: m.open.rect.bottom, openHit: m.open.hit, cancelHit: m.cancel.hit, fail: m.fail };
+            }
             const negOk = Object.values(negative).every((n) => n.fail.some((f) => /open (outside viewport|hit test failed)/.test(f)));
 
             const ok = before.fail.length === 0 && after.fail.length === 0 && clickFail.length === 0 && negOk;
             allOk &&= ok;
             results.push({
-                viewport: `${vp.width}x${vp.height}`, ok,
+                case: proofCase, viewport: `${vp.width}x${vp.height}`, ok,
                 pathChars: before.destination.pathChars,
+                ...(region ? { region } : {}),
                 panel: { maxHeight: before.panel.maxHeight, expected: before.panel.expectedMaxHeight, top: before.panel.rect.top, bottom: before.panel.rect.bottom, height: before.panel.rect.height },
                 destination: { overflowY: before.destination.overflowY, scrollHeight: before.destination.scrollHeight, clientHeight: before.destination.clientHeight, scrollTopBefore: before.destination.scrollTop, scrollTopAfter: after.destination.scrollTop, lastRowBottomAfter: after.lastRowBottom, scrollerBottom: after.destination.rect.bottom },
                 keyboard: { tabFocusedDestination: afterTab.focusedDestination, scrollTopAfterTab: afterTab.scrollTop, scrollTopAfterPageDown: afterPageDown.scrollTop, scrollTopAfterEnd: afterEnd.scrollTop, maxScroll: afterEnd.maxScroll, fail: keyboardFail },
@@ -351,7 +377,7 @@ async function main() {
         // Compact: one header line, then one JSON line per viewport.
         console.log(JSON.stringify({
             proof: 'ExternalUrlConfirm long-destination layout', browser: version, ok: allOk,
-            viewports: results.map((r) => r.viewport),
+            viewports: results.map((r) => `${r.case} ${r.viewport}`),
             webkit: webkit.skipped ? `skipped: ${webkit.skipped}` : { engine: webkit.engine, ok: webkit.ok, error: webkit.error },
         }));
         for (const r of results) console.log(JSON.stringify({ leg: 'chromium', ...r }));

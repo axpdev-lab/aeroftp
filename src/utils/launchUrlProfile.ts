@@ -258,15 +258,30 @@ export const s3HostSpelledRegion = (host: string | undefined): string | undefine
  *  that spells its region (`s3.eu-central-2.wasabisys.com`) is an explicit
  *  endpoint whose region wins over a stale stored one (an importer's
  *  `us-east-1`, #1506), so it is not a conflict on a stored side. The global
- *  host names no region of its own, so it never conflicts. */
-const sideRegionConflict = (host: string, regionOption: string | undefined): boolean => {
+ *  host names no region of its own, so it never conflicts. A side with an
+ *  explicit endpoint never connects to its host field (the resolver takes
+ *  the endpoint first), and that endpoint's region wins the same way, so
+ *  its inactive host is not read at all. */
+const sideRegionConflict = (host: string, regionOption: string | undefined, endpoint?: unknown): boolean => {
+  if (typeof endpoint === 'string' && endpoint.trim()) return false;
   const explicit = (regionOption || '').trim().toLowerCase();
   if (!explicit) return false;
   const regional = awsRegionalHostRegion(host);
   return regional !== undefined && regional !== explicit;
 };
 
-/** The region an S3 launch link's host spells and the explicit `region` it
+/** The host an S3 launch link connects to: its explicit endpoint's host when
+ *  it names an endpoint (the connection and the backend's region inference,
+ *  `s3_endpoint_region`, both take the endpoint over the server field), else
+ *  the server host. An endpoint that does not parse names no host. */
+const launchActiveS3Host = (req: OpenRequest): string => {
+  const endpoint = req.options?.endpoint;
+  if (typeof endpoint === 'string' && endpoint.trim()) return endpointHostPort(endpoint)?.host ?? '';
+  return (req.server || '').toLowerCase();
+};
+
+/** The region an S3 launch link's active host (its explicit endpoint's, else
+ *  its server's: `launchActiveS3Host`) spells and the explicit `region` it
  *  states, when the two disagree (`s3.eu-west-1.amazonaws.com` or
  *  `s3.eu-central-2.wasabisys.com` with a `?region=` naming another one);
  *  null when they agree, either is absent, or the link is not S3. Unlike a
@@ -275,7 +290,7 @@ const sideRegionConflict = (host: string, regionOption: string | undefined): boo
 export const launchS3RegionConflict = (req: OpenRequest): { hostRegion: string; region: string } | null => {
   if ((req.protocol || '').toLowerCase() !== 's3') return null;
   const region = typeof req.options?.region === 'string' ? req.options.region.trim() : '';
-  const hostRegion = s3HostSpelledRegion(req.server);
+  const hostRegion = s3HostSpelledRegion(launchActiveS3Host(req));
   if (!region || hostRegion === undefined || hostRegion === region.toLowerCase()) return null;
   return { hostRegion, region };
 };
@@ -308,8 +323,8 @@ export const s3EffectiveRegionsMatch = (
   if (protocol !== 's3') return true;
   const regionOption = (side: S3LocationSide) =>
     typeof side.options?.region === 'string' ? side.options.region : undefined;
-  if (sideRegionConflict((left.host || '').toLowerCase(), regionOption(left))
-    || sideRegionConflict((right.host || '').toLowerCase(), regionOption(right))) return false;
+  if (sideRegionConflict((left.host || '').toLowerCase(), regionOption(left), left.options?.endpoint)
+    || sideRegionConflict((right.host || '').toLowerCase(), regionOption(right), right.options?.endpoint)) return false;
   const effectiveRegion = (side: S3LocationSide) => {
     const host = (side.host || '').toLowerCase();
     const hostRegion = awsRegionFromHost(host);
@@ -322,12 +337,28 @@ export const s3EffectiveRegionsMatch = (
   return effectiveRegion(left) === effectiveRegion(right);
 };
 
+/** The signing region an open S3 session connected with, from the shared
+ *  resolver over the parameters it connected with. */
+const sessionS3SigningRegion = (params: ConnectionParams): string =>
+  resolveProfileS3Location(params.providerId, params.options, params.server).signingRegion;
+
 /** Whether an open session already is the one a launch URL names, so a
  *  second launch switches to it instead of opening a duplicate tab. Another
  *  bucket, S3 endpoint or branch on the same server is another session.
  *  `effectiveBranch` is the branch the connection will actually use (the
- *  saved profile's when the link names none), overriding the link's own. */
-export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequest, effectiveBranch?: string): boolean => {
+ *  saved profile's when the link names none), overriding the link's own.
+ *  For S3 the session must sign with the region the launch connects with:
+ *  `launchSigningRegion`, the one the caller resolved over the matched
+ *  profile and showed for confirmation (`launchS3Location`), else the link's
+ *  own. A custom host names no region, so the host alone cannot tell a
+ *  session in another region apart: reusing it would open another region
+ *  than the one confirmed. */
+export const openSessionMatchesLaunch = (
+  params: ConnectionParams,
+  req: OpenRequest,
+  effectiveBranch?: string,
+  launchSigningRegion?: string,
+): boolean => {
   const target = launchEndpoint(req);
   if (effectiveBranch !== undefined) target.branch = effectiveBranch;
   const protocol = params.protocol || 'ftp';
@@ -336,8 +367,9 @@ export const openSessionMatchesLaunch = (params: ConnectionParams, req: OpenRequ
   return protocol === target.protocol
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
-    && !sideRegionConflict((params.server || '').toLowerCase(), params.options?.region)
+    && !sideRegionConflict((params.server || '').toLowerCase(), params.options?.region, params.options?.endpoint)
     && !launchS3RegionConflict(req)
+    && (protocol !== 's3' || sessionS3SigningRegion(params) === (launchSigningRegion ?? launchS3Location(req).signingRegion))
     && (params.options?.bucket || '') === target.bucket
     && normalizedEndpoint(params.options?.endpoint) === target.endpoint
     && (params.options?.githubBranch || '') === target.branch
@@ -428,7 +460,7 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
   return protocol === target.protocol
     && hostsMatch(side.host, targetSide.host)
     && side.port === targetSide.port
-    && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region)
+    && !sideRegionConflict((profile.host || '').toLowerCase(), profile.options?.region, profile.options?.endpoint)
     && !launchS3RegionConflict(req)
     && !launchDowngradesProfileTransport(profile, req, protocol, side.port)
     && effectiveUsername(target.protocol, profile.username) === target.username
