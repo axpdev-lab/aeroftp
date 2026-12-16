@@ -67,10 +67,15 @@ const logHost = (host: string): string | null => (DNS_NAME.test(host) ? host : i
  * does not recognize (a fragment of a malformed credential) is ever written.
  */
 export function dnsLogHostname(server: string): string | null {
-    // The scheme is dropped and a query or fragment cut, so that a URL the
-    // parser refuses (a port over 65535) reads like any other server text.
-    const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
-    const afterScheme = server.replace(scheme, '');
+    // The text as the URL parser reads it: tabs and newlines removed, spaces
+    // and control characters trimmed at both ends.
+    const text = server.replace(/[\t\n\r]/g, '').replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '');
+    // `scheme://` and every further `/` or `\` the parser skips before the
+    // authority (`https:///alice@x` has the authority `alice@x`) are dropped,
+    // so that a URL the parser refuses (a port over 65535) reads like any
+    // other server text.
+    const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2}/;
+    const afterScheme = text.replace(/^[A-Za-z][A-Za-z0-9+.-]*:[/\\]{2,}/, '');
     // The authority ends where the URL parser ends it: at the first `/`, `\`,
     // `?` or `#`. An `@` after it is path, query or fragment.
     const authority = afterScheme.split(/[/\\?#]/, 1)[0];
@@ -81,9 +86,9 @@ export function dnsLogHostname(server: string): string | null {
     let host: string | undefined;
     // Only text with an explicit `scheme://` is a URL: `ftp:2121` (a host
     // named `ftp` on port 2121) would otherwise parse as the address 0.0.8.73.
-    if (scheme.test(server)) {
+    if (scheme.test(text)) {
         try {
-            const hostname = new URL(server).hostname;
+            const hostname = new URL(text).hostname;
             if (hostname) host = hostname.replace(/^\[(.*)\]$/, '$1');
         } catch {
             // A URL the parser refuses: read by its authority below.

@@ -81,6 +81,14 @@ describe('dnsLogHostname', () => {
         ['alice:p@private-token/rest@minio.lan:9000/bucket', null],
         ['https://alice:p@private-token/rest@minio.lan/bucket', null],
         ['https://alice:p@private-token?rest@minio.lan', null],
+        // The guard reads the text as the URL parser does: extra slashes after
+        // the scheme, backslashes, surrounding spaces, tabs and newlines.
+        ['https:///alice:p@private-token/rest@minio.lan', null],
+        ['https:\\\\alice:p@private-token/rest@minio.lan', null],
+        ['  https://alice:p@private-token/rest@minio.lan  ', null],
+        ['https://alice:p@private-token/re\tst@minio.lan', null],
+        ['https:///minio.lan/bucket', 'minio.lan'],
+        [' https://minio.lan/bucket\n', 'minio.lan'],
         ['https://alice:p@private-token#rest@minio.lan', null],
         ['alice:p@private-token?rest@minio.lan', null],
         // `scheme:port` without `//` is a host and a port, never a URL.
