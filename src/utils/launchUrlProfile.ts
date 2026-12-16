@@ -121,9 +121,6 @@ const launchEndpoint = (req: OpenRequest) => {
   };
 };
 
-/** The AWS region an S3 host names, lowercased: `s3.eu-west-1.amazonaws.com`
- *  names `eu-west-1`, the global `s3.amazonaws.com` names `us-east-1`, any
- *  other host names none. */
 /** The region an AWS regional S3 host spells, read next to the AWS suffix
  *  as the backend reads it (`aws_region_from_host` in launch_url.rs):
  *  `s3.<region>`, `s3-<region>`, `s3.dualstack.<region>`, also behind a
@@ -150,9 +147,27 @@ const awsRegionalHostRegion = (host: string): string | undefined => {
   return valid ? region : undefined;
 };
 
+/** The signing region an AWS S3 host implies, lowercased: any regional
+ *  spelling `awsRegionalHostRegion` reads (a virtual-hosted bucket host
+ *  included), and `us-east-1` for the global `s3.amazonaws.com`. A region,
+ *  not an endpoint: two hosts with the same region here can still be two
+ *  different endpoints (two buckets), so `hostsMatch` never uses it. */
 const awsRegionFromHost = (host: string): string | undefined => {
   if (host === 's3.amazonaws.com') return 'us-east-1';
   return awsRegionalHostRegion(host);
+};
+
+/** The region of an AWS S3 service endpoint host, lowercased: the global
+ *  `s3.amazonaws.com` names `us-east-1`, `s3.<region>.amazonaws.com` (and its
+ *  `.com.cn` spelling) names its region, any other host names none. Only the
+ *  service endpoint itself, never a host with a bucket label or another
+ *  endpoint family (`s3-<region>`, dualstack) in front: `hostsMatch` reads two
+ *  hosts as one endpoint through this, and `alpha.s3.eu-west-1.amazonaws.com`
+ *  and `beta.s3.eu-west-1.amazonaws.com` are two buckets, not one. */
+const awsServiceEndpointRegion = (host: string): string | undefined => {
+  if (host === 's3.amazonaws.com') return 'us-east-1';
+  const regional = /^s3\.([a-z0-9-]+)\.amazonaws\.com(\.cn)?$/.exec(host);
+  return regional ? regional[1] : undefined;
 };
 
 /** The AWS host a region is matched by: the global endpoint for `us-east-1`,
@@ -165,13 +180,15 @@ const awsHostForRegion = (region: string): string => {
   return region.startsWith('cn-') ? `s3.${region}.amazonaws.com.cn` : `s3.${region}.amazonaws.com`;
 };
 
-/** Whether two hosts name the same endpoint: equal, or both AWS hosts of the
- *  same region (`s3.amazonaws.com` and `s3.us-east-1.amazonaws.com` are both
- *  us-east-1, so either spelling matches the other). */
+/** Whether two hosts name the same endpoint: equal, or both AWS S3 service
+ *  endpoint hosts of the same region (`s3.amazonaws.com` and
+ *  `s3.us-east-1.amazonaws.com` are both us-east-1, so either spelling
+ *  matches the other). Two virtual-hosted bucket hosts of one region are two
+ *  endpoints: the region alone never makes hosts equal. */
 const hostsMatch = (a: string, b: string): boolean => {
   if (a === b) return true;
-  const region = awsRegionFromHost(a);
-  return region !== undefined && region === awsRegionFromHost(b);
+  const region = awsServiceEndpointRegion(a);
+  return region !== undefined && region === awsServiceEndpointRegion(b);
 };
 
 /** The host of an endpoint option and, separately, the port it spells (when
@@ -219,7 +236,7 @@ const sideHostPort = (
     return { host: explicit.host, port };
   }
   const regionOption = (side.options?.region || '').trim().toLowerCase();
-  const region = regionOption || awsRegionFromHost(host) || 'us-east-1';
+  const region = regionOption || awsServiceEndpointRegion(host) || 'us-east-1';
   return { host: awsHostForRegion(region), port: fallbackPort };
 };
 

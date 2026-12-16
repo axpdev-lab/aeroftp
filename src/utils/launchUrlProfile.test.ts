@@ -448,6 +448,64 @@ describe('an AWS S3 profile with an empty host field matches a launch URL by its
   });
 });
 
+describe('a shared AWS region never makes two hosts one endpoint', () => {
+  // Hosts that spell the same region are still distinct endpoints unless both
+  // are the S3 service endpoint of that region: two virtual-hosted buckets,
+  // or the legacy dash and dualstack families, never stand in for each other.
+  const distinct: Array<[string, string]> = [
+    ['alpha.s3.eu-west-1.amazonaws.com', 'beta.s3.eu-west-1.amazonaws.com'],
+    ['alpha.s3.eu-west-1.amazonaws.com', 's3.eu-west-1.amazonaws.com'],
+    ['alpha.s3-eu-west-1.amazonaws.com', 'beta.s3-eu-west-1.amazonaws.com'],
+    ['alpha.s3.dualstack.eu-west-1.amazonaws.com', 'beta.s3.dualstack.eu-west-1.amazonaws.com'],
+    ['s3-eu-west-1.amazonaws.com', 's3.eu-west-1.amazonaws.com'],
+    ['s3.dualstack.eu-west-1.amazonaws.com', 's3.eu-west-1.amazonaws.com'],
+    ['alpha.s3.amazonaws.com', 'beta.s3.amazonaws.com'],
+  ];
+  // The aliases the matcher already supported: the global host and the
+  // us-east-1 spelling, and both spellings of a China region.
+  const aliases: Array<[string, string]> = [
+    ['s3.amazonaws.com', 's3.us-east-1.amazonaws.com'],
+    ['s3.cn-north-1.amazonaws.com', 's3.cn-north-1.amazonaws.com.cn'],
+  ];
+  const req = (protocol: 's3' | 'sftp', server: string): OpenRequest => ({
+    kind: 'remoteUrl', path: '', folder: '/', name: '', isDir: true,
+    protocol, server, username: 'AKID', port: protocol === 's3' ? 443 : 22, options: {},
+  } as OpenRequest);
+  const session = (protocol: 's3' | 'sftp', server: string): ConnectionParams => ({
+    protocol, server, port: protocol === 's3' ? 443 : 22, username: 'AKID', password: 'x', options: {},
+  } as ConnectionParams);
+  const storedProfile = (protocol: 's3' | 'sftp', host: string): ServerProfile => ({
+    id: 'p', name: 'P', protocol, host, port: protocol === 's3' ? 443 : 22, username: 'AKID', options: {},
+  } as ServerProfile);
+
+  for (const protocol of ['s3', 'sftp'] as const) {
+    it(`never reuses the open ${protocol} session or saved ${protocol} profile of another host of the same region`, () => {
+      for (const [a, b] of distinct) {
+        for (const [left, right] of [[a, b], [b, a]]) {
+          expect(openSessionMatchesLaunch(session(protocol, left), req(protocol, right)), `${left} vs ${right}`).toBe(false);
+          expect(savedProfileMatchesLaunch(storedProfile(protocol, left), req(protocol, right)), `${left} vs ${right}`).toBe(false);
+        }
+      }
+    });
+
+    it(`reuses the open ${protocol} session and saved ${protocol} profile of the same host`, () => {
+      for (const host of distinct.flat()) {
+        expect(openSessionMatchesLaunch(session(protocol, host), req(protocol, host.toUpperCase())), host).toBe(true);
+        expect(savedProfileMatchesLaunch(storedProfile(protocol, host), req(protocol, host.toUpperCase())), host).toBe(true);
+      }
+    });
+  }
+
+  it('keeps the AWS S3 service endpoint aliases for sessions and profiles, both ways', () => {
+    for (const [a, b] of aliases) {
+      for (const [left, right] of [[a, b], [b, a]]) {
+        expect(openSessionMatchesLaunch(session('s3', left), req('s3', right)), `${left} vs ${right}`).toBe(true);
+        expect(savedProfileMatchesLaunch(storedProfile('s3', left), req('s3', right)), `${left} vs ${right}`).toBe(true);
+      }
+    }
+  });
+});
+
 describe('launchFolderToOpen', () => {
   it('opens the root a link asks for, like any other folder', () => {
     expect(launchFolderToOpen('/')).toBe('/');
