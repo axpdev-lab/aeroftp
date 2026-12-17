@@ -234,6 +234,200 @@ pub fn canonicalize_profile_option_key(key: &str) -> String {
     }
 }
 
+/// Hosted Nextcloud presets whose WebDAV root profiles saved as start folder.
+/// Held equal to `NEXTCLOUD_ROOT_PRESETS` in `src/utils/legacyStartFolder.ts`.
+const NEXTCLOUD_ROOT_PRESETS: &[&str] = &[
+    "tabdigital",
+    "tabdigital-webdav",
+    "felicloud",
+    "felicloud-webdav",
+    "murena",
+    "nextcloud",
+];
+
+/// A folder that repeats the Nextcloud WebDAV root of a hosted Nextcloud
+/// preset (`/remote.php/dav/files/<user>`) is the root, `/`: profiles saved
+/// while the Felicloud, TAB.DIGITAL (and briefly Murena) presets still
+/// carried a `basePath` kept it both in the host URL and in `initialPath`,
+/// and the provider joined them into a doubled URL. A subfolder below the
+/// root, or any other provider, is kept as written.
+fn strip_legacy_nextcloud_webdav_root(path: &str, provider_id: &str, username: &str) -> String {
+    // Blank is read trimmed; the path is compared with the username as stored.
+    if !NEXTCLOUD_ROOT_PRESETS.contains(&provider_id) || username.trim().is_empty() {
+        return path.to_string();
+    }
+    if path.trim_end_matches('/') == format!("/remote.php/dav/files/{username}") {
+        return "/".to_string();
+    }
+    path.to_string()
+}
+
+/// The path of a server URL (`https://dav.jianguoyun.com/dav` gives
+/// `/dav`), `""` when it has none.
+fn server_url_path(host: &str) -> &str {
+    let host = host.trim();
+    let after_scheme = match host.find("://") {
+        Some(i) if !host[..i].contains(['/', '?', '#']) => &host[i + 3..],
+        _ => host,
+    };
+    let path = after_scheme
+        .find('/')
+        .map_or("", |start| &after_scheme[start..]);
+    path.find(['?', '#']).map_or(path, |end| &path[..end])
+}
+
+/// A Jianguoyun start folder `/dav` under a server URL that already ends in
+/// `/dav`: the old preset carried `/dav/` both as the server path and as the
+/// start folder, so such a profile asks for `/dav/dav/`, a folder the
+/// account does not have (measured live on 2026-12-08: the account root
+/// holds `Cloud/` and the default folder, no `dav/`, and the released CLI
+/// fails to list the start folder of such a profile). It is the root. A
+/// profile that keeps its written start folder (`keep_written`: an encrypted
+/// folder is bound, or the server said the account has a real `dav` folder,
+/// `jianguoyun_dav_folder::keeps_written_start`) keeps `/dav` as written, so
+/// it goes on writing where it wrote before; `/dav/projects`, or `/dav`
+/// under a server URL without that path, is a folder of its own.
+fn is_legacy_jianguoyun_dav(path: &str, provider_id: &str, host: &str, keep_written: bool) -> bool {
+    !keep_written
+        && provider_id == "jianguoyun"
+        && path.trim_end_matches('/') == "/dav"
+        && server_url_path(host)
+            .trim_end_matches('/')
+            .ends_with("/dav")
+}
+
+/// Whether a saved profile has an encrypted folder bound (an enabled
+/// `aeroCryptOverlay`, either kind).
+pub fn profile_overlay_bound(profile: &serde_json::Value) -> bool {
+    profile
+        .pointer("/aeroCryptOverlay/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Where a saved profile opens and where its crypt overlay is bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartAndScope {
+    /// The folder the connection opens: empty when the profile names none,
+    /// where each caller keeps its own default (`/`, the provider's start).
+    pub start: String,
+    /// The folder the crypt overlay is bound to: empty when the profile names
+    /// neither an overlay folder nor a start folder (the whole account).
+    pub scope: String,
+}
+
+/// The start folder of a profile and the folder its crypt overlay is bound
+/// to, from one rule, so the two never name one folder in two spellings.
+/// `initial_path` and `remote_scope` come with `{username}` already filled;
+/// empty means not set. The hosted Nextcloud WebDAV root is read as the root
+/// whichever field names it ([`strip_legacy_nextcloud_webdav_root`]): the
+/// profile form pins the overlay folder to the start folder when it saves
+/// (#369), so the same root also arrives as `remoteScope`. The scope is
+/// `remote_scope` when the binding names one, else the start folder.
+///
+/// Every reader goes through here: the CLI connect, `pwd` and agent connect,
+/// the MCP pool, the AeroCloud root (`profile_root`) and the overlay anchor
+/// (`profile_overlay_scope`). The GUI twin is `startAndScope` in
+/// `src/utils/legacyStartFolder.ts`; both run the case table
+/// `src/shared/start-and-scope-cases.json`. A Jianguoyun `/dav` that the
+/// server URL already names is the root too, unless the profile keeps its
+/// written start folder (`keep_written`, [`is_legacy_jianguoyun_dav`]); any
+/// other folder is kept as written. `host` is the profile's server URL.
+pub fn start_and_scope(
+    initial_path: &str,
+    remote_scope: &str,
+    provider_id: &str,
+    username: &str,
+    host: &str,
+    keep_written: bool,
+) -> StartAndScope {
+    let read = |path: &str| {
+        if is_legacy_jianguoyun_dav(path, provider_id, host, keep_written) {
+            "/".to_string()
+        } else {
+            strip_legacy_nextcloud_webdav_root(path, provider_id, username)
+        }
+    };
+    let start = read(initial_path);
+    let scope = if remote_scope.is_empty() {
+        start.clone()
+    } else {
+        read(remote_scope)
+    };
+    StartAndScope { start, scope }
+}
+
+/// [`start_and_scope`] of a saved profile: its `initialPath` and its
+/// binding's `remoteScope`, each with the `{username}` template filled with
+/// the user name as stored, never trimmed. A user name that cannot fill the
+/// template leaves it as written, so the placeholder still shows where the
+/// folder is used (the connect refuses it, `cli_username_template`).
+pub fn profile_start_and_scope(profile: &serde_json::Value) -> StartAndScope {
+    let text = |pointer: &str| {
+        profile
+            .pointer(pointer)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    let username = text("/username");
+    let filled = |value: &str| {
+        crate::connection_manifest::expand_username_in_path(value, username)
+            .unwrap_or_else(|_| value.to_string())
+    };
+    start_and_scope(
+        &filled(text("/initialPath")),
+        &filled(text("/aeroCryptOverlay/remoteScope")),
+        text("/providerId"),
+        username,
+        text("/host"),
+        crate::jianguoyun_dav_folder::keeps_written_start(profile),
+    )
+}
+
+/// Whether a saved profile matches [`is_legacy_jianguoyun_dav`] with only an
+/// encrypted folder bound as "keep written", whatever
+/// `jianguoyunDavFolder` says: the connect then asks the server whether a
+/// real `dav` folder exists (`jianguoyun_dav_folder::settle_before_connect`).
+/// Only a WebDAV profile is probed: the answer is a WebDAV `stat` on `/dav`,
+/// and a record of another protocol that happens to carry the Jianguoyun
+/// provider id (an edited `.aeroftp` import) would store a WebDAV answer its
+/// connection never uses, or worse move its start folder (review on #1712).
+pub(crate) fn profile_needs_jianguoyun_dav_probe(profile: &serde_json::Value) -> bool {
+    let text = |pointer: &str| {
+        profile
+            .pointer(pointer)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+    };
+    if ProviderType::from_lowercase(text("/protocol")) != Some(ProviderType::WebDav) {
+        return false;
+    }
+    let username = text("/username");
+    let filled =
+        crate::connection_manifest::expand_username_in_path(text("/initialPath"), username)
+            .unwrap_or_else(|_| text("/initialPath").to_string());
+    is_legacy_jianguoyun_dav(
+        &filled,
+        text("/providerId"),
+        text("/host"),
+        profile_overlay_bound(profile),
+    )
+}
+
+/// The start folder a saved profile connects to, from
+/// [`profile_start_and_scope`]: `/` when the profile names none, an empty
+/// one kept as it is. The MCP pool and the CLI agent connect read it here.
+pub fn profile_start_folder(profile: &serde_json::Value) -> String {
+    if profile
+        .get("initialPath")
+        .and_then(|v| v.as_str())
+        .is_none()
+    {
+        return "/".to_string();
+    }
+    profile_start_and_scope(profile).start
+}
+
 /// Insert a single profile option into the `extra` map after normalizing the
 /// key and serializing primitive JSON values to strings.
 pub fn insert_profile_option(
@@ -517,8 +711,27 @@ pub fn apply_cloudinary_profile_defaults(
 /// profile's. Shared by the MCP pool and AeroCloud, which both connect a
 /// profile without a form.
 pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, String) {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::Object(obj)) => {
+    // A structured record is an object that carries a credential field: one
+    // of the keys the writers of this entry use. Anything else is the bare
+    // password itself, even when it parses as JSON: a password the user
+    // typed as `{"notasecret":1}` or `12345` is stored raw by the form and
+    // must reach the server exactly as entered, not dropped to an empty
+    // password.
+    let parsed = serde_json::from_str::<serde_json::Value>(raw).ok();
+    // A JSON string is the stored form of some writers and is decoded, so an
+    // escaped quote stays a quote.
+    if let Some(serde_json::Value::String(secret)) = &parsed {
+        return (profile_username.to_string(), secret.clone());
+    }
+    let structured = parsed
+        .and_then(|value| value.as_object().cloned())
+        .filter(|obj| {
+            ["username", "password", "access_token", "api_key"]
+                .iter()
+                .any(|key| obj.get(*key).and_then(|v| v.as_str()).is_some())
+        });
+    match structured {
+        Some(obj) => {
             let username = obj
                 .get("username")
                 .and_then(|v| v.as_str())
@@ -534,12 +747,148 @@ pub fn parse_server_credential(raw: &str, profile_username: &str) -> (String, St
                 .to_string();
             (username, secret)
         }
-        // A JSON string is decoded, so an escaped quote stays a quote.
-        Ok(serde_json::Value::String(secret)) => (profile_username.to_string(), secret),
-        // Any other JSON scalar (a numeric password parses as a number) and
-        // anything that is not JSON is the bare secret itself.
-        Ok(_) | Err(_) => (profile_username.to_string(), raw.to_string()),
+        None => (profile_username.to_string(), raw.to_string()),
     }
+}
+
+/// Which saved profile a connect asks the vault for (`use_saved_credential`):
+/// the webview holds no password for it and sends none. A password the
+/// caller typed and a launch handle both win, and a connect that does not
+/// ask reads nothing: a profile that sends an empty password on purpose (key
+/// auth, a token held in Rust) must not be handed a stored secret.
+pub fn saved_credential_profile<'a>(
+    password: &str,
+    launch_secret: Option<&str>,
+    requested: Option<bool>,
+    profile_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if requested != Some(true) || !password.is_empty() {
+        return None;
+    }
+    if launch_secret.is_some_and(|handle| !handle.is_empty()) {
+        return None;
+    }
+    profile_id.filter(|id| !id.is_empty())
+}
+
+/// The username and secret of a saved profile's `server_{id}` credential,
+/// read through `read`. `Ok(None)` when the profile has none saved
+/// (key auth, anonymous). A read that fails is an error: the caller declared
+/// the password to be the saved one, so going on without it would only fail
+/// later with a wrong reason.
+///
+/// A structured record is parsed like every other reader
+/// ([`parse_server_credential`]). A JSON string is not. The form stores the
+/// characters the user typed, and a writer that JSON-encodes a secret stores
+/// the same bytes, so the two cannot be told apart. This is the form's
+/// reconnect: the characters stay, quotes included. The other readers still
+/// decode a JSON string.
+pub fn saved_profile_credential<F>(
+    profile_id: &str,
+    profile_username: &str,
+    read: F,
+) -> Result<Option<(String, String)>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    let raw = read(&format!("server_{profile_id}"))?;
+    Ok(raw
+        .filter(|raw| !raw.is_empty())
+        .map(|raw| parse_saved_form_credential(&raw, profile_username)))
+}
+
+/// The form's reconnect of one stored `server_{id}` value. A JSON string is
+/// the typed password, quotes included. Anything else goes through
+/// [`parse_server_credential`].
+fn parse_saved_form_credential(raw: &str, profile_username: &str) -> (String, String) {
+    let json_string = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .is_some_and(|value| value.is_string());
+    if json_string {
+        return (profile_username.to_string(), raw.to_string());
+    }
+    parse_server_credential(raw, profile_username)
+}
+
+/// The Filen API key of a saved profile (`filen_api_key_{id}`), for a connect
+/// that asks for the profile's saved secrets (`use_saved_credential`): the
+/// webview holds no key for it and sends none. `Ok(None)` when the connect
+/// does not ask, names no profile, or the profile has no key saved. A read
+/// that fails is an error, as for the password.
+pub fn saved_filen_api_key<F>(
+    requested: Option<bool>,
+    profile_id: Option<&str>,
+    read: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    let Some(profile_id) = profile_id.filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if requested != Some(true) {
+        return Ok(None);
+    }
+    let key = read(&format!("filen_api_key_{profile_id}"))?;
+    Ok(key
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty()))
+}
+
+/// A stamp of the account a connect logged in with, for the page to tell two
+/// logins of one saved profile apart without holding them: the same resolved
+/// username, password and Filen API key give the same stamp for as long as
+/// the app runs, any other account another one. The username is part of it
+/// because a saved credential can override the profile's username: the same
+/// password under another resolved username is another account. It is an
+/// HMAC-SHA256 under a key drawn at first use and kept in this process only,
+/// so the stamp does not carry the secrets and means nothing in another run.
+pub fn account_stamp(
+    username: Option<&str>,
+    password: Option<&str>,
+    filen_api_key: Option<&str>,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use rand::RngCore;
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut key);
+        key
+    });
+    let mut mac =
+        <Hmac<sha2::Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    // Each field goes in with its length, so a key is not a longer password.
+    for field in [
+        username.unwrap_or(""),
+        password.unwrap_or(""),
+        filen_api_key.unwrap_or(""),
+    ] {
+        mac.update(&(field.len() as u64).to_le_bytes());
+        mac.update(field.as_bytes());
+    }
+    mac.finalize().into_bytes()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A saved secret of the account a connect was captured for: `Some(uid)`
+/// reads that account's partition (the shared vault only for the legacy
+/// owner), `None` the active account's under the same rule, so two accounts
+/// that share a profile id never read each other's.
+pub fn resolve_saved_secret_owner_aware(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let resolved = match user_id {
+        Some(uid) => {
+            crate::user_partitions::resolve_credential_for_user_owner_aware(store, uid, key)
+        }
+        None => crate::user_partitions::resolve_active_credential_owner_aware(store, key),
+    }?;
+    Ok(resolved.map(|secret| secret.to_string()))
 }
 
 /// Filen Desktop local bridges (filen-desktop-webdav / filen-desktop-s3)
@@ -906,7 +1255,410 @@ pub fn apply_s3_profile_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vault is asked for a saved password only when the connect asks
+    /// for it and holds nothing itself.
+    #[test]
+    fn a_saved_credential_is_read_only_when_the_connect_asks_and_holds_none() {
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        assert_eq!(
+            saved_credential_profile("", Some(""), Some(true), Some("srv_1")),
+            Some("srv_1")
+        );
+        // A typed password wins.
+        assert_eq!(
+            saved_credential_profile("typed", None, Some(true), Some("srv_1")),
+            None
+        );
+        // A launch handle wins.
+        assert_eq!(
+            saved_credential_profile("", Some("handle"), Some(true), Some("srv_1")),
+            None
+        );
+        // Not asked: an empty password sent on purpose stays empty.
+        assert_eq!(
+            saved_credential_profile("", None, None, Some("srv_1")),
+            None
+        );
+        assert_eq!(
+            saved_credential_profile("", None, Some(false), Some("srv_1")),
+            None
+        );
+        // No saved profile to read for.
+        assert_eq!(saved_credential_profile("", None, Some(true), None), None);
+        assert_eq!(
+            saved_credential_profile("", None, Some(true), Some("")),
+            None
+        );
+    }
+
+    /// The saved credential is read under the profile's own key. A structured
+    /// record is parsed as the other readers parse it. A failed read is an error.
+    #[test]
+    fn a_saved_credential_is_parsed_like_every_reader_and_fails_closed() {
+        let mut asked = Vec::new();
+        let plain = saved_profile_credential("srv_1", "alice", |key| {
+            asked.push(key.to_string());
+            Ok(Some("s3cret".to_string()))
+        })
+        .unwrap();
+        assert_eq!(asked, vec!["server_srv_1".to_string()]);
+        assert_eq!(plain, Some(("alice".to_string(), "s3cret".to_string())));
+
+        let object = saved_profile_credential("srv_1", "alice", |_| {
+            Ok(Some(r#"{"username":"bob","password":"pw"}"#.to_string()))
+        })
+        .unwrap();
+        assert_eq!(object, Some(("bob".to_string(), "pw".to_string())));
+
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_profile_credential("srv_1", "alice", |_| Ok(Some(String::new()))).unwrap(),
+            None
+        );
+        let err =
+            saved_profile_credential("srv_1", "alice", |_| Err("partition locked".to_string()))
+                .unwrap_err();
+        assert!(err.contains("partition locked"), "{err}");
+    }
+
+    /// The Filen key of a saved profile is read only for a connect that asks
+    /// for the profile's saved secrets, and a read that fails is an error.
+    #[test]
+    fn the_saved_filen_key_is_read_only_for_a_connect_that_asks() {
+        let read = |key: &str| {
+            assert_eq!(key, "filen_api_key_srv_1");
+            Ok(Some("  key-1\n".to_string()))
+        };
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some("srv_1"), read)
+                .unwrap()
+                .as_deref(),
+            Some("key-1")
+        );
+        let never = |key: &str| -> Result<Option<String>, String> { panic!("read {key}") };
+        assert_eq!(
+            saved_filen_api_key(None, Some("srv_1"), never).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_filen_api_key(Some(false), Some("srv_1"), never).unwrap(),
+            None
+        );
+        assert_eq!(saved_filen_api_key(Some(true), None, never).unwrap(), None);
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some(""), never).unwrap(),
+            None
+        );
+        assert_eq!(
+            saved_filen_api_key(Some(true), Some("srv_1"), |_| Ok(Some("  ".to_string()))).unwrap(),
+            None
+        );
+        let err = saved_filen_api_key(Some(true), Some("srv_1"), |_| {
+            Err("partition locked".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("partition locked"), "{err}");
+    }
+
+    /// The account stamp is the same for the same account and another for
+    /// any other, and it does not carry the secrets. The resolved username
+    /// is part of the account: a saved credential that overrides it changes
+    /// the stamp even when the password is unchanged.
+    #[test]
+    fn an_account_stamp_follows_the_account_without_carrying_its_secrets() {
+        let stamp = account_stamp(Some("alice"), Some("hunter2-secret"), None);
+        assert_eq!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), None)
+        );
+        assert_eq!(stamp.len(), 32);
+        assert!(!stamp.contains("hunter2"), "{stamp}");
+        assert!(!stamp.contains("alice"), "{stamp}");
+        assert_ne!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter3-secret"), None)
+        );
+        assert_ne!(
+            stamp,
+            account_stamp(Some("alice"), Some("hunter2-secret"), Some("key"))
+        );
+        // Another resolved username under the same password is another account.
+        assert_ne!(
+            stamp,
+            account_stamp(Some("bob"), Some("hunter2-secret"), None)
+        );
+        // The fields are told apart: a key is not a longer password, and a
+        // username is not the start of one.
+        assert_ne!(
+            account_stamp(Some("alice"), Some("ab"), Some("c")),
+            account_stamp(Some("alice"), Some("a"), Some("bc"))
+        );
+        assert_ne!(
+            account_stamp(Some("ab"), Some("c"), None),
+            account_stamp(Some("a"), Some("bc"), None)
+        );
+        assert_eq!(
+            account_stamp(None, None, None),
+            account_stamp(Some(""), Some(""), Some(""))
+        );
+    }
+
+    /// A password the form stored raw reaches a saved reconnect unchanged,
+    /// even when the raw text parses as JSON: a number stays its digits, an
+    /// object with no credential field is not a structured record, and a
+    /// password typed with its quotes stays quoted. The other readers still
+    /// decode that quoted text, which is how a JSON-encoding writer is read.
+    #[test]
+    fn a_raw_password_that_parses_as_json_is_the_password_itself() {
+        for raw in ["12345", r#"{"notasecret":1}"#, r#""secret""#, r#""a\"b""#] {
+            let saved = saved_profile_credential("srv_1", "alice", |key| {
+                assert_eq!(key, "server_srv_1");
+                Ok(Some(raw.to_string()))
+            })
+            .unwrap();
+            assert_eq!(
+                saved,
+                Some(("alice".to_string(), raw.to_string())),
+                "the stored raw password {raw} must reconnect unchanged"
+            );
+        }
+        assert_eq!(
+            parse_server_credential(r#""secret""#, "alice"),
+            ("alice".to_string(), "secret".to_string()),
+            "a JSON-encoding reader still decodes a quoted string"
+        );
+        assert_eq!(
+            parse_server_credential(r#""a\"b""#, "alice"),
+            ("alice".to_string(), "a\"b".to_string()),
+            "a JSON-encoding reader still decodes an escaped quote"
+        );
+    }
     use serde_json::json;
+
+    #[test]
+    fn strip_legacy_nextcloud_webdav_root_strips_exact_wk_path() {
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root(
+                "/remote.php/dav/files/aeroftpdev",
+                "tabdigital",
+                "aeroftpdev"
+            ),
+            "/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root(
+                "/remote.php/dav/files/aeroftpdev/",
+                "tabdigital-webdav",
+                "aeroftpdev"
+            ),
+            "/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice", "felicloud", "alice"),
+            "/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice/", "murena", "alice"),
+            "/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice", "nextcloud", "alice"),
+            "/"
+        );
+    }
+
+    #[test]
+    fn strip_legacy_nextcloud_webdav_root_keeps_subfolders() {
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root(
+                "/remote.php/dav/files/alice/Documents",
+                "tabdigital",
+                "alice"
+            ),
+            "/remote.php/dav/files/alice/Documents"
+        );
+    }
+
+    #[test]
+    fn strip_legacy_nextcloud_webdav_root_skips_other_providers() {
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice", "webdav", "alice"),
+            "/remote.php/dav/files/alice"
+        );
+    }
+
+    #[test]
+    fn strip_legacy_nextcloud_webdav_root_requires_username() {
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice", "tabdigital", ""),
+            "/remote.php/dav/files/alice"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice", "murena", "   "),
+            "/remote.php/dav/files/alice"
+        );
+    }
+
+    #[test]
+    fn strip_legacy_nextcloud_webdav_root_compares_the_stored_username() {
+        // A padded username is not trimmed into another account's root.
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice/", "murena", " alice "),
+            "/remote.php/dav/files/alice/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root(
+                "/remote.php/dav/files/ alice /",
+                "murena",
+                " alice "
+            ),
+            "/"
+        );
+        assert_eq!(
+            strip_legacy_nextcloud_webdav_root("/remote.php/dav/files/alice/", "murena", "alice"),
+            "/"
+        );
+    }
+
+    /// The start folder and the overlay folder of every case of the shared
+    /// table, which the GUI twin (`startAndScope`, `profileStartAndScope`)
+    /// runs too: one rule for both folders, on both sides.
+    #[test]
+    fn the_start_and_the_scope_follow_the_shared_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/start-and-scope-cases.json"))
+                .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() >= 20, "{}", cases.len());
+        let mut runs = 0;
+        for case in cases {
+            let name = case["case"].as_str().unwrap();
+            let user = case["user"].as_str().unwrap();
+            let initial = case.get("initialPath").and_then(|v| v.as_str());
+            let scope = case.get("remoteScope").and_then(|v| v.as_str());
+            let host = case.get("host").and_then(|v| v.as_str()).unwrap_or("");
+            // A binding that names a folder is enabled, as the profile form
+            // saves it; `bound` binds one with no folder of its own. The
+            // server's answer that a real `dav` folder exists keeps the
+            // written folder the same way (`davFolder`).
+            let bound =
+                scope.is_some() || case.get("bound").and_then(|v| v.as_bool()).unwrap_or(false);
+            let dav_folder = case.get("davFolder").and_then(|v| v.as_str());
+            let keep_written = bound || dav_folder == Some("present");
+            let expected = StartAndScope {
+                start: case["start"].as_str().unwrap().to_string(),
+                scope: case["scope"].as_str().unwrap().to_string(),
+            };
+            for id in case["providerIds"].as_array().unwrap() {
+                let id = id.as_str().unwrap();
+                if case.get("template").is_none() {
+                    assert_eq!(
+                        start_and_scope(
+                            initial.unwrap_or(""),
+                            scope.unwrap_or(""),
+                            id,
+                            user,
+                            host,
+                            keep_written
+                        ),
+                        expected,
+                        "{name} ({id})"
+                    );
+                }
+                let mut profile = json!({ "providerId": id, "username": user, "host": host });
+                if let Some(initial) = initial {
+                    profile["initialPath"] = json!(initial);
+                }
+                if let Some(scope) = scope {
+                    profile["aeroCryptOverlay"] = json!({ "enabled": true, "remoteScope": scope });
+                } else if bound {
+                    profile["aeroCryptOverlay"] = json!({ "enabled": true });
+                }
+                if let Some(dav_folder) = dav_folder {
+                    profile["jianguoyunDavFolder"] = json!(dav_folder);
+                }
+                assert_eq!(
+                    profile_start_and_scope(&profile),
+                    expected,
+                    "{name} ({id}, profile)"
+                );
+                runs += 1;
+            }
+        }
+        assert!(runs >= 30, "{runs}");
+    }
+
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps the written start folder; a missing or "absent" answer reads
+    /// the old-preset root, exactly as an unprobed profile does.
+    #[test]
+    fn the_dav_folder_answer_keeps_or_strips_the_written_start() {
+        let profile = |field: Option<&str>| {
+            let mut profile = json!({
+                "id": "srv_dav",
+                "providerId": "jianguoyun",
+                "host": "https://dav.jianguoyun.com/dav",
+                "username": "a@b.c",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = json!(field);
+            }
+            profile
+        };
+        assert_eq!(profile_start_folder(&profile(None)), "/");
+        assert_eq!(profile_start_folder(&profile(Some("absent"))), "/");
+        assert_eq!(profile_start_folder(&profile(Some("present"))), "/dav/");
+        assert_eq!(
+            profile_start_and_scope(&profile(Some("present"))),
+            StartAndScope {
+                start: "/dav/".to_string(),
+                scope: "/dav/".to_string(),
+            }
+        );
+    }
+
+    /// A user name that cannot fill the template leaves both folders as
+    /// written: no legacy root is read out of a placeholder.
+    #[test]
+    fn an_unfilled_template_is_no_legacy_root() {
+        for user in ["", "   ", "a/b", ".."] {
+            let profile = json!({
+                "providerId": "murena",
+                "username": user,
+                "initialPath": "/remote.php/dav/files/{username}/",
+            });
+            assert_eq!(
+                profile_start_and_scope(&profile),
+                StartAndScope {
+                    start: "/remote.php/dav/files/{username}/".to_string(),
+                    scope: "/remote.php/dav/files/{username}/".to_string(),
+                },
+                "{user:?}"
+            );
+        }
+    }
+
+    /// The hosted-Nextcloud preset list the root strip applies to is the
+    /// GUI's, item for item, so a preset added on one side only cannot make
+    /// the GUI and the CLI/MCP open different folders.
+    #[test]
+    fn the_nextcloud_root_presets_match_the_gui() {
+        let ts = include_str!("../../src/utils/legacyStartFolder.ts");
+        let start = ts
+            .find("NEXTCLOUD_ROOT_PRESETS: ReadonlySet<string> = new Set([")
+            .expect("set in legacyStartFolder.ts");
+        let set = &ts[start..start + ts[start..].find("]);").expect("end of the GUI set")];
+        let gui_ids: Vec<&str> = set.split('\'').skip(1).step_by(2).collect();
+        assert_eq!(gui_ids, NEXTCLOUD_ROOT_PRESETS);
+    }
 
     #[test]
     fn normalize_known_camel_case_keys() {

@@ -10,13 +10,15 @@
  * the ConnectionScreen peer-ADD path so there is ONE form body, no duplication.
  */
 
-import { useCallback, useEffect, useState } from 'react';
-import { X, Share2 } from 'lucide-react';
+import { useCallback, useState } from 'react';
+import { X, Share2, Inbox } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useGuardedClose, type GuardKind } from '../../hooks/useGuardedClose';
+import { useAeroShareEnabled } from '../../hooks/useAeroShareEnabled';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
 import type { ServerProfile } from '../../types';
+import { openAeroShareInbox } from '../../utils/aeroShare';
 import {
   AeroShareHandshakeBody,
   type AeroShareMode,
@@ -53,6 +55,7 @@ export function AeroShareDialog({
   onClose,
 }: AeroShareDialogProps) {
   const t = useTranslation();
+  const aeroShareEnabled = useAeroShareEnabled();
   const modalDrag = useDraggableModal();
   // A handshake in flight goes on after a close, a pasted link or a typed
   // recipient would be lost, and a share link still has to reach the
@@ -64,13 +67,10 @@ export function AeroShareDialog({
     guard: bodyGuard.guard,
     onClose,
     backdrop: bodyGuard.keepResult ? 'never' : 'idle',
+    // ESC through the shared stack, so a modal opened over this one (the
+    // Inbox) takes the key first and closes alone.
+    escape: true,
   });
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') guarded.requestClose(); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [guarded.requestClose]);
 
   return (
     <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={guarded.onBackdropClick}>
@@ -92,9 +92,22 @@ export function AeroShareDialog({
               {t('aeroShare.experimentalTag')}
             </span>
           </div>
-          <button onClick={guarded.requestClose} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400">
-            <X size={14} />
-          </button>
+          <div className="flex items-center gap-1">
+            {aeroShareEnabled && (
+              <button
+                type="button"
+                onClick={openAeroShareInbox}
+                className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400"
+                title={t('aeroShare.inbox.title')}
+                aria-label={t('aeroShare.inbox.title')}
+              >
+                <Inbox size={14} />
+              </button>
+            )}
+            <button onClick={guarded.requestClose} className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-600 dark:text-gray-400">
+              <X size={14} />
+            </button>
+          </div>
         </div>
 
         <AeroShareHandshakeBody

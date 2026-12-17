@@ -9,8 +9,63 @@
  */
 
 import type { SyncErrorInfo, SyncErrorKind } from '../types';
+import { localizeRestrictedCharError } from './restrictedCharError';
+import { WRAPPERS_ONLY } from './targetChanged';
+
+/**
+ * The plan-limit kind that a typed ProviderError label names where the text
+ * starts or behind wrappers only (`Upload failed: File too large: ...`).
+ * The label is ours and decides: the server reason quoted after it can name
+ * the other limit. Twin of sync.rs `typed_limit_kind`.
+ */
+const TYPED_LIMIT_LABELS: ReadonlyArray<readonly [string, SyncErrorKind]> = [
+  ['file too large: ', 'file_too_large'],
+  ['storage quota exceeded: ', 'quota_exceeded'],
+];
+
+function typedLimitKind(lower: string): SyncErrorKind | null {
+  let first: { at: number; kind: SyncErrorKind } | null = null;
+  for (const [label, kind] of TYPED_LIMIT_LABELS) {
+    const at = lower.indexOf(label);
+    if (at >= 0 && (first === null || at < first.at)) first = { at, kind };
+  }
+  return first !== null && WRAPPERS_ONLY.test(lower.slice(0, first.at)) ? first.kind : null;
+}
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
+type Translate = (key: string, opts?: Record<string, string | number>) => string;
+
+/** Query parameters whose values are credentials (presigned-URL signatures,
+ * tokens, keys): redacted from any error text before it reaches the Activity
+ * Log or a toast, so a signed URL inside a transport error cannot leak its
+ * secret through either sink. Case-insensitive, anchored to `?`/`&` so a
+ * param name inside a longer word never matches. */
+const CREDENTIAL_QUERY_PARAM = /([?&](?:sig|(?:[a-z0-9-]*-)?signature|(?:[a-z0-9-]*-)?security-token|(?:[a-z0-9-]*-)?credential|awsaccesskeyid|access_token|token|key)=)[^&\s"']+/gi;
+
+/** Redact credential-valued query params (`sig=`, `X-Amz-Signature=`,
+ * `access_token=`, ...) from an error text, keeping the param names. */
+export const redactCredentialParams = (text: string): string =>
+  text.replace(CREDENTIAL_QUERY_PARAM, '$1[redacted]');
+
+/** The text of a transfer error as shown anywhere user-visible (queue row,
+ * toast, Activity Log): classification tag dropped and credential query
+ * params redacted, so a presigned URL in a transport error cannot leak. */
+export const sanitizeTransferErrorText = (text: string): string =>
+  withoutErrorTag(redactCredentialParams(text));
+
+/**
+ * One formatter for a transfer failure's reason, used by every writer of the
+ * failure line (the transfer event handler and the upload/download catches):
+ * a restricted-character error is localized, everything else drops the
+ * classification tag. Same input, same text, so a line finalized by the event
+ * handler is never visibly overwritten by the caller's catch. Credential
+ * query params are redacted, so a presigned URL in the error cannot leak
+ * into the Activity Log.
+ */
+export function formatTransferErrorReason(error: unknown, t: Translate): string {
+  return redactCredentialParams(localizeRestrictedCharError(error, t) ?? withoutErrorTag(String(error)));
+}
 
 /**
  * The text of a command error as the user sees it. A sync runner's command
@@ -55,17 +110,22 @@ export async function classifyTransferFailure(
 export function classifyErrorFast(rawError: string): { kind: SyncErrorKind; retryable: boolean } {
   const lower = rawError.toLowerCase();
 
+  const typed = typedLimitKind(lower);
+  if (typed !== null) {
+    return { kind: typed, retryable: false };
+  }
+
+  // Untyped text: checked before the file-size phrases, matching sync.rs.
+  if (lower.includes('quota') || lower.includes('storage full') || lower.includes('insufficient storage') || lower.includes('552 ')) {
+    return { kind: 'quota_exceeded', retryable: false };
+  }
   // One file over the destination's per-file limit (HTTP 413, a plan cap): NOT
   // retryable, and NOT fatal to the batch: the other files still fit. Checked
-  // before quota because an OpenDrive "file size limit" reply is about this file.
+  // after quota, matching sync.rs.
   if (lower.includes('file too large') || lower.includes('file size limit')
     || lower.includes('maximum allowed file size') || lower.includes('payload too large')
     || lower.includes('request entity too large')) {
     return { kind: 'file_too_large', retryable: false };
-  }
-  // Quota / storage full (FTP 552): NOT retryable
-  if (lower.includes('quota') || lower.includes('storage full') || lower.includes('insufficient storage') || lower.includes('552 ')) {
-    return { kind: 'quota_exceeded', retryable: false };
   }
   // Authentication (FTP 530): NOT retryable
   if (lower.includes('auth') || lower.includes('login') || lower.includes('credential') || lower.includes('401 ') || lower.includes('530 ')) {

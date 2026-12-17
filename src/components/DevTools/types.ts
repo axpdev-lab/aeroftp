@@ -7,13 +7,6 @@ import type { QueuedTarget } from '../../utils/queuedTarget';
 
 export type DevToolsTab = 'preview' | 'editor' | 'terminal' | 'chat';
 
-export interface DevToolsState {
-    isOpen: boolean;
-    height: number;  // Resizable height in pixels
-    activeTab: DevToolsTab;
-    previewFile: PreviewFile | null;
-}
-
 export interface PreviewFile {
     name: string;
     path: string;
@@ -144,11 +137,6 @@ export const isImageFile = (filename: string): boolean => {
 export const isMarkdownFile = (filename: string): boolean => {
     const ext = filename.split('.').pop()?.toLowerCase() || '';
     return ['md', 'markdown', 'mdx'].includes(ext);
-};
-
-export const isPdfFile = (filename: string): boolean => {
-    const ext = filename.split('.').pop()?.toLowerCase() || '';
-    return ext === 'pdf';
 };
 
 export const isPreviewable = (filename: string): boolean => {

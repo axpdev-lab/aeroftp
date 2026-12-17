@@ -193,6 +193,42 @@ pub(crate) fn map_webdav_vendor(vendor: &str) -> &'static str {
     }
 }
 
+/// The Nextcloud-as-a-service preset a WebDAV host belongs to, on a domain
+/// boundary. rclone names them all `vendor = nextcloud`, so an import reads
+/// the preset back from the host: without it a Murena profile came back as
+/// `nextcloud` and its drive counted twice next to the original.
+pub(crate) fn nextcloud_preset_for_host(host: &str) -> Option<&'static str> {
+    let authority = endpoint_host(host.trim());
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority.as_str(), |(_, host)| host);
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    HOSTED_NEXTCLOUD_DOMAINS
+        .iter()
+        .find(|(domain, _)| host == *domain || host.ends_with(&format!(".{domain}")))
+        .map(|(_, id)| *id)
+}
+
+/// Hosted Nextcloud presets by the domain they live on. Held equal to
+/// `HOSTED_NEXTCLOUD_PRESET_DOMAINS` in `src/utils/storageDedup.ts`.
+pub(crate) const HOSTED_NEXTCLOUD_DOMAINS: &[(&str, &str)] = &[
+    ("murena.io", "murena"),
+    ("felicloud.com", "felicloud"),
+    ("tab.digital", "tabdigital"),
+];
+
+/// A hosted Nextcloud preset id (`murena`, `felicloud`, `tabdigital`).
+pub(crate) fn is_hosted_nextcloud_preset(provider_id: &str) -> bool {
+    HOSTED_NEXTCLOUD_DOMAINS
+        .iter()
+        .any(|(_, id)| *id == provider_id)
+}
+
 // ============ URL / host helpers ============
 
 /// The parts of an endpoint an importer may keep: scheme, `host[:port]` and
@@ -333,6 +369,9 @@ pub(crate) fn split_endpoint(endpoint: &str) -> Option<EndpointParts<'_>> {
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let (authority, rest) = after_scheme.split_at(authority_end);
+    if authority_has_backslash(authority) {
+        return None;
+    }
     let (path, tail) = match rest.find(['?', '#']) {
         Some(idx) => rest.split_at(idx),
         None => (rest, ""),
@@ -358,6 +397,22 @@ pub(crate) fn split_endpoint(endpoint: &str) -> Option<EndpointParts<'_>> {
         host_port,
         path,
     })
+}
+
+/// The authority of `endpoint` (after an optional `scheme://`, up to the
+/// path, query or fragment) holds a backslash. A URL parser ends the
+/// authority there (`https://a.example\@b.example/` reaches `a.example`),
+/// while a split at `/` reads `b.example`, so such an endpoint is refused
+/// rather than read as a server it does not name.
+pub(crate) fn authority_has_backslash(endpoint: &str) -> bool {
+    let after_scheme = match endpoint.find("://") {
+        Some(i) if !endpoint[..i].contains(['/', '?', '#']) => &endpoint[i + 3..],
+        _ => endpoint,
+    };
+    let end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    after_scheme[..end].contains('\\')
 }
 
 /// Safe display label derived from a host/URL field when a profile or bookmark
@@ -639,26 +694,16 @@ fn rename_staged_by_handle(
 ) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
-    use windows::Win32::Storage::FileSystem::{
-        FileRenameInfo, SetFileInformationByHandle, FILE_RENAME_INFO,
-    };
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{FileRenameInfo, SetFileInformationByHandle};
     let wide: Vec<u16> = dest
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // FILE_RENAME_INFO carries FileName as a trailing array: size the buffer
-    // for the full name (the struct's own FileName: [u16; 1] is the first
-    // element).
-    let size = std::mem::size_of::<FILE_RENAME_INFO>() + (wide.len() - 1) * 2;
-    let mut buf = vec![0u8; size];
+    let (buf, size) = rename_info_buffer(&wide, replace);
+    // SAFETY: buf holds a complete FILE_RENAME_INFO of size bytes (see rename_info_buffer); file is the caller's open staged File, borrowed only for the call.
     unsafe {
-        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
-        (*info).Anonymous.ReplaceIfExists = BOOLEAN(if replace { 1 } else { 0 });
-        (*info).RootDirectory = HANDLE(core::ptr::null_mut());
-        (*info).FileNameLength = ((wide.len() - 1) * 2) as u32;
-        std::ptr::copy_nonoverlapping(wide.as_ptr(), (*info).FileName.as_mut_ptr(), wide.len());
         SetFileInformationByHandle(
             HANDLE(file.as_raw_handle()),
             FileRenameInfo,
@@ -680,6 +725,71 @@ fn rename_staged_by_handle(
         })?;
     }
     Ok(())
+}
+
+/// A `FILE_RENAME_INFO` for `wide` (the NUL-terminated destination path) and
+/// its size in bytes. `FileName` is a trailing array, so the struct is built
+/// in a buffer longer than itself; the buffer is `u64`-backed so the struct is
+/// 8-aligned (a `u8` buffer is only 1-aligned and every field write would be
+/// unaligned).
+#[cfg(windows)]
+fn rename_info_buffer(wide: &[u16], replace: bool) -> (Vec<u64>, usize) {
+    use windows::Win32::Foundation::{BOOLEAN, HANDLE};
+    use windows::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+    // The struct's own FileName: [u16; 1] holds the first element.
+    let size = std::mem::size_of::<FILE_RENAME_INFO>() + (wide.len() - 1) * 2;
+    let mut buf = vec![0u64; size.div_ceil(8)];
+    // SAFETY: buf is 8-aligned and holds at least size bytes, the struct plus its trailing FileName array, so every write below, including copying all of wide into FileName, stays inside it.
+    unsafe {
+        let info = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        (*info).Anonymous.ReplaceIfExists = BOOLEAN(if replace { 1 } else { 0 });
+        (*info).RootDirectory = HANDLE(core::ptr::null_mut());
+        (*info).FileNameLength = ((wide.len() - 1) * 2) as u32;
+        // Through the raw place, not a reference to the one-element array, so
+        // the pointer may cover the whole trailing name.
+        let name = std::ptr::addr_of_mut!((*info).FileName).cast::<u16>();
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+    }
+    (buf, size)
+}
+
+#[cfg(all(test, windows))]
+mod rename_info_tests {
+    use super::rename_info_buffer;
+    use windows::Win32::Storage::FileSystem::FILE_RENAME_INFO;
+
+    #[test]
+    fn the_rename_info_is_aligned_sized_and_carries_the_whole_name() {
+        let wide: Vec<u16> = "C:\\staging\\a much longer destination name.bin"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let (buf, size) = rename_info_buffer(&wide, true);
+        let info = buf.as_ptr() as *const FILE_RENAME_INFO;
+        assert_eq!(
+            info as usize % std::mem::align_of::<FILE_RENAME_INFO>(),
+            0,
+            "the struct must sit at its natural alignment"
+        );
+        assert!(
+            buf.len() * 8 >= size,
+            "the buffer holds the size passed to Windows"
+        );
+        // SAFETY: info points at the FILE_RENAME_INFO rename_info_buffer built in buf, which is alive and holds size bytes, FileName array included.
+        unsafe {
+            assert_eq!((*info).FileNameLength as usize, (wide.len() - 1) * 2);
+            assert_eq!((*info).Anonymous.ReplaceIfExists.0, 1);
+            let name = std::slice::from_raw_parts(
+                std::ptr::addr_of!((*info).FileName).cast::<u16>(),
+                wide.len(),
+            );
+            assert_eq!(name, &wide[..]);
+        }
+        let (keep_buf, _) = rename_info_buffer(&wide, false);
+        let keep = keep_buf.as_ptr() as *const FILE_RENAME_INFO;
+        // SAFETY: as above, for the buffer built with replace = false, alive in keep_buf until the end of the test.
+        assert_eq!(unsafe { (*keep).Anonymous.ReplaceIfExists.0 }, 0);
+    }
 }
 
 /// Atomic write (temp + rename) with `0600` on unix. Mandatory for any
@@ -1084,7 +1194,10 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
         // remote is usable. Zoho also carries `region` and `root_folder_id`.
         // Drime, Cloudinary and ImageKit export the API keys AeroFTP signs
         // with (ImageKit only when the profile also holds the public key rclone
-        // requires). Proton Drive exports the native client's session as
+        // requires). kDrive exports its static API token as rclone's `token`
+        // blob with `drive_id` and `root_folder_id = 1`; a profile without a
+        // numeric drive ID or a usable static token is skipped by the exporter
+        // with the reason. Proton Drive exports the native client's session as
         // rclone's cached login (`client_*`); a CLI profile or one not signed
         // in is skipped by the exporter with the reason. FileLu has an rclone
         // backend that needs a secret the vault does not hold:
@@ -1116,6 +1229,7 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
             "yandexdisk",
             "zohoworkdrive",
             "drime",
+            "kdrive",
             "cloudinary",
             "imagekit",
             "proton",
@@ -1508,6 +1622,59 @@ pub fn export_line_value(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A profile's host as it can stand in the authority of a URL that another
+/// tool parses (an lftp bookmark, a Duplicacy or restic SFTP repository).
+#[derive(Debug, PartialEq, Eq)]
+pub enum UrlAuthorityHost {
+    /// A host name or IPv4 address, written as it is.
+    Name(String),
+    /// An IPv6 address, without its brackets; a zone (`%eth0`) is kept as
+    /// written. Each format says how it is bracketed or whether it can be.
+    Ipv6(String),
+}
+
+/// The characters that end or split the host of a URL authority in at least
+/// one of the parsers the exports feed: `@` closes a user name (lftp and
+/// Duplicacy split at the last one), `/` and `\` start the path, `:` starts
+/// a port, `?` and `#` end the authority for Go's `net/url` (restic),
+/// brackets delimit an IPv6 address and `%` is decoded by lftp.
+const URL_HOST_DELIMITERS: [char; 9] = ['@', '/', '\\', ':', '?', '#', '[', ']', '%'];
+
+/// The host of `host` for a URL authority, or why it cannot be one.
+///
+/// The host is the one part of these URLs written as it is: a user name is
+/// percent-encoded or checked by its format, a folder is encoded. A host
+/// `good.example@evil.example` written raw is read by lftp and Duplicacy as
+/// the user `good.example` on `evil.example`, so the export would point the
+/// tool at another server than the profile names. Such a host is refused,
+/// not cleaned. An IPv6 address, bare or in brackets, is returned without
+/// them for its format to write.
+pub fn url_authority_host(host: &str) -> Result<UrlAuthorityHost, String> {
+    export_line_value("host", host)?;
+    if host.is_empty() {
+        return Err("its host is empty; correct the profile and export again".into());
+    }
+    if host.contains(char::is_whitespace) {
+        return Err(
+            "its host holds a space, which would end the URL early; correct the profile and export again"
+                .into(),
+        );
+    }
+    if is_ipv6_host_literal(host) {
+        let inner = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        return Ok(UrlAuthorityHost::Ipv6(inner.to_string()));
+    }
+    if let Some(c) = host.chars().find(|c| URL_HOST_DELIMITERS.contains(c)) {
+        return Err(format!(
+            "its host holds {c:?}, which ends the host of a URL, so the exported entry would name another server or port; correct the profile and export again"
+        ));
+    }
+    Ok(UrlAuthorityHost::Name(host.to_string()))
+}
+
 /// The entry names one exported file gives out, so that no two profiles are
 /// written under one name.
 ///
@@ -1772,13 +1939,43 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
             .into_iter()
             .map(|s| (s.name, s.reason))
             .collect();
-        (self.profiles, refused, Vec::new(), None)
+        let warnings = self
+            .warnings
+            .into_iter()
+            .map(|s| (s.name, s.reason))
+            .collect();
+        (self.profiles, refused, warnings, None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rclone export's warnings reach both surfaces: dropped here, the
+    /// GUI and `export bridge` reported an omitted start folder as a clean
+    /// export.
+    #[test]
+    fn an_rclone_export_hands_its_warnings_to_the_surfaces() {
+        let skip = |name: &str, reason: &str| crate::rclone_import::RcloneExportSkip {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        let outcome = crate::rclone_import::RcloneExportOutcome {
+            exported: 2,
+            profiles: 1,
+            skipped: vec![skip("gh", "not an rclone backend")],
+            warnings: vec![skip("kd", "start folder not exported")],
+        };
+        let (profiles, refused, warnings, path) = outcome.into_export_parts();
+        assert_eq!(profiles, 1);
+        assert_eq!(refused, vec![("gh".into(), "not an rclone backend".into())]);
+        assert_eq!(
+            warnings,
+            vec![("kd".into(), "start folder not exported".into())]
+        );
+        assert!(path.is_none());
+    }
 
     #[test]
     fn an_endpoint_refusal_never_quotes_the_address() {
@@ -2509,6 +2706,37 @@ mod tests {
         let mut names = ExportEntryNames::exact(Vec::<String>::new());
         assert_eq!(names.claim("x"), "x");
         assert_eq!(names.claim("x"), "x-2");
+    }
+
+    /// A backslash in the authority ends it for a URL parser, so
+    /// `https://a.example\\@b.example/` reaches `a.example`; read at `/` it
+    /// would name `b.example`. Such an endpoint is refused, and it never
+    /// names a hosted Nextcloud preset. A backslash after the authority, or
+    /// in a query, is not part of it.
+    #[test]
+    fn a_backslash_in_the_authority_is_refused() {
+        for endpoint in [
+            "https://evil.example\\@murena.io/",
+            "https://evil.example\\@murena.io",
+            "evil.example\\@murena.io",
+            "https://murena.io\\remote.php\\dav",
+        ] {
+            assert!(authority_has_backslash(endpoint), "{endpoint}");
+            assert_eq!(try_endpoint_host(endpoint), None, "{endpoint}");
+            assert_eq!(nextcloud_preset_for_host(endpoint), None, "{endpoint}");
+        }
+        for endpoint in [
+            "https://murena.io/a\\b",
+            "https://murena.io/?next=a\\b",
+            "murena.io/x?u=http://a\\b",
+        ] {
+            assert!(!authority_has_backslash(endpoint), "{endpoint}");
+            assert_eq!(
+                try_endpoint_host(endpoint).as_deref(),
+                Some("murena.io"),
+                "{endpoint}"
+            );
+        }
     }
 
     #[test]

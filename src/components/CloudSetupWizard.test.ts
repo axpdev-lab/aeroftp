@@ -125,6 +125,21 @@ describe('aeroCloudRemoteFolder', () => {
         expect(aeroCloudRemoteFolder(profile({ aeroCryptOverlay: overlay() }), 'cloud')).toBe('/cloud/');
     });
 
+    // An overlay folder at the root names no folder of its own, so the base is
+    // the starting folder (#1568). The hosted Nextcloud root is that root, in
+    // the spelling an older profile saved it: it reads exactly as `/` does.
+    it('reads a hosted Nextcloud root overlay folder as the root overlay folder', () => {
+        const murena = (remoteScope: string) => profile({ protocol: 'webdav', providerId: 'murena', username: 'alice', initialPath: '/Docs',
+            aeroCryptOverlay: { enabled: true, kind: 'rclone-crypt', remoteScope } as ServerProfile['aeroCryptOverlay'] });
+        const asRoot = aeroCloudRemoteFolder(murena('/'), 'cloud');
+        expect(asRoot).toBe('/Docs/cloud/');
+        for (const root of ['/remote.php/dav/files/alice/', '/remote.php/dav/files/alice', '/remote.php/dav/files/{username}/']) {
+            expect(aeroCloudRemoteFolder(murena(root), 'cloud'), root).toBe(asRoot);
+        }
+        // A folder below the root is a folder of its own.
+        expect(aeroCloudRemoteFolder(murena('/remote.php/dav/files/alice/Vault'), 'cloud')).toBe('/remote.php/dav/files/alice/Vault/cloud/');
+    });
+
     it('ignores the folder of a disabled overlay', () => {
         const disabled = { enabled: false, kind: 'aerocrypt', remoteScope: '/enc' } as ServerProfile['aeroCryptOverlay'];
         expect(aeroCloudRemoteFolder(profile({ initialPath: '/data', aeroCryptOverlay: disabled }), 'cloud'))

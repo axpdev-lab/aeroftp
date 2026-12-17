@@ -1,6 +1,6 @@
 # AeroFTP Privacy Policy
 
-*Last updated: 2026-10-26*
+*Last updated: 2026-12-17*
 
 ## Overview
 
@@ -20,7 +20,7 @@ AeroFTP stores the following data **exclusively on your local machine**:
 - **Chat history**: AI assistant conversations, if used, are stored in a local SQLite database. You can delete all chat history at any time from Settings.
 - **Sync journals**: Transfer logs for the AeroSync feature. You can clear them at any time, or remove entries older than 30 days, from the journal history dialog.
 - **File tags**: Color labels assigned to local files. Stored in a local SQLite database.
-- **Logs**: The app's diagnostic log, one file named `AeroFTP.log`, which is deleted and started again once it reaches 40 KB. It is in `%LOCALAPPDATA%\com.aeroftp.AeroFTP\logs\` on Windows, `~/.local/share/com.aeroftp.AeroFTP/logs/` on Linux (under `$XDG_DATA_HOME` when that is set) and `~/Library/Logs/com.aeroftp.AeroFTP/` on macOS. The portable Windows build keeps it in `data\logs\` inside its own folder; versions up to 4.2.4 wrote it to the Windows path above instead. The command-line tool writes no log file: what `-v` asks for goes to the terminal.
+- **Logs**: The app's diagnostic log, `AeroFTP.log`. When it reaches 5 MiB it is renamed with the date and time (`AeroFTP_<date>.log`) and a new file starts. AeroFTP keeps the three most recent renamed files and deletes older ones when it starts and then every hour; it never deletes other files in the log folder. They are in `%LOCALAPPDATA%\com.aeroftp.AeroFTP\logs\` on Windows, `~/.local/share/com.aeroftp.AeroFTP/logs/` on Linux (under `$XDG_DATA_HOME` when that is set) and `~/Library/Logs/com.aeroftp.AeroFTP/` on macOS. The portable Windows build keeps them in `data\logs\` inside its own folder; versions up to 4.2.4 wrote the log to the Windows path above instead. The command-line tool writes no log file: what `-v` asks for goes to the terminal.
 
 All local data can be deleted by removing the AeroFTP application data directories. After an update more than one of these can exist at the same time, because a directory named after the previous application identifier is left in place rather than moved or removed. Remove every one of them that exists, rather than choosing between them:
 - **Linux**: `~/.config/aeroftp/`, `~/.local/share/app.aeroftp.AeroFTP/`, and `~/.local/share/com.aeroftp.AeroFTP/` (installations made before the identifier changed)
@@ -36,6 +36,8 @@ It is stored under the service name `com.aeroftp.AeroFTP`. That name is delibera
 - **Windows**: in Credential Manager, under Windows Credentials, where each entry is listed as its account name followed by `.com.aeroftp.AeroFTP`, for example `vault-passphrase.com.aeroftp.AeroFTP`.
 
 If the vault is protected by a master password instead, nothing is kept in the keyring: the key is stored encrypted inside the data directory and is removed along with it.
+
+The link handler choice is also kept outside those directories. When you use Make default in Settings > File associations, the operating system records AeroFTP as the handler for that link scheme in its own settings: on Linux through `xdg-mime`, in your `mimeapps.list` (an AppImage also gets its own desktop entry in `~/.local/share/applications/`); on macOS in LaunchServices; on Windows as the choice you confirm in the Default apps page that AeroFTP opens (the portable build also registers itself as a candidate under `HKEY_CURRENT_USER`). Removing the data directories does not undo it. To undo it, choose another application for the scheme in your system's default-apps settings (on Linux, for example, `xdg-mime default <other-app>.desktop x-scheme-handler/sftp`). Turning a scheme off in Settings > File associations makes AeroFTP refuse its links, but leaves the operating system's choice in place.
 
 ## External Connections
 
@@ -85,4 +87,4 @@ For privacy-related questions or concerns:
 
 ---
 
-*AeroFTP v4.2.5 - An open-source project by axpnet*
+*AeroFTP v4.2.9 - An open-source project by axpnet*

@@ -25,6 +25,18 @@ export const isBlompAuthUrl = (server: string | undefined): boolean =>
     canonical(server || '') === canonical(BLOMP_AUTH_URL);
 
 /**
+ * The Swift auth URL to connect with: an explicitly entered endpoint always
+ * wins, and the Blomp default belongs to the Blomp preset alone. A generic
+ * Swift profile with an empty server stays empty (the connect is refused),
+ * so a self-hosted cloud's credentials can never be sent to Blomp's Keystone
+ * by default.
+ */
+export const swiftServerOrPresetDefault = (
+    server: string | null | undefined,
+    providerId: string | null | undefined,
+): string => server || (providerId === 'blomp' ? BLOMP_AUTH_URL : '');
+
+/**
  * The options a Swift auth-URL edit should carry.
  *
  * The preset's cleartext exemption is granted by identity, so it has to follow

@@ -18,6 +18,7 @@ import { ServerProfile, getServerCryptOverlay } from '../types';
 import { useTranslation } from '../i18n';
 import { pickFile } from '../utils/pickPath';
 import { normCryptScope, resolveUsernameTemplate } from '../utils/cryptScope';
+import { profileStartAndScope } from '../utils/legacyStartFolder';
 import { loginRelativeForm, loginRelativeProtocol, normalizeOverlayAnchor } from '../utils/overlayScope';
 import { loadSavedServerProfilesStrict } from '../utils/serverProfileStore';
 import { locationProblem } from '../utils/syncNavigationPath';
@@ -33,14 +34,16 @@ const PRIMARY_BUTTON_CLASS = 'px-4 py-2 text-sm rounded-lg bg-blue-500 hover:bg-
 /**
  * The root AeroCloud works in on a profile: the profile's starting folder,
  * absolute, without a trailing slash ('' for the server root), with the
- * `{username}` template some WebDAV presets keep in that path resolved.
+ * `{username}` template some WebDAV presets keep in that path resolved and
+ * the hosted Nextcloud WebDAV root read as the root (`profileStartAndScope`,
+ * the rule the connect and the overlay folder are read with).
  */
 export function profileRoot(profile: ServerProfile): string {
     // The user name goes in as the backend's `profile_root` inserts it
     // (`username-template-cases.json` pins both). No trim, as the backend:
     // a space is part of the folder name, so `"/var/www "` is a different
     // folder than `"/var/www"`. Only an all-blank path is the server root.
-    const base = (resolveUsernameTemplate(profile.initialPath, profile.username) || '')
+    const base = (profileStartAndScope(profile).start || '')
         .replace(/\/+$/, '');
     if (base.trim() === '') return '';
     return base.startsWith('/') ? base : `/${base}`;
@@ -108,10 +111,11 @@ export function aeroCloudBase(profile: ServerProfile): string {
         if (!initial || initial.trim() === '') return '';
         return normalizeOverlayAnchor(loginRelativeForm(initial, profile.protocol));
     }
-    // The overlay folder takes the user name as the starting folder does, as
-    // the backend's `profile_overlay_scope` fills it.
-    const scope = getServerCryptOverlay(profile)
-        ? normCryptScope(resolveUsernameTemplate(profile.aeroCryptOverlay?.remoteScope, profile.username))
+    // The overlay folder takes the user name as the starting folder does, and
+    // a hosted Nextcloud root reads as the root, as the backend's
+    // `profile_overlay_scope` reads it.
+    const scope = getServerCryptOverlay(profile) && profile.aeroCryptOverlay?.remoteScope
+        ? normCryptScope(profileStartAndScope(profile).scope)
         : '';
     return scope || profileRoot(profile);
 }

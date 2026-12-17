@@ -113,6 +113,7 @@ fn feature_state(product: &str, feature: &str) -> Result<bool, String> {
     let feature = wide(feature);
     // INSTALLSTATE_LOCAL=3, INSTALLSTATE_ABSENT=2. Reject unknown states: an
     // older MSI or an unpublished level-0 feature cannot safely be maintained.
+    // SAFETY: wide() builds NUL-terminated Vec<u16> values, and product and feature stay alive until MsiQueryFeatureStateW returns.
     match unsafe {MsiQueryFeatureStateW(product.as_ptr(),feature.as_ptr())} {
         3=>Ok(true),2=>Ok(false),state=>Err(format!("This MSI does not expose selectable file associations (state {state}). Install the current MSI first.")),
     }
@@ -138,6 +139,13 @@ pub fn status() -> Result<WindowsIntegrationStatus, String> {
 }
 
 fn read_status() -> Result<WindowsIntegrationStatus, String> {
+    // MSIX: the manifest registers every association; report that instead of
+    // probing the uninstall registry / HKCU (the package folder is read-only).
+    if let Some(status) =
+        crate::file_associations::packaged_windows_status(crate::windows_packaging::is_packaged())
+    {
+        return Ok(status);
+    }
     if !crate::portable::is_confirmed_installed() {
         return Ok(WindowsIntegrationStatus {
             owned_formats: false,
@@ -367,6 +375,11 @@ pub fn apply(choices: Choices) -> Result<WindowsIntegrationStatus, String> {
     let _guard = OPERATION_LOCK
         .lock()
         .map_err(|_| "Windows integration lock is poisoned")?;
+    if let Some(refusal) =
+        crate::file_associations::packaged_apply_refusal(crate::windows_packaging::is_packaged())
+    {
+        return Err(refusal);
+    }
     if !crate::portable::is_confirmed_installed() {
         return Err("Install AeroFTP before changing Windows integration".into());
     }
@@ -497,6 +510,11 @@ fn apply_nsis(journal: &mut Journal, choices: Choices, dir: &str, exe: &str) -> 
 }
 
 pub fn cleanup_history(choices: Choices) -> Result<(), String> {
+    // MSIX: associations live in the manifest and vanish with the package; there
+    // is no HKCU history to clean, so the uninstall hook becomes a no-op.
+    if crate::windows_packaging::is_packaged() {
+        return Ok(());
+    }
     let catalog = catalog()?;
     let mut journal = Journal::new();
     let result = (|| {
@@ -555,6 +573,7 @@ fn notify() {
             item2: *const core::ffi::c_void,
         );
     }
+    // SAFETY: with flags 0, SHCNE_ASSOCCHANGED reads no item pointer, so null item1/item2 are accepted for this notification.
     unsafe {
         SHChangeNotify(0x08000000, 0, core::ptr::null(), core::ptr::null());
     }

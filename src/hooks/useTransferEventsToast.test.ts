@@ -33,7 +33,7 @@ const mount = async () => {
         activityLog: { updateEntry: () => undefined },
         humanLog: { logStart: () => 'log', logRaw: () => 'log' },
         transferQueue: { items: [], markAsFolder: vi.fn(), startTransfer: vi.fn(), setProgress: vi.fn() },
-        notify: { success: () => null, error: () => null, info: () => null, warning: () => null },
+        notify: { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null },
         setActiveTransfer: () => undefined,
         loadRemoteFiles: () => undefined,
         loadLocalFiles: () => undefined,

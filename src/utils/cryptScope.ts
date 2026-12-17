@@ -18,6 +18,7 @@ import type { ServerProfile } from '../types';
 // "the anchor is the whole remote" is not observable from the rendered tree.
 
 import { isLoginRelativeScope, loginRelativeForm, normalizeRemotePath } from './overlayScope';
+import { profileStartAndScope } from './legacyStartFolder';
 
 export { isLoginRelativeScope };
 
@@ -46,6 +47,25 @@ export const placeUnderLoginFolder = (path: string | null | undefined, loginFold
   const rest = segments.filter((segment) => segment !== '' && segment !== '.').join('/');
   const base = loginFolder.replace(/\/+$/, '');
   return rest ? `${base}/${rest}` : base || '/';
+};
+
+/** The live session's spelling of an absolute path (`provider_place_path`). */
+export type PlacePath = (path: string) => Promise<string>;
+
+/**
+ * `path` as the live session spells it. On WebDAV with a files root found at
+ * connect the panel lists `<root>Vault` for a `/Vault` the profile names, and
+ * a comparison of the two spellings read the encrypted folder as another
+ * folder. The whole account (`''`, `/`), a relative or `~` path, and a path
+ * the session cannot place come back as given.
+ */
+export const placeRemotePath = async (path: string | null | undefined, place: PlacePath): Promise<string | null> => {
+  if (!path || !path.startsWith('/')) return path ?? null;
+  // Tidied first (`//`, `.`), as the backend reads a path before it places it:
+  // a root spelled with a doubled slash is the root, never a folder below it.
+  const tidy = normCryptScope(path);
+  if (!tidy) return path;
+  return place(tidy).catch(() => path);
 };
 
 /**
@@ -129,18 +149,16 @@ export const resolveBoundCryptScope = (
 /**
  * The folder a profile's overlay is bound to: its Overlays Path, or its
  * Remote Path when the binding names none, with the `{username}` template
- * resolved. The one place that fallback lives, so the anchor, the badge and
- * restored transfers read the same folder. On SFTP, SCP, FTP and FTPS a relative folder
- * opens under the login folder, so it comes back as `~/...`: read as `/docs`,
- * the anchor was a folder the session never opened.
+ * resolved and the hosted Nextcloud WebDAV root read as the root, by the rule
+ * the start folder is read with (`profileStartAndScope`). The one place that
+ * fallback lives, so the anchor, the badge and restored transfers read the
+ * same folder. On SFTP, SCP, FTP and FTPS a relative folder opens under the
+ * login folder, so it comes back as `~/...`: read as `/docs`, the anchor was a
+ * folder the session never opened.
  */
 export const profileOverlayScope = (
-  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol'>,
-): string => loginRelativeForm(
-  resolveUsernameTemplate(profile.aeroCryptOverlay?.remoteScope, profile.username)
-    || resolveUsernameTemplate(profile.initialPath, profile.username) || '',
-  profile.protocol,
-);
+  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol' | 'providerId'> & Partial<Pick<ServerProfile, 'host'>>,
+): string => loginRelativeForm(profileStartAndScope(profile).scope, profile.protocol);
 
 /** A restored path outside the encrypted island is ordinary plaintext. Unknown
  * relative paths fail closed; the persisted absolute remote path retains the
@@ -148,22 +166,28 @@ export const profileOverlayScope = (
  * login folder is placed where the live session reports it (`loginFolder`,
  * from `provider_login_folder`): the backend compares the active overlay's
  * absolute anchor, so the unplaced `~/docs` refused every restored retry.
- * Without a login folder it reads as the whole remote (fail closed).
+ * Without a login folder it reads as the whole remote (fail closed). The
+ * scope is then spelled as the session spells it (`place`), as the restored
+ * path is, so `/Vault` and `<root>Vault` read as one folder.
  */
-export const restoredTransferCryptScope = (
-  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol'>,
-  loginFolder?: string | null,
-): string | undefined => profile.aeroCryptOverlay?.enabled
-  ? knownCryptScope(placeUnderLoginFolder(profileOverlayScope(profile), loginFolder))
+export const restoredTransferCryptScope = async (
+  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol' | 'providerId'>,
+  loginFolder: string | null | undefined,
+  place: PlacePath,
+): Promise<string | undefined> => profile.aeroCryptOverlay?.enabled
+  ? knownCryptScope(await placeRemotePath(placeUnderLoginFolder(profileOverlayScope(profile), loginFolder), place))
   : undefined;
 
-export const restoredTransferRequiresOverlay = (
-  profile: Pick<ServerProfile, 'aeroCryptOverlay' | 'initialPath' | 'username' | 'protocol'>,
+/** Whether a restored transfer of `remotePath` goes through the overlay, read
+ * against `scope` ([`restoredTransferCryptScope`]) with the path spelled as the
+ * session spells it. */
+export const restoredTransferRequiresOverlay = async (
+  profile: Pick<ServerProfile, 'aeroCryptOverlay'>,
   remotePath: string | null | undefined,
-  loginFolder?: string | null,
-): boolean => {
+  scope: string | undefined,
+  place: PlacePath,
+): Promise<boolean> => {
   if (!profile.aeroCryptOverlay?.enabled) return false;
   if (!remotePath?.startsWith('/')) return true;
-  const scope = restoredTransferCryptScope(profile, loginFolder);
-  return isWithinCryptScope(scope, remotePath);
+  return isWithinCryptScope(scope, await placeRemotePath(remotePath, place));
 };

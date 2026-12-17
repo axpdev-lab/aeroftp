@@ -17,9 +17,6 @@ use std::time::{Duration, Instant};
 /// Maximum path length in characters.
 const MAX_PATH_LEN: usize = 4096;
 
-/// Maximum text content length for inline uploads.
-const MAX_TEXT_LEN: usize = 10_000;
-
 /// Validate a remote path for MCP tool arguments.
 pub fn validate_remote_path(path: &str) -> Result<(), String> {
     if path.len() > MAX_PATH_LEN {
@@ -228,12 +225,6 @@ const DENIED_SYSTEM_DIRS: &[&str] = &[
     "/run/secrets",
 ];
 
-pub fn validate_local_path(path: &str) -> Result<(), String> {
-    use crate::sync_core::access::LocalPathAuthorizer;
-    validate_remote_path(path)?;
-    McpLocalPathPolicy::capture()?.validate(std::path::Path::new(path))
-}
-
 const DENIED_HOME_DIRS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -255,17 +246,6 @@ pub fn validate_server_query(query: &str) -> Result<(), String> {
     }
     if query.contains('\0') {
         return Err("Server name contains null bytes".into());
-    }
-    Ok(())
-}
-
-/// Validate inline text content length.
-pub fn validate_text_content(text: &str) -> Result<(), String> {
-    if text.len() > MAX_TEXT_LEN {
-        return Err(format!(
-            "Text content exceeds {} character limit",
-            MAX_TEXT_LEN
-        ));
     }
     Ok(())
 }
@@ -634,6 +614,7 @@ mod tests {
         let result = policy.validate(&opaque.join("new/key"));
         std::fs::set_permissions(&opaque, std::fs::Permissions::from_mode(0o700)).unwrap();
         // A root test runner can traverse mode 0000; do not claim a permission proof there.
+        // SAFETY: libc::geteuid() has no arguments or preconditions; non-root is exactly when mode 0000 should make the validate above fail.
         if unsafe { libc::geteuid() } != 0 {
             assert!(result.is_err());
         }

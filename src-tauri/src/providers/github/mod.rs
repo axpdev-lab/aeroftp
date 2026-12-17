@@ -1597,13 +1597,6 @@ impl GitHubProvider {
             .map_err(ProviderError::from)
     }
 
-    /// Get latest Pages build.
-    pub async fn get_latest_pages_build(&mut self) -> Result<pages::PagesBuild, ProviderError> {
-        pages::get_latest_build(&mut self.client, &self.owner, &self.repo)
-            .await
-            .map_err(ProviderError::from)
-    }
-
     /// Trigger a Pages rebuild (legacy build_type only).
     pub async fn trigger_pages_build(&mut self) -> Result<pages::PagesBuildStatus, ProviderError> {
         pages::request_build(&mut self.client, &self.owner, &self.repo)
@@ -1669,32 +1662,6 @@ impl GitHubProvider {
     /// Cancel an in-progress workflow run.
     pub async fn cancel_actions_run(&mut self, run_id: u64) -> Result<(), ProviderError> {
         actions::cancel_workflow_run(&mut self.client, &self.owner, &self.repo, run_id)
-            .await
-            .map_err(ProviderError::from)
-    }
-
-    /// Enable Pages on the repository.
-    pub async fn enable_pages(
-        &mut self,
-        branch: &str,
-        path: &str,
-        build_type: &str,
-    ) -> Result<pages::PagesSite, ProviderError> {
-        pages::create_pages_site(
-            &mut self.client,
-            &self.owner,
-            &self.repo,
-            branch,
-            path,
-            build_type,
-        )
-        .await
-        .map_err(ProviderError::from)
-    }
-
-    /// Disable Pages on the repository.
-    pub async fn disable_pages(&mut self) -> Result<(), ProviderError> {
-        pages::delete_pages_site(&mut self.client, &self.owner, &self.repo)
             .await
             .map_err(ProviderError::from)
     }

@@ -264,20 +264,6 @@ const entryBytes = (entry: CompareResultEntry, side: 'left' | 'right'): number =
     return Math.max(0, raw);
 };
 
-const bytesForAction = (entries: CompareResultEntry[], action: BucketAction): number => {
-    if (action === 'skip' || action === 'conflict-skip') return 0;
-    const side: 'left' | 'right' = (action === 'copy-to-right' || action === 'overwrite-right')
-        ? 'left'
-        : (action === 'copy-to-left' || action === 'overwrite-left')
-            ? 'right'
-            // For delete actions there's no transfer cost — the
-            // bucketBytes helper still returns the size on the deleted
-            // side so the user sees what's at stake. Pick the deleted
-            // side explicitly.
-            : (action === 'delete-right' ? 'right' : 'left');
-    return entries.reduce((sum, entry) => sum + entryBytes(entry, side), 0);
-};
-
 /**
  * Resolve the bucket→action mapping for a (preset, direction) pair.
  * Bisync produces a symmetric map and ignores the direction argument.

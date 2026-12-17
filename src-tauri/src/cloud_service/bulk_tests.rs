@@ -274,6 +274,8 @@ fn info(path: String, size: u64) -> FileInfo {
 fn comparison(relative_path: &str, status: SyncStatus) -> FileComparison {
     FileComparison {
         baseline_key: None,
+        recovery_fence_keys: Vec::new(),
+        recovery_fence_tokens: Vec::new(),
         local_relative_path: None,
         remote_relative_path: None,
         name_match_blocked: false,

@@ -5,6 +5,7 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { PromptTemplate, matchTemplates } from './aiChatPromptTemplates';
 import { useTranslation } from '../../i18n';
 import type { TranslationFunction } from '../../i18n/types';
+import { isLockScreenShown } from '../../hooks/useGuardedClose';
 
 interface PromptTemplateSelectorProps {
     input: string;
@@ -107,7 +108,8 @@ const PromptTemplateSelector: React.FC<PromptTemplateSelectorProps> = React.memo
     // Keyboard handler: attached to document so parent can delegate
     const handleKeyDown = useCallback(
         (e: KeyboardEvent) => {
-            if (!visible || flatList.length === 0) return;
+            // Keys typed on a lock screen's unlock form are not for the selector behind it.
+            if (!visible || flatList.length === 0 || isLockScreenShown()) return;
 
             switch (e.key) {
                 case 'ArrowDown':

@@ -106,6 +106,24 @@
       "notice": "",
       "example": { "package": "tauri-winres", "version": "0.3.6", "file": "src/lib.rs" },
       "source": "tauri-winres 0.3.6 src/lib.rs:127 (an example value in a doc comment; the next line ends the code block)"
+    },
+    {
+      "line": "Copyright © 2016",
+      "following": [
+        "..."
+      ],
+      "notice": "",
+      "example": { "package": "tauri-winres", "version": "0.3.7", "file": "README.md" },
+      "source": "tauri-winres 0.3.7 README.md:86 (an example value; the next line is a commented ellipsis, read as ... after the hash leader)"
+    },
+    {
+      "line": "Copyright © 2016",
+      "following": [
+        "```"
+      ],
+      "notice": "",
+      "example": { "package": "tauri-winres", "version": "0.3.7", "file": "src/lib.rs" },
+      "source": "tauri-winres 0.3.7 src/lib.rs:127 (an example value in a doc comment; the next line ends the code block)"
     }
   ],
   "_tagMentions": "An SPDX-License-Identifier tag in a source file outside a comment the scanner knows is no header only when reviewed here, by package@version:file:line text.",

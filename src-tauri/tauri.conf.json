@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "AeroFTP",
-    "version": "4.2.8",
+    "version": "4.2.9",
     "identifier": "app.aeroftp.AeroFTP",
     "build": {
         "frontendDist": "../dist",
@@ -165,6 +165,7 @@
                     "/usr/share/mime/packages/com.aeroftp.AeroVault.xml": "../com.aeroftp.AeroVault.xml",
                     "/usr/share/polkit-1/actions/com.aeroftp.update.policy": "resources/com.aeroftp.update.policy",
                     "/usr/lib/aeroftp/aeroftp-update-helper": "resources/aeroftp-update-helper",
+                    "/usr/lib/aeroftp/RPM-GPG-KEY-aeroftp.asc": "resources/RPM-GPG-KEY-aeroftp.asc",
                     "/usr/lib/aeroftp/aeroftp-restart-helper": "resources/aeroftp-restart-helper",
                     "/usr/share/icons/hicolor/16x16/mimetypes/application-x-aerovault.png": "icons/mimetypes/application-x-aerovault-16.png",
                     "/usr/share/icons/hicolor/24x24/mimetypes/application-x-aerovault.png": "icons/mimetypes/application-x-aerovault-24.png",
@@ -233,7 +234,7 @@
                 "template": "installer/main.wxs",
                 "bannerPath": "installer/banner.bmp",
                 "dialogImagePath": "installer/dialog.bmp",
-                "fragmentPaths": ["installer/associations.wxs"],
+                "fragmentPaths": ["installer/associations.wxs", "installer/url-handlers.wxs"],
                 "featureRefs": ["AeroFTPOwnedAssociations", "AeroFTPArchiveAssociations"]
             },
             "nsis": {

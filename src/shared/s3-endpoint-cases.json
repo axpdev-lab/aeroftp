@@ -1,0 +1,25 @@
+{
+  "comment": "The endpoint an S3 connect reaches from the endpoint it sends and its port field, in one spelling (scheme and host in lower case, the port unless it is the scheme's default, the path without trailing slashes). Read by provider_commands tests (Rust s3_effective_endpoint over s3_endpoint_and_path_style) and legacyStartFolder.test.ts (TypeScript s3EffectiveEndpoint), so the S3 destination key and the probe cannot drift.",
+  "cases": [
+    { "endpoint": "https://gateway.example.test", "port": 9000, "url": "https://gateway.example.test:9000" },
+    { "endpoint": "https://gateway.example.test", "port": 9001, "url": "https://gateway.example.test:9001" },
+    { "endpoint": "https://gateway.example.test", "port": 443, "url": "https://gateway.example.test" },
+    { "endpoint": "https://gateway.example.test", "port": null, "url": "https://gateway.example.test" },
+    { "endpoint": "https://gateway.example.test:8443/", "port": 9000, "url": "https://gateway.example.test:8443" },
+    { "endpoint": "HTTPS://Gateway.Example.Test/Team/", "port": 443, "url": "https://gateway.example.test/Team" },
+    { "endpoint": "http://gateway.example.test", "port": 80, "url": "http://gateway.example.test" },
+    { "endpoint": "http://gateway.example.test:9000/x", "port": 9001, "url": "http://gateway.example.test:9000/x" },
+    { "endpoint": "gateway.example.test", "port": 9000, "url": "http://gateway.example.test:9000" },
+    { "endpoint": "gateway.example.test", "port": 9001, "url": "http://gateway.example.test:9001" },
+    { "endpoint": "gateway.example.test", "port": 3900, "url": "http://gateway.example.test:3900" },
+    { "endpoint": "gateway.example.test", "port": 443, "url": "https://gateway.example.test" },
+    { "endpoint": "gateway.example.test", "port": null, "url": "https://gateway.example.test" },
+    { "endpoint": "gateway.example.test", "port": 8443, "url": "https://gateway.example.test:8443" },
+    { "endpoint": "gateway.example.test:9000", "port": 443, "url": "http://gateway.example.test:9000" },
+    { "endpoint": "Gateway.Example.Test/Team", "port": 9000, "url": "http://gateway.example.test:9000/Team" },
+    { "endpoint": "localhost", "port": 8333, "url": "http://localhost:8333" },
+    { "endpoint": "127.0.0.1", "port": 7480, "url": "http://127.0.0.1:7480" },
+    { "endpoint": "[::1]", "port": 7480, "url": "http://[::1]:7480" },
+    { "endpoint": "minio.example.test", "port": 8333, "url": "https://minio.example.test:8333" }
+  ]
+}

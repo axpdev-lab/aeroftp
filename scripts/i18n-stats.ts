@@ -1,4 +1,4 @@
-#!/usr/bin/env npx tsx
+#!/usr/bin/env node
 /**
  * i18n Statistics Script
  * Shows translation completion statistics for all languages

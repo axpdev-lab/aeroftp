@@ -49,12 +49,6 @@ export function dismissTransferToast(): void {
     window.dispatchEvent(new CustomEvent(TRANSFER_TOAST_EVENT, { detail: null }));
 }
 
-export function reopenTransferToast(): void {
-    if (!latestTransferToastState) return;
-    dismissedTransferToastId = null;
-    window.dispatchEvent(new CustomEvent(TRANSFER_TOAST_EVENT, { detail: latestTransferToastState }));
-}
-
 /** Toggle the compact/full AeroProgress surface for the active transfer. */
 export function toggleTransferToast(): void {
     if (!latestTransferToastState) return;

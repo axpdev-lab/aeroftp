@@ -93,6 +93,9 @@ type Reviewed = (
 const BUILDS_A_REQUEST: &str = "builds a request URL or body, not text";
 /// Prints the origin only (scheme, host, port), never a path, query or userinfo.
 const ORIGIN_ONLY: &str = "prints the origin only";
+/// The discovery size limit text: a fixed sentence that names "the server URL"
+/// in words and interpolates no URL, path or server text.
+const DISCOVERY_LIMIT: &str = "a fixed text that names no URL";
 /// The S3 endpoint: no query, fragment or userinfo (refused by
 /// `S3Provider::new`), and S3 authenticates by signed headers, so its path is
 /// a gateway prefix and not a credential.
@@ -124,7 +127,10 @@ const REVIEWED: &[Reviewed] = &[
     ("providers/webdav.rs", "info", "[WEBDAV] Filen bridge reconciled to {}", ", crate::local_bridge::url_origin(live)", ORIGIN_ONLY),
     ("providers/webdav.rs", "info", "[MEGAcmd] bridge serves the account below its root at {}; connecting to the served path", ", crate::local_bridge::url_origin(&url)", ORIGIN_ONLY),
     ("providers/webdav.rs", "warn", "[WEBDAV] Connection uses unencrypted HTTP ({}). Credentials and data will be sent in plaintext.", ", crate::local_bridge::url_origin(&self.config.url)", ORIGIN_ONLY),
-    ("providers/webdav.rs", "info", "[WebDAV] Detected single-file resource at {} ({}, {} bytes); enabling single-file mode", ", crate::local_bridge::url_origin(&self.config.url), entry.name, entry.size", ORIGIN_ONLY),
+    ("providers/webdav.rs", "info", "[WebDAV] Detected single-file resource at {} ({} bytes); enabling single-file mode", ", crate::local_bridge::url_origin(&self.config.url), entry.size", ORIGIN_ONLY),
+    ("providers/webdav.rs", "ProviderError::ServerError", "", "DISCOVERY_BODY_TOO_LARGE.to_string(),", DISCOVERY_LIMIT),
+    ("providers/webdav.rs", "format", "{DISCOVERY_BODY_TOO_LARGE}: the server URL could not be identified as a file or a folder", "", DISCOVERY_LIMIT),
+    ("providers/webdav.rs", "format", "{DISCOVERY_BODY_TOO_LARGE}: the server URL is a file whose size the server does not report", "", DISCOVERY_LIMIT),
     ("providers/s3.rs", "info", "[S3] Filen bridge endpoint reconciled to {}", ", crate::local_bridge::url_origin(&fixed)", ORIGIN_ONLY),
     ("providers/s3.rs", "format", "{}.{}", ", config.bucket, endpoint_host", BUILDS_A_REQUEST),
     ("providers/s3.rs", "debug", "[S3] new(): endpoint={:?} bucket={} region={} path_style={} verify_cert={}", ", config.endpoint, config.bucket, config.region, config.path_style, config.verify_cert,", S3_ENDPOINT),
@@ -179,12 +185,14 @@ const REVIEWED: &[Reviewed] = &[
     ("bin/aeroftp_cli.rs", "eprintln", "\\x1b[1;37mAeroFTP\\x1b[0m {g}v{}{r} {b}|{r} {} protocols, {} native integrations, {} via direct URL {b}|{r} pget {b}|{r} mcp {b}|{r} ai agent {b}|{r} vault profiles", ", env!(\"CARGO_PKG_VERSION\"), protocols, integrations, supported_url_schemes().len()", "the banner, not a URL"),
     ("bin/aeroftp_cli.rs", "eprintln", "AeroFTP v{} | {} protocols, {} native integrations, {} via direct URL | pget | mcp | ai agent | vault profiles", ", env!(\"CARGO_PKG_VERSION\"), protocols, integrations, supported_url_schemes().len()", "the banner, not a URL"),
     ("providers/webdav.rs", "format", "a reply of {} bytes with no message", ", body.len()", "a length"),
+    ("providers/webdav.rs", "format", "a reply of {body_len} bytes, withheld: its message does not decode", "", "a length"),
+    ("providers/webdav.rs", "format", "a reply of {body_len} bytes, withheld: its message holds an escape", "", "a length"),
     ("providers/webdav.rs", "debug", "[WebDAV] PROPFIND {} answered {}: a pause of {:?} would pass the {:?} listing budget, not retrying", ", path, response.status(), pause, LIST_RETRY_BUDGET", "a status code"),
     ("providers/webdav.rs", "debug", "[WebDAV] PROPFIND {} answered {}, retry {} after {:?}", ", path, response.status(), attempt + 1, pause", "a status code"),
     ("providers/webdav.rs", "format", "koofr quota api returned {}", ", resp.status()", "a status code"),
     ("providers/webdav.rs", "format", "{}&password={}", ", form_body, urlencoding::encode(&password)", BUILDS_A_REQUEST),
     ("providers/webdav.rs", "format", "OCS share failed: HTTP {} - {}{}", ", status2, server_message(&text2, &self.config.url, &sent), lookup", SERVER_MESSAGE),
-    ("providers/webdav.rs", "format", "OCS share failed: HTTP {} - {}", ", status, server_message(&text, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
+    ("providers/webdav.rs", "format", "OCS share failed: HTTP {} - {}", ", status, server_message(&text, &self.config.url, &sent)", SERVER_MESSAGE),
     ("providers/webdav.rs", "format", "Trashbin PROPFIND failed: HTTP {}", ", resp.status()", "a status code"),
     ("providers/webdav.rs", "format", "Restore failed: HTTP {}: {}", ", status, server_message(&body, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
     ("providers/webdav.rs", "format", "File id PROPFIND failed: HTTP {}", ", response.status()", "a status code"),
@@ -196,8 +204,9 @@ const REVIEWED: &[Reviewed] = &[
     ("providers/webdav.rs", "format", "LOCK failed ({}): {}", ", status, server_message(&text, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
     ("providers/webdav.rs", "format", "UNLOCK failed ({}): {}", ", status, server_message(&text, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
     ("providers/webdav.rs", "format", "MKCOL uploads/{} failed: {} {}", ", transfer_id, status, server_message(&body, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
-    ("providers/webdav.rs", "format", "Nextcloud chunk {} upload failed: {} {}", ", part_number, status, server_message(&body, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
-    ("providers/webdav.rs", "format", "Nextcloud assemble failed: {} {}", ", status, server_message(&body, &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
+    ("providers/webdav.rs", "format", "Nextcloud chunk {} upload failed: {} {}", ", part_number, status, bounded_server_message(body.as_deref(), &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
+    ("providers/webdav.rs", "format", "Nextcloud assemble failed: {} {}", ", StatusCode::FORBIDDEN, bounded_server_message( body.as_deref(), &self.config.url, &self.sent_secrets() )", SERVER_MESSAGE),
+    ("providers/webdav.rs", "format", "Nextcloud assemble failed: {} {}", ", status, bounded_server_message(body.as_deref(), &self.config.url, &self.sent_secrets())", SERVER_MESSAGE),
     ("providers/s3.rs", "format", "{} ({}): {}", ", prefix, status, s3_error_text(body, sent)", S3_MESSAGE),
     ("providers/s3.rs", "format", "a reply of {} bytes with no S3 error code", ", body.len()", "a length"),
     ("providers/s3.rs", "format", "a reply of {reply_bytes} bytes, withheld: a session token it may repeat is no longer known", "", "a length"),

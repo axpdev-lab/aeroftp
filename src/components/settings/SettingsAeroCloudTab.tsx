@@ -9,8 +9,8 @@
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Cloud, MonitorCheck, CheckCircle2, AlertCircle, X, FolderSync,
-  Play, Pause, RotateCcw, Link2, Eye, EyeOff, Settings, Loader2,
+  Cloud, MonitorCheck, CheckCircle2, AlertCircle, X,
+  RotateCcw, Link2, Loader2,
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { Checkbox } from '../ui/Checkbox';

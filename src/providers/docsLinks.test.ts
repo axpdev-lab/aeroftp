@@ -37,4 +37,16 @@ describe('Quick Connect docs links', () => {
     it('resolves LifetimeCloud WebDAV preset to providers/lifetimecloud', () => {
         expect(getProviderDocsUrl('lifetimecloud', 'webdav')).toBe('https://docs.aeroftp.app/providers/lifetimecloud');
     });
+
+    it('resolves the Murena preset to its own docs page', () => {
+        expect(getProviderDocsUrl('murena', 'webdav')).toBe('https://docs.aeroftp.app/providers/murena');
+        const tile = PROVIDER_GRID.find(t => t.logoId === 'murena');
+        expect(tile?.docsPath).toBe('providers/murena');
+    });
+
+    it('resolves the Coritan preset to its own docs page', () => {
+        expect(getProviderDocsUrl('coritan', 's3')).toBe('https://docs.aeroftp.app/providers/coritan');
+        const tile = PROVIDER_GRID.find(t => t.logoId === 'coritan');
+        expect(tile?.docsPath).toBe('providers/coritan');
+    });
 });

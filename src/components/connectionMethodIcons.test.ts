@@ -9,7 +9,6 @@ import modeGroupsRaw from './providerModeGroups.tsx?raw';
 import myServersRaw from './IntroHub/MyServersTable.tsx?raw';
 import catalogTableRaw from './IntroHub/CatalogTable.tsx?raw';
 import sessionTabsRaw from './SessionTabs.tsx?raw';
-import providerSelectorRaw from './ProviderSelector.tsx?raw';
 import protocolSelectorRaw from './ProtocolSelector.tsx?raw';
 import sidebarRaw from './IntroHub/MyServersSidebar.tsx?raw';
 import myServersPanelRaw from './IntroHub/MyServersPanel.tsx?raw';
@@ -140,7 +139,6 @@ describe('one glyph per connection method (#347)', () => {
         // inconsistency again, one surface at a time.
         const surfaces: Record<string, string> = {
             SessionTabs: sessionTabsRaw,
-            ProviderSelector: providerSelectorRaw,
             ProtocolSelector: protocolSelectorRaw,
             MyServersSidebar: sidebarRaw,
             MyServersPanel: myServersPanelRaw,

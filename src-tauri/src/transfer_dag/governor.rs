@@ -166,14 +166,6 @@ impl MemoryPool {
         }
     }
 
-    pub fn budget_bytes(&self) -> u64 {
-        self.budget_bytes
-    }
-
-    pub fn capacity_quanta(&self) -> u32 {
-        self.capacity_quanta
-    }
-
     /// Buffer quanta available process-wide right now (test / diagnostics).
     pub fn available_quanta(&self) -> usize {
         self.quanta.available_permits()
@@ -634,6 +626,7 @@ fn windows_volume_identity(anchor: &Path) -> Option<String> {
     unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut root) }.ok()?;
     let mut guid = [0u16; 50];
     let label =
+        // SAFETY: root holds the NUL-terminated volume path written by the successful GetVolumePathNameW above, and guid is a writable [u16; 50] out-buffer whose length the binding passes.
         if unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(root.as_ptr()), &mut guid) }.is_ok() {
             &guid[..]
         } else {

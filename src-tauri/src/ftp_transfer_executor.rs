@@ -54,8 +54,8 @@ fn note_transfer_attempt(attempt_counts: &AttemptCounts, entry_id: &str, attempt
 /// retry loop emits around its attempts, with the acquire error as the
 /// failure. The DAG path reports a session-acquire failure itself and never
 /// calls the executor without a lease.
-fn fail_without_session(
-    app: &AppHandle,
+fn fail_without_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     entry: &TransferEntry,
     direction: &str,
     error: &str,
@@ -439,17 +439,17 @@ impl TransferExecutor for FtpDownloadExecutor {
     }
 }
 
-pub struct FtpUploadExecutor {
-    app: AppHandle,
+pub struct FtpUploadExecutor<R: tauri::Runtime> {
+    app: AppHandle<R>,
     pool: Arc<FtpSessionPool>,
     runtime_settings: ResolvedTransferSettings,
     cancel_token: CancellationToken,
     attempt_counts: AttemptCounts,
 }
 
-impl FtpUploadExecutor {
+impl<R: tauri::Runtime> FtpUploadExecutor<R> {
     pub fn new(
-        app: AppHandle,
+        app: AppHandle<R>,
         pool: Arc<FtpSessionPool>,
         runtime_settings: ResolvedTransferSettings,
         cancel_token: CancellationToken,
@@ -701,7 +701,7 @@ impl FtpUploadExecutor {
 }
 
 #[async_trait]
-impl TransferExecutor for FtpUploadExecutor {
+impl<R: tauri::Runtime> TransferExecutor for FtpUploadExecutor<R> {
     fn session_pool(&self, _max_concurrent: usize) -> TransferSessionPoolHandle {
         executor_session_pool("ftp-upload-executor", &self.pool)
     }

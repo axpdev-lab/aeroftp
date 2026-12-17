@@ -1257,13 +1257,12 @@ pub async fn execute_tool(
             // (Ehud, discussion #364). Resolve the overlay secrets before the
             // scan so server-side checksums and the flat fast-path are disabled
             // under crypt. A missing overlay password fails closed here.
-            let overlay_secrets =
-                match crate::mcp::pool::resolve_overlay_secrets(&server, &remote_dir) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return finish(tool_name, Some(&server), Some(&remote_dir), err(e), start);
-                    }
-                };
+            let overlay_secrets = match crate::mcp::pool::resolve_overlay_secrets(&server) {
+                Ok(v) => v,
+                Err(e) => {
+                    return finish(tool_name, Some(&server), Some(&remote_dir), err(e), start);
+                }
+            };
             let crypt_active = overlay_secrets.is_some();
 
             // When `checksum=true`, request hashes on BOTH sides. The scan
@@ -1698,9 +1697,23 @@ pub async fn execute_tool(
             // preceded it. See APPENDIX-08 §Gap 7 for the repro.
             let _ = pool.invalidate(&server).await;
 
-            let result = match pool.get_provider(&server).await {
+            // The local folder as it resolves before the scan (review on
+            // #1712): the preview is published under this key only, and only
+            // when it still resolves there once the scan ended.
+            let local_key = preview_local_key(&local_dir);
+            // The preview check runs inside the pool, once it knows where the
+            // connection opens and before the connection sends anything: a
+            // refused apply never reaches the remote, not even through the
+            // crypt overlay's unlock, which may publish a missing marker
+            // (review on #1712, comment 4900143291).
+            let opened = pool
+                .get_provider_admitted(&server, None, |opened| {
+                    sync_runs_where_previewed(&server, &local_dir, &remote_dir, dry_run, opened)
+                })
+                .await;
+            let result = match opened {
                 Err(e) => err(e),
-                Ok(arc) => {
+                Ok((arc, opened)) => {
                     let mut p = arc.lock().await;
                     let stream_policy = crate::transfer_settings::resolve_download_segments(
                         &opts.download_segments,
@@ -1713,6 +1726,22 @@ pub async fn execute_tool(
                     let report =
                         sync_tree_core(&mut p, &local_dir, &remote_dir, &opts, &mut sink).await;
                     sink.emit_finished(&report).await;
+                    #[cfg(test)]
+                    if let Some(hook) = AFTER_SYNC_FINISHED
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                    {
+                        hook();
+                    }
+                    // Only a usable preview is recorded for an apply: a dry
+                    // run whose scan failed (errors, or paths the scan could
+                    // not see) leaves the previous record untouched, so an
+                    // apply stays bound to the last completed preview, never
+                    // to a folder no completed preview showed. The record is
+                    // published after the last await of this call, below.
+                    let usable_preview =
+                        dry_run && report.errors.is_empty() && report.unseen_paths.is_empty();
                     // Uniform error envelope: `errors: [{message, path?, operation?}]`.
                     // Also expose a lightweight `error` scalar for back-compat with
                     // consumers that treat the old single-string shape.
@@ -1965,7 +1994,42 @@ pub async fn execute_tool(
                     // overall duration of a sync, and it guarantees the next
                     // call (whether another sync or an upload_file) starts on
                     // a pristine control channel.
+                    #[cfg(test)]
+                    before_exit_invalidate(&opened.profile_id).await;
                     let _ = pool.invalidate(&server).await;
+                    // The preview is published here, after the last await of
+                    // the call, in the same synchronous stretch that returns
+                    // the answer: the MCP wall-clock timeout drops the call at
+                    // an await, so a preview the caller never receives (its
+                    // final invalidate waited on the pool map past the
+                    // deadline) leaves the previous record and any stale mark
+                    // untouched instead of authorizing an apply on a plan
+                    // nobody saw (review on #1712, comment 4893376656). A
+                    // preview whose local folder moved during the scan
+                    // publishes nothing; the caller is told so, and a later
+                    // apply on the moved-to folder finds no record and is
+                    // refused.
+                    if dry_run {
+                        let mut preview_published = false;
+                        let mut preview_notice: Option<String> = None;
+                        if usable_preview {
+                            match record_sync_preview(&local_key, &local_dir, &remote_dir, &opened)
+                            {
+                                Ok(()) => preview_published = true,
+                                Err(notice) => preview_notice = Some(notice),
+                            }
+                        }
+                        if let Value::Object(map) = &mut payload {
+                            // Whether this dry run published a preview an
+                            // apply can be bound to: false when the scan was
+                            // unusable or the local folder moved during it,
+                            // with the reason in `preview_notice`.
+                            map.insert("preview_applicable".into(), Value::Bool(preview_published));
+                            if let Some(notice) = preview_notice {
+                                map.insert("preview_notice".into(), notice.into());
+                            }
+                        }
+                    }
                     ok(payload)
                 }
             };
@@ -2343,6 +2407,542 @@ impl crate::sync_core::SyncProgressSink for NotifierSyncSink<'_> {
     }
 }
 
+/// Where each standalone `aeroftp_sync_tree` preview ran, by the sync's key
+/// ([`sync_runs_where_previewed`]): the apply that follows reads it.
+static SYNC_PREVIEW_STARTS: std::sync::LazyLock<std::sync::Mutex<SyncPreviewStarts>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Test barrier of [`record_sync_preview`]: runs once between the removal
+/// of a stale mark and the insert of the replacement record, where an apply
+/// on another thread must not find the sync unrecorded (review on #1712).
+/// Armed for one profile id, so a parallel test's preview never takes it.
+#[cfg(test)]
+pub(crate) static BETWEEN_STALE_MARK_AND_RECORD: std::sync::Mutex<Option<ArmedBarrier>> =
+    std::sync::Mutex::new(None);
+
+/// Test signal of [`sync_runs_where_previewed`]: runs once right before the
+/// check takes the preview map lock, so a test knows the check reached it
+/// (review on #1712, comment 4900507431). Armed for one profile id.
+#[cfg(test)]
+pub(crate) static BEFORE_PREVIEW_MAP_LOCK: std::sync::Mutex<Option<ArmedBarrier>> =
+    std::sync::Mutex::new(None);
+
+/// A test barrier armed for one profile id.
+#[cfg(test)]
+pub(crate) type ArmedBarrier = (String, Box<dyn FnOnce() + Send>);
+
+/// A test gate armed for one profile id: the first `Notify` is signalled when
+/// the call arrives, the second releases it.
+#[cfg(test)]
+pub(crate) type ArmedGate = (
+    String,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+);
+
+/// Test gate of the sync handler, right before its final pool invalidate,
+/// once the scan ended: a test holds the pool map there and lets the MCP
+/// timeout drop the call at that await (review on #1712, comment
+/// 4893376656). Armed for one profile id.
+#[cfg(test)]
+pub(crate) static BEFORE_EXIT_INVALIDATE: std::sync::Mutex<Option<ArmedGate>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn before_exit_invalidate(profile_id: &str) {
+    let gate = {
+        let mut armed = BEFORE_EXIT_INVALIDATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match armed.as_ref() {
+            Some((profile, ..)) if profile == profile_id => armed.take(),
+            _ => None,
+        }
+    };
+    if let Some((_, arrived, proceed)) = gate {
+        arrived.notify_one();
+        proceed.notified().await;
+    }
+}
+
+/// The syncs, by the local folder as the call wrote it ([`preview_request_key`])
+/// rather than as it resolves, whose last preview was not applicable because
+/// that folder moved during its scan. The caller reads the next apply of the
+/// same arguments as the apply of that plan, wherever the path resolves by
+/// then, so it is refused until a preview of those arguments completes
+/// (review on #1712).
+static STALE_PREVIEW_REQUESTS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String, RemoteKey)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Test barrier of the sync handler: run once right after its final
+/// notification and before the preview record is published (review on
+/// #1712, I4363), where a local link can be retargeted.
+#[cfg(test)]
+pub(crate) static AFTER_SYNC_FINISHED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+/// The start folder a preview recorded for the sync of `local_dir` (as
+/// the filesystem resolves it now) and `remote_dir` on `profile_id`.
+/// Only the Unix symlink test reads it: compiled with it, so a Windows test
+/// build has no unused item.
+#[cfg(all(test, unix))]
+pub(crate) fn recorded_preview_start(
+    profile_id: &str,
+    local_dir: &str,
+    remote_dir: &str,
+) -> Option<String> {
+    // Only the root is asked for by the tests that read it: its key is the
+    // same whatever the provider reads paths as.
+    let remote = RemoteKey::build(remote_dir, RemotePaths::Hierarchical).ok()?;
+    SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&(profile_id.to_string(), preview_local_key(local_dir), remote))
+        .filter(|record| record.applicable)
+        .map(|record| record.start_folder.clone())
+}
+
+/// (resolved profile id, local folder, remote folder) to where that preview
+/// ran: the start folder and the remote identity (endpoint and
+/// authentication mode) of the connection that scanned it.
+type SyncPreviewStarts = std::collections::HashMap<(String, String, RemoteKey), SyncPreviewWhere>;
+
+/// Where a completed preview ran: the folder its connection opened at, on
+/// which endpoint, authenticated or anonymously. An apply is bound to all
+/// of it: the same folder on another endpoint, or seen anonymously, is
+/// another tree whose files the preview never showed. `applicable` is false
+/// for the mark a preview leaves when its local folder moved during the
+/// scan: the caller was shown a plan no folder of this key matches, so the
+/// apply of this sync waits for a new completed preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncPreviewWhere {
+    start_folder: String,
+    endpoint: Option<String>,
+    login: crate::mcp::pool::VaultLogin,
+    anonymous: bool,
+    /// The destination digest of the connection that scanned
+    /// ([`crate::mcp::pool::OpenedAt::destination`]).
+    destination: String,
+    /// The literal digest and the mode of its address
+    /// ([`crate::mcp::pool::OpenedShape`]): the digest above ignores the
+    /// trailing slash of a WebDAV address, which is the same resource only
+    /// between two confirmed folders.
+    literal_destination: String,
+    served: crate::mcp::pool::Served,
+    applicable: bool,
+}
+
+impl SyncPreviewWhere {
+    /// The record of a preview that ran on `opened`.
+    fn of(opened: &crate::mcp::pool::OpenedAt, applicable: bool) -> Self {
+        Self {
+            start_folder: opened.start_folder.clone(),
+            endpoint: opened.endpoint.clone(),
+            login: opened.login.clone(),
+            anonymous: opened.anonymous,
+            destination: opened.destination.clone(),
+            literal_destination: opened.shape.literal_destination.clone(),
+            served: opened.shape.served,
+            applicable,
+        }
+    }
+}
+
+/// Whether a standalone `aeroftp_sync_tree` may run where its connection
+/// opened (`opened`). A preview records where it ran: the folder, the
+/// endpoint and the authentication mode of its connection. An apply is
+/// refused, before any change, when its own connect moved the folder (the
+/// Jianguoyun `dav` answer: the same `remote_dir` now names another folder
+/// than when the call began), when the last preview of this sync was not
+/// applicable (its local folder moved during the scan), or when the last
+/// preview ran against another folder or another remote identity: an apply
+/// never changes, or deletes in, a tree its preview did not show. An apply
+/// of a sync never previewed runs as it always did: a preview is the
+/// caller's choice, not a requirement of the tool.
+fn sync_runs_where_previewed(
+    server: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    dry_run: bool,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    // One key per sync, however the call spelled it: the profile the server
+    // name resolved to, the local folder as the filesystem resolves it and
+    // the remote folder as the provider reads it ([`RemoteKey`]: an object
+    // store keeps empty and `.` segments, the others drop them). A preview
+    // by name and an apply by id, or `/docs/` and `/docs`, are the same sync.
+    // The one constructor of that key serves the record, the lookup and the
+    // stale marks, and it refuses a folder whose spelling cannot be bound.
+    let remote = RemoteKey::build(remote_dir, opened.shape.paths)?;
+    let key = (
+        opened.profile_id.clone(),
+        preview_local_key(local_dir),
+        remote.clone(),
+    );
+    #[cfg(test)]
+    {
+        let mut armed = BEFORE_PREVIEW_MAP_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hook = match armed.as_ref() {
+            Some((profile, _)) if *profile == opened.profile_id => armed.take(),
+            _ => None,
+        };
+        drop(armed);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+    let previews = SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if dry_run {
+        // A preview records where it ran only when it completes
+        // (`record_sync_preview`, called by the handler after a usable dry
+        // run): recording here, before the scan, would let a timed-out
+        // replacement preview rebind the apply to a folder no completed
+        // preview showed.
+        return Ok(());
+    }
+    if opened.moved_by_this_connect {
+        return Err(format!(
+            "The server's answer moved where '{server}' opens to '{}' while this call connected, so remote_dir '{remote_dir}' names another folder than before. Nothing was synced: preview again (dry_run=true), then apply.",
+            opened.start_folder
+        ));
+    }
+    let request = (
+        opened.profile_id.clone(),
+        preview_request_key(local_dir),
+        remote.clone(),
+    );
+    let stale_request = {
+        let stale = STALE_PREVIEW_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A mark made while the provider read paths another way still binds
+        // the folders that read as the same one now.
+        stale.contains(&request)
+            || stale.iter().any(|(profile, local, other)| {
+                *profile == request.0 && *local == request.1 && remote.aliases_other_kind(other)
+            })
+    };
+    if stale_request {
+        return Err(format!(
+            "No completed preview of this sync is on record: the last preview of '{local_dir}' ran while its local folder moved, so the plan it returned matches no folder. Nothing was synced: preview again (dry_run=true), then apply."
+        ));
+    }
+    // A record made while the saved server read paths another way (its type
+    // was edited since) is never dropped by the new spelling: `/a//b` of an
+    // object store and `/a/b` of a hierarchical server may be the same
+    // folder, so the apply waits for a preview of its own.
+    if previews.keys().any(|(profile, local, other)| {
+        *profile == key.0 && *local == key.1 && remote.aliases_other_kind(other)
+    }) {
+        return Err(format!(
+            "The preview of this sync was made while '{server}' read remote folders as another kind of server (its type was edited since), so remote_dir '{remote_dir}' may name another folder. Nothing was synced: preview again (dry_run=true), then apply."
+        ));
+    }
+    match previews.get(&key) {
+        None => Ok(()),
+        Some(previewed) if !previewed.applicable => Err(format!(
+            "No completed preview of this sync is on record: the last preview of '{local_dir}' ran while its local folder moved, so the plan it returned matches no folder. Nothing was synced: preview again (dry_run=true), then apply."
+        )),
+        Some(previewed) if previewed.start_folder != opened.start_folder => Err(format!(
+            "The preview of this sync ran with '{server}' opening at '{}', it opens at '{}' now, so remote_dir '{remote_dir}' names another folder. Nothing was synced: preview again (dry_run=true), then apply.",
+            previewed.start_folder, opened.start_folder
+        )),
+        Some(previewed)
+            if previewed.endpoint != opened.endpoint
+                || previewed.login != opened.login
+                || previewed.anonymous != opened.anonymous =>
+        {
+            // Only what changed is named, never the URL or the user: an
+            // endpoint can carry a user name or a token in its query, and
+            // this text reaches the MCP client (review on #1712).
+            let mode = |anonymous: bool| if anonymous { "anonymous" } else { "authenticated" };
+            let mut changed = Vec::new();
+            if previewed.endpoint != opened.endpoint {
+                changed.push("another endpoint".to_string());
+            }
+            if previewed.anonymous != opened.anonymous {
+                changed.push(format!(
+                    "{} instead of {}",
+                    mode(opened.anonymous),
+                    mode(previewed.anonymous)
+                ));
+            } else if previewed.login != opened.login {
+                changed.push("another login".to_string());
+            }
+            Err(format!(
+                "The preview of this sync ran on another remote than this connection opens ({}), so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply.",
+                changed.join(", ")
+            ))
+        }
+        // Same endpoint, login and folder, another destination: a WebDAV
+        // collection or an S3 bucket edited in the profile's options since
+        // the preview (review on #1712, comment 4883553151). Only that it
+        // changed is said: the digest stands for a URL and options.
+        Some(previewed) if previewed.destination != opened.destination => Err(format!(
+            "The destination of '{server}' changed since the preview of this sync ran (the collection, bucket or other location its saved options name), so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply."
+        )),
+        // Same destination digest, but the address is another resource: a
+        // file where a folder was (or the reverse), or a trailing slash
+        // between addresses that were not both confirmed folders.
+        Some(previewed) if !serves_the_previewed_resource(previewed, opened) => Err(format!(
+            "The address '{server}' opens now serves another kind of resource than when the preview of this sync ran (a file where a folder was, or the reverse, or a spelling of the address that was not confirmed as a folder both times), so remote_dir '{remote_dir}' names another tree. Nothing was synced: preview again (dry_run=true), then apply."
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Whether the address `opened` connected to is the resource `previewed`
+/// ran on, once their destination digests agree (the digest ignores the
+/// trailing slash of a WebDAV address, because every directory request
+/// trims it, and that holds only for a folder: a server can serve a file at
+/// `/item` and a folder at `/item/`). The same spelling needs the same mode;
+/// another spelling needs both to be confirmed folders. A connection that
+/// has not connected yet (`Served::Unknown`) is passed: the pool admits it
+/// again, with the mode, right after the connect's discovery.
+fn serves_the_previewed_resource(
+    previewed: &SyncPreviewWhere,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> bool {
+    use crate::mcp::pool::Served;
+    match opened.shape.served {
+        Served::Unknown => true,
+        served if previewed.literal_destination == opened.shape.literal_destination => {
+            previewed.served == served
+        }
+        served => previewed.served == Served::Directory && served == Served::Directory,
+    }
+}
+
+/// Record where a completed dry run previewed, under the same key
+/// [`sync_runs_where_previewed`] reads for the apply. Called by the sync
+/// handler only after `sync_tree_core` returned a usable report (no errors,
+/// nothing unseen): a timed-out or failed dry run publishes nothing and the
+/// previous record stands. `scanned` is the local key resolved before the
+/// scan (review on #1712): an ancestor link retargeted meanwhile would move
+/// the record onto another folder's sync, whose apply would then pass its
+/// check with a tree its own preview never showed. Such a preview publishes
+/// no completed record and is reported to the caller as not applicable; it
+/// marks the folder the path resolves to now as not applicable, so a later
+/// apply there, which the caller would read as the apply of this plan, is
+/// refused until a new preview completes (review on #1712). The folder it
+/// scanned keeps its earlier record: the plan does describe that folder.
+fn record_sync_preview(
+    scanned: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    let remote = RemoteKey::build(remote_dir, opened.shape.paths)?;
+    if preview_local_key(local_dir) != scanned {
+        let notice = format!(
+            "The local folder '{local_dir}' moved during the scan, so this preview is not applicable to it and no preview was recorded for an apply: preview again (dry_run=true) on the folder as it resolves now."
+        );
+        tracing::info!("sync preview not recorded: its local folder moved during the scan");
+        let request = (
+            opened.profile_id.clone(),
+            preview_request_key(local_dir),
+            remote.clone(),
+        );
+        let key = (
+            opened.profile_id.clone(),
+            preview_local_key(local_dir),
+            remote.clone(),
+        );
+        // The preview map is held across both marks, in the order the apply
+        // takes the two locks, so an apply sees both or neither.
+        let mut previews = SYNC_PREVIEW_STARTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stale = STALE_PREVIEW_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The marks of this folder under another reading of paths are
+        // replaced by this one: kept, they would refuse its apply for good.
+        stale.retain(|(profile, local, other)| {
+            !(*profile == request.0 && *local == request.1 && remote.aliases_other_kind(other))
+        });
+        stale.insert(request);
+        previews.retain(|(profile, local, other), _| {
+            !(*profile == key.0 && *local == key.1 && remote.aliases_other_kind(other))
+        });
+        previews.insert(key, SyncPreviewWhere::of(opened, false));
+        return Err(notice);
+    }
+    let key = (
+        opened.profile_id.clone(),
+        scanned.to_string(),
+        remote.clone(),
+    );
+    let request = (
+        opened.profile_id.clone(),
+        preview_request_key(local_dir),
+        remote.clone(),
+    );
+    // A completed preview of these arguments replaces a stale one. The
+    // preview map is held across the removal of the stale mark and the
+    // insert of the record, in the order the apply takes the two locks: an
+    // apply sees the mark or the record, never neither (review on #1712).
+    let mut previews = SYNC_PREVIEW_STARTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    {
+        let mut stale = STALE_PREVIEW_REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stale.remove(&request);
+        stale.retain(|(profile, local, other)| {
+            !(*profile == request.0 && *local == request.1 && remote.aliases_other_kind(other))
+        });
+    }
+    #[cfg(test)]
+    {
+        let mut armed = BETWEEN_STALE_MARK_AND_RECORD
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hook = match armed.as_ref() {
+            Some((profile, _)) if *profile == opened.profile_id => armed.take(),
+            _ => None,
+        };
+        drop(armed);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+    // Records of this folder under another reading of paths (the saved
+    // server changed type) are superseded by the one just made.
+    previews.retain(|(profile, local, other), _| {
+        !(*profile == key.0 && *local == key.1 && remote.aliases_other_kind(other))
+    });
+    previews.insert(key, SyncPreviewWhere::of(opened, true));
+    Ok(())
+}
+
+/// [`record_sync_preview`] for the pool's handler tests, which publish a
+/// replacement preview while an apply runs through the handler, and for
+/// the preview tests that run on every platform.
+#[cfg(test)]
+pub(crate) fn record_sync_preview_in_test(
+    scanned: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    record_sync_preview(scanned, local_dir, remote_dir, opened)
+}
+
+/// [`sync_runs_where_previewed`] for the pool's tests, which hand it to
+/// [`crate::mcp::pool::ConnectionPool::get_provider_admitted`] as the sync
+/// handler does, on a pooled connection the handler's own entry-time
+/// invalidate would otherwise always drop.
+#[cfg(test)]
+pub(crate) fn sync_runs_where_previewed_in_test(
+    server: &str,
+    local_dir: &str,
+    remote_dir: &str,
+    dry_run: bool,
+    opened: &crate::mcp::pool::OpenedAt,
+) -> Result<(), String> {
+    sync_runs_where_previewed(server, local_dir, remote_dir, dry_run, opened)
+}
+
+/// [`preview_local_key`] for the same tests.
+#[cfg(test)]
+pub(crate) fn preview_local_key_in_test(local_dir: &str) -> String {
+    preview_local_key(local_dir)
+}
+
+/// The local folder of a sync as the filesystem resolves it (symlinks,
+/// `..`, a trailing separator), or as written when it cannot be resolved.
+fn preview_local_key(local_dir: &str) -> String {
+    std::fs::canonicalize(local_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| local_dir.to_string())
+}
+
+/// The local folder of a sync as the call wrote it, made absolute without
+/// following any link and without its trailing separators: the arguments a
+/// caller repeats, whatever they resolve to at the time.
+fn preview_request_key(local_dir: &str) -> String {
+    let absolute = std::path::absolute(local_dir)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| local_dir.to_string());
+    let trimmed = absolute.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        absolute
+    } else {
+        trimmed.to_string()
+    }
+}
+
+use crate::ai_core::credential_provider::RemotePaths;
+
+/// One remote folder of a sync, spelled the way its provider reads paths
+/// (review on #1712, thread 4905323491, round 2). The one constructor
+/// ([`Self::build`]) serves the record, the lookup and the stale marks.
+///
+/// - An object store ([`RemotePaths::ObjectStore`], S3 `prefix_of`) lists
+///   `a//b/`, `a/./b/` and `a/b/` as three prefixes: only the edge slashes go.
+/// - A hierarchical provider ([`RemotePaths::Hierarchical`]) resolves empty
+///   and `.` segments, as the server or the URL does: `/docs/`, `docs`,
+///   `//docs` and `/./docs` are one folder, and so is `/a//b` with `/a/b`.
+/// - A provider not established either way ([`RemotePaths::Unclassified`])
+///   is refused a folder with such a segment, so no alias can slip past its
+///   record.
+///
+/// `.` alone is the folder itself. `..` is refused before this by
+/// `security::validate_remote_path`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RemoteKey {
+    paths: RemotePaths,
+    key: String,
+}
+
+impl RemoteKey {
+    fn build(remote_dir: &str, paths: RemotePaths) -> Result<Self, String> {
+        let trimmed = remote_dir.trim_matches('/');
+        let literal = if trimmed.is_empty() || trimmed == "." {
+            "/".to_string()
+        } else {
+            format!("/{trimmed}")
+        };
+        let key = match paths {
+            RemotePaths::ObjectStore => literal,
+            RemotePaths::Hierarchical => alias_form(&literal),
+            RemotePaths::Unclassified => {
+                let plain = alias_form(&literal);
+                if plain != literal {
+                    return Err(format!(
+                        "The remote folder '{remote_dir}' holds an empty or '.' segment, which this server may or may not read as the plain folder, so a sync of it cannot be bound to its preview. Nothing was synced: write the folder without them (for example '{plain}')."
+                    ));
+                }
+                plain
+            }
+        };
+        Ok(Self { paths, key })
+    }
+
+    /// Whether `other`, recorded under another reading of paths, may name
+    /// the folder this key names: the two agree once empty and `.` segments
+    /// are dropped.
+    fn aliases_other_kind(&self, other: &Self) -> bool {
+        self.paths != other.paths && alias_form(&self.key) == alias_form(&other.key)
+    }
+}
+
+/// A remote path with its empty and `.` segments dropped.
+fn alias_form(path: &str) -> String {
+    let segments: Vec<&str> = path
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".")
+        .collect();
+    format!("/{}", segments.join("/"))
+}
+
 /// Shared by check_tree and sync_tree; clients cannot turn off the policy.
 fn mcp_local_access(
     root: &str,
@@ -2370,6 +2970,970 @@ mod tests {
         parse_benchmark_skipped, tool_definitions, validate_read_preview_target,
         MAX_READ_PREVIEW_BYTES,
     };
+
+    /// A standalone sync apply with no preview recorded is still refused when
+    /// its own connect moved where the server opens: `remote_dir` then names
+    /// another folder than when the call began. An apply whose connect moved
+    /// nothing runs as it always did (a preview is the caller's choice), an
+    /// apply where a completed preview ran runs, and a preview always runs.
+    #[test]
+    fn a_sync_apply_whose_connect_moved_the_folder_is_refused_without_a_preview() {
+        use crate::mcp::pool::OpenedAt;
+        let at = |folder: &str, moved: bool| OpenedAt {
+            shape: Default::default(),
+            profile_id: "srv_never".to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: moved,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
+            anonymous: false,
+            destination: String::new(),
+        };
+        let check = |dry_run, opened: &OpenedAt| {
+            super::sync_runs_where_previewed("never-previewed", "/l", "/", dry_run, opened)
+        };
+        assert_eq!(check(false, &at("/dav/", false)), Ok(()));
+        let refused = check(false, &at("/dav/", true)).unwrap_err();
+        assert!(refused.contains("while this call connected"), "{refused}");
+        // A completed preview records where it ran; the apply there runs.
+        super::record_sync_preview("/l", "/l", "/", &at("/", false)).unwrap();
+        assert_eq!(check(false, &at("/", false)), Ok(()));
+        assert_eq!(
+            super::sync_runs_where_previewed("moved-preview", "/l", "/", true, &at("/dav/", true)),
+            Ok(()),
+            "a preview shows the moved folder itself"
+        );
+    }
+
+    /// The preview record is bound to the remote identity of the preview's
+    /// connection, not only to its start folder: an authenticated preview at
+    /// `/` is not an anonymous view of `/`, and another endpoint's `/` is
+    /// another tree (review on #1712, comment 4899232727). The unchanged
+    /// identity still applies.
+    #[test]
+    fn a_sync_apply_is_bound_to_the_previews_endpoint_and_auth_mode() {
+        use crate::mcp::pool::OpenedAt;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at_as = |folder: &str, endpoint: Option<&str>, login: &str, anonymous: bool| OpenedAt {
+            shape: Default::default(),
+            profile_id: "srv_identity".to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+            endpoint: endpoint.map(str::to_string),
+            login: crate::mcp::pool::VaultLogin(Some(login.to_string())),
+            anonymous,
+            destination: String::new(),
+        };
+        let at = |folder: &str, endpoint: Option<&str>, anonymous: bool| {
+            at_as(folder, endpoint, "alice-sentinel-login", anonymous)
+        };
+        // Both endpoints carry a token in their query: no refusal may spell
+        // either, nor a login (review on #1712).
+        let endpoint = "https://dav.example.test/dav?token=old-sentinel-value";
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/",
+            &at("/", Some(endpoint), false),
+        )
+        .unwrap();
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_identity",
+                &local_dir,
+                "/",
+                false,
+                &at("/", Some(endpoint), false)
+            ),
+            Ok(()),
+            "the unchanged identity still applies"
+        );
+        for (opened, named) in [
+            (
+                at("/", Some(endpoint), true),
+                "anonymous instead of authenticated",
+            ),
+            (
+                at(
+                    "/",
+                    Some("https://other.example.test/dav?token=new-sentinel-value"),
+                    false,
+                ),
+                "another endpoint",
+            ),
+            (at("/", None, false), "another endpoint"),
+            // Another account on the same endpoint at the same folder.
+            (
+                at_as("/", Some(endpoint), "bob-sentinel-login", false),
+                "another login",
+            ),
+        ] {
+            let refused =
+                super::sync_runs_where_previewed("srv_identity", &local_dir, "/", false, &opened)
+                    .unwrap_err();
+            assert!(
+                refused.contains("another tree")
+                    && refused.contains("preview again")
+                    && refused.contains(named),
+                "{refused}"
+            );
+            for secret in ["sentinel-value", "sentinel-login", "dav.example.test"] {
+                assert!(!refused.contains(secret), "{secret} in {refused}");
+            }
+        }
+    }
+
+    /// Review on #1712 (comment 4883553151): an apply is bound to the
+    /// destination its preview's connection was built for, beside the
+    /// folder, endpoint and login. The digest is
+    /// `connection_destination` of the config the provider is built with:
+    /// a WebDAV collection the builder splices from `options.basePath`, the
+    /// `{username}` template and the port all move it, a base the builder
+    /// ignores (the host carries its own path) does not; for S3 the bucket
+    /// does. The refusal names none of those values.
+    #[test]
+    fn a_sync_apply_is_bound_to_the_previews_destination() {
+        use crate::ai_core::credential_provider::connection_destination;
+        use crate::mcp::pool::OpenedAt;
+        use crate::providers::{ProviderConfig, ProviderType};
+        let destination = |protocol: &str, host: &str, user: &str, options: serde_json::Value| {
+            let profile = serde_json::json!({
+                "protocol": protocol, "host": host, "username": user, "options": options,
+            });
+            let mut extra = std::collections::HashMap::new();
+            crate::profile_loader::apply_profile_options(&mut extra, &profile);
+            let provider_type = if protocol == "s3" {
+                ProviderType::S3
+            } else {
+                ProviderType::WebDav
+            };
+            connection_destination(
+                &profile,
+                &ProviderConfig {
+                    name: "destination".to_string(),
+                    provider_type,
+                    host: host.to_string(),
+                    port: None,
+                    username: Some(user.to_string()),
+                    password: None,
+                    initial_path: Some("/".to_string()),
+                    extra,
+                },
+            )
+        };
+        let dav = |host: &str, user: &str, base: &str| {
+            destination("webdav", host, user, serde_json::json!({"basePath": base}))
+        };
+        let s3 = |bucket: &str| {
+            destination(
+                "s3",
+                "https://s3.example.test",
+                "key",
+                serde_json::json!({"bucket": bucket, "region": "eu-1"}),
+            )
+        };
+        let host = "https://dav.example.test";
+        // Moved: another base on a host without a path, another bucket,
+        // another expanded user, another port.
+        assert_ne!(dav(host, "alice", "/team-a"), dav(host, "alice", "/team-b"));
+        assert_ne!(s3("bucket-a-sentinel"), s3("bucket-b-sentinel"));
+        let template = "https://dav.example.test/{username}";
+        assert_ne!(dav(template, "alice", ""), dav(template, "bob", ""));
+        assert_ne!(
+            dav(host, "alice", "/team-a"),
+            dav("https://dav.example.test:8443", "alice", "/team-a")
+        );
+        // Not moved: the same values, a base the host's own path overrides,
+        // and a base written into the host instead of the options.
+        assert_eq!(dav(host, "alice", "/team-a"), dav(host, "alice", "/team-a"));
+        assert_eq!(s3("bucket-a-sentinel"), s3("bucket-a-sentinel"));
+        let own = "https://dav.example.test/team-a";
+        assert_eq!(dav(own, "alice", "/team-a"), dav(own, "alice", "/team-b"));
+        assert_eq!(dav(own, "alice", ""), dav(host, "alice", "/team-a"));
+        assert_ne!(dav(host, "alice", ""), dav(host, "alice", "/team-a"));
+
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |destination: String| OpenedAt {
+            shape: Default::default(),
+            profile_id: "srv_destination".to_string(),
+            start_folder: "/".to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://s3.example.test".to_string()),
+            login: crate::mcp::pool::VaultLogin(Some("key".to_string())),
+            anonymous: false,
+            destination,
+        };
+        for (previewed, applied) in [
+            (s3("bucket-a-sentinel"), s3("bucket-b-sentinel")),
+            (dav(host, "alice", "/team-a"), dav(host, "alice", "/team-b")),
+        ] {
+            super::record_sync_preview(
+                &super::preview_local_key(&local_dir),
+                &local_dir,
+                "/",
+                &at(previewed.clone()),
+            )
+            .unwrap();
+            assert_eq!(
+                super::sync_runs_where_previewed(
+                    "srv_destination",
+                    &local_dir,
+                    "/",
+                    false,
+                    &at(previewed.clone())
+                ),
+                Ok(()),
+                "the unchanged destination still applies"
+            );
+            let refused = super::sync_runs_where_previewed(
+                "srv_destination",
+                &local_dir,
+                "/",
+                false,
+                &at(applied.clone()),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("destination of 'srv_destination' changed since the preview")
+                    && refused.contains("preview again"),
+                "{refused}"
+            );
+            for secret in [
+                "sentinel",
+                "team-",
+                "example.test",
+                previewed.as_str(),
+                applied.as_str(),
+            ] {
+                assert!(!refused.contains(secret), "{secret} in {refused}");
+            }
+            // A dry run is never refused: it is how the new preview is made.
+            assert_eq!(
+                super::sync_runs_where_previewed(
+                    "srv_destination",
+                    &local_dir,
+                    "/",
+                    true,
+                    &at(applied)
+                ),
+                Ok(())
+            );
+        }
+    }
+
+    /// Review on #1712 (I4363): a preview publishes under the local folder
+    /// it resolved before its scan. B/child holds a preview made at `/`. A
+    /// preview of L/child, which resolved to A/child at `/dav/`, sees the
+    /// link L retargeted to B before it publishes: it records nothing, so
+    /// an apply of B/child at `/dav/` is still refused by B/child's own
+    /// record, and A/child gets no record its scan did not end in.
+    #[cfg(unix)]
+    #[test]
+    fn a_preview_whose_local_folder_moved_during_the_scan_publishes_nothing() {
+        use crate::mcp::pool::OpenedAt;
+        let root = tempfile::tempdir().unwrap();
+        for side in ["A/child", "B/child"] {
+            std::fs::create_dir_all(root.path().join(side)).unwrap();
+        }
+        let link = root.path().join("L");
+        std::os::unix::fs::symlink(root.path().join("A"), &link).unwrap();
+        let through_link = link.join("child").to_string_lossy().into_owned();
+        let b_child = root.path().join("B/child").to_string_lossy().into_owned();
+        let at = |folder: &str| OpenedAt {
+            shape: Default::default(),
+            profile_id: "srv_link".to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
+            anonymous: false,
+            destination: String::new(),
+        };
+        super::record_sync_preview(&super::preview_local_key(&b_child), &b_child, "/", &at("/"))
+            .unwrap();
+
+        // The preview of L/child resolved before its scan: A/child.
+        let scanned = super::preview_local_key(&through_link);
+        assert!(scanned.ends_with("A/child"), "{scanned}");
+        // L is retargeted to B during the final notification.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
+        let notice =
+            super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap_err();
+        assert!(notice.contains("not applicable"), "{notice}");
+
+        // The folder the path resolves to now is marked not applicable: its
+        // apply would be read as the apply of the plan just returned, which
+        // describes another folder, so it waits for a new completed preview,
+        // wherever it connects. Its earlier completed record is replaced.
+        for start in ["/dav/", "/"] {
+            let refused =
+                super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at(start))
+                    .unwrap_err();
+            assert!(
+                refused.contains("No completed preview") && refused.contains("preview again"),
+                "B/child at {start}: {refused}"
+            );
+        }
+        // The folder it scanned gets no record from it.
+        let a_child = root.path().join("A/child").to_string_lossy().into_owned();
+        assert!(super::SYNC_PREVIEW_STARTS
+            .lock()
+            .unwrap()
+            .get(&(
+                "srv_link".to_string(),
+                super::preview_local_key(&a_child),
+                super::RemoteKey::build(
+                    "/",
+                    crate::ai_core::credential_provider::RemotePaths::Hierarchical
+                )
+                .unwrap()
+            ))
+            .is_none());
+        // The same arguments keep the refusal wherever the path resolves
+        // next: L back to A, or on to C, neither previewed before. The
+        // caller would read that apply as the apply of the plan it got.
+        std::fs::create_dir_all(root.path().join("C/child")).unwrap();
+        for target in ["A", "C"] {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(root.path().join(target), &link).unwrap();
+            let refused = super::sync_runs_where_previewed(
+                "srv_link",
+                &through_link,
+                "/",
+                false,
+                &at("/dav/"),
+            )
+            .unwrap_err();
+            assert!(
+                refused.contains("No completed preview") && refused.contains("preview again"),
+                "L -> {target}: {refused}"
+            );
+        }
+        // An independent sync is untouched: A/child by its own path was
+        // never previewed and applies as before.
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &a_child, "/", false, &at("/dav/")),
+            Ok(())
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(root.path().join("B"), &link).unwrap();
+        // Control: a link left alone publishes under the folder it scanned,
+        // and that completed preview lifts the refusal of its arguments.
+        let scanned = super::preview_local_key(&through_link);
+        super::record_sync_preview(&scanned, &through_link, "/", &at("/dav/")).unwrap();
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &b_child, "/", false, &at("/dav/")),
+            Ok(())
+        );
+        assert_eq!(
+            super::sync_runs_where_previewed("srv_link", &through_link, "/", false, &at("/dav/")),
+            Ok(())
+        );
+
+        // The replacement of a stale preview publishes atomically, its apply
+        // through the handler arriving at the preview map lock meanwhile:
+        // `mcp::pool::tests::an_apply_during_a_replacement_publication_waits_for_its_record`.
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323491): the key of a remote
+    /// folder follows how its provider reads paths. An object store keeps
+    /// empty and `.` segments (`a//b/` and `a/b/` are two prefixes), a
+    /// hierarchical provider drops them, and one not established either way
+    /// refuses a folder that holds them. Every spelling of the root is the
+    /// root, and the edge slashes never count.
+    #[test]
+    fn a_remote_folder_key_follows_how_the_provider_reads_paths() {
+        use crate::ai_core::credential_provider::RemotePaths::{
+            self, Hierarchical, ObjectStore, Unclassified,
+        };
+        let key = |dir: &str, paths| super::RemoteKey::build(dir, paths).map(|key| key.key);
+        // Object store: only the edge slashes go.
+        assert_eq!(key("/a//b", ObjectStore).unwrap(), "/a//b");
+        assert_eq!(key("/a/./b/", ObjectStore).unwrap(), "/a/./b");
+        assert_ne!(key("/a//b", ObjectStore), key("/a/b", ObjectStore));
+        assert_ne!(key("/a/./b", ObjectStore), key("/a/b", ObjectStore));
+        assert_eq!(key("/a/b/", ObjectStore), key("a/b", ObjectStore));
+        // Hierarchical: every spelling of one folder is one key.
+        for spelled in ["/a/b", "a/b/", "//a//b", "/a/./b", "./a/b/.", "/a//b/"] {
+            assert_eq!(key(spelled, Hierarchical).unwrap(), "/a/b", "{spelled}");
+        }
+        // The root, in every provider.
+        for root in ["", "/", "//", ".", "./"] {
+            for paths in [ObjectStore, Hierarchical, Unclassified] {
+                assert_eq!(key(root, paths).unwrap(), "/", "{root:?} {paths:?}");
+            }
+        }
+        // Not established: the plain folder is bound, an alias is refused.
+        assert_eq!(key("/a/b/", Unclassified).unwrap(), "/a/b");
+        for ambiguous in ["/a//b", "/a/./b", "./a", "a/."] {
+            let refused = key(ambiguous, Unclassified).unwrap_err();
+            assert!(
+                refused.contains("Nothing was synced") && refused.contains("without them"),
+                "{ambiguous}: {refused}"
+            );
+        }
+        // The provider type decides, never a folder name.
+        use crate::providers::ProviderType as P;
+        for object_store in [P::S3, P::Azure, P::Swift] {
+            assert_eq!(RemotePaths::of(object_store), ObjectStore, "{object_store}");
+        }
+        for resolving in [P::Ftp, P::Sftp, P::WebDav, P::Local, P::Cloudinary] {
+            assert_eq!(RemotePaths::of(resolving), Hierarchical, "{resolving}");
+        }
+        for unknown in [P::Dropbox, P::GoogleDrive, P::Backblaze, P::Box, P::GitHub] {
+            assert_eq!(RemotePaths::of(unknown), Unclassified, "{unknown}");
+        }
+    }
+
+    /// An `OpenedAt` for the preview tests below: one profile, the folder
+    /// `/`, the destination digest and shape given.
+    fn opened_shaped(
+        profile: &str,
+        destination: &str,
+        paths: crate::ai_core::credential_provider::RemotePaths,
+        literal: &str,
+        served: crate::mcp::pool::Served,
+    ) -> crate::mcp::pool::OpenedAt {
+        crate::mcp::pool::OpenedAt {
+            profile_id: profile.to_string(),
+            start_folder: "/".to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://dav.example.test".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
+            anonymous: false,
+            destination: destination.to_string(),
+            shape: crate::mcp::pool::OpenedShape {
+                paths,
+                served,
+                literal_destination: literal.to_string(),
+            },
+        }
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323491): one WebDAV preview of
+    /// `/a/b` on collection A binds the apply of every spelling of that
+    /// folder, so `/a/./b` after the collection was edited to B is refused
+    /// (before, its own key found no record and the apply ran); an unchanged
+    /// destination still applies. On an object store the dot and the empty
+    /// segment are other prefixes, each with its own record.
+    #[test]
+    fn a_webdav_preview_binds_every_spelling_of_its_folder_and_s3_keeps_prefixes_apart() {
+        use crate::ai_core::credential_provider::RemotePaths::{Hierarchical, ObjectStore};
+        use crate::mcp::pool::Served::Directory;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let scanned = super::preview_local_key(&local_dir);
+        let apply = |profile: &str, remote_dir: &str, paths, destination: &str| {
+            super::sync_runs_where_previewed(
+                profile,
+                &local_dir,
+                remote_dir,
+                false,
+                &opened_shaped(profile, destination, paths, "", Directory),
+            )
+        };
+
+        super::record_sync_preview(
+            &scanned,
+            &local_dir,
+            "/a/b",
+            &opened_shaped("srv_alias_dav", "collection-a", Hierarchical, "", Directory),
+        )
+        .unwrap();
+        for spelled in ["/a/./b", "/a//b", "a/b/", "/a/b/.", "//a/b"] {
+            let refused =
+                apply("srv_alias_dav", spelled, Hierarchical, "collection-b").unwrap_err();
+            assert!(
+                refused.contains("changed since the preview"),
+                "{spelled}: {refused}"
+            );
+            assert_eq!(
+                apply("srv_alias_dav", spelled, Hierarchical, "collection-a"),
+                Ok(()),
+                "the unchanged destination applies on {spelled}"
+            );
+        }
+
+        // S3: a prefix with a dot and one without are two syncs.
+        for (remote_dir, bucket) in [
+            ("/a/./b", "bucket-a"),
+            ("/a//b", "bucket-b"),
+            ("/a/b", "bucket-c"),
+        ] {
+            super::record_sync_preview(
+                &scanned,
+                &local_dir,
+                remote_dir,
+                &opened_shaped("srv_alias_s3", bucket, ObjectStore, "", Directory),
+            )
+            .unwrap();
+        }
+        for (remote_dir, own, other) in [
+            ("/a/./b", "bucket-a", "bucket-c"),
+            ("/a//b", "bucket-b", "bucket-a"),
+            ("/a/b", "bucket-c", "bucket-b"),
+        ] {
+            let refused = apply("srv_alias_s3", remote_dir, ObjectStore, other).unwrap_err();
+            assert!(
+                refused.contains("changed since the preview"),
+                "{remote_dir}: {refused}"
+            );
+            assert_eq!(apply("srv_alias_s3", remote_dir, ObjectStore, own), Ok(()));
+        }
+        // Trailing slash: the same prefix.
+        assert_eq!(
+            apply("srv_alias_s3", "/a/./b/", ObjectStore, "bucket-a"),
+            Ok(())
+        );
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323491): a saved server whose
+    /// type is edited between preview and apply keeps its binding. The
+    /// record of `/a//b` made as an object store is not dropped by the
+    /// apply's own key of `/a/b` as a hierarchical server (they may be one
+    /// folder there): the apply is refused until a preview of its own,
+    /// which replaces the old record. The same holds for the mark a moved
+    /// local folder left.
+    #[test]
+    fn a_provider_type_change_never_drops_the_recorded_binding() {
+        use crate::ai_core::credential_provider::RemotePaths::{Hierarchical, ObjectStore};
+        use crate::mcp::pool::Served::Directory;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let scanned = super::preview_local_key(&local_dir);
+        let apply = |profile: &str, remote_dir: &str, paths| {
+            super::sync_runs_where_previewed(
+                profile,
+                &local_dir,
+                remote_dir,
+                false,
+                &opened_shaped(profile, "destination", paths, "", Directory),
+            )
+        };
+
+        super::record_sync_preview(
+            &scanned,
+            &local_dir,
+            "/a//b",
+            &opened_shaped("srv_retyped", "destination", ObjectStore, "", Directory),
+        )
+        .unwrap();
+        for spelled in ["/a/b", "/a//b", "/a/./b"] {
+            let refused = apply("srv_retyped", spelled, Hierarchical).unwrap_err();
+            assert!(
+                refused.contains("another kind of server"),
+                "{spelled}: {refused}"
+            );
+        }
+        assert_eq!(
+            apply("srv_retyped", "/c", Hierarchical),
+            Ok(()),
+            "another folder is not bound by it"
+        );
+        assert_eq!(
+            apply("srv_retyped", "/a//b", ObjectStore),
+            Ok(()),
+            "the kind the preview ran as still applies"
+        );
+        // A preview of its own as the new kind replaces the old record.
+        super::record_sync_preview(
+            &scanned,
+            &local_dir,
+            "/a/b",
+            &opened_shaped("srv_retyped", "destination", Hierarchical, "", Directory),
+        )
+        .unwrap();
+        assert_eq!(apply("srv_retyped", "/a//b", Hierarchical), Ok(()));
+        assert!(
+            apply("srv_retyped", "/a/b", ObjectStore).is_err(),
+            "and the old kind no longer finds a record of its own"
+        );
+
+        // The mark of a preview whose local folder moved binds the aliases too.
+        let notice = super::record_sync_preview(
+            "/resolved/elsewhere",
+            &local_dir,
+            "/a//b",
+            &opened_shaped(
+                "srv_retyped_stale",
+                "destination",
+                ObjectStore,
+                "",
+                Directory,
+            ),
+        )
+        .unwrap_err();
+        assert!(notice.contains("not applicable"), "{notice}");
+        let refused = apply("srv_retyped_stale", "/a/b", Hierarchical).unwrap_err();
+        assert!(refused.contains("No completed preview"), "{refused}");
+        super::record_sync_preview(
+            &scanned,
+            &local_dir,
+            "/a/b",
+            &opened_shaped(
+                "srv_retyped_stale",
+                "destination",
+                Hierarchical,
+                "",
+                Directory,
+            ),
+        )
+        .unwrap();
+        assert_eq!(apply("srv_retyped_stale", "/a/b", Hierarchical), Ok(()));
+    }
+
+    /// Round 2 of review on #1712 (thread 4905323491): on a provider not
+    /// established either way a folder with an empty or `.` segment is
+    /// refused, a dry run included, before anything is connected to or
+    /// recorded; the plain folder is bound as usual.
+    #[test]
+    fn an_unclassified_provider_refuses_an_alias_of_a_folder_it_cannot_bind() {
+        use crate::ai_core::credential_provider::RemotePaths::Unclassified;
+        use crate::mcp::pool::Served::Directory;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let opened = opened_shaped(
+            "srv_unclassified",
+            "destination",
+            Unclassified,
+            "",
+            Directory,
+        );
+        for dry_run in [true, false] {
+            let refused = super::sync_runs_where_previewed(
+                "srv_unclassified",
+                &local_dir,
+                "/a/./b",
+                dry_run,
+                &opened,
+            )
+            .unwrap_err();
+            assert!(refused.contains("Nothing was synced"), "{refused}");
+            assert_eq!(
+                super::sync_runs_where_previewed(
+                    "srv_unclassified",
+                    &local_dir,
+                    "/a/b/",
+                    dry_run,
+                    &opened
+                ),
+                Ok(())
+            );
+        }
+        assert!(super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/a//b",
+            &opened
+        )
+        .is_err());
+    }
+
+    /// CR13 round 3, decision 2: a provider not established either way
+    /// refuses only a folder that is really ambiguous (an empty or `.`
+    /// segment inside it). The root in every spelling, a plain nested folder,
+    /// edge slashes and names that merely contain dots keep their key, bind
+    /// to their preview and apply; every refusal comes before any record,
+    /// and leaves the plain folder's sync untouched.
+    #[test]
+    fn an_unclassified_provider_keeps_plain_folders_and_refuses_only_ambiguous_ones() {
+        use crate::ai_core::credential_provider::RemotePaths::Unclassified;
+        use crate::mcp::pool::Served::Directory;
+        let key = |dir: &str| super::RemoteKey::build(dir, Unclassified).map(|key| key.key);
+        // Positive controls: the root, nested folders, edge slashes, dots in names.
+        for root in ["", "/", "//", ".", "./", "/."] {
+            assert_eq!(key(root).as_deref(), Ok("/"), "{root:?}");
+        }
+        for (spelled, plain) in [
+            ("/a", "/a"),
+            ("a", "/a"),
+            ("/a/b", "/a/b"),
+            ("a/b", "/a/b"),
+            ("a/b/", "/a/b"),
+            ("/a/b//", "/a/b"),
+            ("/Docs/My Folder/report.v2", "/Docs/My Folder/report.v2"),
+            ("/.config/a..b/", "/.config/a..b"),
+        ] {
+            assert_eq!(key(spelled).as_deref(), Ok(plain), "{spelled}");
+        }
+        // Negative: an empty or `.` segment, wherever it sits.
+        let ambiguous = ["/a//b", "/a///b", "/a/./b", "./a", "/./a", "a/.", "/a/b/./"];
+        for spelled in ambiguous {
+            let refused = key(spelled).unwrap_err();
+            assert!(
+                refused.contains("Nothing was synced"),
+                "{spelled}: {refused}"
+            );
+        }
+        // Through the handler's two functions, with a record and an apply.
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let scanned = super::preview_local_key(&local_dir);
+        let opened = |destination: &str| {
+            opened_shaped(
+                "srv_unclassified_ctl",
+                destination,
+                Unclassified,
+                "",
+                Directory,
+            )
+        };
+        let apply = |remote_dir: &str, destination: &str, dry_run: bool| {
+            super::sync_runs_where_previewed(
+                "srv_unclassified_ctl",
+                &local_dir,
+                remote_dir,
+                dry_run,
+                &opened(destination),
+            )
+        };
+        for spelled in ambiguous {
+            for dry_run in [true, false] {
+                assert!(apply(spelled, "collection-a", dry_run)
+                    .unwrap_err()
+                    .contains("Nothing was synced"));
+            }
+            assert!(
+                super::record_sync_preview(&scanned, &local_dir, spelled, &opened("collection-a"))
+                    .is_err(),
+                "{spelled}"
+            );
+        }
+        // Nothing was recorded or marked by the refusals: a plain folder
+        // applies as a sync never previewed does.
+        assert_eq!(apply("/a/b", "collection-a", false), Ok(()));
+        for folder in ["/a/b", "/"] {
+            super::record_sync_preview(&scanned, &local_dir, folder, &opened("collection-a"))
+                .unwrap();
+        }
+        for spelled in ["/a/b", "a/b/", "/a/b//"] {
+            assert_eq!(apply(spelled, "collection-a", false), Ok(()), "{spelled}");
+            assert_eq!(apply(spelled, "collection-a", true), Ok(()), "{spelled}");
+            let refused = apply(spelled, "collection-b", false).unwrap_err();
+            assert!(
+                refused.contains("changed since the preview"),
+                "{spelled}: {refused}"
+            );
+        }
+        for root in ["", "/", "."] {
+            assert_eq!(apply(root, "collection-a", false), Ok(()), "{root:?}");
+            assert!(apply(root, "collection-b", false)
+                .unwrap_err()
+                .contains("changed since the preview"));
+        }
+    }
+
+    /// Round 2 of review on #1712 (thread 4905319306): the destination
+    /// digest of a WebDAV address ignores its trailing slash, which holds
+    /// only for a folder. With the digest equal, an apply is the preview's
+    /// resource when the address is spelled the same and serves the same
+    /// mode, or when both ran as confirmed folders; a file at `/item` and a
+    /// folder at `/item/` are two trees in either direction. Before the
+    /// connect's discovery (`Unknown`) the check defers to the one after it.
+    #[test]
+    fn a_webdav_address_is_one_resource_only_between_two_confirmed_folders() {
+        use crate::ai_core::credential_provider::RemotePaths::Hierarchical;
+        use crate::mcp::pool::Served::{Directory, File, Unknown};
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let scanned = super::preview_local_key(&local_dir);
+        let at = |literal: &str, served| {
+            opened_shaped("srv_modes", "collection", Hierarchical, literal, served)
+        };
+        let check = |literal: &str, served| {
+            super::sync_runs_where_previewed(
+                "srv_modes",
+                &local_dir,
+                "/",
+                false,
+                &at(literal, served),
+            )
+        };
+        let mode_refusal = |result: Result<(), String>, what: &str| {
+            let refused = result.unwrap_err();
+            assert!(
+                refused.contains("another kind of resource"),
+                "{what}: {refused}"
+            );
+        };
+
+        // A folder was previewed at `u/item/`.
+        super::record_sync_preview(&scanned, &local_dir, "/", &at("u/item/", Directory)).unwrap();
+        assert_eq!(check("u/item/", Directory), Ok(()), "unchanged");
+        assert_eq!(
+            check("u/item", Directory),
+            Ok(()),
+            "folder to folder, one slash apart"
+        );
+        assert_eq!(check("u/item", Unknown), Ok(()), "before discovery");
+        mode_refusal(check("u/item", File), "file at the other spelling");
+        mode_refusal(check("u/item/", File), "file at the same spelling");
+
+        // A file was previewed at `u/item`.
+        super::record_sync_preview(&scanned, &local_dir, "/", &at("u/item", File)).unwrap();
+        assert_eq!(check("u/item", File), Ok(()), "unchanged");
+        assert_eq!(check("u/item/", Unknown), Ok(()), "before discovery");
+        mode_refusal(check("u/item/", Directory), "folder at the other spelling");
+        mode_refusal(check("u/item", Directory), "folder at the same spelling");
+        mode_refusal(check("u/item/", File), "a file is not a folder by a slash");
+
+        // A preview that never learned its mode matches nothing but itself.
+        super::record_sync_preview(&scanned, &local_dir, "/", &at("u/item/", Unknown)).unwrap();
+        mode_refusal(
+            check("u/item", Directory),
+            "unknown preview, other spelling",
+        );
+        mode_refusal(
+            check("u/item/", Directory),
+            "unknown preview, same spelling",
+        );
+
+        // Another collection is refused by the digest, as before.
+        let moved = super::sync_runs_where_previewed(
+            "srv_modes",
+            &local_dir,
+            "/",
+            false,
+            &opened_shaped("srv_modes", "other", Hierarchical, "u/item/", Directory),
+        )
+        .unwrap_err();
+        assert!(moved.contains("changed since the preview"), "{moved}");
+    }
+
+    /// A preview and an apply of one sync share their record however the
+    /// call spelled it: the server by name or by id (one resolved profile),
+    /// the local folder with a trailing separator, the remote folder with
+    /// doubled or trailing slashes. An apply by id after a preview by name,
+    /// on a folder that moved since without this call moving it, is refused
+    /// (review on #1712); another profile or another folder is another sync.
+    #[test]
+    fn a_sync_preview_and_apply_share_one_record_however_they_are_spelled() {
+        use crate::mcp::pool::OpenedAt;
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().to_string_lossy().into_owned();
+        let at = |profile: &str, folder: &str| OpenedAt {
+            shape: Default::default(),
+            profile_id: profile.to_string(),
+            start_folder: folder.to_string(),
+            moved_by_this_connect: false,
+            endpoint: Some("https://dav.example.test/dav".to_string()),
+            login: crate::mcp::pool::VaultLogin::default(),
+            anonymous: false,
+            destination: String::new(),
+        };
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "dav",
+                &local_dir,
+                "/docs/",
+                true,
+                &at("srv_spelled", "/")
+            ),
+            Ok(())
+        );
+        // The completed preview publishes its record (comment 4893376656):
+        // the handler calls `record_sync_preview` only after a usable dry
+        // run, never the dry-run check above.
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/docs/",
+            &at("srv_spelled", "/"),
+        )
+        .unwrap();
+        let refused = super::sync_runs_where_previewed(
+            "srv_spelled",
+            &format!("{local_dir}/"),
+            "//docs",
+            false,
+            &at("srv_spelled", "/dav/"),
+        )
+        .unwrap_err();
+        assert!(refused.contains("preview again"), "{refused}");
+        // A later dry-run check against the moved folder (the check half of
+        // a dry run that then times out) records nothing either: the apply
+        // at `/dav/` is still refused against the kept record of `/`.
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "dav",
+                &local_dir,
+                "/docs/",
+                true,
+                &at("srv_spelled", "/dav/")
+            ),
+            Ok(())
+        );
+        assert!(super::sync_runs_where_previewed(
+            "srv_spelled",
+            &local_dir,
+            "/docs",
+            false,
+            &at("srv_spelled", "/dav/")
+        )
+        .is_err());
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_spelled",
+                &local_dir,
+                "/docs",
+                false,
+                &at("srv_spelled", "/")
+            ),
+            Ok(()),
+            "the folder the preview showed"
+        );
+        // Another profile is another sync: it needs its own completed
+        // preview, and with one recorded at the folder it opens, its apply
+        // runs there.
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/docs",
+            &at("srv_other", "/dav/"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "other",
+                &local_dir,
+                "/docs",
+                false,
+                &at("srv_other", "/dav/")
+            ),
+            Ok(()),
+            "another profile is another sync"
+        );
+        assert!(super::sync_runs_where_previewed(
+            "srv_other",
+            &local_dir,
+            "/docs",
+            false,
+            &at("srv_other", "/")
+        )
+        .is_err());
+        // Another remote folder is another sync too.
+        super::record_sync_preview(
+            &super::preview_local_key(&local_dir),
+            &local_dir,
+            "/photos",
+            &at("srv_spelled", "/dav/"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::sync_runs_where_previewed(
+                "srv_spelled",
+                &local_dir,
+                "/photos",
+                false,
+                &at("srv_spelled", "/dav/")
+            ),
+            Ok(()),
+            "another remote folder is another sync"
+        );
+    }
 
     /// `aeroftp_check_tree` drops the pool only when the walk's typed flag
     /// says the session is dead. The first failure sentence is not the

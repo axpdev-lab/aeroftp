@@ -3913,12 +3913,14 @@ mod cli_sequence_tests {
             .unwrap();
         // tokio reaps the killed child asynchronously.
         for _ in 0..40 {
+            // SAFETY: signal 0 is valid and only probes existence; pid is the native child's id read from transfer.pid just above.
             if unsafe { libc::kill(pid, 0) } != 0 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert_ne!(
+            // SAFETY: signal 0 is valid and only probes existence; pid is the same native child id read from transfer.pid above.
             unsafe { libc::kill(pid, 0) },
             0,
             "native child must not outlive cancellation"

@@ -45,8 +45,14 @@ export interface ProviderField {
     /** Options for select type */
     options?: Array<{ value: string; label: string }>;
 
-    /** Validation pattern (regex) */
+    /**
+     * Validation pattern (regex): a value matching it is valid, and an empty
+     * value is never flagged (required-ness is separate)
+     */
     pattern?: string;
+
+    /** i18n key of the inline warning shown while the value does not match `pattern` */
+    patternMessageKey?: string;
 
     /** Group this field belongs to (for UI organization) */
     group?: 'credentials' | 'server' | 'advanced';
@@ -192,46 +198,6 @@ export interface ProviderConfig {
 // ============================================================================
 // Connection Parameters (runtime)
 // ============================================================================
-
-export interface ProviderConnectionParams {
-    /** Provider ID (or 'custom-webdav', 'custom-s3') */
-    providerId: string;
-
-    /** Base protocol */
-    protocol: BaseProtocol;
-
-    /** Server hostname */
-    server: string;
-
-    /** Port number */
-    port?: number;
-
-    /** Username or Access Key */
-    username: string;
-
-    /** Password or Secret Key */
-    password: string;
-
-    /** Display name for this connection */
-    displayName?: string;
-
-    /** S3-specific options */
-    s3Options?: {
-        bucket: string;
-        region: string;
-        endpoint?: string;
-        pathStyle?: boolean;
-    };
-
-    /** WebDAV-specific options */
-    webdavOptions?: {
-        basePath?: string;
-        useHttps?: boolean;
-    };
-
-    /** Initial path to navigate to */
-    initialPath?: string;
-}
 
 // ============================================================================
 // Provider Registry Interface

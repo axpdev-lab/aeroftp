@@ -121,8 +121,8 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: `inherited` is a valid, writable rlimit.
         assert_eq!(
+            // SAFETY: `inherited` is a valid, writable rlimit.
             unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut inherited) },
             0
         );

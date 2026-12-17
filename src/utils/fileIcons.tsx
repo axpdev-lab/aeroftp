@@ -12,6 +12,3 @@ import { outlineTheme } from './iconThemes/outlineTheme';
 
 export const getFileIcon = outlineTheme.getFileIcon;
 
-export const getFileIconColor = (filename: string): string => {
-    return outlineTheme.getFileIcon(filename).color;
-};

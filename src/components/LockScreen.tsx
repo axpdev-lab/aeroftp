@@ -9,6 +9,9 @@ import { Shield, Lock, Eye, EyeOff, ShieldCheck, AlertCircle, KeyRound } from 'l
 import { useTranslation } from '../i18n';
 import { WindowControls } from './WindowControls';
 import { MODAL_Z } from '../utils/modalLayers';
+import { useLockScreenEscape } from '../hooks/useLockScreenEscape';
+import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { parseMasterThrottle, throttleNowMs, throttleSecondsLeft } from '../utils/masterUnlockThrottle';
 
 // ============ Lock Screen Background Patterns ============
 // Each pattern is a lightweight inline SVG data URI.
@@ -105,9 +108,19 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
     // 2FA state
     const [needs2FA, setNeeds2FA] = useState(totpOnly);
     const [totpCode, setTotpCode] = useState('');
+    // Wrong-password throttle of the vault: when the next check is allowed, on
+    // the monotonic throttle clock (never the wall clock).
+    const [throttledUntilMs, setThrottledUntilMs] = useState<number | null>(null);
+    const [nowMs, setNowMs] = useState(() => throttleNowMs());
 
     useEffect(() => { getVersion().then(setAppVersion).catch(() => {}); }, []);
     const stepTimer = useRef<ReturnType<typeof setInterval> | null>(null);
+    // Escape on the unlock form never reaches a dialog the lock covers.
+    const rootRef = useRef<HTMLDivElement>(null);
+    useLockScreenEscape(rootRef);
+    // Tab wraps inside the lock instead of walking out onto the app behind
+    // it; the mount effect below then puts focus on the password/TOTP field.
+    useModalFocusTrap(rootRef);
 
     // Cryptographic unlock steps: real terms matching the actual vault unlock flow
     const unlockSteps = [
@@ -141,6 +154,18 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         return () => { if (stepTimer.current) clearTimeout(stepTimer.current); };
     }, [isLoading]);
 
+    // Count down the throttle; the form unlocks again when it ends.
+    useEffect(() => {
+        if (throttledUntilMs === null) return;
+        const interval = setInterval(() => {
+            const now = throttleNowMs();
+            setNowMs(now);
+            if (throttledUntilMs <= now) setThrottledUntilMs(null);
+        }, 500);
+        return () => clearInterval(interval);
+    }, [throttledUntilMs]);
+    const throttleLeft = throttledUntilMs === null ? 0 : throttleSecondsLeft(throttledUntilMs, nowMs);
+
     // Read pattern preference
     const patternId = localStorage.getItem(LOCK_PATTERN_KEY) || DEFAULT_PATTERN;
     const pattern = LOCK_SCREEN_PATTERNS.find(p => p.id === patternId) || LOCK_SCREEN_PATTERNS[0];
@@ -153,7 +178,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
 
     const handleUnlock = async (e: React.FormEvent) => {
         e.preventDefault();
-        if ((!totpOnly && !password) || isLoading) return;
+        if ((!totpOnly && !password) || isLoading || throttleLeft > 0) return;
         // If 2FA is showing, require the code before submitting
         if (needs2FA && totpCode.length !== 6) return;
 
@@ -172,7 +197,13 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
             onUnlock();
         } catch (err) {
             const errStr = String(err);
-            if (errStr.includes('2FA_REQUIRED')) {
+            const throttleSecs = parseMasterThrottle(err);
+            if (throttleSecs !== null) {
+                // Too many wrong passwords: the password was not checked.
+                const now = throttleNowMs();
+                setNowMs(now);
+                setThrottledUntilMs(now + throttleSecs * 1000);
+            } else if (errStr.includes('2FA_REQUIRED')) {
                 // Password was correct but 2FA is enabled: show TOTP input
                 setNeeds2FA(true);
                 setError('');
@@ -211,7 +242,15 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
         // this overlay has to outrank every dialog. At z-100 it did not: any
         // dialog of the z-9999 tier left open when the idle probe fired stayed
         // legible on top of the lock screen.
-        <div className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900`}>
+        <div
+            ref={rootRef}
+            tabIndex={-1}
+            className={`fixed inset-0 ${MODAL_Z.lock} flex items-center justify-center bg-gradient-to-br from-gray-900 via-gray-800 to-gray-900 focus:outline-none`}
+            role="dialog"
+            aria-modal="true"
+            aria-label={t('lockScreen.locked')}
+            data-focus-lock="true"
+        >
             {lockFeedback}
             {/* Background pattern overlay */}
             {pattern.svg && (
@@ -255,10 +294,10 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
                         </div>
 
                         {/* Error */}
-                        {error && (
+                        {(error || throttleLeft > 0) && (
                             <div className="flex items-center gap-2 p-3 mb-4 bg-red-900/20 border border-red-800 rounded-lg text-red-400 text-sm">
                                 <AlertCircle size={16} className="flex-shrink-0" />
-                                {error}
+                                {throttleLeft > 0 ? t('lockScreen.throttled', { seconds: throttleLeft }) : error}
                             </div>
                         )}
 
@@ -324,7 +363,7 @@ export const LockScreen: React.FC<LockScreenProps> = ({ onUnlock, mode = 'master
 
                             <button
                                 type="submit"
-                                disabled={(!totpOnly && !password) || isLoading || (needs2FA && totpCode.length !== 6)}
+                                disabled={(!totpOnly && !password) || isLoading || throttleLeft > 0 || (needs2FA && totpCode.length !== 6)}
                                 className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-gray-600 disabled:cursor-not-allowed text-white font-medium rounded-lg transition-colors flex items-center justify-center gap-2"
                             >
                                 {isLoading ? (

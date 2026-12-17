@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import * as React from 'react';
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Trash2, AlertTriangle, X, RefreshCw, Loader2, Folder, File } from 'lucide-react';
+import { Trash2, AlertTriangle, X, RefreshCw, Loader2 } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { TrashTable, type TrashRow } from './Trash/TrashTable';
-import { formatSize, formatDate } from '../utils/formatters';
 
 interface InternxtTrashItem {
   name: string;

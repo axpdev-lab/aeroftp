@@ -34,8 +34,27 @@
 # on the same thing (issue #124) and was dropped for that reason.
 set -euo pipefail
 
-archives="${APT_ARCHIVES:-$HOME/apt-archives}"
+if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+  archives="${APT_ARCHIVES:-$HOME/apt-archives}-official"
+else
+  archives="${APT_ARCHIVES:-$HOME/apt-archives}"
+fi
 state="${RUNNER_TEMP:-/tmp}/apt-install.state"
+
+# The generated official source list: only Jammy, Jammy Updates and Jammy
+# Security, all through the runner mirror list (the same repository identity
+# the first invocation refreshed with skip-update reuse). It always lives in
+# the runner temp directory: an inherited APT_OFFICIAL_SOURCELIST must never
+# redirect this write to (and truncate or chmod) an arbitrary existing file.
+write_official_sourcelist() {
+  official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"
+  printf '%s\n' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy main restricted universe multiverse' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-updates main restricted universe multiverse' \
+    'deb mirror+file:/etc/apt/apt-mirrors.txt jammy-security main restricted universe multiverse' \
+    > "$official_sourcelist"
+  chmod 644 "$official_sourcelist"
+}
 
 # Names and sizes, partial files included: bytes that landed in partial/ are
 # progress a rerun can resume, so they count as a change worth saving.
@@ -76,7 +95,64 @@ start)
   echo "started=$(date +%s)" > "$state"
   # ImageOS keeps a 24.04 runner from restoring 26.04 archives: different
   # versions, so every one of them would be a miss and dead weight in the save.
-  output prefix "${prefix_name}-${ImageOS:-unknown}-${RUNNER_ARCH:-unknown}-"
+  # Official-only mode gets its own cache namespace too: its archives are
+  # isolated above, and a restored unverified archive from the unrestricted
+  # install must never be reused here.
+  official_component=""
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+    official_component="official-"
+  fi
+  output prefix "${prefix_name}-${official_component}${ImageOS:-unknown}-${RUNNER_ARCH:-unknown}-"
+  output archives "$archives"
+  ;;
+
+fix-broken)
+  # Bounded repair of an interrupted upgrade, used only by the AppImage
+  # reselect step: official sources only (the same generated list as the
+  # install phase), the isolated official archive directory, no removals.
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" != 'true' ]; then
+    echo "fix-broken requires APT_OFFICIAL_SOURCES_ONLY=true" >&2
+    exit 2
+  fi
+  write_official_sourcelist
+  sudo apt-get --fix-broken install -y --no-remove \
+    -o Dir::Etc::sourcelist="$official_sourcelist" \
+    -o Dir::Etc::sourceparts= \
+    -o Dir::Cache::archives="$archives/"
+  ;;
+
+update-official)
+  # Refresh only the official Jammy indexes through the same generated
+  # source list the install and fix-broken phases use, so an unrelated
+  # configured repository that fails cannot stop the recovery: refresh,
+  # selection, repair and retry all read the same official index set.
+  # --no-list-cleanup keeps apt from erasing the cached indexes of the
+  # unrelated configured sources (APT::Get::List-Cleanup is on by
+  # default and would delete every index the reduced list does not
+  # name). Every official source must refresh successfully, so a stale
+  # index cannot reproduce the same vanished pin.
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" != 'true' ]; then
+    echo "update-official requires APT_OFFICIAL_SOURCES_ONLY=true" >&2
+    exit 2
+  fi
+  write_official_sourcelist
+  # The same retry and timeout options as the install phase: this refresh
+  # now runs before every selection, so a transient mirror error is retried
+  # and only then fails the build via --error-on=any.
+  sudo apt-get update --error-on=any --no-list-cleanup \
+    -o Acquire::Retries=2 \
+    -o Acquire::http::Timeout=30 \
+    -o Acquire::https::Timeout=30 \
+    -o Dir::Etc::sourcelist="$official_sourcelist" \
+    -o Dir::Etc::sourceparts=
+  ;;
+
+official-list-path)
+  # Write the generated official source list and print its path, so the
+  # AppImage reselect step can let the selector read exactly the list the
+  # refresh, repair and retry install use.
+  write_official_sourcelist
+  printf '%s\n' "$official_sourcelist"
   ;;
 
 install)
@@ -99,6 +175,35 @@ install)
   export RUNNER_UID RUNNER_GID APT_ARCHIVES="$archives"
   RUNNER_UID=$(id -u)
   RUNNER_GID=$(id -g)
+  # Official-sources-only mode (APT_OFFICIAL_SOURCES_ONLY=true, only the
+  # AppImage dependency-closure upgrade opts in): a package=version pin
+  # cannot tell an official build from a same-version third-party (PPA)
+  # one, so the real apt-get install runs with a dedicated
+  # Dir::Etc::sourcelist and Dir::Etc::sourceparts disabled. The list
+  # holds only Jammy, Jammy Updates and Jammy Security, all through the
+  # runner mirror list (the same repository identity the first invocation
+  # refreshed with skip-update reuse): no Backports and no PPA can supply
+  # the selected version. The file is
+  # written here, as the runner user, and its path travels through sudo
+  # --preserve-env like APT_SKIP_UPDATE; run_attempt rebuilds the same
+  # -o options from it, and the autoclean below uses them too, so no apt
+  # operation in this install path can revert to third-party sources.
+  # The archive directory is also isolated (see the top of this file):
+  # source-list isolation alone cannot stop apt reusing a cached .deb
+  # with the same name, version, architecture and size that the
+  # unrestricted install downloaded from elsewhere.
+  # The generated list always lives in the runner temp directory: an
+  # inherited APT_OFFICIAL_SOURCELIST must never redirect this write to
+  # (and truncate or chmod) an arbitrary existing file. The exported
+  # variable below still carries the generated path to the privileged
+  # attempt through sudo --preserve-env.
+  official_sourcelist="${RUNNER_TEMP:-/tmp}/apt-official-sources.list"
+  official_opts=()
+  if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+    write_official_sourcelist
+    official_opts=(-o Dir::Etc::sourcelist="$official_sourcelist" -o Dir::Etc::sourceparts=)
+  fi
+  export APT_OFFICIAL_SOURCELIST="$official_sourcelist"
   run_attempt() {
     set -euo pipefail
     # An attempt killed mid-unpack leaves dpkg half-configured, and the next
@@ -118,8 +223,23 @@ install)
       -o Acquire::https::Timeout=30
       -o DPkg::Lock::Timeout=30
     )
-    apt-get update "${opts[@]}"
-    apt-get install -y --no-install-recommends "${opts[@]}" \
+    local official_opts=()
+    if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+      official_opts=(
+        -o "Dir::Etc::sourcelist=${APT_OFFICIAL_SOURCELIST:?official sourcelist path required}"
+        -o Dir::Etc::sourceparts=
+      )
+    fi
+    if [ "${APT_SKIP_UPDATE:-false}" != 'true' ]; then
+      if [ "${APT_OFFICIAL_SOURCES_ONLY:-false}" = 'true' ]; then
+        # As in update-official: refreshing the reduced list must not erase
+        # the cached indexes of the unrelated configured sources.
+        apt-get update --no-list-cleanup "${opts[@]}" "${official_opts[@]}"
+      else
+        apt-get update "${opts[@]}"
+      fi
+    fi
+    apt-get install -y --no-install-recommends "${opts[@]}" "${official_opts[@]}" \
       -o Dir::Cache::archives="$APT_ARCHIVES/" \
       -o APT::Keep-Downloaded-Packages=true \
       "$@"
@@ -138,7 +258,7 @@ install)
     attempt=$((attempt + 1))
     echo "::group::apt install attempt ${attempt}/${max_attempts} (up to ${left}s)"
     rc=0
-    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES \
+    sudo --preserve-env=HOME,RUNNER_UID,RUNNER_GID,APT_ARCHIVES,APT_SKIP_UPDATE,APT_OFFICIAL_SOURCES_ONLY,APT_OFFICIAL_SOURCELIST \
       timeout --signal=TERM --kill-after="${kill_after}s" "${left}s" \
       bash -euo pipefail -c "$(declare -f run_attempt); run_attempt \"\$@\"" _ "$@" \
       || rc=$?
@@ -163,7 +283,7 @@ install)
     # Drop .debs no current index offers any more (superseded versions), so
     # the shared cache holds one copy per package instead of every version
     # since the first save.
-    sudo apt-get autoclean -o Dir::Cache::archives="$archives/" >/dev/null || true
+    sudo apt-get autoclean -o Dir::Cache::archives="$archives/" "${official_opts[@]}" >/dev/null || true
     # Nothing is in flight after a success; a leftover partial would only ride
     # along in every later save.
     sudo find "$archives/partial" -type f -delete || true

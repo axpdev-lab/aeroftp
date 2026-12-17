@@ -16,13 +16,17 @@
  * utils/aeroShare.ts; all state flows over the `peer://incoming-*` events.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Send, Download, X, Check, Inbox, Users, Loader2, FolderOpen, Hand } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { ToastContainer, useToast } from '../Toast';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { useNotificationCenter } from '../../hooks/useNotificationCenter';
+import { useGuardedClose } from '../../hooks/useGuardedClose';
+import { useModalFocusTrap } from '../../hooks/useModalFocusTrap';
+import { MODAL_Z } from '../../utils/modalLayers';
 import { loadSavedServerProfiles } from '../../utils/serverProfileStore';
 import { useAeroShareReceiveSettings } from '../../hooks/useAeroShareReceiveSettings';
 import {
@@ -53,13 +57,13 @@ import { knockLabelKey, knockReplies } from '../../utils/aeroShareKnock';
 import { nextFrameSpeed, type FrameSpeed } from '../../utils/frameSpeed';
 import { useLiveSpeed } from '../../utils/liveSpeed';
 
-interface IncomingPrompt {
+export interface IncomingPrompt {
   offer: PeerIncomingOfferEvent;
   /** Resolved friend alias (when the sender is a saved friend). */
   alias?: string;
 }
 
-interface InboxItem {
+export interface InboxItem {
   name: string;
   senderAfid: string;
   senderAlias?: string;
@@ -464,7 +468,8 @@ export function AeroShareHub() {
 // Incoming Accept/Decline modal
 // ---------------------------------------------------------------------------
 
-function IncomingOfferModal({
+/** Exported for its Escape-order test (AeroShareHub.inbox.test.tsx). */
+export function IncomingOfferModal({
   prompt,
   onAccept,
   onDecline,
@@ -477,24 +482,34 @@ function IncomingOfferModal({
   const { offer, alias } = prompt;
   const senderLabel = alias || t('aeroShare.receive.unknownSender');
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onDecline();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onDecline]);
+  // ESC through the shared stack, so one key closes one modal: the offer
+  // mounts after anything already open (the Inbox, the AeroShare dialog) and
+  // is drawn above it, so ESC declines the offer the user is looking at and
+  // nothing behind it.
+  useGuardedClose({ guard: null, onClose: onDecline, escape: true });
+  // Focus moves to the prompt itself, not to Decline: the offer arrives
+  // unasked, and an Enter or Space the user was already typing must not
+  // answer it. Tab then reaches Accept / Decline and stays on them; the
+  // Inbox trap below yields while focus is in this modal.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useModalFocusTrap(panelRef, panelRef);
 
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50">
+  // Portaled to <body> after the Inbox portal, at the same tier: drawn above
+  // it, where the Inbox would otherwise cover the prompt.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in"
+        ref={panelRef}
+        tabIndex={-1}
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[420px] animate-scale-in focus:outline-none"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <Download size={18} className="text-violet-500" />
-          <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+          <h2 id={titleId} className="text-sm font-semibold text-gray-900 dark:text-gray-100">
             {t('aeroShare.receive.offerTitle')}
           </h2>
         </div>
@@ -528,7 +543,8 @@ function IncomingOfferModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -537,7 +553,8 @@ function IncomingOfferModal({
 // (bounded Q/A; no free text). Plain "X: <message>" + a button per reply code.
 // ---------------------------------------------------------------------------
 
-function KnockPrompt({
+/** Exported for its Escape and lock tests (AeroShareHub.lock.test.tsx). */
+export function KnockPrompt({
   senderLabel,
   code,
   replies,
@@ -553,25 +570,35 @@ function KnockPrompt({
   onClose: () => void;
 }) {
   const t = useTranslation();
+  // ESC through the shared stack: only the top modal answers it, and nothing
+  // under a lock screen does.
+  useGuardedClose({ guard: null, onClose, escape: true });
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  // Focus moves to the prompt itself, not to its first button (Mute, which
+  // drops every later knock from this sender): a knock arrives unasked, and
+  // an Enter or Space the user was already typing must not answer it. Tab
+  // then walks its buttons; the Inbox or offer trap below yields while
+  // focus is in this modal.
+  const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useModalFocusTrap(panelRef, panelRef);
 
-  return (
-    <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/50">
+  // Portaled to <body> like the Inbox and the offer prompt: a knock arrives
+  // while either may be open, and inside the isolated app root it would be
+  // drawn under them while it holds the top of the Escape stack.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`}>
       <div
-        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[400px] animate-scale-in"
+        ref={panelRef}
+        tabIndex={-1}
+        className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[400px] animate-scale-in focus:outline-none"
         role="dialog"
         aria-modal="true"
+        aria-labelledby={titleId}
       >
         <div className="flex items-center gap-2 px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <Hand size={18} className="text-amber-500" />
-          <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">{senderLabel}</h2>
+          <h2 id={titleId} className="text-sm font-semibold text-gray-900 dark:text-gray-100">{senderLabel}</h2>
         </div>
         <div className="px-4 py-4 text-sm text-gray-700 dark:text-gray-300">
           {t(knockLabelKey(code))}
@@ -603,7 +630,8 @@ function KnockPrompt({
           ))}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -611,7 +639,8 @@ function KnockPrompt({
 // Send-file dialog (friend picker)
 // ---------------------------------------------------------------------------
 
-function SendFileDialog({
+/** Exported for its Escape and lock tests (AeroShareHub.lock.test.tsx). */
+export function SendFileDialog({
   filePath,
   onSent,
   onError,
@@ -688,13 +717,8 @@ function SendFileDialog({
     };
   }, []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !sending) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, sending]);
+  // ESC through the shared stack, held while a send is in flight.
+  useGuardedClose({ guard: null, onClose, escape: true, escapeSuspended: sending });
 
   const send = useCallback(
     async (recipientAfid: string, friendLabel: string) => {
@@ -831,7 +855,8 @@ function SendFileDialog({
 // Session Inbox modal (lightweight list of files received this session)
 // ---------------------------------------------------------------------------
 
-function InboxModal({
+/** Exported for its focus and labelling tests (AeroShareHub.inbox.test.tsx). */
+export function InboxModal({
   items,
   receiving,
   onClose,
@@ -841,14 +866,13 @@ function InboxModal({
   onClose: () => void;
 }) {
   const t = useTranslation();
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  // ESC through the shared stack: opened over the AeroShare dialog, the Inbox
+  // takes the key and closes alone.
+  useGuardedClose({ guard: null, onClose, escape: true });
+  // Opened over the AeroShare dialog: focus moves into the Inbox, Tab stays
+  // there, and closing gives it back to the button that opened it.
+  const panelRef = useRef<HTMLDivElement>(null);
+  useModalFocusTrap(panelRef);
 
   // Open the on-disk inbox root (~/AeroShare Inbox) in the OS file manager.
   const openInboxFolder = useCallback(() => {
@@ -868,18 +892,23 @@ function InboxModal({
     });
   }, []);
 
-  return (
-    <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50" onClick={onClose}>
+  // Portaled to <body>: the AeroShare dialog it opens over is portaled there
+  // too, and inside the app root (an isolated stacking context) no z-index
+  // could lift the Inbox above it. One tier above that dialog, below the lock.
+  return createPortal(
+    <div className={`fixed inset-0 ${MODAL_Z.elevatedConfirm} flex items-center justify-center bg-black/50`} onClick={onClose}>
       <div
         className="bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg shadow-2xl w-[480px] max-h-[80vh] flex flex-col animate-scale-in"
         onClick={(e) => e.stopPropagation()}
+        ref={panelRef}
         role="dialog"
         aria-modal="true"
+        aria-labelledby="aeroshare-inbox-title"
       >
         <div className="flex items-center justify-between px-4 py-3 border-b border-gray-100 dark:border-gray-700">
           <div className="flex items-center gap-2">
             <Inbox size={18} className="text-violet-500" />
-            <h2 className="text-sm font-semibold text-gray-900 dark:text-gray-100">
+            <h2 id="aeroshare-inbox-title" className="text-sm font-semibold text-gray-900 dark:text-gray-100">
               {t('aeroShare.inbox.title')}
             </h2>
           </div>
@@ -940,7 +969,8 @@ function InboxModal({
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 

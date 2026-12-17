@@ -7,6 +7,7 @@ import {
     addItem,
     applyItemProgress,
     clearRestoredFlags,
+    isInterruptibleTransfer,
     computeFooterPercentage,
     createFileBatchDispatcher,
     rearmedOnUserAction,
@@ -667,6 +668,23 @@ describe('retryAllFailed helper (#139)', () => {
         const { next, ids } = retryAllFailed(input);
         expect(ids).toEqual([]);
         expect(next).toEqual(input);
+    });
+
+    // CodeRabbit #1685 (7AOOvB): a failed row restored from the journal must
+    // be requeued by bulk retry: its id is returned, `restored` is cleared,
+    // and the row counts as active for the quit guard before callbacks run.
+    it('requeues a failed restored row and counts it as interruptible', () => {
+        const input = [
+            makeItem('r1', 'error', { error: 'Connection lost', restored: true }),
+            makeItem('c1', 'completed'),
+        ];
+        expect(isInterruptibleTransfer(input[0])).toBe(false);
+        const { next, ids } = retryAllFailed(input);
+        expect(ids).toEqual(['r1']);
+        const row = next.find(i => i.id === 'r1');
+        expect(row?.status).toBe('pending');
+        expect(row?.restored).toBe(false);
+        expect(isInterruptibleTransfer(row!)).toBe(true);
     });
 });
 

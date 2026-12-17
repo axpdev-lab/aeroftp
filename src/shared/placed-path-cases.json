@@ -1,0 +1,196 @@
+{
+  "_doc": [
+    "One table for the two spellings of a path on WebDAV with a files root found at connect (Nextcloud: /remote.php/dav/files/<user>/), run by the Rust tests (src-tauri/src/providers/webdav.rs: place_remote_path on the provider and through the crypt overlay) and the TS tests (src/utils/cryptScope.test.ts: placeRemotePath, isWithinCryptScope, connectLandsOutsideOverlay, restoredTransferRequiresOverlay), so the window and the backend read one folder.",
+    "spellings: what the session answers for a path (provider_place_path). The whole account (empty or /) and a relative or ~ path come back as given.",
+    "cases: an overlay folder (scope) against a path the panel or a restored transfer names (inScope: the overlay owns it, a restored transfer requires the overlay), or against the folder a connect opens (start, null for the root: opensOutside). Every path is spelled as the session spells it before the comparison."
+  ],
+  "root": "/remote.php/dav/files/alice/",
+  "spellings": [
+    {
+      "path": "/Vault",
+      "placed": "/remote.php/dav/files/alice/Vault"
+    },
+    {
+      "path": "/Vault/",
+      "placed": "/remote.php/dav/files/alice/Vault/"
+    },
+    {
+      "path": "/Vault/x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/remote.php/dav/files/alice/Vault",
+      "placed": "/remote.php/dav/files/alice/Vault"
+    },
+    {
+      "path": "/remote.php/dav/files/alice/Vault/x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/remote.php/dav/files/alice/",
+      "placed": "/remote.php/dav/files/alice/"
+    },
+    {
+      "path": "/remote.php/dav/files/alice",
+      "placed": "/remote.php/dav/files/alice"
+    },
+    {
+      "path": "/Other",
+      "placed": "/remote.php/dav/files/alice/Other"
+    },
+    {
+      "path": "/Other/x.bin",
+      "placed": "/remote.php/dav/files/alice/Other/x.bin"
+    },
+    {
+      "path": "/remote.php/dav/files/alice/Other/x.bin",
+      "placed": "/remote.php/dav/files/alice/Other/x.bin"
+    },
+    {
+      "path": "/VaultX/x.bin",
+      "placed": "/remote.php/dav/files/alice/VaultX/x.bin"
+    },
+    {
+      "path": "/./Vault",
+      "placed": "/remote.php/dav/files/alice/Vault"
+    },
+    {
+      "path": "//Vault//x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/remote.php//dav/files/alice/./Vault/x.bin",
+      "placed": "/remote.php/dav/files/alice/Vault/x.bin"
+    },
+    {
+      "path": "/./remote.php/dav/files/alice/Vault/",
+      "placed": "/remote.php/dav/files/alice/Vault/"
+    },
+    {
+      "path": "/",
+      "placed": "/"
+    },
+    {
+      "path": "",
+      "placed": ""
+    },
+    {
+      "path": "docs",
+      "placed": "docs"
+    },
+    {
+      "path": "~/docs",
+      "placed": "~/docs"
+    }
+  ],
+  "cases": [
+    {
+      "case": "short folder, path as the panel lists it",
+      "scope": "/Vault",
+      "path": "/remote.php/dav/files/alice/Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "short folder, short path",
+      "scope": "/Vault",
+      "path": "/Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "full folder, short path",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "path": "/Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "full folder, full path",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "path": "/remote.php/dav/files/alice/Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "a sibling whose name starts with the folder's",
+      "scope": "/Vault",
+      "path": "/VaultX/x.bin",
+      "inScope": false
+    },
+    {
+      "case": "another folder, as the panel lists it",
+      "scope": "/Vault",
+      "path": "/remote.php/dav/files/alice/Other/x.bin",
+      "inScope": false
+    },
+    {
+      "case": "another folder, short",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "path": "/Other/x.bin",
+      "inScope": false
+    },
+    {
+      "case": "the whole account written as /",
+      "scope": "/",
+      "path": "/remote.php/dav/files/alice/Other/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "the whole account written empty",
+      "scope": "",
+      "path": "/Other/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "dotted folder, doubled-slash path",
+      "scope": "/./Vault",
+      "path": "/remote.php//dav/files/alice/./Vault/x.bin",
+      "inScope": true
+    },
+    {
+      "case": "full folder, dotted path of a sibling",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "path": "/./VaultX/x.bin",
+      "inScope": false
+    },
+    {
+      "case": "the connect opens the folder, both short",
+      "scope": "/Vault",
+      "start": "/Vault",
+      "opensOutside": false
+    },
+    {
+      "case": "the connect opens the folder as the panel lists it",
+      "scope": "/Vault",
+      "start": "/remote.php/dav/files/alice/Vault/",
+      "opensOutside": false
+    },
+    {
+      "case": "the connect opens the short folder of a full binding",
+      "scope": "/remote.php/dav/files/alice/Vault",
+      "start": "/Vault",
+      "opensOutside": false
+    },
+    {
+      "case": "the connect opens the files root",
+      "scope": "/Vault",
+      "start": "/remote.php/dav/files/alice/",
+      "opensOutside": true
+    },
+    {
+      "case": "the connect opens the root (a legacy root start folder)",
+      "scope": "/Vault",
+      "start": null,
+      "opensOutside": true
+    },
+    {
+      "case": "the connect opens another folder",
+      "scope": "/Vault",
+      "start": "/Other",
+      "opensOutside": true
+    },
+    {
+      "case": "the connect opens the folder written with a doubled slash",
+      "scope": "/Vault",
+      "start": "/remote.php//dav/files/alice/Vault",
+      "opensOutside": false
+    }
+  ]
+}

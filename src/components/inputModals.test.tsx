@@ -33,6 +33,15 @@ vi.mock('../i18n', () => ({
 vi.mock('../hooks/useDraggableModal', () => ({
     useDraggableModal: () => ({ panelProps: {}, dragHandleProps: {} }),
 }));
+const imageViewerState = vi.hoisted(() => ({
+    props: null as null | { onDirtyChange?: (dirty: boolean) => void },
+}));
+vi.mock('./Preview/viewers/ImageViewer', () => ({
+    ImageViewer: (props: { onDirtyChange?: (dirty: boolean) => void }) => {
+        imageViewerState.props = props;
+        return null;
+    },
+}));
 vi.mock('../hooks/useTauriListener', () => ({ useTauriListener: () => undefined }));
 vi.mock('../hooks/useHumanizedLog', () => {
     const log = { logRaw: () => 'log-1', updateEntry: () => undefined };
@@ -1031,5 +1040,21 @@ describe('GitHubWriteModeIndicator PR prompt (Discussion #1527)', () => {
         await escape(titleInput());
         expect(prompt()).toBeNull();
         expect(confirmOpen()).toBe(false);
+    });
+});
+
+// ─── UniversalPreview dirty forwarding (CodeRabbit on #1685) ─────────────
+
+describe('UniversalPreview forwards image-edit dirtiness to onDirtyChange', () => {
+    it('an image edit reports true and save/discard reports false', async () => {
+        const onDirtyChange = vi.fn();
+        const file = { name: 'sentinel.png', path: '/sentinel/sentinel.png', size: 1, isRemote: false };
+        await render(<UniversalPreview isOpen file={file} onClose={vi.fn()} onDirtyChange={onDirtyChange} />);
+        const viewerProps = imageViewerState.props;
+        expect(viewerProps?.onDirtyChange, 'the image viewer must receive a dirty callback').toBeDefined();
+        await act(async () => viewerProps!.onDirtyChange!(true));
+        expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+        await act(async () => viewerProps!.onDirtyChange!(false));
+        expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     });
 });

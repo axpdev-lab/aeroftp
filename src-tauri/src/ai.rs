@@ -1864,15 +1864,6 @@ pub async fn ollama_pull_model(
     Ok(())
 }
 
-/// Gemini cached content info returned to frontend
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct GeminiCacheInfo {
-    pub name: String,
-    pub model: String,
-    pub expire_time: String,
-    pub token_count: u32,
-}
-
 /// Ollama running model info returned to frontend
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OllamaRunningModel {

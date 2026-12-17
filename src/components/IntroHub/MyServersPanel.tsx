@@ -3,10 +3,11 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { countedOAuthLogin, oauthLoginKey } from '../../utils/oauthLogins';
+import { savedPasswordStaysInRust } from '../../utils/savedCredentialConnect';
 import { Plus, Server as ServerIcon, Play, Edit2, Copy, Trash2, Activity, Star, PencilLine, ArrowUpRight, ArrowDownLeft, Globe, Cloud, Camera, Code, Gauge, HardDrive, LogOut, Scissors, Folder, FolderPlus, Check, UserPlus, FileKey, Download } from 'lucide-react';
 import { Bucket } from '../connectionMethodIcons';
 import { AeroCryptRecoveryKitModal } from '../AeroCryptRecoveryKitModal';
-import { ServerProfile, ConnectionParams, ProviderType, getE2EBits, getProtocolClass, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, getServerCryptOverlay, NATIVE_PROVIDER_PROTOCOLS } from '../../types';
+import { ServerProfile, ConnectionParams, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, getServerCryptOverlay } from '../../types';
 import type { BackendMark, ConnectReceipt } from '../../utils/backendMark';
 import { MyServersViewMode, MyServersFilterBy, FILTER_CHIPS, CatalogCategoryId } from '../../types/catalog';
 import { MyServersToolbar } from './MyServersToolbar';
@@ -19,7 +20,6 @@ import { ContextMenu, useContextMenu } from '../ContextMenu';
 import type { ContextMenuItem } from '../ContextMenu';
 import { loadSavedServerProfiles, readSavedServerProfilesForWrite, storeSavedServerProfiles, savedProfilesGeneration, PROFILES_CHANGED_EVENT, type ProfilesChangedDetail } from '../../utils/serverProfileStore';
 import { useServersImportedReset } from './serversImportedReset';
-import { getStorageDedupKey } from '../../utils/storageDedup';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { getProviderById } from '../../providers';
 import { deriveProviderId, getServerSearchText, filterServersByQuery } from '../../utils/serverListFilter';
@@ -228,6 +228,8 @@ interface MyServersPanelProps {
      *  selected (context menu "Export..."), skipping the landing page. */
     onExportProfiles?: (serverIds: string[]) => void;
     onServersChange?: (count: number) => void;
+    /** Open the Connect to URL modal from the My Servers toolbar. */
+    onConnectToUrl?: () => void;
     /** Open the Cross-Profile Transfer modal. Pre-fills source/destination when provided. */
     onOpenCrossProfile?: (opts?: { sourceId?: string; sourcePath?: string; destId?: string; destPath?: string }) => void;
     /** Open Mount Manager from the My Servers toolbar. */
@@ -275,6 +277,7 @@ export function MyServersPanel({
     onOpenExportImport,
     onExportProfiles,
     onServersChange,
+    onConnectToUrl,
     onOpenCrossProfile,
     onOpenMountManager,
     activeProfileIds,
@@ -1308,12 +1311,6 @@ export function MyServersPanel({
                 lastConnected: connectedAt,
             }), true));
 
-            // Load password from credential vault with retry
-            let password = '';
-            try {
-                password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
-            } catch { connectScope.assert(); /* not found */ }
-
             // Build connection params - for provider protocols, use host only (no port append)
             // Legacy-profile migration: when the registry preset for
             // this providerId reports a protocol different from what the
@@ -1329,6 +1326,17 @@ export function MyServersPanel({
                     proto = presetProto;
                 }
             }
+
+            // Load password from credential vault with retry, unless the
+            // connect asks provider_connect for the profile's saved password
+            // (`use_saved_credential`): then the page holds none.
+            const passwordStaysInRust = savedPasswordStaysInRust(proto, server.providerId);
+            let password = '';
+            if (!passwordStaysInRust) {
+                try {
+                    password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
+                } catch { connectScope.assert(); /* not found */ }
+            }
             const serverString = server.host;
 
             const outcome = await connectScope.step(() => onConnect({
@@ -1341,6 +1349,7 @@ export function MyServersPanel({
                 options: server.options,
                 providerId: server.providerId,
                 savedServerId: server.id,
+                useSavedCredential: passwordStaysInRust,
             }, server.initialPath, server.localInitialPath, undefined, connectScope));
 
             // Best-effort Filen auth-version badge enrichment, detached on purpose.
@@ -1470,18 +1479,19 @@ export function MyServersPanel({
             // Log the same two entries as an edit that overlaps an existing profile,
             // so the duplicate action is traceable: a "potential duplicate" warning
             // (the copy shares the source's endpoint+username) then a confirmation.
-            const dedupKey = getStorageDedupKey(copy);
+            // The profile ids, never the storage key: it can carry digits read
+            // from a query of the host, which may be a credential.
             logActivity(
                 'PROFILE_DUPLICATE',
                 `Duplicate profile detected: "${copy.name}" overlaps with "${source.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id} duplicateOf=${source.id}`,
             );
             logActivity(
                 'PROFILE_SAVE',
                 `Profile duplicated: "${source.name}" → "${copy.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id}`,
             );
         } catch (err) {
             logger.warn('Saved profile operation failed', err);
@@ -1826,6 +1836,7 @@ export function MyServersPanel({
                 onOpenExportImport={onOpenExportImport}
                 onHealthCheck={() => setHealthCheckTarget('all')}
                 onSpeedTest={() => setSpeedTestTarget(undefined)}
+                onConnectToUrl={onConnectToUrl}
                 onOpenCrossProfile={onOpenCrossProfile && servers.length > 1 ? handleOpenCrossProfile : undefined}
                 onOpenMountManager={onOpenMountManager}
                 crossProfileSelectionCount={crossProfileSelection.length}

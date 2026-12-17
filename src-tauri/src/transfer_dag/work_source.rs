@@ -277,16 +277,6 @@ impl StreamingConfig {
         }
     }
 
-    pub fn with_backlog(mut self, backlog_cap: usize) -> Self {
-        self.backlog_cap = backlog_cap;
-        self
-    }
-
-    pub fn with_active_files(mut self, active_file_cap: usize) -> Self {
-        self.active_file_cap = active_file_cap;
-        self
-    }
-
     pub fn with_admission(mut self, admission: AdmissionPolicy) -> Self {
         self.admission = admission;
         self

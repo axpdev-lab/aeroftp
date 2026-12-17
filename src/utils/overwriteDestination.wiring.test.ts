@@ -2,7 +2,6 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it, vi } from 'vitest';
-import type { RemoteFile } from '../types';
 import { splitForFileBatch } from './fileBatchRouting';
 import { file, fixture, pasteCode, type Direction } from './testFixtures/appTransferWiring';
 
@@ -38,7 +37,7 @@ describe('a file of panel 2 brings its own size and modified date to the overwri
     const context = {
       fileClipboardRef: { current: { files: panel2.map(({ name, path, is_dir }) => ({ name, path, is_dir })), sourceDir: '/panel2', isRemote: false, operation: 'copy' } },
       splitForFileBatch, fileBatchSessionFlags: () => ({ aeroVaultOverlay: false, gitHostUpload: false }),
-      resetOverwriteSettings: vi.fn(), runFileBatch, batchCancelledRef: { current: false }, stopCountRef: { current: 0 },
+      resetOverwriteSettings: vi.fn(), runFileBatch, batchCancelledRef: { current: false }, stopCountRef: { current: 0 }, quitPendingRef: { current: false },
       remoteFiles: [], localFiles: [file('a.bin', 1)], sortedLocalFiles: [], localFiles2: panel2, sortedLocalFiles2: panel2,
       loadRemoteFiles: vi.fn(), notify: { error: vi.fn(), warning: vi.fn(), info: vi.fn() }, t: (key: string) => key,
       // One server for the whole paste (the clipboard's server check is in wrongTarget.wiring.test.ts).
@@ -97,7 +96,9 @@ describe.each(['download', 'upload'] as const)('App actual %s destination', dire
     expect(await single(f, direction)).toBe(false);
     expect(f.writers()).toHaveLength(0);
     expect(f.checkOverwrite).not.toHaveBeenCalled();
-    expect(f.notify.error).toHaveBeenCalled();
+    // The failure line is already in the Activity Log: toast only, no notify mirror.
+    expect(f.notify.errorToastOnly).toHaveBeenCalledWith(`toast.${direction}Failed`, expect.any(String));
+    expect(f.notify.error).not.toHaveBeenCalled();
   });
 });
 

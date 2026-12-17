@@ -326,12 +326,6 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMemoryEntry> {
     })
 }
 
-fn base_search_query(project_path: &str, limit: usize) -> Result<Vec<AgentMemoryEntry>, String> {
-    let conn = cli_db_lock()?;
-    archive_stale_entries_if_due(&conn)?;
-    search_entries_in_conn(&conn, project_path, None, limit)
-}
-
 fn score_entry(entry: &AgentMemoryEntry, query: &str) -> i64 {
     let lowered_query = query.to_lowercase();
     if lowered_query.trim().is_empty() {
@@ -496,47 +490,6 @@ pub async fn agent_memory_search(
             .unwrap_or(MEMORY_DEFAULT_LIMIT)
             .clamp(1, MEMORY_MAX_LIMIT),
     )
-}
-
-pub fn search_memory_cli(
-    project_path: &str,
-    query: Option<&str>,
-    limit: usize,
-) -> Result<Vec<AgentMemoryEntry>, String> {
-    let conn = cli_db_lock()?;
-    archive_stale_entries_if_due(&conn)?;
-    search_entries_in_conn(&conn, project_path, query, limit.clamp(1, MEMORY_MAX_LIMIT))
-}
-
-pub fn search_memory_text_cli(
-    project_path: &str,
-    query: Option<&str>,
-    limit: usize,
-) -> Result<String, String> {
-    let entries = base_search_query(project_path, limit.clamp(1, MEMORY_MAX_LIMIT))?;
-    let filtered = if let Some(query_text) = query {
-        let mut scored = entries;
-        scored.sort_by_key(|entry| std::cmp::Reverse(score_entry(entry, query_text)));
-        scored
-            .into_iter()
-            .take(limit.clamp(1, MEMORY_MAX_LIMIT))
-            .collect::<Vec<_>>()
-    } else {
-        entries
-            .into_iter()
-            .take(limit.clamp(1, MEMORY_MAX_LIMIT))
-            .collect::<Vec<_>>()
-    };
-    Ok(filtered
-        .into_iter()
-        .map(|entry| {
-            format!(
-                "[{}] [{}] {}",
-                entry.created_at, entry.category, entry.content
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n"))
 }
 
 #[cfg(test)]

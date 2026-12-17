@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use sigstore::bundle::verify::{blocking::Verifier as SigstoreVerifier, policy};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -178,6 +178,8 @@ pub mod peer;
 pub mod peer_commands;
 pub mod peer_identity;
 pub mod portable;
+pub mod store_startup_task;
+pub mod windows_packaging;
 
 /// Every command that saves a remote folder the user wrote refuses a `..`
 /// under the login folder before it writes: the settings, the pair list and
@@ -846,6 +848,7 @@ pub(crate) mod test_env {
     }
 }
 pub mod connection_manifest;
+pub mod jianguoyun_dav_folder;
 pub mod launch_url;
 pub mod portal_chooser;
 pub mod profile_auth;
@@ -903,6 +906,11 @@ mod master_password;
 pub mod mc_import;
 pub mod mcp;
 mod mount_manager;
+#[cfg(windows)]
+pub use mount_manager::unmap_windows_drive;
+pub use mount_manager::{
+    parse_mapped_share_from_stderr_line, WINDOWS_MAPPED_SHARE_ENV, WINDOWS_MAPPED_SHARE_PREFIX,
+};
 mod open_request;
 mod plugin_registry;
 mod plugins;
@@ -913,6 +921,7 @@ pub mod profile_import_plan;
 pub mod profile_secret_copy;
 pub mod profile_security;
 mod trash_guard;
+mod url_handlers;
 // The CLI's import listings mark a profile whose endpoint would need cleartext
 // consent, and they share the predicate with the S3 provider rather than
 // re-deciding it. The module stays private; only the predicate is re-exported.
@@ -1041,6 +1050,7 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
 pub mod settings;
@@ -1073,6 +1083,58 @@ struct AeroVaultOverlaySessionRuntime {
     /// bool) so nested holds or concurrent transfers on the same vault
     /// stay correct. See [APPENDIX-Z Z.3.6](../../docs/dev/roadmap/APPENDIX-Z_AeroRsync-and-AeroFile-Convergence.md).
     busy_holds: u32,
+    /// When the current holds began (the 0 to 1 transition); `None` while
+    /// none is held. A hold older than `OVERLAY_BUSY_HOLD_MAX_SECS` no longer
+    /// protects the session: a release lost to a webview reload must not keep
+    /// the vault password in memory past the idle auto-lock for good.
+    busy_since: Option<Instant>,
+    /// Native file calls (extract, add, copy) running on this session right
+    /// now, each counted by a [`NativeOverlayCall`] for exactly as long as
+    /// it runs. Unlike a frontend hold it cannot be lost, so it protects the
+    /// session with no time limit: a file that takes longer than
+    /// `OVERLAY_BUSY_HOLD_MAX_SECS` must not be locked out mid-call.
+    native_calls: Arc<AtomicU32>,
+}
+
+/// Marks one native file call as running on an overlay session, from its
+/// creation to its drop, so neither the sweeper nor another command expires
+/// the session under it.
+struct NativeOverlayCall(Arc<AtomicU32>);
+
+impl NativeOverlayCall {
+    fn enter(session: &AeroVaultOverlaySessionRuntime) -> Self {
+        session.native_calls.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(&session.native_calls))
+    }
+}
+
+impl Drop for NativeOverlayCall {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl AeroVaultOverlaySessionRuntime {
+    /// Idle past its timeout and not held by a running transfer. Every
+    /// command's own expiry check and the sweeper use this, so a call that
+    /// arrives while a long file holds the session (a refresh, say) cannot
+    /// expire it out from under the transfer.
+    fn is_expired(&self, now: Instant) -> bool {
+        !self.is_held(now)
+            && now.duration_since(self.last_activity).as_secs() > self.idle_timeout_secs
+    }
+
+    /// A native call in flight always holds the session; a frontend hold
+    /// counts only for `OVERLAY_BUSY_HOLD_MAX_SECS` after it began.
+    fn is_held(&self, now: Instant) -> bool {
+        if self.native_calls.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        self.busy_holds > 0
+            && self.busy_since.is_some_and(|since| {
+                now.duration_since(since).as_secs() <= OVERLAY_BUSY_HOLD_MAX_SECS
+            })
+    }
 }
 
 struct AeroVaultOverlayState {
@@ -1083,6 +1145,9 @@ const OVERLAY_IDLE_TIMEOUT_DEFAULT_SECS: u64 = 30 * 60;
 const OVERLAY_IDLE_TIMEOUT_MIN_SECS: u64 = 30;
 const OVERLAY_IDLE_TIMEOUT_MAX_SECS: u64 = 24 * 60 * 60;
 const OVERLAY_SWEEPER_INTERVAL_SECS: u64 = 15;
+/// Longest a busy hold keeps an idle overlay session alive. Holds bracket one
+/// file call, so this only bounds a hold whose release never arrived.
+const OVERLAY_BUSY_HOLD_MAX_SECS: u64 = 6 * 60 * 60;
 
 impl AeroVaultOverlayState {
     fn new() -> Self {
@@ -1206,18 +1271,10 @@ fn drain_expired_overlay_sessions(
     }
     let to_evict: Vec<String> = sessions
         .iter()
-        .filter(|(_, s)| {
-            // Busy sessions skip the sweep even past the idle timeout:
-            // a planner-driven batch transfer (Z.3.6) holds the lock for
-            // the duration of the operation. Stale holds (e.g. process
-            // crash mid-transfer) would resurface as soon as the next
-            // sweep arrives because the in-memory state is rebuilt on
-            // every restart.
-            if s.busy_holds > 0 {
-                return false;
-            }
-            now.duration_since(s.last_activity).as_secs() > s.idle_timeout_secs
-        })
+        // Busy sessions skip the sweep even past the idle timeout: a file
+        // transfer holds the session for the duration of the call. Holds do
+        // not outlive the process: the in-memory state is rebuilt on restart.
+        .filter(|(_, s)| s.is_expired(now))
         .map(|(id, _)| id.clone())
         .collect();
     to_evict
@@ -1268,14 +1325,36 @@ async fn aerovault_overlay_busy_acquire(
     session_id: String,
 ) -> Result<u32, String> {
     let mut sessions = overlay_state.sessions.lock().await;
+    acquire_overlay_busy_hold(&mut sessions, &session_id, Instant::now())
+}
+
+/// The bookkeeping of [`aerovault_overlay_busy_acquire`]. A session that
+/// has already expired (idle past its timeout, but not yet swept) is removed
+/// and refused, as every other overlay command refuses it: a hold must not
+/// revive a session the auto-lock already gave up, or a call that arrives
+/// between expiry and the next sweep would reach the vault without a new
+/// unlock. A session already held is not expired, so nested holds still
+/// pass.
+fn acquire_overlay_busy_hold(
+    sessions: &mut HashMap<String, AeroVaultOverlaySessionRuntime>,
+    session_id: &str,
+    now: Instant,
+) -> Result<u32, String> {
     let runtime = sessions
-        .get_mut(&session_id)
+        .get_mut(session_id)
         .ok_or_else(|| format!("overlay session '{}' not found", session_id))?;
+    if runtime.is_expired(now) {
+        sessions.remove(session_id);
+        return Err("Overlay session expired due to inactivity".to_string());
+    }
+    if runtime.busy_holds == 0 {
+        runtime.busy_since = Some(now);
+    }
     runtime.busy_holds = runtime.busy_holds.saturating_add(1);
     // Refresh activity so the sweeper sees a fresh timer when the lock
     // is finally released, instead of immediately evicting on the next
     // sweep after a long transfer.
-    runtime.last_activity = Instant::now();
+    runtime.last_activity = now;
     Ok(runtime.busy_holds)
 }
 
@@ -1292,6 +1371,9 @@ async fn aerovault_overlay_busy_release(
         .get_mut(&session_id)
         .ok_or_else(|| format!("overlay session '{}' not found", session_id))?;
     runtime.busy_holds = runtime.busy_holds.saturating_sub(1);
+    if runtime.busy_holds == 0 {
+        runtime.busy_since = None;
+    }
     runtime.last_activity = Instant::now();
     Ok(runtime.busy_holds)
 }
@@ -1333,8 +1415,7 @@ async fn aerovault_overlay_unlock(
         .map(|(id, _)| id.clone())
     {
         if let Some(existing) = sessions.get_mut(&existing_id) {
-            let is_expired =
-                now.duration_since(existing.last_activity).as_secs() > existing.idle_timeout_secs;
+            let is_expired = existing.is_expired(now);
             if !is_expired {
                 existing.last_activity = now;
                 existing.idle_timeout_secs = idle_timeout_secs;
@@ -1361,6 +1442,8 @@ async fn aerovault_overlay_unlock(
             idle_timeout_secs,
             last_activity: now,
             busy_holds: 0,
+            busy_since: None,
+            native_calls: Arc::new(AtomicU32::new(0)),
         },
     );
 
@@ -1392,8 +1475,7 @@ async fn aerovault_overlay_list(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1584,15 +1666,14 @@ async fn aerovault_overlay_extract_entry(
     validate_path(&output_path)?;
     let entry_name = normalize_overlay_relative_path(&entry_path)?;
 
-    let (vault_path, password, version) = {
+    let (vault_path, password, version, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1609,6 +1690,7 @@ async fn aerovault_overlay_extract_entry(
             session.vault_path.clone(),
             session.password.expose_secret().to_string(),
             session.version,
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -1675,15 +1757,14 @@ async fn aerovault_overlay_add_file(
         return Err("Local plaintext path must be a regular file".to_string());
     }
 
-    let (vault_path, password, version, current_dir) = {
+    let (vault_path, password, version, current_dir, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1701,6 +1782,7 @@ async fn aerovault_overlay_add_file(
             session.password.expose_secret().to_string(),
             session.version,
             session.current_dir.clone(),
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -1846,8 +1928,7 @@ async fn aerovault_overlay_create_directory(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1895,8 +1976,7 @@ async fn aerovault_overlay_delete_entries(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -1956,8 +2036,7 @@ async fn aerovault_overlay_move_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -2009,8 +2088,7 @@ async fn aerovault_overlay_rename_entry(
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -2066,15 +2144,14 @@ async fn aerovault_overlay_copy_entry(
     let from_rel = normalize_overlay_relative_path(&from_path)?;
     let to_rel = normalize_overlay_relative_path(&to_path)?;
 
-    let (vault_path, password, version) = {
+    let (vault_path, password, version, _native_call) = {
         let mut sessions = overlay_state.sessions.lock().await;
         let now = Instant::now();
         let expired = {
             let session = sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| "Overlay session not found".to_string())?;
-            let expired =
-                now.duration_since(session.last_activity).as_secs() > session.idle_timeout_secs;
+            let expired = session.is_expired(now);
             if !expired {
                 session.last_activity = now;
             }
@@ -2091,6 +2168,7 @@ async fn aerovault_overlay_copy_entry(
             session.vault_path.clone(),
             session.password.expose_secret().to_string(),
             session.version,
+            NativeOverlayCall::enter(session),
         )
     };
 
@@ -2207,34 +2285,371 @@ impl SpeedLimits {
 }
 
 /// Guard to ensure exit cleanup runs at most once.
-static EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static EXITING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
-/// Gracefully exit the application, performing cleanup before terminating.
-/// Used by both the app menu Quit and the tray Quit so that an explicit quit
-/// always exits even when AeroCloud's hide-to-tray is active.
-/// Safe to call multiple times: cleanup runs only on the first invocation.
-fn exit_app(app: &tauri::AppHandle) {
-    if EXITING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return; // Already exiting
+type ExitOutcomeRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
+
+/// Tracks the in-flight owning teardown's completion outcome so a concurrent
+/// quit caller that observes `EXITING == true` waits for that teardown's real
+/// result instead of immediately returning `Ok(false)` while leaving a stopped
+/// AeroCloud worker unrecovered on failure (7AYfRJ).
+static EXIT_ACTIVE: std::sync::LazyLock<std::sync::Mutex<Option<ExitOutcomeRx>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+/// Wait boundedly for any admitted native sync/copy/upload work to finish after
+/// `EXITING` has refused new admissions (7AWzYf, 7AKkGg, 7AOzGJ).
+async fn wait_for_native_work_settled_with(
+    is_settled: impl Fn() -> bool,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if is_settled() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(
+            std::time::Duration::from_millis(25).min(deadline.saturating_duration_since(now)),
+        )
+        .await;
     }
+}
+
+/// Shared quit teardown core: marks `exiting`, waits boundedly for admitted
+/// native uploads/copies/renames to settle (aborting without touching mounts if
+/// work is still active past the timeout, 7AOzGJ), stops GUI mounts and vault
+/// mounts, then rechecks native work before committing exit (7AKkGg).
+/// If another quit already owns `exiting`, waits for that owning teardown's
+/// outcome and returns `Ok(false)` only if it succeeded, or `Err(msg)` if it
+/// failed so the waiting caller can restart any worker it stopped (7AYfRJ).
+/// If native work does not settle or any mount teardown fails, clears `exiting`
+/// and returns `Err` so the app stays open and quit remains retryable without
+/// disturbing mounts that already stopped (outside-diff mount_manager.rs:958,
+/// 7AWzYf).
+///
+/// Returns `Ok(true)` when this caller completed teardown and should terminate
+/// the process, or `Ok(false)` if another quit owned teardown and succeeded.
+async fn run_exit_teardown_on<S, M, MFut, V, VFut>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    is_settled: S,
+    stop_mounts: M,
+    stop_vaults: V,
+    native_wait: std::time::Duration,
+) -> Result<bool, String>
+where
+    S: Fn() -> bool,
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), Vec<String>>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<(), Vec<String>>>,
+{
+    enum Claim {
+        Owner(tokio::sync::watch::Sender<Option<Result<(), String>>>),
+        Wait(Option<ExitOutcomeRx>),
+    }
+    let claim = {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        if exiting.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Claim::Wait(slot.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            *slot = Some(rx);
+            Claim::Owner(tx)
+        }
+    };
+    let outcome_tx = match claim {
+        Claim::Owner(tx) => tx,
+        Claim::Wait(Some(mut rx)) => {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(false),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+        Claim::Wait(None) => return Ok(false),
+    };
+
+    let fail = |msg: String| -> Result<bool, String> {
+        let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        exiting.store(false, std::sync::atomic::Ordering::SeqCst);
+        *slot = None;
+        let _ = outcome_tx.send(Some(Err(msg.clone())));
+        Err(msg)
+    };
+
     info!("exit_app: explicit quit requested, shutting down");
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return fail(msg);
+    }
+    let mut failures = Vec::new();
+    if let Err(mut mount_errs) = stop_mounts().await {
+        failures.append(&mut mount_errs);
+    }
+    if let Err(mut vault_errs) = stop_vaults().await {
+        failures.append(&mut vault_errs);
+    }
+    if !failures.is_empty() {
+        let msg = failures.join("; ");
+        warn!("exit_app: mount teardown failed, keeping app open for retry: {msg}");
+        return fail(msg);
+    }
+    // Recheck native work after stopping mounts as defense in depth (7AKkGg).
+    if !wait_for_native_work_settled_with(&is_settled, native_wait).await {
+        let msg = "Active file transfer did not finish in time; wait for it to finish and try quitting again".to_string();
+        warn!("exit_app: {msg}");
+        return fail(msg);
+    }
+    {
+        let _slot = active.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = outcome_tx.send(Some(Ok(())));
+    }
+    Ok(true)
+}
+
+async fn run_exit_teardown_with<M, MFut, V, VFut>(
+    stop_mounts: M,
+    stop_vaults: V,
+    native_wait: std::time::Duration,
+) -> Result<bool, String>
+where
+    M: FnOnce() -> MFut,
+    MFut: std::future::Future<Output = Result<(), Vec<String>>>,
+    V: FnOnce() -> VFut,
+    VFut: std::future::Future<Output = Result<(), Vec<String>>>,
+{
+    run_exit_teardown_on(
+        &EXITING,
+        &EXIT_ACTIVE,
+        crate::sync_run_lease::native_work_settled,
+        stop_mounts,
+        stop_vaults,
+        native_wait,
+    )
+    .await
+}
+
+async fn run_exit_teardown() -> Result<bool, String> {
+    run_exit_teardown_with(
+        crate::mount_manager::stop_all,
+        crate::vault_mount::stop_all,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+}
+
+fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
         if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
-    // Unmount any GUI-spawned mounts so the kernel does not keep dangling
-    // FUSE handles. Daemon-spawned mounts (Phase B autostart) are independent.
-    let app_clone = app.clone();
-    tauri::async_runtime::block_on(async move {
-        crate::mount_manager::stop_all().await;
-        // Unmount any ephemeral read-only vault mounts (#322 Deliverable B): they
-        // must not outlive the app holding the keys.
-        crate::vault_mount::stop_all().await;
-        let _ = app_clone;
-    });
     app.exit(0);
+}
+
+/// Shared native/tray Quit orchestration: runs the SAME AeroCloud quiesce check
+/// as frontend `quit_app` (refusing if a replacement worker holds
+/// `CloudSyncGuard` or is still draining, while allowing idle-worker Quit),
+/// then runs mount/native-work teardown and dispatches final exit (7AbgmM).
+async fn run_native_exit_with<T, TFut, D, R, RFut, E, S>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    quiesce_timeout: std::time::Duration,
+    on_draining_recover: S,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    S: FnOnce(u64),
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    // If another quit attempt already passed quiesce and owns `EXIT_ACTIVE`,
+    // await its real outcome directly without bypassing `prepare_quit_for_cloud_sync`
+    // or spuriously failing `CloudSyncGuard::acquire()`.
+    if prepared.is_none() {
+        let in_flight = active.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
+    let state = match prepared {
+        Some(state) => state,
+        None => match prepare_quit_for_cloud_sync(quiesce_timeout).await {
+            Ok(state) => state,
+            Err(refusal) => {
+                if let QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } = refusal
+                {
+                    on_draining_recover(stop_epoch);
+                }
+                return Err(refusal.message());
+            }
+        },
+    };
+    commit_prepared_quit_on(exiting, active, state, teardown, dispatch, restart).await
+}
+
+static NATIVE_QUIT_ACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static NATIVE_QUIT_ACKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Called by the frontend `native-quit-request` listener as soon as it starts
+/// the guarded two-phase `handleQuit` flow (locking editors and running dirty
+/// checks), so `exit_app` yields cleanly instead of bypassing frontend guards
+/// (Greptile P1 7Aom0X).
+#[tauri::command(async)]
+fn ack_native_quit_request(request_id: u64) -> bool {
+    let tx = NATIVE_QUIT_ACKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&request_id);
+    tx.is_some_and(|tx| tx.send(()).is_ok())
+}
+
+/// Delegate native menu / tray Quit to the frontend's guarded `handleQuit`
+/// flow (editor lock + pre/post-wait dirty checks + `prepare_quit_app` +
+/// `quit_app`) whenever a main window is alive and acknowledges within
+/// `ack_timeout`; otherwise fall back to `fallback_exit` so tray Quit still
+/// exits if the WebView is absent or unresponsive (Greptile P1 7Aom0X).
+async fn request_native_quit_with<E, F, FFut>(
+    has_window: bool,
+    ack_timeout: std::time::Duration,
+    emit_request: E,
+    fallback_exit: F,
+) where
+    E: FnOnce(u64) -> Result<(), String>,
+    F: FnOnce() -> FFut,
+    FFut: std::future::Future<Output = ()>,
+{
+    if has_window {
+        let request_id = NATIVE_QUIT_ACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(request_id, tx);
+        if emit_request(request_id).is_ok()
+            && matches!(tokio::time::timeout(ack_timeout, rx).await, Ok(Ok(())))
+        {
+            return;
+        }
+        NATIVE_QUIT_ACKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request_id);
+    }
+    fallback_exit().await;
+}
+
+/// Gracefully exit the application, delegating to the frontend's guarded
+/// `handleQuit` flow (editor lock + dirty checks) when the main window is
+/// alive, and falling back to AeroCloud quiesce + mount cleanup when the
+/// WebView is absent or unresponsive (outside-diff mount_manager.rs:958,
+/// 7AbgmM, Greptile P1 7Aom0X).
+fn exit_app(app: &tauri::AppHandle) {
+    let app_handle = app.clone();
+    let has_window = app_handle.get_webview_window("main").is_some();
+    tauri::async_runtime::spawn(async move {
+        let app_for_emit = app_handle.clone();
+        request_native_quit_with(
+            has_window,
+            std::time::Duration::from_millis(1500),
+            move |request_id| {
+                app_for_emit
+                    .emit_to("main", "native-quit-request", request_id)
+                    .map_err(|e| e.to_string())
+            },
+            move || async move {
+                let app_for_recover = app_handle.clone();
+                let app_for_restart = app_handle.clone();
+                let app_for_finish = app_handle.clone();
+                let result = run_native_exit_with(
+                    &EXITING,
+                    &EXIT_ACTIVE,
+                    std::time::Duration::from_secs(2),
+                    move |stop_epoch| {
+                        restart_background_sync_after_refused_quit(app_for_recover, stop_epoch);
+                    },
+                    run_exit_teardown,
+                    move |prepared_state| {
+                        let handle = app_for_finish.clone();
+                        app_for_finish
+                            .run_on_main_thread(move || {
+                                let _prepared_state = prepared_state;
+                                finish_exit_on_main_thread(&handle);
+                            })
+                            .map_err(|e| e.to_string())
+                    },
+                    move |stop_epoch| {
+                        let app_c = app_for_restart.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
+                    },
+                )
+                .await;
+                if let Err(msg) = result {
+                    warn!("exit_app aborted: {msg}");
+                    // Surface refusal to the user even when native/tray Quit runs while
+                    // the main window is hidden (review 6213152952, lib.rs:2346).
+                    let body = format_native_exit_notification(&msg);
+                    use tauri_plugin_notification::NotificationExt;
+                    let _ = app_handle
+                        .notification()
+                        .builder()
+                        .title("AeroFTP")
+                        .body(body)
+                        .show();
+                }
+            },
+        )
+        .await;
+    });
+}
+
+fn format_native_exit_notification(msg: &str) -> &str {
+    match msg {
+        "cloud_sync_in_progress" => {
+            "AeroCloud sync is in progress. Wait for it to finish and try quitting again."
+        }
+        "quit_page_lost" => {
+            "Quit could not complete while the window was reloading. Please try quitting again."
+        }
+        other => other,
+    }
 }
 
 /// Apply rate limiting by sleeping after transferring a chunk.
@@ -3461,7 +3876,8 @@ fn command_succeeds(program: &str, args: &[&std::ffi::OsStr]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, dmg)
+/// Detect how the app was installed (deb, appimage, snap, flatpak, rpm, exe, msi,
+/// portable, msix, dmg)
 fn detect_install_format() -> String {
     let os = std::env::consts::OS;
 
@@ -3522,6 +3938,10 @@ struct PortableInfo {
     /// when they belong to the running exe: the About dialog opens them
     /// first. Never those of another exe.
     pending_notices: Option<String>,
+    /// How the app was installed (deb, msi, portable, msix, ...). The Settings
+    /// panel uses `msix` to drive the StartupTask commands instead of the
+    /// autostart plugin; the Debug panel shows it as the install source.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -3555,6 +3975,7 @@ fn portable_info_blocking() -> PortableInfo {
         } else {
             None
         },
+        install_format: detect_install_format(),
     }
 }
 
@@ -4012,6 +4433,7 @@ fn spawn_detached_relaunch(exe_path: &str) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // SAFETY: the pre_exec closure captures nothing and calls only setsid() and signal(SIG_IGN), both usable in the forked child before exec.
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -5237,6 +5659,10 @@ async fn download_files_batch(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err("Transfer cancelled by user".to_string());
     }
@@ -5481,6 +5907,10 @@ async fn upload_files_batch(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     if state.cancel_flag.load(Ordering::Relaxed) {
         return Err("Transfer cancelled by user".to_string());
     }
@@ -6350,6 +6780,10 @@ async fn download_folder(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072).
+    let _native_work = sync_run_lease::admit(None)?;
     let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
         transfer_settings::TransferSettingsInput {
             max_concurrent: params.max_concurrent,
@@ -6896,9 +7330,21 @@ async fn prepare_ftp_upload_entries<R: tauri::Runtime>(
     Ok(result)
 }
 
+async fn run_upload_folder_with_guard<T, F, Fut>(
+    admit: Result<sync_run_lease::NativeWork, String>,
+    body: F,
+) -> Result<T, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let _native_work = admit?;
+    body().await
+}
+
 #[tauri::command]
-async fn upload_folder(
-    app: AppHandle,
+async fn upload_folder<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     provider_state: State<'_, provider_commands::ProviderState>,
     params: UploadFolderParams,
@@ -6906,254 +7352,267 @@ async fn upload_folder(
     let _target = provider_state
         .pin_gui_target(params.expected_gui_target)
         .await?;
-    let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
-        transfer_settings::TransferSettingsInput {
-            max_concurrent: params.max_concurrent,
-            retry_count: params.retry_count,
-            timeout_seconds: params.timeout_seconds,
-            download_segments: transfer_settings::DownloadSegmentsRequest::Single {
-                reason: "upload path has no download leg".to_string(),
+    // Hold native-work admission through the legacy FTP batch/folder transfer so
+    // Quit waits for an admitted batch to settle and refuses new batches once
+    // EXITING is set (review 6213921265 outside-diff, lib.rs:7072; 7Aa1Ql).
+    run_upload_folder_with_guard(sync_run_lease::admit(None), || async move {
+        let runtime_settings = transfer_settings::resolve_ftp_transfer_settings(
+            transfer_settings::TransferSettingsInput {
+                max_concurrent: params.max_concurrent,
+                retry_count: params.retry_count,
+                timeout_seconds: params.timeout_seconds,
+                download_segments: transfer_settings::DownloadSegmentsRequest::Single {
+                    reason: "upload path has no download leg".to_string(),
+                },
+                sftp_download_preset: None,
             },
-            sftp_download_preset: None,
-        },
-    );
-    info!(
-        "legacy FTP transfer stream policy: {}",
-        runtime_settings.download_segments
-    );
-    info!(
-        "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
-        params.local_path,
-        params.remote_path,
-        runtime_settings.max_concurrent,
-        runtime_settings.retry_count,
-        runtime_settings.timeout_seconds
-    );
+        );
+        info!(
+            "legacy FTP transfer stream policy: {}",
+            runtime_settings.download_segments
+        );
+        info!(
+            "Uploading folder recursively: {} -> {} (concurrency={}, retries={}, timeout={}s)",
+            params.local_path,
+            params.remote_path,
+            runtime_settings.max_concurrent,
+            runtime_settings.retry_count,
+            runtime_settings.timeout_seconds
+        );
 
-    let cancel_token = state.reset_cancel_state().await;
+        let cancel_token = state.reset_cancel_state().await;
 
-    let folder_name = PathBuf::from(&params.local_path)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "folder".to_string());
+        let folder_name = PathBuf::from(&params.local_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "folder".to_string());
 
-    let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
+        let transfer_id = format!("ul-folder-{}", chrono::Utc::now().timestamp_millis());
 
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: "start".to_string(),
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(format!("Scanning folder: {}", folder_name)),
-            progress: None,
-            path: Some(params.remote_path.clone()),
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    let local_base_path = PathBuf::from(&params.local_path);
-    if !local_base_path.is_dir() {
         crate::transfer_event_sink::emit_gui_transfer_event(
             &app,
             TransferEvent {
-                event_type: "error".to_string(),
+                event_type: "start".to_string(),
                 transfer_id: transfer_id.clone(),
                 filename: folder_name.clone(),
                 direction: "upload".to_string(),
-                message: Some("Source is not a directory".to_string()),
+                message: Some(format!("Scanning folder: {}", folder_name)),
+                progress: None,
+                path: Some(params.remote_path.clone()),
+                delta_stats: None,
+                fallback_reason: None,
+            },
+        );
+
+        let local_base_path = PathBuf::from(&params.local_path);
+        if !local_base_path.is_dir() {
+            crate::transfer_event_sink::emit_gui_transfer_event(
+                &app,
+                TransferEvent {
+                    event_type: "error".to_string(),
+                    transfer_id: transfer_id.clone(),
+                    filename: folder_name.clone(),
+                    direction: "upload".to_string(),
+                    message: Some("Source is not a directory".to_string()),
+                    progress: None,
+                    path: None,
+                    delta_stats: None,
+                    fallback_reason: None,
+                },
+            );
+            return Err("Source is not a directory".to_string());
+        }
+
+        let (prep_result, remote_base_path, connection_spec) = {
+            let mut ftp_manager = state.ftp_manager.lock().await;
+            ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
+            let current_remote_path = ftp_manager.current_path();
+            let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
+                if current_remote_path == "/" {
+                    format!("/{}", folder_name)
+                } else {
+                    format!("{}/{}", current_remote_path, folder_name)
+                }
+            } else {
+                params.remote_path.clone()
+            };
+
+            let prep_result = prepare_ftp_upload_entries(
+                &app,
+                &state.cancel_flag,
+                &mut ftp_manager,
+                &local_base_path,
+                &remote_base_path,
+                params.file_exists_action.as_str(),
+                &transfer_id,
+                &folder_name,
+            )
+            .await?;
+
+            let mut connection_spec = ftp_manager
+                .connection_spec()
+                .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
+            connection_spec.initial_path = current_remote_path;
+
+            (prep_result, remote_base_path, connection_spec)
+        };
+
+        if prep_result.cancelled {
+            return Ok(transfer_domain::FolderTransferOutcome::cancelled(
+                0,
+                0,
+                0,
+                "Upload cancelled after 0 files".to_string(),
+            ));
+        }
+
+        let batch = transfer_orchestrator::TransferBatch {
+            id: transfer_id.clone(),
+            display_name: folder_name.clone(),
+            direction: transfer_domain::TransferDirection::Upload,
+            config: transfer_domain::TransferBatchConfig {
+                max_concurrent: runtime_settings.max_concurrent,
+                max_retries: runtime_settings.retry_count,
+                timeout_ms: runtime_settings.timeout_seconds * 1000,
+                max_backlog: transfer_domain::default_transfer_max_backlog(),
+                schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
+            },
+            entries: prep_result.entries,
+        };
+
+        let pool = Arc::new(
+            ftp_session_pool::FtpSessionPool::create(
+                ftp_session_pool::FtpPoolConfig::from_connection(
+                    connection_spec,
+                    runtime_settings.max_concurrent.max(1) as usize,
+                    1,
+                    runtime_settings.timeout_seconds * 1000,
+                ),
+            )
+            .await
+            .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
+        );
+
+        let progress_app = app.clone();
+        let total_files_for_progress = prep_result.total_files_discovered;
+        let initial_skipped = prep_result.files_skipped;
+        let progress_transfer_id = transfer_id.clone();
+        let progress_folder_name = folder_name.clone();
+        let progress_remote_path = remote_base_path.clone();
+        let progress_observer: transfer_orchestrator::ProgressObserver =
+            Arc::new(move |snapshot| {
+                let processed =
+                    initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
+                let percentage = if total_files_for_progress > 0 {
+                    ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
+                } else {
+                    100
+                };
+
+                crate::transfer_event_sink::emit_gui_transfer_event(
+                    &progress_app,
+                    TransferEvent {
+                        event_type: "progress".to_string(),
+                        transfer_id: progress_transfer_id.clone(),
+                        filename: progress_folder_name.clone(),
+                        direction: "upload".to_string(),
+                        message: Some(format!(
+                            "Uploaded {} / {} files ({} skipped, {} errors)",
+                            snapshot.completed,
+                            total_files_for_progress,
+                            initial_skipped,
+                            snapshot.failed
+                        )),
+                        progress: Some(TransferProgress {
+                            transfer_id: progress_transfer_id.clone(),
+                            filename: progress_folder_name.clone(),
+                            transferred: processed as u64,
+                            total: total_files_for_progress as u64,
+                            percentage,
+                            speed_bps: 0,
+                            eta_seconds: 0,
+                            direction: "upload".to_string(),
+                            total_files: Some(total_files_for_progress as u64),
+                            path: Some(progress_remote_path.clone()),
+                        }),
+                        path: Some(progress_remote_path.clone()),
+                        delta_stats: None,
+                        fallback_reason: None,
+                    },
+                );
+            });
+
+        let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
+            app.clone(),
+            pool.clone(),
+            runtime_settings,
+            cancel_token,
+        ));
+
+        // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
+        // executors keep their own `AppHandle` for `transfer_event`; only the
+        // three batch-lifecycle events move behind the sink. `AppHandleSink`
+        // is a 1:1 adapter, so the emitted payloads are byte-identical.
+        let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
+            std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
+        let batch_result = transfer_orchestrator::execute_batch(
+            batch_sink,
+            batch,
+            executor,
+            state.cancel_flag.clone(),
+            Some(progress_observer),
+        )
+        .await;
+
+        if let Err(e) = pool.close().await {
+            warn!(
+                "Failed to close FTP session pool cleanly after upload: {}",
+                e
+            );
+        }
+
+        let files_uploaded = batch_result.completed;
+        let files_errored = batch_result.failed + prep_result.scan_errors;
+        let result_message = if batch_result.cancelled {
+            format!(
+                "Upload cancelled after {} files",
+                files_uploaded + prep_result.files_skipped + files_errored
+            )
+        } else {
+            format!(
+                "Uploaded {} files, {} skipped, {} errors",
+                files_uploaded, prep_result.files_skipped, files_errored
+            )
+        };
+
+        crate::transfer_event_sink::emit_gui_transfer_event(
+            &app,
+            TransferEvent {
+                event_type: if batch_result.cancelled {
+                    "cancelled".to_string()
+                } else {
+                    "complete".to_string()
+                },
+                transfer_id: transfer_id.clone(),
+                filename: folder_name.clone(),
+                direction: "upload".to_string(),
+                message: Some(result_message.clone()),
                 progress: None,
                 path: None,
                 delta_stats: None,
                 fallback_reason: None,
             },
         );
-        return Err("Source is not a directory".to_string());
-    }
 
-    let (prep_result, remote_base_path, connection_spec) = {
-        let mut ftp_manager = state.ftp_manager.lock().await;
-        ftp_manager.apply_transfer_timeout(runtime_settings.timeout_seconds);
-        let current_remote_path = ftp_manager.current_path();
-        let remote_base_path = if params.remote_path.is_empty() || params.remote_path == "." {
-            if current_remote_path == "/" {
-                format!("/{}", folder_name)
-            } else {
-                format!("{}/{}", current_remote_path, folder_name)
-            }
-        } else {
-            params.remote_path.clone()
-        };
-
-        let prep_result = prepare_ftp_upload_entries(
-            &app,
-            &state.cancel_flag,
-            &mut ftp_manager,
-            &local_base_path,
-            &remote_base_path,
-            params.file_exists_action.as_str(),
-            &transfer_id,
-            &folder_name,
-        )
-        .await?;
-
-        let mut connection_spec = ftp_manager
-            .connection_spec()
-            .map_err(|e| format!("Failed to derive FTP pool config: {}", e))?;
-        connection_spec.initial_path = current_remote_path;
-
-        (prep_result, remote_base_path, connection_spec)
-    };
-
-    if prep_result.cancelled {
-        return Ok(transfer_domain::FolderTransferOutcome::cancelled(
-            0,
-            0,
-            0,
-            "Upload cancelled after 0 files".to_string(),
-        ));
-    }
-
-    let batch = transfer_orchestrator::TransferBatch {
-        id: transfer_id.clone(),
-        display_name: folder_name.clone(),
-        direction: transfer_domain::TransferDirection::Upload,
-        config: transfer_domain::TransferBatchConfig {
-            max_concurrent: runtime_settings.max_concurrent,
-            max_retries: runtime_settings.retry_count,
-            timeout_ms: runtime_settings.timeout_seconds * 1000,
-            max_backlog: transfer_domain::default_transfer_max_backlog(),
-            schedule: crate::transfer_dag::AdmissionPolicy::Fifo,
-        },
-        entries: prep_result.entries,
-    };
-
-    let pool = Arc::new(
-        ftp_session_pool::FtpSessionPool::create(ftp_session_pool::FtpPoolConfig::from_connection(
-            connection_spec,
-            runtime_settings.max_concurrent.max(1) as usize,
-            1,
-            runtime_settings.timeout_seconds * 1000,
-        ))
-        .await
-        .map_err(|e| format!("Failed to create FTP session pool: {}", e))?,
-    );
-
-    let progress_app = app.clone();
-    let total_files_for_progress = prep_result.total_files_discovered;
-    let initial_skipped = prep_result.files_skipped;
-    let progress_transfer_id = transfer_id.clone();
-    let progress_folder_name = folder_name.clone();
-    let progress_remote_path = remote_base_path.clone();
-    let progress_observer: transfer_orchestrator::ProgressObserver = Arc::new(move |snapshot| {
-        let processed = initial_skipped + snapshot.completed + snapshot.failed + snapshot.skipped;
-        let percentage = if total_files_for_progress > 0 {
-            ((processed as f64 / total_files_for_progress as f64) * 100.0) as u8
-        } else {
-            100
-        };
-
-        crate::transfer_event_sink::emit_gui_transfer_event(
-            &progress_app,
-            TransferEvent {
-                event_type: "progress".to_string(),
-                transfer_id: progress_transfer_id.clone(),
-                filename: progress_folder_name.clone(),
-                direction: "upload".to_string(),
-                message: Some(format!(
-                    "Uploaded {} / {} files ({} skipped, {} errors)",
-                    snapshot.completed, total_files_for_progress, initial_skipped, snapshot.failed
-                )),
-                progress: Some(TransferProgress {
-                    transfer_id: progress_transfer_id.clone(),
-                    filename: progress_folder_name.clone(),
-                    transferred: processed as u64,
-                    total: total_files_for_progress as u64,
-                    percentage,
-                    speed_bps: 0,
-                    eta_seconds: 0,
-                    direction: "upload".to_string(),
-                    total_files: Some(total_files_for_progress as u64),
-                    path: Some(progress_remote_path.clone()),
-                }),
-                path: Some(progress_remote_path.clone()),
-                delta_stats: None,
-                fallback_reason: None,
-            },
-        );
-    });
-
-    let executor = Arc::new(ftp_transfer_executor::FtpUploadExecutor::new(
-        app.clone(),
-        pool.clone(),
-        runtime_settings,
-        cancel_token,
-    ));
-
-    // PD-CLI-CONV-B: the orchestrator is now sink-agnostic. The FTP
-    // executors keep their own `AppHandle` for `transfer_event`; only the
-    // three batch-lifecycle events move behind the sink. `AppHandleSink`
-    // is a 1:1 adapter, so the emitted payloads are byte-identical.
-    let batch_sink: std::sync::Arc<dyn crate::transfer_event_sink::TransferEventSink> =
-        std::sync::Arc::new(crate::transfer_event_sink::AppHandleSink::new(app.clone()));
-    let batch_result = transfer_orchestrator::execute_batch(
-        batch_sink,
-        batch,
-        executor,
-        state.cancel_flag.clone(),
-        Some(progress_observer),
-    )
-    .await;
-
-    if let Err(e) = pool.close().await {
-        warn!(
-            "Failed to close FTP session pool cleanly after upload: {}",
-            e
-        );
-    }
-
-    let files_uploaded = batch_result.completed;
-    let files_errored = batch_result.failed + prep_result.scan_errors;
-    let result_message = if batch_result.cancelled {
-        format!(
-            "Upload cancelled after {} files",
-            files_uploaded + prep_result.files_skipped + files_errored
-        )
-    } else {
-        format!(
-            "Uploaded {} files, {} skipped, {} errors",
-            files_uploaded, prep_result.files_skipped, files_errored
-        )
-    };
-
-    crate::transfer_event_sink::emit_gui_transfer_event(
-        &app,
-        TransferEvent {
-            event_type: if batch_result.cancelled {
-                "cancelled".to_string()
-            } else {
-                "complete".to_string()
-            },
-            transfer_id: transfer_id.clone(),
-            filename: folder_name.clone(),
-            direction: "upload".to_string(),
-            message: Some(result_message.clone()),
-            progress: None,
-            path: None,
-            delta_stats: None,
-            fallback_reason: None,
-        },
-    );
-
-    Ok(transfer_domain::FolderTransferOutcome {
-        completed: files_uploaded,
-        skipped: prep_result.files_skipped,
-        failed: files_errored,
-        cancelled: batch_result.cancelled,
-        message: result_message,
+        Ok(transfer_domain::FolderTransferOutcome {
+            completed: files_uploaded,
+            skipped: prep_result.files_skipped,
+            failed: files_errored,
+            cancelled: batch_result.cancelled,
+            message: result_message,
+        })
     })
+    .await
 }
 
 /// The GUI's setting for comparing finished downloads with the server's hash.
@@ -7253,6 +7712,9 @@ struct SystemInfo {
     vault_exists: bool,
     known_hosts_exists: bool,
     dep_versions: std::collections::HashMap<String, String>,
+    /// Install source (deb, msi, portable, msix, ...); `msix` shows as
+    /// "Microsoft Store" in the Debug panel.
+    install_format: String,
 }
 
 #[tauri::command]
@@ -7346,6 +7808,7 @@ fn get_system_info_blocking() -> SystemInfo {
         vault_exists,
         known_hosts_exists,
         dep_versions,
+        install_format: detect_install_format(),
     }
 }
 
@@ -9532,6 +9995,16 @@ async fn rename_local_file_inner(
     to: &str,
     overwrite: Option<bool>,
 ) -> Result<(), String> {
+    let native_work = crate::sync_run_lease::admit(None)?;
+    rename_local_file_admitted(native_work, from, to, overwrite).await
+}
+
+async fn rename_local_file_admitted(
+    _native_work: crate::sync_run_lease::NativeWork,
+    from: &str,
+    to: &str,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     let (from, to) = (from.to_string(), to.to_string());
     validate_path(&from)?;
     validate_path(&to)?;
@@ -9600,6 +10073,16 @@ async fn copy_local_file_with(
     sync_run_lease: Option<String>,
 ) -> Result<(), String> {
     let native_work = crate::sync_run_lease::admit(sync_run_lease.as_deref())?;
+    copy_local_file_admitted(native_work, cancel, from, to, overwrite).await
+}
+
+async fn copy_local_file_admitted(
+    native_work: crate::sync_run_lease::NativeWork,
+    cancel: Arc<AtomicBool>,
+    from: String,
+    to: String,
+    overwrite: Option<bool>,
+) -> Result<(), String> {
     validate_path(&from)?;
     validate_path(&to)?;
     let from_path = std::path::Path::new(&from);
@@ -9797,6 +10280,7 @@ fn open_regular_file(
         // SAFETY: `file` owns the descriptor for both calls.
         let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
         if flags < 0
+            // SAFETY: same owned descriptor; F_SETFL takes an int flag argument, no pointer.
             || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) }
                 < 0
         {
@@ -10026,8 +10510,8 @@ mod macos_acl {
         let skipped = ACL_NOT_SET.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let skipped = false;
-        // SAFETY: `target` owns the descriptor; `merged` is a live ACL.
         if !skipped
+            // SAFETY: `target` owns the descriptor; `merged` is a live ACL.
             && unsafe { acl_set_fd_np(target.as_raw_fd(), merged.0, ACL_TYPE_EXTENDED) } != 0
         {
             return Err(std::io::Error::last_os_error());
@@ -13673,11 +14157,16 @@ pub(crate) fn is_safe_archive_entry(entry_name: &str) -> bool {
 /// declared uncompressed size in both directions. A stream that expands past what
 /// its header claims is a decompression bomb (or a corrupt archive) and is
 /// rejected (CLAUDE-AV-015, CLAUDE-AV-B1-04). A stream that ends before it is
-/// rejected too: sevenz-rust2 verifies an entry's CRC only once the full declared
-/// size has been read, and a tar entry cut short by a truncated archive simply
-/// reaches end of file, so a truncated or corrupt archive, or a 7z opened with a
-/// wrong password whose decrypted stream happens to decode to an early end,
-/// otherwise extracted a short or empty file and reported success. The message
+/// rejected too: a tar entry cut short by a truncated archive simply reaches end
+/// of file, so a truncated or corrupt archive otherwise extracted a short or empty
+/// file and reported success. sevenz-rust2 (0.25 and later) refuses an early end
+/// itself, with a bare `UnexpectedEof` read error, for a corrupt entry and for a 7z
+/// opened with a wrong password whose decrypted stream decodes to an early end; a
+/// read error of that kind that arrives before the declared size is reached is
+/// reported here in the same words, with the bytes received so far, so every
+/// extractor names the early end the same way. Once the declared size has been
+/// read, the same error is passed on unchanged: the byte count alone does not
+/// prove the decoder finished cleanly, so the entry is not accepted. The message
 /// names no password: a caller that holds one words the error for it (7z maps it
 /// to "Wrong password"). Shared by every extractor that knows an entry's size,
 /// whole-archive and single-entry alike.
@@ -13686,8 +14175,16 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
     writer: &mut W,
     declared: u64,
 ) -> std::io::Result<u64> {
-    let mut limited = std::io::Read::take(&mut *reader, declared.saturating_add(1));
-    let written = std::io::copy(&mut limited, writer)?;
+    let mut counted = EarlyEndReader {
+        inner: std::io::Read::take(&mut *reader, declared.saturating_add(1)),
+        read: 0,
+        ended_early: false,
+    };
+    let written = match std::io::copy(&mut counted, writer) {
+        Ok(written) => written,
+        Err(_) if counted.ended_early && counted.read < declared => counted.read,
+        Err(e) => return Err(e),
+    };
     if written > declared {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -13704,6 +14201,34 @@ pub(crate) fn copy_entry_bounded<R: std::io::Read + ?Sized, W: std::io::Write>(
         ));
     }
     Ok(written)
+}
+
+/// The reading side of `copy_entry_bounded`: counts the bytes read and records
+/// a read error of kind `UnexpectedEof`, the form an early end takes when the
+/// decoder itself refuses it. A write error leaves `ended_early` false, so a
+/// destination error is never reported as a short entry, and `copy_entry_bounded`
+/// rewords the read error only while fewer than the declared bytes have arrived.
+struct EarlyEndReader<R> {
+    inner: R,
+    read: u64,
+    ended_early: bool,
+}
+
+impl<R: std::io::Read> std::io::Read for EarlyEndReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.read += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    self.ended_early = true;
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// Copy `reader` into the new entry `writer`, owner-only (0600 on Unix)
@@ -16151,11 +16676,35 @@ fn ui_origin_owned() -> bool {
     second_launch_gate().owned
 }
 
+/// Opens the second-launch gate once the UI origin is verified as ours, and
+/// returns the launch kept during the check. A cold `--extract-here` start
+/// (`extract_only`) is published first: from the moment the gate opens, a
+/// launch it lets through finds the mode and boots the main window it needs,
+/// while the window itself is still only built once the origin is ours.
+fn own_ui_origin(
+    extract_only: bool,
+    boot: &AppBootState,
+    gate: &std::sync::Mutex<SecondLaunchGate>,
+) -> Option<Launch> {
+    if extract_only {
+        boot.extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let mut gate = gate
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gate.own()
+}
+
 /// What a second launch can open in the running process.
 trait SecondLaunch {
     fn open_extract(&mut self, mode: &str, path: &str);
+    /// Boot the full app first when this process has no main window (an
+    /// extract-only process, or a closed main window; see
+    /// [`ensure_app_booted`]); nothing to do otherwise.
+    fn ensure_app(&mut self) {}
     fn raise_main(&mut self);
-    fn deliver(&mut self, argv: &[String], cwd: &str);
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>);
 }
 
 /// The running app, as a second launch reaches it.
@@ -16165,18 +16714,54 @@ impl SecondLaunch for AppSecondLaunch<'_> {
     fn open_extract(&mut self, mode: &str, path: &str) {
         open_extract_window(self.0, mode, path);
     }
+    fn ensure_app(&mut self) {
+        ensure_app_booted(self.0);
+    }
     fn raise_main(&mut self) {
         open_request::raise_main_window(self.0);
     }
-    fn deliver(&mut self, argv: &[String], cwd: &str) {
-        // Every openable path: an associated format, or "Open with AeroFTP"
-        // on any other file, which opens in AeroFile (#347). A relative path
-        // is the second instance's, read against its folder.
-        open_request::deliver(
-            self.0,
-            open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd))),
-        );
+    fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+        open_request::deliver(self.0, requests);
     }
+}
+
+/// File > Connect to URL...: validate `url` with the one launch-URL parser
+/// the CLI and the single-instance hook read, then queue it exactly like a
+/// second-instance launch, so the existing tab-reuse dispatch in the
+/// frontend opens it. `password` is the dialog's masked Password field,
+/// wrapped in `Zeroizing` until it is copied into the request; a parse error is returned to the modal, which shows
+/// it without closing. The raw URL (it may hold credentials) is never logged.
+#[tauri::command]
+async fn open_launch_url(
+    app: tauri::AppHandle,
+    url: String,
+    password: Option<String>,
+) -> Result<(), String> {
+    // Zeroizing guards the masked field until it is copied into the request;
+    // from there the request's plain `password` field carries it exactly as
+    // the single-instance launch path already does.
+    let password = password.map(zeroize::Zeroizing::new);
+    let masked = password.as_ref().map(|p| p.as_str());
+    let request = open_request::launch_url_request(&url, masked)?;
+    open_request::deliver(&app, vec![request]);
+    Ok(())
+}
+
+/// Parse a launch URL exactly like `open_launch_url` but without queueing it:
+/// the Connect to URL... dialog reads the request to pre-fill and store a
+/// "Save to My Servers" profile. Same parser, same errors, raw URL never
+/// logged. A password (inline in the URL or the dialog's masked field) never
+/// travels back over IPC: the request carries only an opaque `launchSecret`
+/// handle that this process resolves when the connection or the vault write
+/// needs it.
+#[tauri::command]
+async fn parse_launch_url(
+    url: String,
+    password: Option<String>,
+) -> Result<open_request::OpenRequest, String> {
+    let password = password.map(zeroize::Zeroizing::new);
+    let masked = password.as_ref().map(|p| p.as_str());
+    open_request::launch_url_request(&url, masked)
 }
 
 /// Handles a second launch once the UI origin is known to be ours (see
@@ -16184,14 +16769,42 @@ impl SecondLaunch for AppSecondLaunch<'_> {
 /// OS "Extract here / to folder" verb (Deliverable G) opens only the
 /// dedicated extract window, leaving the main window exactly as the user left
 /// it (possibly hidden); any other launch raises the main window and opens
-/// the paths it names.
+/// the paths it names. An OS handler launch (`--url-handler`,
+/// `--desktop-open`) that names nothing openable boots and raises nothing:
+/// it exists only to open what it names.
 fn handle_second_launch(argv: &[String], cwd: &str, to: &mut impl SecondLaunch) {
     if let Some((mode, path)) = parse_extract_intent(argv) {
         to.open_extract(&mode, &path);
         return;
     }
+    // Every openable path: an associated format, or "Open with AeroFTP" on
+    // any other file, which opens in AeroFile (#347). A relative path is the
+    // second instance's, read against its folder. Read once, here: a link's
+    // password becomes a launch-secret handle as it is read.
+    let requests =
+        open_request::from_argv(argv, (!cwd.is_empty()).then(|| std::path::Path::new(cwd)));
+    if requests.is_empty() && open_request::is_handler_launch(argv) {
+        log::info!("An OS handler launch named nothing AeroFTP opens: nothing raised");
+        return;
+    }
+    to.ensure_app();
     to.raise_main();
-    to.deliver(argv, cwd);
+    to.deliver(requests);
+}
+
+/// One URL of a macOS `Opened` event, split out as a pure function so it is
+/// tested off macOS too (in the Linux test module): a `file:` URL is a local
+/// path and is read as a path only, never parsed as an untrusted link; any
+/// other URL is a remote link for the one launch-URL parser. The scheme
+/// decides: `to_file_path` alone also reads `ftp://localhost/...` as a path.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn opened_url_request(url: &Url) -> Option<open_request::OpenRequest> {
+    if url.scheme() == "file" {
+        let path = url.to_file_path().ok()?;
+        open_request::classify(&path.to_string_lossy(), None)
+    } else {
+        open_request::external_url(url.as_str())
+    }
 }
 
 /// How long a refusal to start may wait for its answer before the process
@@ -17177,6 +17790,553 @@ fn set_close_to_tray(enabled: bool) {
     CLOSE_TO_TRAY.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Quit the whole application from the frontend (custom titlebar File > Quit,
+/// and the Ctrl+Q shortcut on platforms whose menu accelerators are dropped).
+/// Refuses to terminate while an AeroCloud sync (including a background worker
+/// that timed out during stop) is still active so an in-flight upload is never
+/// cut off mid-write.
+/// `exit_app` blocks on the async runtime, so it must not run inside an async
+/// command: dispatch it onto the main thread, like the menu handler does.
+/// After a refused Quit the running flag stays false while the draining
+/// worker exits (7AOzF9); restart background sync through the normal
+/// admission path once the retained worker has finished, so later file
+/// changes keep syncing instead of stopping silently (Greptile 7AOb2t).
+///
+/// The wait has no polling deadline: recovery stays pending until the worker
+/// actually finishes, and is abandoned only when a later stop or pause
+/// (epoch move) or a manual start intervenes (CodeRabbit on #1685).
+/// Wait for the draining worker after a refused quit and run `restart` once it
+/// exits, unless a newer stop/pause (epoch move) or manual start intervened.
+/// Has no polling deadline (7AUFnE).
+const APPLICATION_QUITTING_ERR: &str = "Application is quitting";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncRestartError {
+    Quitting,
+    Other(String),
+}
+
+impl SyncRestartError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Quitting => APPLICATION_QUITTING_ERR.to_string(),
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl From<String> for SyncRestartError {
+    fn from(msg: String) -> Self {
+        if msg == APPLICATION_QUITTING_ERR {
+            Self::Quitting
+        } else {
+            Self::Other(msg)
+        }
+    }
+}
+
+async fn recover_background_sync_after_refused_quit<F, Fut, E>(
+    stop_epoch: u64,
+    mut restart: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    if !wait_for_draining_worker(stop_epoch).await {
+        return false;
+    }
+    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, true, stop_epoch, move |_ep| {
+        restart()
+    })
+    .await
+}
+
+fn restart_background_sync_after_refused_quit(app: tauri::AppHandle, stop_epoch: u64) {
+    tokio::spawn(async move {
+        let _ = recover_background_sync_after_refused_quit(stop_epoch, move || {
+            let app_c = app.clone();
+            async move {
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+    });
+}
+
+/// Wait until the retained draining worker has finished and reap its handle.
+/// Returns false (leaving the handle tracked) when the stop epoch moved or a
+/// manual start happened, i.e. recovery was cancelled by a later user action.
+async fn wait_for_draining_worker(epoch: u64) -> bool {
+    loop {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let busy = {
+            let guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.is_busy()
+        };
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if !guard.is_busy() {
+        guard.handle = None;
+        guard.drain_origin = None;
+    }
+    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == epoch
+        && !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Why a quit was refused: a cycle holds the guard (the worker was NOT
+/// stopped, so no recovery may be scheduled), the worker outlived the quiesce
+/// timeout (`should_recover` is true only when Quit itself owned the drain,
+/// never when UserStop owned it: 7AWzX9), or the requesting webview page was
+/// replaced while draining (7AWzXp).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuitRefusal {
+    CycleInProgress {
+        recover_epoch: Option<u64>,
+    },
+    WorkerDraining {
+        stop_epoch: u64,
+        should_recover: bool,
+    },
+    PageLost {
+        stopped_worker: bool,
+        stop_epoch: u64,
+    },
+}
+
+impl QuitRefusal {
+    fn message(self) -> String {
+        match self {
+            QuitRefusal::CycleInProgress { .. } | QuitRefusal::WorkerDraining { .. } => {
+                "cloud_sync_in_progress".to_string()
+            }
+            QuitRefusal::PageLost { .. } => "quit_page_lost".to_string(),
+        }
+    }
+}
+
+/// Monotonic generation of the `"main"` webview page. Bumped whenever the main
+/// page reloads or is replaced so any `PREPARED_QUIT` bound to the old page is
+/// cancelled and late publications from an in-flight drain are rejected
+/// (7AWzXp).
+static MAIN_PAGE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// State held between `prepare_quit_app` (phase 1: AeroCloud quiesced,
+/// `CloudSyncGuard` held) and either `quit_app` (phase 2: exit) or
+/// `cancel_prepared_quit` (frontend detected a transfer or edit that started
+/// during the backend wait).
+#[derive(Debug)]
+struct PreparedQuitState {
+    _sync_guard: CloudSyncGuard,
+    stopped_worker: bool,
+    stop_epoch: u64,
+    page_gen: u64,
+}
+
+static PREPARED_QUIT: std::sync::LazyLock<tokio::sync::Mutex<Option<PreparedQuitState>>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+async fn prepare_quit_state(timeout: std::time::Duration) -> Result<(), QuitRefusal> {
+    let page_gen = MAIN_PAGE_GENERATION.load(Ordering::SeqCst);
+    prepare_quit_state_for_page(page_gen, timeout).await
+}
+
+async fn prepare_quit_state_for_page(
+    page_gen: u64,
+    timeout: std::time::Duration,
+) -> Result<(), QuitRefusal> {
+    // Revalidate the requesting page generation under the PREPARED_QUIT lock
+    // BEFORE taking any existing entry so a delayed old page can never evict a
+    // newer page's prepared quit (7AaE89). When the current page replaces a
+    // genuinely older preparation, preserve `(stopped_worker, stop_epoch)`
+    // recovery ownership (7AWzXp).
+    let inherited_stop_epoch = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        if MAIN_PAGE_GENERATION.load(Ordering::SeqCst) != page_gen {
+            return Err(QuitRefusal::PageLost {
+                stopped_worker: false,
+                stop_epoch: 0,
+            });
+        }
+        if let Some(existing) = slot.as_ref() {
+            if existing.page_gen == page_gen {
+                return Ok(());
+            }
+            let stale = slot.take().unwrap();
+            stale.stopped_worker.then_some(stale.stop_epoch)
+        } else {
+            None
+        }
+    };
+    let mut state = match prepare_quit_for_cloud_sync(timeout).await {
+        Ok(state) => state,
+        Err(QuitRefusal::CycleInProgress { .. }) => {
+            return Err(QuitRefusal::CycleInProgress {
+                recover_epoch: inherited_stop_epoch,
+            });
+        }
+        Err(other) => return Err(other),
+    };
+    if !state.stopped_worker {
+        if let Some(old_epoch) = inherited_stop_epoch {
+            if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == old_epoch
+                && !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+            {
+                state.stopped_worker = true;
+                state.stop_epoch = old_epoch;
+            }
+        }
+    }
+    state.page_gen = page_gen;
+    let mut slot = PREPARED_QUIT.lock().await;
+    if MAIN_PAGE_GENERATION.load(Ordering::SeqCst) != page_gen {
+        // The requesting page disappeared while we were draining the worker:
+        // reject late publication and release CloudSyncGuard immediately
+        // (7AWzXp).
+        let stopped_worker = state.stopped_worker;
+        let stop_epoch = state.stop_epoch;
+        drop(state);
+        return Err(QuitRefusal::PageLost {
+            stopped_worker,
+            stop_epoch,
+        });
+    }
+    *slot = Some(state);
+    Ok(())
+}
+
+async fn restart_if_epoch_unchanged<F, Fut, E>(
+    stopped_worker: bool,
+    stop_epoch: u64,
+    restart: F,
+) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    restart_after_refused_exit_on(&EXITING, &EXIT_ACTIVE, stopped_worker, stop_epoch, restart).await
+}
+
+/// Restart a quit-stopped background sync worker only when no newer Stop/Pause
+/// superseded `stop_epoch` AND no Quit retry currently owns `exiting`. If a
+/// retry claims `exiting` before OR during admission, wait for that retry's
+/// outcome on `active` before deciding whether to restore sync (7AaEWb,
+/// Greptile 7AavKD, CodeRabbit 7Aa1Qb).
+async fn restart_after_refused_exit_on<F, Fut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    stopped_worker: bool,
+    stop_epoch: u64,
+    mut restart: F,
+) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    if !stopped_worker {
+        return false;
+    }
+    loop {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != stop_epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        let pending_retry_rx = {
+            let slot = active.lock().unwrap_or_else(|p| p.into_inner());
+            if exiting.load(Ordering::SeqCst) {
+                Some(slot.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(maybe_rx) = pending_retry_rx {
+            let Some(mut rx) = maybe_rx else {
+                return false;
+            };
+            let outcome = rx
+                .wait_for(|outcome| outcome.is_some())
+                .await
+                .ok()
+                .and_then(|guard| guard.clone());
+            match outcome {
+                Some(Ok(())) => return false,
+                Some(Err(_)) | None => continue,
+            }
+        }
+        match restart(stop_epoch).await.map_err(Into::into) {
+            Ok(()) => return true,
+            Err(SyncRestartError::Quitting) => {
+                // Another Quit retry claimed `exiting` between our check above
+                // and admission: loop back to await that retry's outcome on
+                // `active` instead of dropping recovery (7AavKD / 7Aa1Qb).
+                tokio::task::yield_now().await;
+                continue;
+            }
+            Err(SyncRestartError::Other(e)) => {
+                warn!("failed to restart background sync after quit abort: {e}");
+                return false;
+            }
+        }
+    }
+}
+
+async fn cancel_prepared_quit_state<F, Fut, E>(restart: F) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    let Some(prepared) = prepared else {
+        return false;
+    };
+    let stopped_worker = prepared.stopped_worker;
+    let stop_epoch = prepared.stop_epoch;
+    // Release CloudSyncGuard before restarting background sync.
+    drop(prepared);
+    restart_if_epoch_unchanged(stopped_worker, stop_epoch, restart).await
+}
+
+/// Release any `PREPARED_QUIT` bound to an older page generation after the
+/// `"main"` webview page reloaded or was replaced, and restore background sync
+/// if that preparation stopped it and no Stop/Pause superseded it (7AWzXp).
+async fn cancel_prepared_quit_for_page_loss<F, Fut, E>(current_gen: u64, restart: F) -> bool
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        // Strictly `<`: an older reload cleanup running late must never cancel
+        // a newer page's prepared quit (CodeRabbit review 6213152952).
+        if slot.as_ref().is_some_and(|s| s.page_gen < current_gen) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    let Some(prepared) = prepared else {
+        return false;
+    };
+    let stopped_worker = prepared.stopped_worker;
+    let stop_epoch = prepared.stop_epoch;
+    drop(prepared);
+    restart_if_epoch_unchanged(stopped_worker, stop_epoch, restart).await
+}
+
+/// Phase 1 of explicit quit: acquire `CloudSyncGuard` and quiesce any idle
+/// AeroCloud background worker WITHOUT exiting yet, so the frontend can
+/// synchronously re-check transfers and unsaved edits before committing
+/// `quit_app` (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng, 7AU0a2).
+#[tauri::command]
+async fn prepare_quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    match prepare_quit_state(std::time::Duration::from_secs(2)).await {
+        Ok(()) => Ok(()),
+        Err(refusal) => {
+            match refusal {
+                QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } => {
+                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                }
+                QuitRefusal::PageLost {
+                    stopped_worker: true,
+                    stop_epoch,
+                }
+                | QuitRefusal::CycleInProgress {
+                    recover_epoch: Some(stop_epoch),
+                } => {
+                    tokio::spawn(async move {
+                        let _ = restart_if_epoch_unchanged(true, stop_epoch, move |epoch| {
+                            let app_c = app.clone();
+                            async move {
+                                do_start_background_sync_for_epoch_typed(app_c, Some(epoch))
+                                    .await
+                                    .map(|_| ())
+                            }
+                        })
+                        .await;
+                    });
+                }
+                _ => {}
+            }
+            Err(refusal.message())
+        }
+    }
+}
+
+/// Abort a prepared quit when the frontend's post-wait re-check detects work
+/// (a transfer, local copy, drag, sync, or unsaved edit) that started while
+/// `prepare_quit_app` waited on the backend worker. Releases `CloudSyncGuard`
+/// and restarts background sync if phase 1 stopped it and no later stop/pause
+/// intervened.
+#[tauri::command]
+async fn cancel_prepared_quit(app: tauri::AppHandle) -> Result<(), String> {
+    let _ = cancel_prepared_quit_state(move |stop_epoch| {
+        let app_c = app.clone();
+        async move {
+            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                .await
+                .map(|_| ())
+        }
+    })
+    .await;
+    Ok(())
+}
+
+/// Phase 2 quit commit core: runs mount/native-work teardown, then dispatches
+/// `finish_exit_on_main_thread`. If either teardown or main-thread dispatch
+/// fails, releases `CloudSyncGuard`, clears `EXITING`, and restores background
+/// sync unless a newer Stop/Pause took precedence (7AWzXu, outside-diff
+/// mount_manager.rs:958).
+async fn commit_prepared_quit_on<T, TFut, D, R, RFut, E>(
+    exiting: &std::sync::atomic::AtomicBool,
+    active: &std::sync::Mutex<Option<ExitOutcomeRx>>,
+    state: PreparedQuitState,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    let stopped_worker = state.stopped_worker;
+    let stop_epoch = state.stop_epoch;
+    match teardown().await {
+        Ok(true) => {}
+        Ok(false) => {
+            drop(state);
+            return Ok(());
+        }
+        Err(err) => {
+            drop(state);
+            let _ =
+                restart_after_refused_exit_on(exiting, active, stopped_worker, stop_epoch, restart)
+                    .await;
+            return Err(err);
+        }
+    }
+    if let Err(err) = dispatch(state) {
+        {
+            let mut slot = active.lock().unwrap_or_else(|p| p.into_inner());
+            exiting.store(false, Ordering::SeqCst);
+            *slot = None;
+        }
+        let _ = restart_after_refused_exit_on(exiting, active, stopped_worker, stop_epoch, restart)
+            .await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn commit_prepared_quit<T, TFut, D, R, RFut, E>(
+    state: PreparedQuitState,
+    teardown: T,
+    dispatch: D,
+    restart: R,
+) -> Result<(), String>
+where
+    T: FnOnce() -> TFut,
+    TFut: std::future::Future<Output = Result<bool, String>>,
+    D: FnOnce(PreparedQuitState) -> Result<(), String>,
+    R: FnMut(u64) -> RFut,
+    RFut: std::future::Future<Output = Result<(), E>>,
+    E: Into<SyncRestartError>,
+{
+    commit_prepared_quit_on(&EXITING, &EXIT_ACTIVE, state, teardown, dispatch, restart).await
+}
+
+#[tauri::command]
+async fn quit_app(app: tauri::AppHandle) -> Result<(), String> {
+    let prepared = {
+        let mut slot = PREPARED_QUIT.lock().await;
+        slot.take()
+    };
+    if prepared.is_none() {
+        let in_flight = EXIT_ACTIVE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(mut rx) = in_flight {
+            return match rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => match val.as_ref() {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(err)) => Err(err.clone()),
+                    None => Err("Concurrent quit teardown did not report an outcome".to_string()),
+                },
+                Err(_) => Err("Concurrent quit teardown aborted unexpectedly".to_string()),
+            };
+        }
+    }
+    let state = match prepared {
+        Some(state) => state,
+        None => match prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await {
+            Ok(state) => state,
+            Err(refusal) => {
+                // Schedule recovery only when the quit attempt itself owned
+                // stopping the worker: when the guard refused or UserStop
+                // owned the drain, do not restart (7AOb2t, 7AWzX9).
+                if let QuitRefusal::WorkerDraining {
+                    stop_epoch,
+                    should_recover: true,
+                } = refusal
+                {
+                    restart_background_sync_after_refused_quit(app, stop_epoch);
+                }
+                return Err(refusal.message());
+            }
+        },
+    };
+    let app_for_dispatch = app.clone();
+    let app_for_restart = app.clone();
+    commit_prepared_quit(
+        state,
+        run_exit_teardown,
+        move |prepared_state| {
+            let handle = app_for_dispatch.clone();
+            app_for_dispatch
+                .run_on_main_thread(move || {
+                    let _prepared_state = prepared_state;
+                    finish_exit_on_main_thread(&handle);
+                })
+                .map_err(|e| e.to_string())
+        },
+        move |stop_epoch| {
+            let app_c = app_for_restart.clone();
+            async move {
+                do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                    .await
+                    .map(|_| ())
+            }
+        },
+    )
+    .await
+}
+
 /// Timestamp when splash screen was created: used to enforce minimum display time.
 static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -17184,11 +18344,53 @@ static SPLASH_CREATED_AT: std::sync::OnceLock<std::time::Instant> = std::sync::O
 /// Detected by the `--autostart` arg passed by tauri-plugin-autostart.
 #[tauri::command]
 fn is_autostart_launch() -> bool {
-    std::env::args().any(|a| a == "--autostart")
+    if std::env::args().any(|a| a == "--autostart") {
+        return true;
+    }
+    // Packaged (MSIX) builds: the manifest StartupTask maps to
+    // ActivationKind::StartupTask, read once via AppInstance::GetActivatedEventArgs
+    // at the top of run() (deterministic on 1809+, NAS 3765/3767; no boot-uptime
+    // heuristic). The classic --autostart arg above covers unpackaged builds.
+    #[cfg(windows)]
+    {
+        store_startup_task::startup_task_activation_cached()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn should_show_splash(autostart_launch: bool) -> bool {
     !autostart_launch
+}
+
+/// Whether a boot attempt builds the splash: the first start does, unless it
+/// is an OS autostart launch ([`should_show_splash`]). A retried boot builds
+/// none once an earlier attempt built one (`splash_created`), nor once the
+/// startup finisher was claimed (`startup_finish_claimed`): an attempt that
+/// failed after the main window existed leaves that window free to run
+/// `app_ready`, and a splash built after it would wait on "Almost ready..."
+/// for a finisher that never runs again.
+fn should_create_splash(
+    autostart_launch: bool,
+    splash_created: bool,
+    startup_finish_claimed: bool,
+) -> bool {
+    should_show_splash(autostart_launch) && !splash_created && !startup_finish_claimed
+}
+
+/// Whether a boot attempt shows the main window it has just built, at once:
+/// a `rebuild` does, and so does any attempt once the startup finisher was
+/// claimed (`startup_finish_claimed`), as after a first boot that failed
+/// after its main window existed, whose page then ran `app_ready`. Only that
+/// finisher shows a first start's window (hidden on an autostart launch), and
+/// it never runs again, so a window built later would stay hidden with the
+/// link or file that asked for it. Every such attempt was asked for by a
+/// link or a file (`BootFrom::OnDemand`), so the window is shown, as a
+/// rebuild shows it.
+fn presents_built_main_window(rebuild: bool, startup_finish_claimed: bool) -> bool {
+    rebuild || startup_finish_claimed
 }
 
 #[cfg(test)]
@@ -17197,6 +18399,98 @@ mod startup_splash_tests {
     fn autostart_never_creates_a_splash_window() {
         assert!(!super::should_show_splash(true));
         assert!(super::should_show_splash(false));
+    }
+
+    #[test]
+    fn a_splash_is_built_only_by_a_first_start_that_has_not_finished() {
+        assert!(super::should_create_splash(false, false, false));
+        assert!(!super::should_create_splash(true, false, false));
+        assert!(!super::should_create_splash(false, true, false));
+        assert!(!super::should_create_splash(false, false, true));
+        // `boot_app` decides with the process's own splash and finisher
+        // state, so the property the boot tests pin is the one it runs.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let decision = boot
+            .find("let show_splash = should_create_splash(")
+            .expect("boot_app decides the splash through should_create_splash");
+        let call = &boot[decision..decision + boot[decision..].find(");").unwrap()];
+        assert!(call.contains("is_autostart_launch()"), "{call}");
+        assert!(call.contains("SPLASH_CREATED_AT.get().is_some()"), "{call}");
+        assert!(
+            call.contains("STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)"),
+            "{call}"
+        );
+        // The menu such a retried boot builds is installed by the boot itself
+        // once the startup has finished, with the menu bar as Settings left it.
+        let kept = boot
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("boot_app keeps its menu aside");
+        let after = &boot[kept..kept + 1200];
+        let late = after
+            .find("if APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("boot_app checks whether the startup already finished");
+        let late = &after[late..];
+        assert!(late.contains("install_deferred_app_menu(app);"), "{late}");
+        assert!(
+            late.contains("MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst)"),
+            "{late}"
+        );
+        let finish = &src[src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup")..];
+        assert!(finish.contains("install_deferred_app_menu(&app_main);"));
+        // The labels the frontend sent before any boot kept a menu aside are
+        // kept, not dropped: rebuild_menu keeps that menu itself.
+        let rebuild = &src[src
+            .find(concat!("fn ", "rebuild_menu_on_main("))
+            .expect("rebuild_menu_on_main is defined")..];
+        let rebuild = &rebuild[..rebuild.find("\n}\n").unwrap()];
+        let deferred = &rebuild[rebuild
+            .find("if !APP_READY_DONE.load(Ordering::SeqCst) {")
+            .expect("rebuild_menu_on_main defers before app_ready")..];
+        let keep = deferred
+            .find("*guard = Some(menu);")
+            .expect("an existing slot takes the menu");
+        let manage = deferred
+            .find("app.manage(std::sync::Mutex::new(Some(menu)));")
+            .expect("a missing slot is created with the menu");
+        assert!(keep < manage && manage < deferred.find("relabel_installed_menu").unwrap());
+    }
+
+    #[test]
+    fn a_main_window_built_after_the_startup_finished_is_shown_at_once() {
+        // A first start's window waits for the finisher; a rebuild, or any
+        // attempt once the finisher was claimed, shows its own.
+        assert!(!super::presents_built_main_window(false, false));
+        assert!(super::presents_built_main_window(true, false));
+        assert!(super::presents_built_main_window(false, true));
+        assert!(super::presents_built_main_window(true, true));
+        // `boot_app` decides with the process's own finisher state, right
+        // after it builds a missing main window, and answers the raise that
+        // asked for it.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("fn ", "boot_app("))
+            .expect("boot_app is defined");
+        let boot = &src[start..];
+        let built = boot
+            .find("let main = build_main_window(app)?;")
+            .expect("boot_app builds a missing main window");
+        let block = &boot[built..built + boot[built..].find("\n    }\n").unwrap()];
+        let decided = block
+            .find("if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {")
+            .expect("boot_app decides through presents_built_main_window");
+        let raise = block
+            .find("open_request::take_deferred_raise();")
+            .expect("the raise is answered");
+        let shown = block
+            .find("present_main_window(&main, true,")
+            .expect("the window is shown");
+        assert!(decided < raise && raise < shown, "{block}");
     }
 
     #[test]
@@ -17372,7 +18666,6 @@ async fn app_ready(app: AppHandle, start_minimized: Option<bool>) {
 /// with `appmenu-gtk-module` loaded (the GNOME default `GTK_MODULES`) GTK then
 /// recursed until the main thread overflowed its stack and the app aborted.
 async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str) {
-    use tauri_plugin_window_state::{StateFlags, WindowExt};
     if STARTUP_FINISH_CLAIMED.swap(true, Ordering::SeqCst) {
         info!("Startup already finished or finishing; {by} has nothing to do");
         return;
@@ -17385,6 +18678,11 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
     // as the proof that the frontend booted; pinned by
     // .github/scripts/test_snap_gui_check.py.
     info!("Finishing startup ({by})");
+    // A launch that asked for the main window before it existed (a link
+    // whose confirmation waits in the queue, a file) is shown even when an
+    // autostart launch would start the window hidden.
+    let start_minimized =
+        startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise());
 
     // IMPORTANT: Do NOT set APP_READY_DONE here! Setting it early creates a race
     // condition: rebuild_menu sees the flag and relabels the installed menu (none
@@ -17439,17 +18737,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
         let app_main = app.clone();
         let _ = app.run_on_main_thread(move || {
             // 3. Splash is dead: safe to set the global app menu.
-            if let Some(deferred) =
-                app_main.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
-            {
-                if let Ok(mut guard) = deferred.lock() {
-                    if let Some(menu) = guard.take() {
-                        let _ = app_main.set_menu(menu);
-                        strip_menu_from_secondary_windows(&app_main);
-                        info!("App menu set (deferred)");
-                    }
-                }
-            }
+            install_deferred_app_menu(&app_main);
 
             // 4. Restore saved size/position/maximized state, then show the main
             // window without a menu unless Settings turned the bar on
@@ -17458,29 +18746,7 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             // user opt-in) the window stays hidden and the user reaches the app
             // via the tray icon.
             if let Some(main_window) = app_main.get_webview_window("main") {
-                if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
-                    let _ = main_window.remove_menu();
-                }
-                let _ = main_window
-                    .restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
-                // Heal a poisoned 0x0 size restored from a saved state (#290) before
-                // the window is shown, so it never flashes at zero size on that path.
-                log_window_diagnostics(&main_window, "app_ready pre-show");
-                heal_restored_window_size(&main_window);
-                if start_minimized {
-                    info!("Main window kept hidden (autostart minimized)");
-                } else {
-                    let _ = main_window.show();
-                    let _ = main_window.set_focus();
-                    info!("Main window shown");
-                    log_window_diagnostics(&main_window, "app_ready post-show");
-                    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
-                    // at show() time even with a valid built size and no saved state
-                    // at all (#290). Re-assert the size once it is on screen; the
-                    // +300ms/+1200ms re-heal below catches a collapse that lands a
-                    // frame or two after present.
-                    heal_restored_window_size(&main_window);
-                }
+                present_main_window(&main_window, !start_minimized, "app_ready");
             }
 
             // 5. LAST (still on the main thread, right after the menu is installed):
@@ -17508,6 +18774,64 @@ async fn finish_startup(app: AppHandle, start_minimized: bool, by: &'static str)
             }
         });
     }
+}
+
+/// Step 3 of the startup: the app menu `boot_app` built and kept aside, set
+/// globally once the splash is gone, then taken off the secondary windows.
+/// Also run by a boot that keeps its menu aside after the startup already
+/// finished. Runs on the main thread; a menu already installed is not set
+/// again.
+fn install_deferred_app_menu(app: &tauri::AppHandle) {
+    if let Some(deferred) =
+        app.try_state::<std::sync::Mutex<Option<tauri::menu::Menu<tauri::Wry>>>>()
+    {
+        if let Ok(mut guard) = deferred.lock() {
+            if let Some(menu) = guard.take() {
+                let _ = app.set_menu(menu);
+                strip_menu_from_secondary_windows(app);
+                info!("App menu set (deferred)");
+            }
+        }
+    }
+}
+
+/// Step 4 of the startup, shared with the rebuild of a main window that was
+/// closed: the menu bar as Settings left it, the saved size, position and
+/// maximized state, then the window shown and focused unless `show` is false.
+/// Runs on the main thread.
+fn present_main_window(main_window: &tauri::WebviewWindow, show: bool, by: &str) {
+    use tauri_plugin_window_state::{StateFlags, WindowExt};
+    if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+        let _ = main_window.remove_menu();
+    }
+    let _ =
+        main_window.restore_state(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED);
+    // Heal a poisoned 0x0 size restored from a saved state (#290) before
+    // the window is shown, so it never flashes at zero size on that path.
+    log_window_diagnostics(main_window, &format!("{by} pre-show"));
+    heal_restored_window_size(main_window);
+    if !show {
+        info!("Main window kept hidden (autostart minimized)");
+        return;
+    }
+    let _ = main_window.show();
+    let _ = main_window.set_focus();
+    info!("Main window shown");
+    log_window_diagnostics(main_window, &format!("{by} post-show"));
+    // macOS 26 Tahoe: the window can collapse to a 0x0 content frame
+    // at show() time even with a valid built size and no saved state
+    // at all (#290). Re-assert the size once it is on screen; the
+    // +300ms/+1200ms re-heal of `finish_startup` catches a collapse that
+    // lands a frame or two after present.
+    heal_restored_window_size(main_window);
+}
+
+/// Whether the startup keeps the main window hidden: only for a launch that
+/// starts minimized (autostart), and never once a launch asked for the window
+/// before it existed (`raise_deferred`), since what that launch opened (a
+/// link's confirmation, a file) would otherwise wait out of reach.
+fn startup_keeps_main_hidden(start_minimized: bool, raise_deferred: bool) -> bool {
+    start_minimized && !raise_deferred
 }
 
 /// Whether the user turned the native menu bar on for the main window
@@ -17677,6 +19001,14 @@ fn rebuild_menu_on_main(
                 get("newFolder", "New Folder"),
                 true,
                 accel("CmdOrCtrl+N"),
+            )
+            .map_err(|e| e.to_string())?,
+            &MenuItem::with_id(
+                &app,
+                "connect_url",
+                get("connectToUrl", "Connect to URL..."),
+                true,
+                accel("CmdOrCtrl+L"),
             )
             .map_err(|e| e.to_string())?,
             &PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?,
@@ -17865,6 +19197,12 @@ fn rebuild_menu_on_main(
             if let Ok(mut guard) = deferred.lock() {
                 *guard = Some(menu);
             }
+        } else {
+            // No boot has kept its menu aside yet (an on-demand boot that
+            // failed before that point): keep this one, with the labels the
+            // frontend sent. The finisher installs it, and a retried boot's
+            // own `manage` of its untranslated menu is then a no-op.
+            app.manage(std::sync::Mutex::new(Some(menu)));
         }
     } else {
         // The app menu is installed: give its items the new labels in place.
@@ -18636,17 +19974,24 @@ async fn compare_directories(
     // reconnect during the scan refuses the compare.
     // The same identity AND the same epoch: an A, B, A reconnect during the
     // scan has equal identities and a moved epoch, and is refused.
-    let (target, epoch) = provider_state
-        .gui_target_snapshot(false)
+    // The legacy FTP session has no Jianguoyun folder binding: a history a
+    // probed run made is no baseline here (`sync::load_gui_sync_index`).
+    let (target, epoch, dav_folder) = provider_state
+        .gui_history_snapshot(false)
         .await
         .map_err(|_| provider_commands::compare_target_refusal())?;
     if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(provider_commands::compare_target_refusal());
     }
-    let index =
-        sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), &target)
-            .ok()
-            .flatten();
+    let index = sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        &target,
+        provider_commands::dav_folder_for_compare(&dav_folder)?,
+    )
+    .ok()
+    .flatten();
     let report = classify_walked_pair(
         &local_path,
         None,
@@ -19400,10 +20745,22 @@ async fn load_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The folder the connection opened, captured at its install and read
+    // under the same pin (review on #1712). A run between two local folders
+    // has none.
+    let dav_folder =
+        provider_state.gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false));
+    dav_folder.current()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
-        load_sync_index_cmd_blocking(local_path, remote_path, profile_id, &target)
+        load_sync_index_cmd_blocking(
+            local_path,
+            remote_path,
+            profile_id,
+            &target,
+            dav_folder.current()?,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("load_sync_index_cmd task failed: {err}")))
@@ -19476,23 +20833,34 @@ mod sync_remote_root_tests {
 /// pool. With `profile_id`, an index another profile wrote is not returned
 /// (see `sync::history_serves`); one another target wrote is not either, and
 /// one that records no target is returned untrusted (see
-/// `sync::bind_index_to_target`).
+/// `sync::bind_index_to_target`). One made in another Jianguoyun folder than
+/// `dav_folder` keeps only its read point and recovery fences (see
+/// `sync::load_gui_sync_index`).
 fn load_sync_index_cmd_blocking(
     local_path: String,
     remote_path: String,
     profile_id: Option<String>,
     target: &str,
+    dav_folder: Option<&sync::DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     validate_path(&local_path)?;
     validate_sync_remote_root(&remote_path)?;
-    sync::load_sync_index_for_target(&local_path, &remote_path, profile_id.as_deref(), target)
+    sync::load_gui_sync_index(
+        &local_path,
+        &remote_path,
+        profile_id.as_deref(),
+        target,
+        dav_folder,
+    )
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn save_sync_index_cmd(
     provider_state: State<'_, provider_commands::ProviderState>,
     index: SyncIndex,
     intent_tokens: Option<Vec<String>>,
+    retire_fence_tokens: Option<Vec<String>>,
     expected_gui_target: Option<u64>,
     owner_binding: Option<String>,
     is_provider: Option<bool>,
@@ -19516,12 +20884,26 @@ async fn save_sync_index_cmd(
         }
         None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
     };
+    // The Jianguoyun folder binding of this save, read under the same pin
+    // from the native GUI connection, which captured it at its install
+    // (review on #1712): the folder the live provider opened, never a value
+    // the page sent nor a rereading of the saved profile. One that could not
+    // be read is refused, never recorded as a history with no binding.
+    let dav_folder = provider_state
+        .gui_index_dav_folder(expected_gui_target, is_provider.unwrap_or(false))
+        .recorded()?;
     tokio::task::spawn_blocking(move || {
         // Held by the blocking work itself: it counts until that work ends.
         let _native_work = native_work;
         validate_path(&index.local_path)?;
         validate_sync_remote_root(&index.remote_path)?;
-        sync::save_sync_index_from_page(&index, &intent_tokens.unwrap_or_default(), &target)
+        sync::save_sync_index_from_page(
+            &index,
+            &intent_tokens.unwrap_or_default(),
+            &retire_fence_tokens.unwrap_or_default(),
+            &target,
+            dav_folder.as_deref(),
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("save_sync_index_cmd task failed: {err}")))
@@ -21836,10 +23218,20 @@ async fn save_cloud_config_cmd(
     config: CloudConfig,
     read_as: CloudConfig,
 ) -> Result<CloudConfig, String> {
+    let old_local_folder = read_as.local_folder.clone();
     let saved =
         tokio::task::spawn_blocking(move || save_cloud_config_cmd_blocking(config, read_as))
             .await
             .unwrap_or_else(|err| Err(format!("save_cloud_config_cmd task failed: {err}")))?;
+    // A root change while enabled moves the Cloud Filter sync root (tracker
+    // #237): the old root is deregistered only if verified as ours; the new
+    // one is registered by the next start_background_sync.
+    if saved.enabled && saved.local_folder != old_local_folder {
+        #[cfg(windows)]
+        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        #[cfg(not(windows))]
+        let _ = &old_local_folder;
+    }
     tray_badge::set_tray_cloud_actions_enabled(&app, saved.enabled);
     Ok(saved)
 }
@@ -22682,12 +24074,11 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
 /// The auto-start effect in the frontend respects this flag on next launch.
 #[tauri::command]
 async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
-    // Stop the worker if running. stop_background_sync emits "idle"; we override
-    // with "paused" below so the frontend can distinguish the two states.
-    // Worker stop is outside the config lock so we never hold it across .await.
-    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        let _ = stop_background_sync(app.clone()).await;
-    }
+    // Always advance the stop epoch and stop any running or still-draining
+    // worker (even when BACKGROUND_SYNC_RUNNING is already false after a
+    // refused quit), so pending refused-quit recovery cannot race with pause
+    // before `paused = true` is saved (7AUFnH).
+    let _ = stop_background_sync(app.clone()).await;
 
     let config = cloud_config::with_cloud_config_mut(|config| {
         if !config.enabled {
@@ -22712,6 +24103,28 @@ async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
     Ok(config)
 }
 
+/// Core logic for `resume_aerocloud`: verify no previous worker is still
+/// draining BEFORE clearing `paused` on disk, and restore `paused = true` if
+/// starting the worker still fails, so the UI and persisted config stay in
+/// sync and Resume remains retryable (7AWzXy).
+async fn resume_aerocloud_with<SetPaused, Start, StartFut>(
+    mut set_paused: SetPaused,
+    start: Start,
+) -> Result<CloudConfig, String>
+where
+    SetPaused: FnMut(bool) -> Result<CloudConfig, String>,
+    Start: FnOnce() -> StartFut,
+    StartFut: std::future::Future<Output = Result<String, String>>,
+{
+    ensure_no_unfinished_background_sync_worker().await?;
+    let config = set_paused(false)?;
+    if let Err(err) = start().await {
+        let _ = set_paused(true);
+        return Err(err);
+    }
+    Ok(config)
+}
+
 /// Resume AeroCloud after a pause. Clears the `paused` flag and starts the
 /// background sync worker if the config is enabled.
 #[tauri::command]
@@ -22719,23 +24132,31 @@ async fn resume_aerocloud(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
-    let config = cloud_config::with_cloud_config_mut(|config| {
-        if !config.enabled {
-            return Err("AeroCloud is not configured".to_string());
-        }
-        config.paused = false;
-        Ok(config.clone())
-    })?;
-
-    // pause_aerocloud put the tray on its Paused badge. With sync_on_startup
-    // off the worker waits for a trigger before its first cycle, so nothing
-    // else would repaint it.
-    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-
-    // Best-effort start. If a worker is already running start_background_sync
-    // returns Ok early. If the config is invalid we surface the error so the
-    // caller can show it to the user.
-    start_background_sync(app.clone(), state).await?;
+    let config = resume_aerocloud_with(
+        |paused| {
+            cloud_config::with_cloud_config_mut(|config| {
+                if !config.enabled {
+                    return Err("AeroCloud is not configured".to_string());
+                }
+                config.paused = paused;
+                Ok(config.clone())
+            })
+        },
+        || async move {
+            // pause_aerocloud put the tray on its Paused badge. With
+            // sync_on_startup off the worker waits for a trigger before its
+            // first cycle, so nothing else would repaint it.
+            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
+            match start_background_sync(app.clone(), state).await {
+                Ok(msg) => Ok(msg),
+                Err(e) => {
+                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
+                    Err(e)
+                }
+            }
+        },
+    )
+    .await?;
 
     info!("AeroCloud resumed");
     Ok(config)
@@ -22745,8 +24166,29 @@ async fn resume_aerocloud(
 /// defaults. Re-enabling requires going through the setup wizard again.
 #[tauri::command]
 async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
-    if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        let _ = stop_background_sync(app.clone()).await;
+    #[cfg(windows)]
+    let previous = cloud_config::load_cloud_config();
+    let _ = stop_background_sync(app.clone()).await;
+
+    // Deregister the Cloud Filter roots this install registered (tracker
+    // #237): a root outlives its process, and Disable must not leave an
+    // orphan behind. Only roots verified as ours are removed.
+    #[cfg(windows)]
+    {
+        let _ = sync_badge::stop_badge_server().await;
+        let extra = vec![previous.local_folder.clone()];
+        let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
+        // On heal error the sidecar may not have been written: resetting the
+        // config now could lose the last persisted reference to a root whose
+        // deregistration failed, making a retry impossible. Refuse to disable.
+        if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
+            let e = heal.unwrap_err();
+            warn!("Cloud Filter heal on Disable failed: {}", e);
+            return Err(format!(
+                "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                e
+            ));
+        }
     }
 
     // Explicit reset to defaults: may overwrite even an unreadable file.
@@ -23087,6 +24529,7 @@ static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 /// RAII guard ensuring SYNC_IN_PROGRESS is always reset to false when the
 /// owning scope ends (success, error return, or panic unwind). Acquire via
 /// `acquire()` which returns None (and does nothing) if already held.
+#[derive(Debug)]
 pub(crate) struct CloudSyncGuard(());
 
 impl CloudSyncGuard {
@@ -23113,13 +24556,48 @@ impl Drop for CloudSyncGuard {
 pub(crate) static BACKGROUND_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 static BACKGROUND_SYNC_CANCEL: std::sync::LazyLock<std::sync::Mutex<CancellationToken>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(CancellationToken::new()));
-/// JoinHandle of the currently running background sync worker, so
-/// `stop_background_sync` can await a graceful exit rather than fire-and-forget.
-/// Previously the handle was dropped (detached), meaning the UI showed "stopped"
-/// while the worker could still emit `cloud-sync-status` events.
-static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<
-    tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrainOrigin {
+    Quit,
+    UserStop,
+}
+
+#[derive(Default)]
+struct BackgroundSyncSlot {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    /// True while a stop/quit is awaiting this worker's exit outside the mutex
+    /// so no concurrent Stop reports "NotRunning" and no Start admits a
+    /// duplicate worker (7AWzX_).
+    draining: bool,
+    /// Who initiated the current drain: Quit may restart on cancel/timeout
+    /// recovery, whereas UserStop must never be restarted by a later
+    /// Quit -> Cancel sequence (7AWzX9).
+    drain_origin: Option<DrainOrigin>,
+}
+
+impl BackgroundSyncSlot {
+    fn is_busy(&self) -> bool {
+        self.draining || self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
+}
+
+/// JoinHandle and drain state of the currently running background sync worker,
+/// so `stop_background_sync` and `prepare_quit_for_cloud_sync` can coordinate
+/// clean shutdown without detaching or overlapping workers (7AWzX_, 7AWzX9).
+static BACKGROUND_SYNC_HANDLE: std::sync::LazyLock<tokio::sync::Mutex<BackgroundSyncSlot>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(BackgroundSyncSlot::default()));
+static BACKGROUND_SYNC_DRAIN_NOTIFY: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+/// Incremented every time a quit preparation, stop or pause begins tearing the
+/// worker down. A refused-quit recovery task captures the epoch when it is
+/// scheduled and abandons recovery if the epoch moves, so it can never admit
+/// a replacement worker after a later stop or pause (CodeRabbit on #1685).
+static BACKGROUND_SYNC_STOP_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn note_background_sync_stop() -> u64 {
+    BACKGROUND_SYNC_STOP_EPOCH.fetch_add(1, Ordering::SeqCst) + 1
+}
 /// Epoch seconds of last completed sync (shared between manual + background)
 static LAST_SYNC_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -23290,7 +24768,7 @@ fn mark_scheduled_tick_done() {
 
 /// Report a visible background cycle: log, badges, tray, events.
 async fn finish_background_cycle(
-    app: &AppHandle,
+    app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
 ) {
@@ -23332,23 +24810,25 @@ async fn finish_background_cycle(
         .await;
     }
 
-    tray_badge::update_tray_badge(
-        app,
-        if result.errors.is_empty() {
-            tray_badge::TrayBadgeState::Default
-        } else {
-            tray_badge::TrayBadgeState::Error
-        },
-    );
+    if let Some(app) = app {
+        tray_badge::update_tray_badge(
+            app,
+            if result.errors.is_empty() {
+                tray_badge::TrayBadgeState::Default
+            } else {
+                tray_badge::TrayBadgeState::Error
+            },
+        );
 
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": if result.errors.is_empty() { "active" } else { "error" },
-            "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
-        }),
-    );
-    let _ = app.emit("cloud_sync_complete", result);
+        let _ = app.emit(
+            "cloud-sync-status",
+            serde_json::json!({
+                "status": if result.errors.is_empty() { "active" } else { "error" },
+                "message": format!("Synced: ↑{} ↓{}", result.uploaded, result.downloaded)
+            }),
+        );
+        let _ = app.emit("cloud_sync_complete", result);
+    }
 }
 
 /// What one pair runs in a cycle of the background worker.
@@ -23386,7 +24866,7 @@ enum PairRun {
 /// while a cycle runs wait in the backlog; none is dropped.
 ///
 /// Creates its own provider connection per cycle to avoid conflicts with main UI.
-async fn background_sync_worker(app: AppHandle) {
+async fn background_sync_worker(app: Option<AppHandle>) {
     use cloud_scan_schedule::{choose_pair_job, ledger, pair_key, PairJob};
     use cloud_service::{IncrementalPrep, REMOTE_WORK_LIMIT};
 
@@ -23399,6 +24879,8 @@ async fn background_sync_worker(app: AppHandle) {
     let (watcher_tx, mut watcher_rx) =
         tokio::sync::mpsc::channel::<file_watcher::WatcherEvent>(WATCHER_CHANNEL_CAPACITY);
     let mut watchers: Vec<file_watcher::FileWatcher> = Vec::new();
+    let mut watched_folders: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
     {
         let config = cloud_config::load_cloud_config();
         if config.sync_on_change {
@@ -23408,13 +24890,16 @@ async fn background_sync_worker(app: AppHandle) {
                 match fw.start(&local_path, file_watcher::WatcherMode::Auto) {
                     Ok(()) => {
                         info!("Filesystem watcher active on {}", local_path.display());
-                        let _ = app.emit(
-                            "cloud-watcher-status",
-                            serde_json::json!({
-                                "active": true,
-                                "path": local_path.to_string_lossy(),
-                            }),
-                        );
+                        if let Some(app) = &app {
+                            let _ = app.emit(
+                                "cloud-watcher-status",
+                                serde_json::json!({
+                                    "active": true,
+                                    "path": local_path.to_string_lossy(),
+                                }),
+                            );
+                        }
+                        watched_folders.insert(local_path);
                         watchers.push(fw);
                     }
                     Err(e) => {
@@ -23431,7 +24916,9 @@ async fn background_sync_worker(app: AppHandle) {
     let lost_event_flags: Vec<_> = watchers.iter().map(|w| w.lost_events()).collect();
 
     // --- Main event loop ---
-    let mut backlog = cloud_scan_schedule::ChangeBacklog::default();
+    // Restore any watcher changes queued before a Quit-triggered restart so
+    // pending edits sync without needing a second filesystem event (7AWzXr).
+    let mut backlog = cloud_scan_schedule::take_preserved_backlog();
     let mut is_first_run = true;
     // Allow the first sync immediately.
     let mut last_sync_completed = tokio::time::Instant::now() - Duration::from_secs(120);
@@ -23464,14 +24951,16 @@ async fn background_sync_worker(app: AppHandle) {
         if !config.enabled && !has_enabled_pair {
             info!("AeroCloud disabled, stopping background sync");
             BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-            tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-            let _ = app.emit(
-                "cloud-sync-status",
-                serde_json::json!({
-                    "status": "disabled",
-                    "message": "AeroCloud is disabled"
-                }),
-            );
+            if let Some(app) = &app {
+                tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Default);
+                let _ = app.emit(
+                    "cloud-sync-status",
+                    serde_json::json!({
+                        "status": "disabled",
+                        "message": "AeroCloud is disabled"
+                    }),
+                );
+            }
             break;
         }
         let pair_cfgs = enabled_cloud_configs();
@@ -23497,7 +24986,7 @@ async fn background_sync_worker(app: AppHandle) {
         let startup = std::mem::take(&mut is_first_run) && config.sync_on_startup;
         let schedule = sync_scheduler::load_sync_schedule();
         let now = tokio::time::Instant::now();
-        let std_now = std::time::Instant::now();
+        let std_now = now.into_std();
         let scheduled_tick = !startup
             && now >= next_tick_not_before
             && if schedule.enabled {
@@ -23687,15 +25176,17 @@ async fn background_sync_worker(app: AppHandle) {
                         trigger_label
                     );
                     // Update tray badge and emit status
-                    tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Syncing);
-                    let _ = app.emit(
-                        "cloud-sync-status",
-                        serde_json::json!({
-                            "status": "syncing",
-                            "message": "Syncing...",
-                            "trigger": trigger_label,
-                        }),
-                    );
+                    if let Some(app) = &app {
+                        tray_badge::update_tray_badge(app, tray_badge::TrayBadgeState::Syncing);
+                        let _ = app.emit(
+                            "cloud-sync-status",
+                            serde_json::json!({
+                                "status": "syncing",
+                                "message": "Syncing...",
+                                "trigger": trigger_label,
+                            }),
+                        );
+                    }
                     {
                         let local_folder = std::path::Path::new(&config.local_folder);
                         sync_badge::update_directory_state(
@@ -23708,23 +25199,30 @@ async fn background_sync_worker(app: AppHandle) {
 
                 for (cfg, run) in &mut runs {
                     let key = pair_key(cfg);
-                    let started = std::time::Instant::now();
+                    let started = tokio::time::Instant::now().into_std();
                     let outcome = match std::mem::replace(run, PairRun::Settled) {
                         PairRun::Full => {
                             let outcome = cloud_service::run_pair_full_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                             )
                             .await;
                             // A full scan answers the floor whatever its outcome:
                             // it is the traversal the floor spaces out, recorded
-                            // under the key of the config it opened.
+                            // under the key of the config it opened. Keep any
+                            // pending watcher-gap reconciliation armed with retry
+                            // backoff if the scan failed to connect or reported
+                            // errors so gap edits still sync once connectivity
+                            // returns without a second watcher event (7Abf1K).
                             let scan_key = match &outcome {
                                 Ok(report) => report.placed_key.as_str(),
                                 Err(e) => e.placed_key.as_str(),
                             };
-                            ledger().record_full_scan(scan_key, started);
+                            let scan_succeeded = outcome
+                                .as_ref()
+                                .is_ok_and(|report| report.result.errors.is_empty());
+                            ledger().record_full_scan_attempt(scan_key, started, scan_succeeded);
                             // A scan that failed read nothing: the pair's changes
                             // stay in the backlog, for the next pass to try.
                             *run = if outcome.is_ok() {
@@ -23742,7 +25240,7 @@ async fn background_sync_worker(app: AppHandle) {
                             let outcome = cloud_service::run_pair_incremental_cycle(
                                 cfg.clone(),
                                 store.as_ref(),
-                                Some(app.clone()),
+                                app.clone(),
                                 plan,
                                 full_scan_allowed,
                             )
@@ -23835,10 +25333,10 @@ async fn background_sync_worker(app: AppHandle) {
                     })
                     .collect();
                 backlog.settle(&roots, std_now);
-                backlog.retry(retry_paths, std::time::Instant::now());
+                backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
-                    finish_background_cycle(&app, &config, &agg).await;
+                    finish_background_cycle(app.as_ref(), &config, &agg).await;
                     last_sync_completed = tokio::time::Instant::now();
                 }
             }
@@ -23891,7 +25389,7 @@ async fn background_sync_worker(app: AppHandle) {
             wait = wait.min(Duration::from_secs(30));
         }
         // Emit schedule countdown to frontend
-        if let Some(next_secs) = schedule.next_sync_in() {
+        if let (Some(app), Some(next_secs)) = (&app, schedule.next_sync_in()) {
             let _ = app.emit(
                 "cloud-sync-schedule",
                 serde_json::json!({
@@ -23912,47 +25410,224 @@ async fn background_sync_worker(app: AppHandle) {
     }
 
     // --- Cleanup ---
+    while let Ok(event) = watcher_rx.try_recv() {
+        lost_while_waiting |= backlog.absorb(event);
+    }
     for mut fw in watchers {
         fw.stop();
     }
-    info!("Filesystem watcher stopped");
-    let _ = app.emit(
-        "cloud-watcher-status",
-        serde_json::json!({
-            "active": false,
-        }),
+    while let Ok(event) = watcher_rx.try_recv() {
+        lost_while_waiting |= backlog.absorb(event);
+    }
+    for flag in &lost_event_flags {
+        lost_while_waiting |= flag.swap(false, Ordering::SeqCst);
+    }
+    // Preserve any unsynced watcher changes across a Quit-triggered stop AND
+    // request a reconciliation scan ONLY for pairs covered by a watcher that
+    // actually ran (or all enabled pairs when events were lost/overflowed) so
+    // edits during a watcher-stop gap are reconciled without surprising
+    // unwatched or sync_on_change=false pairs (7AWzXr, 7AaEWc, 7Aa1Qg).
+    finish_watcher_shutdown(
+        backlog,
+        lost_while_waiting,
+        &watched_folders,
+        enabled_cloud_configs,
     );
+    info!("Filesystem watcher stopped");
+    if let Some(app) = &app {
+        let _ = app.emit(
+            "cloud-watcher-status",
+            serde_json::json!({
+                "active": false,
+            }),
+        );
+    }
 
     info!("Background sync worker exited");
+}
+
+/// Preserve pending watcher backlog and schedule post-stop reconciliation full
+/// scans: for every enabled pair when events were lost or overflowed, otherwise
+/// ONLY for enabled pairs covered by a folder in `watched_folders` (7Aa1Qg).
+/// Resolves enabled configs BEFORE acquiring the scan ledger mutex because
+/// `enabled_cloud_configs()` itself locks `cloud_scan_schedule::ledger()` when
+/// the vault is unlocked (7AYfRO).
+fn finish_watcher_shutdown<F>(
+    backlog: cloud_scan_schedule::ChangeBacklog,
+    lost_while_waiting: bool,
+    watched_folders: &std::collections::HashSet<std::path::PathBuf>,
+    load_configs: F,
+) where
+    F: FnOnce() -> Vec<cloud_config::CloudConfig>,
+{
+    let overflowed = cloud_scan_schedule::preserve_backlog(backlog);
+    let lost_or_overflowed = lost_while_waiting || overflowed;
+    if !lost_or_overflowed && watched_folders.is_empty() {
+        return;
+    }
+    let reason = if lost_or_overflowed {
+        "background worker stopped with lost or overflowed watcher events"
+    } else {
+        "background worker stopped watchers; reconcile gap edits on restart"
+    };
+    let configs = load_configs();
+    let mut ledger = cloud_scan_schedule::ledger();
+    for cfg in &configs {
+        let was_watched = watched_folders
+            .iter()
+            .any(|root| cfg.local_folder.starts_with(root));
+        if lost_or_overflowed || was_watched {
+            ledger.request_full_scan(&cloud_scan_schedule::pair_key(cfg), reason);
+        }
+    }
+}
+
+/// Record pending full-scan requests on watcher stop when events were lost or
+/// overflowed.
+#[cfg(test)]
+fn record_watcher_stop_full_scans<F>(should_scan: bool, load_configs: F)
+where
+    F: FnOnce() -> Vec<cloud_config::CloudConfig>,
+{
+    if !should_scan {
+        return;
+    }
+    finish_watcher_shutdown(
+        cloud_scan_schedule::ChangeBacklog::default(),
+        true,
+        &std::collections::HashSet::new(),
+        load_configs,
+    );
 }
 
 // (dead single-config background wrappers removed; trigger and worker now use
 // the unified cloud_service::sync_one_config + pair resolution path directly.
 // See FIX-4.)
 
-#[tauri::command]
-async fn start_background_sync(
+/// Admission decision, optional stop-epoch check, cancel-token reset, and flag
+/// write in one locked section: only the start that publishes the worker resets
+/// the cancel token and sets `BACKGROUND_SYNC_RUNNING`, and a refused
+/// concurrent start or superseded recovery never touches either (7AOzF5,
+/// 7AUFnH, 7AWzX_). Returns the admitted stop epoch so callers can skip stale
+/// `active` status emits if a Pause/Stop superseded this start (7AWzX4).
+async fn admit_background_sync_worker_for_epoch_with_exiting_typed<F>(
+    exiting: &std::sync::atomic::AtomicBool,
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, SyncRestartError>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if exiting.load(Ordering::SeqCst) {
+        return Err(SyncRestartError::Quitting);
+    }
+    if let Some(epoch) = expected_epoch {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch
+            || BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+        {
+            return Err(SyncRestartError::Other(
+                "Background sync recovery cancelled by a newer stop, pause, or start".to_string(),
+            ));
+        }
+    }
+    if guard.is_busy() {
+        return Err(SyncRestartError::Other(
+            "Previous background sync worker is still finishing an active transfer".to_string(),
+        ));
+    }
+    guard.handle = None;
+    guard.drain_origin = None;
+    let admitted_epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+    reset_background_sync_cancel_token();
+    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    guard.handle = Some(spawn());
+    Ok(admitted_epoch)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker_for_epoch<F>(
+    expected_epoch: Option<u64>,
+    spawn: F,
+) -> Result<u64, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch_with_exiting_typed(&EXITING, expected_epoch, spawn)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
+/// Check that no stop/pause superseded `admitted_epoch` before emitting an
+/// `active` status event to the frontend (7AWzX4).
+fn should_emit_background_sync_active(admitted_epoch: u64) -> bool {
+    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) == admitted_epoch
+        && BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+async fn admit_background_sync_worker<F>(spawn: F) -> Result<u64, String>
+where
+    F: FnOnce() -> tokio::task::JoinHandle<()>,
+{
+    admit_background_sync_worker_for_epoch(None, spawn).await
+}
+
+async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
+    do_start_background_sync_for_epoch_typed(app, None)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
+async fn do_start_background_sync_for_epoch_typed(
     app: AppHandle,
-    _state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
+    expected_epoch: Option<u64>,
+) -> Result<String, SyncRestartError> {
     if BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
         return Ok("Background sync already running".to_string());
     }
+    if let Some(epoch) = expected_epoch {
+        if BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst) != epoch {
+            return Ok("Background sync recovery cancelled".to_string());
+        }
+    }
+    // Never abort or replace an unfinished worker retained after a timed-out
+    // stop: aborting it mid-await could cut off an in-flight upload.
+    ensure_no_unfinished_background_sync_worker()
+        .await
+        .map_err(SyncRestartError::Other)?;
 
     let config = cloud_config::load_cloud_config();
     if !config.enabled {
-        return Err("AeroCloud not configured".to_string());
+        return Err(SyncRestartError::Other(
+            "AeroCloud not configured".to_string(),
+        ));
     }
     if config.paused {
         return Ok("Background sync paused".to_string());
     }
 
-    reset_background_sync_cancel_token();
+    // Clone app handle for the spawned task
+    let app_clone = app.clone();
 
-    // Set flag before spawning
-    BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+    // Spawn the background worker and retain the JoinHandle so
+    // stop_background_sync can await a clean exit. The admission decision,
+    // epoch check (for refused-quit recovery), cancel-token reset, and flag
+    // write happen inside the same locked section.
+    let admitted_epoch = admit_background_sync_worker_for_epoch_with_exiting_typed(
+        &EXITING,
+        expected_epoch,
+        move || {
+            tokio::spawn(async move {
+                background_sync_worker(Some(app_clone)).await;
+            })
+        },
+    )
+    .await?;
 
-    // Start badge server for file manager integration (Nautilus/Nemo)
+    // Badge server for file manager integration (Nautilus/Nemo) and the sync
+    // root registration run only for the admitted start, after the worker is
+    // published (7AOzF5).
     if let Err(e) = sync_badge::start_badge_server(app.clone()).await {
         warn!("Badge server failed to start (non-fatal): {}", e);
     }
@@ -23961,31 +25636,17 @@ async fn start_background_sync(
     let local_folder = std::path::PathBuf::from(&config.local_folder);
     sync_badge::register_sync_root(local_folder).await;
 
-    // Clone app handle for the spawned task
-    let app_clone = app.clone();
-
-    // Spawn background worker and retain the JoinHandle so stop_background_sync
-    // can await a clean exit. If a previous handle is still around (e.g. the
-    // worker was mid-shutdown), abort it before overwriting.
-    let handle = tokio::spawn(async move {
-        background_sync_worker(app_clone).await;
-    });
-    {
-        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        if let Some(prev) = guard.take() {
-            prev.abort();
-        }
-        *guard = Some(handle);
+    // Emit status only if no Pause/Stop superseded this start while the badge
+    // server and sync root were starting (7AWzX4).
+    if should_emit_background_sync_active(admitted_epoch) {
+        let _ = app.emit(
+            "cloud-sync-status",
+            serde_json::json!({
+                "status": "active",
+                "message": "Background sync started"
+            }),
+        );
     }
-
-    // Emit status
-    let _ = app.emit(
-        "cloud-sync-status",
-        serde_json::json!({
-            "status": "active",
-            "message": "Background sync started"
-        }),
-    );
 
     info!(
         "Background sync started with interval: {}s",
@@ -23999,38 +25660,222 @@ async fn start_background_sync(
 }
 
 #[tauri::command]
-async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
-    if !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst) {
-        return Ok("Background sync not running".to_string());
+async fn start_background_sync(
+    app: AppHandle,
+    _state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    do_start_background_sync(app).await
+}
+
+/// Refuse starting a new background sync worker while a previous worker
+/// (retained after a timed-out stop or actively draining) has not finished yet
+/// (7AWzX_).
+async fn ensure_no_unfinished_background_sync_worker() -> Result<(), String> {
+    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+    if guard.is_busy() {
+        return Err(
+            "Previous background sync worker is still finishing an active transfer".to_string(),
+        );
     }
+    guard.handle = None;
+    guard.drain_origin = None;
+    Ok(())
+}
 
-    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
-    cancel_background_sync_waits();
-
-    // Await the worker with a bounded grace window. If it finishes cleanly
-    // no events will fire after the status emit below. If it takes too long
-    // (stuck provider I/O) we abort so the command returns deterministically.
-    let maybe_handle = {
+/// Quiesce an idle AeroCloud background sync worker before quitting, while
+/// refusing to terminate an active transfer or a draining worker that outlived
+/// its stop timeout.
+/// Acquires `CloudSyncGuard` FIRST so a running sync cycle immediately refuses
+/// quit without clearing `BACKGROUND_SYNC_RUNNING`, and no new cycle can start
+/// while an idle worker is being quiesced or while `exit_app` runs.
+/// Tracks drain origin so Quit never claims restart ownership for a worker the
+/// user explicitly stopped/paused (7AWzX9).
+async fn prepare_quit_for_cloud_sync(
+    timeout: std::time::Duration,
+) -> Result<PreparedQuitState, QuitRefusal> {
+    let sync_guard = CloudSyncGuard::acquire().ok_or(QuitRefusal::CycleInProgress {
+        recover_epoch: None,
+    })?;
+    let (need_wait, stopped_worker, stop_epoch) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        guard.take()
+        let has_worker = guard.is_busy();
+        let was_running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+        if was_running {
+            let epoch = note_background_sync_stop();
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            guard.drain_origin = Some(DrainOrigin::Quit);
+            cancel_background_sync_waits();
+            (true, true, epoch)
+        } else if has_worker {
+            if guard.drain_origin == Some(DrainOrigin::UserStop) {
+                // User already stopped/paused this worker: wait for its drain
+                // to finish without claiming restart ownership (7AWzX9).
+                (
+                    true,
+                    false,
+                    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                )
+            } else {
+                // Quit itself initiated this drain (including repeated Quit
+                // attempts): preserve recovery ownership.
+                let epoch = note_background_sync_stop();
+                guard.drain_origin = Some(DrainOrigin::Quit);
+                cancel_background_sync_waits();
+                (true, true, epoch)
+            }
+        } else {
+            (
+                false,
+                false,
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            )
+        }
     };
-    if let Some(handle) = maybe_handle {
-        match tokio::time::timeout(std::time::Duration::from_secs(5), handle).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) if e.is_cancelled() => {}
-            Ok(Err(e)) => warn!("background sync worker join error: {}", e),
-            Err(_) => {
-                warn!("background sync worker did not exit within 5s, aborting");
-                // Re-fetch via a short-lived guard to abort if still present;
-                // the worker may race us by completing naturally.
-                // (handle was already taken above; nothing to abort here.)
+    if need_wait && !await_background_sync_stop(timeout).await {
+        return Err(QuitRefusal::WorkerDraining {
+            stop_epoch,
+            should_recover: stopped_worker,
+        });
+    }
+    Ok(PreparedQuitState {
+        _sync_guard: sync_guard,
+        stopped_worker,
+        stop_epoch,
+        page_gen: MAIN_PAGE_GENERATION.load(Ordering::SeqCst),
+    })
+}
+
+/// Wait up to `timeout` for the background sync worker handle to finish while
+/// keeping `draining = true` visible to admission and concurrent Stop/Quit
+/// callers throughout the entire wait (7AWzX_).
+async fn await_background_sync_stop(timeout: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let (maybe_handle, wait_notified) = {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            if let Some(handle) = guard.handle.take() {
+                guard.draining = true;
+                (Some(handle), None)
+            } else if guard.draining {
+                // Another Stop/Quit currently awaits the handle: wait for its
+                // completion or timeout notification instead of returning true.
+                let notified = BACKGROUND_SYNC_DRAIN_NOTIFY.notified();
+                (None, Some(notified))
+            } else {
+                guard.drain_origin = None;
+                return true;
+            }
+        };
+
+        if let Some(mut handle) = maybe_handle {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, &mut handle).await {
+                Ok(Ok(())) => {
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Ok(Err(e)) if e.is_cancelled() => {
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Ok(Err(e)) => {
+                    warn!("background sync worker join error: {}", e);
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    guard.drain_origin = None;
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return true;
+                }
+                Err(_) => {
+                    warn!(
+                        "background sync worker did not exit within {}s; keeping handle tracked and skipping idle status",
+                        timeout.as_secs()
+                    );
+                    let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+                    guard.draining = false;
+                    if guard.handle.is_none() {
+                        guard.handle = Some(handle);
+                    }
+                    drop(guard);
+                    BACKGROUND_SYNC_DRAIN_NOTIFY.notify_waiters();
+                    return false;
+                }
             }
         }
+
+        if let Some(notified) = wait_notified {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopWorkerState {
+    NotRunning,
+    Stopped,
+    StillDraining,
+}
+
+/// Core stop transition shared by `stop_background_sync`, `pause_aerocloud`,
+/// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
+/// cannot claim restart ownership (7AWzX9), and waits for any active drain
+/// instead of returning `NotRunning` (7AWzX_).
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    let should_wait = {
+        let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+        note_background_sync_stop();
+        let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
+        let has_worker = guard.is_busy();
+        if !was_running && !has_worker {
+            false
+        } else {
+            guard.drain_origin = Some(DrainOrigin::UserStop);
+            cancel_background_sync_waits();
+            true
+        }
+    };
+    if !should_wait {
+        return StopWorkerState::NotRunning;
+    }
+    if await_background_sync_stop(timeout).await {
+        StopWorkerState::Stopped
+    } else {
+        StopWorkerState::StillDraining
+    }
+}
+
+#[tauri::command]
+async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
+    // Await the worker with a bounded grace window. Only emit `idle` when the
+    // worker actually exited; if it is still running past the timeout, keep
+    // the handle tracked so the quit guard still refuses exit until it drains.
+    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    if worker_state == StopWorkerState::NotRunning {
+        return Ok("Background sync not running".to_string());
     }
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
+
+    if worker_state == StopWorkerState::StillDraining {
+        return Err("Background sync worker is still finishing an active transfer".to_string());
+    }
 
     // Reset tray badge to default (no badge)
     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
@@ -24047,6 +25892,2575 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     info!("Background sync stopped");
 
     Ok("Background sync stopped".to_string())
+}
+
+#[cfg(test)]
+mod background_sync_quit_guard_tests {
+    use super::*;
+
+    static TEST_SERIALIZE: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    /// CodeRabbit #1685 (7AOJg1 + 7AOOu1): an idle background sync worker
+    /// parked on its cancellation token must be quiesced cleanly by Quit so
+    /// File > Quit succeeds when AeroCloud is enabled and idle.
+    #[tokio::test]
+    async fn idle_background_sync_worker_is_quiesced_and_allows_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2)).await;
+        assert!(
+            res.is_ok(),
+            "idle AeroCloud worker must be quiesced so Quit proceeds: {res:?}"
+        );
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+        assert!(!BACKGROUND_SYNC_HANDLE.lock().await.is_busy());
+    }
+
+    /// CodeRabbit #1685 (7AKkGg + 7ALiVQ): when a background sync worker runs
+    /// past the stop timeout, `await_background_sync_stop` must not detach the
+    /// handle or permit an `idle` emit, and `prepare_quit_for_cloud_sync` must
+    /// keep refusing quit until the worker actually finishes.
+    #[tokio::test]
+    async fn timed_out_background_sync_worker_keeps_quit_blocked_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let entered_worker = entered.clone();
+
+        let worker = tokio::spawn(async move {
+            let _guard = CloudSyncGuard::acquire();
+            entered_worker.notify_one();
+            release_worker.notified().await;
+        });
+        entered.notified().await;
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let exited = await_background_sync_stop(std::time::Duration::from_millis(30)).await;
+        assert!(
+            !exited,
+            "worker still running past timeout must not be reported as exited/idle"
+        );
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
+            "quit must remain blocked while timed-out background sync worker is still running"
+        );
+
+        release.notify_one();
+        let exited_after = await_background_sync_stop(std::time::Duration::from_secs(2)).await;
+        assert!(exited_after, "worker should exit once released");
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_ok(),
+            "quit must be allowed once the background sync worker has exited"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOOu4): pin the handle-only quit guard with a worker
+    /// that does NOT hold `CloudSyncGuard`, proving the retained unfinished
+    /// handle itself blocks Quit until completion and allows Quit afterwards.
+    #[tokio::test]
+    async fn handle_only_unfinished_worker_blocks_quit_until_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        assert!(
+            !SYNC_IN_PROGRESS.load(Ordering::SeqCst),
+            "precondition: no CloudSyncGuard held"
+        );
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+                .await
+                .is_err(),
+            "retained unfinished worker handle must block quit even without CloudSyncGuard"
+        );
+
+        release.notify_one();
+        assert!(
+            prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+                .await
+                .is_ok(),
+            "quit must succeed once the handle-only worker finishes"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AOJgm + 7AOOu3): after a timed-out stop retains the
+    /// unfinished worker, restarting background sync must refuse instead of
+    /// aborting the still-running worker mid-transfer.
+    #[tokio::test]
+    async fn restart_refuses_while_timed_out_worker_is_still_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let completed = std::sync::Arc::new(AtomicBool::new(false));
+        let completed_worker = completed.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+            completed_worker.store(true, Ordering::SeqCst);
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        assert!(!await_background_sync_stop(std::time::Duration::from_millis(30)).await);
+        assert!(
+            ensure_no_unfinished_background_sync_worker().await.is_err(),
+            "restart must refuse while timed-out worker is still running"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        assert!(
+            completed.load(Ordering::SeqCst),
+            "worker must finish cleanly without being aborted"
+        );
+        assert!(ensure_no_unfinished_background_sync_worker().await.is_ok());
+    }
+
+    /// Greptile #1685 (7AOb2t): a Quit refused during an active sync cycle
+    /// must NOT clear `BACKGROUND_SYNC_RUNNING` or cancel the background
+    /// worker's token, so syncing continues normally after the cycle ends.
+    #[tokio::test]
+    async fn refused_quit_during_active_sync_keeps_background_sync_running() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let active_guard = CloudSyncGuard::acquire().expect("acquire active sync guard");
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "active sync must refuse quit");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave BACKGROUND_SYNC_RUNNING true"
+        );
+        assert!(
+            !stop_token.is_cancelled(),
+            "refused quit must not cancel the background sync worker token"
+        );
+
+        drop(active_guard);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF9): when the quit wait times out, the refused
+    /// quit must leave `BACKGROUND_SYNC_RUNNING` false (no flag/token restore),
+    /// and a later admission must succeed once the retained worker has exited.
+    #[tokio::test]
+    async fn timed_out_refused_quit_leaves_flag_false_and_restart_succeeds() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let res = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30)).await;
+        assert!(res.is_err(), "timed-out worker must refuse quit");
+        assert!(
+            !BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused quit must leave the running flag false"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        admit_background_sync_worker(|| tokio::spawn(async move {}))
+            .await
+            .expect("admission must succeed once the retained worker exited");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AOzF5): a refused concurrent start must not clear
+    /// the flag of the admitted worker; admission and flag write are in the
+    /// same locked section.
+    #[tokio::test]
+    async fn refused_concurrent_start_does_not_clear_admitted_flag() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("first start must be admitted");
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let res = admit_background_sync_worker(|| tokio::spawn(async move {})).await;
+        assert!(res.is_err(), "concurrent start must be refused");
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused start must not clear the admitted worker's flag"
+        );
+
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AUFnE): refused-quit recovery has no polling
+    /// deadline. It stays pending well past the old 5 s polling budget (6.5 s
+    /// with paused Tokio time) while the draining worker is unfinished, then
+    /// AUTOMATICALLY restarts and admits a replacement worker once it exits.
+    #[tokio::test(start_paused = true)]
+    async fn recovery_waits_past_any_deadline_until_worker_finishes() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        let replacement_release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let replacement_release_worker = replacement_release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(50))
+            .await
+            .expect_err("draining worker must refuse quit");
+        let QuitRefusal::WorkerDraining {
+            stop_epoch,
+            should_recover,
+        } = refusal
+        else {
+            panic!("expected WorkerDraining refusal, got {refusal:?}");
+        };
+        assert!(should_recover);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+            stop_epoch,
+            move || {
+                let r = restarts_clone.clone();
+                let rel = replacement_release_worker.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), move || {
+                        tokio::spawn(async move {
+                            rel.notified().await;
+                        })
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        ));
+
+        // Advance past the old 5 s polling budget (65 x 100 ms = 6.5 s) while
+        // the worker is still draining.
+        for _ in 0..65 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !recovery.is_finished(),
+            "recovery must stay pending past the old 5 s budget while worker drains"
+        );
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "no restart may run before the draining worker exits"
+        );
+
+        // Release the draining worker: recovery must automatically restart it.
+        release.notify_one();
+        for _ in 0..5 {
+            tokio::time::advance(std::time::Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+        }
+        let restarted = recovery.await.expect("recovery task must not panic");
+        assert!(
+            restarted,
+            "recovery must automatically restart once worker finishes"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "replacement worker must be admitted and running automatically"
+        );
+        assert!(
+            BACKGROUND_SYNC_HANDLE.lock().await.handle.is_some(),
+            "replacement worker handle must be tracked"
+        );
+
+        // cleanup
+        replacement_release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// CodeRabbit #1685 (7AUFnH): when a refused quit left
+    /// `BACKGROUND_SYNC_RUNNING == false` with a draining worker and pending
+    /// recovery, calling the real stop/pause transition
+    /// (`stop_background_sync_worker_state`, used by `stop_background_sync`,
+    /// `pause_aerocloud`, and `disable_aerocloud`) must advance the stop epoch
+    /// BEFORE any config save and abandon recovery so no replacement worker is
+    /// ever admitted.
+    #[tokio::test]
+    async fn recovery_abandoned_when_user_stops_after_refused_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            release_worker.notified().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        // Refused quit starts stopping the worker, leaving RUNNING == false
+        // while the handle still drains.
+        let refusal = prepare_quit_for_cloud_sync(std::time::Duration::from_millis(30))
+            .await
+            .expect_err("draining worker must refuse quit");
+        let QuitRefusal::WorkerDraining { stop_epoch, .. } = refusal else {
+            panic!("expected WorkerDraining refusal, got {refusal:?}");
+        };
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let mut recovery = tokio::spawn(recover_background_sync_after_refused_quit(
+            stop_epoch,
+            move || {
+                let r = restarts_clone.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(stop_epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut recovery)
+                .await
+                .is_err(),
+            "recovery must still be waiting while worker drains"
+        );
+
+        // User clicks Pause / Stop while BACKGROUND_SYNC_RUNNING is already
+        // false (and BEFORE `paused = true` is saved). Exercises the real stop
+        // transition used by stop_background_sync and pause_aerocloud.
+        let stop_state =
+            stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            stop_state,
+            StopWorkerState::StillDraining,
+            "stop/pause must still track the draining worker even when RUNNING was false"
+        );
+
+        // Now let the old worker drain (still before any paused=true save!).
+        release.notify_one();
+        let restarted = tokio::time::timeout(std::time::Duration::from_secs(2), &mut recovery)
+            .await
+            .expect("recovery must settle after stop/pause")
+            .expect("recovery task must not panic");
+        assert!(
+            !restarted,
+            "recovery must be abandoned after stop/pause even when RUNNING was false"
+        );
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "no replacement worker may be admitted after stop/pause"
+        );
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// Two-phase quit (`prepare_quit_state` / `cancel_prepared_quit_state`):
+    /// preparing quit holds `CloudSyncGuard` and quiesces an idle worker;
+    /// cancelling releases `CloudSyncGuard` and restarts sync unless a newer
+    /// stop/pause intervened (7AKkGg, 7AOzGJ, 7AOzGS, 7AUFng, 7AU0a2).
+    #[tokio::test]
+    async fn prepared_quit_holds_guard_and_cancel_restarts_unless_stopped() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: idle worker quiesced by prepare_quit_state, then cancelled
+        // by frontend -> guard released and sync restarts.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker);
+        }
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("idle worker must prepare cleanly");
+        assert!(
+            CloudSyncGuard::acquire().is_none(),
+            "CloudSyncGuard must remain held while quit is prepared"
+        );
+
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_clone = restarts.clone();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        assert!(
+            did_restart,
+            "cancelling prepared quit must restart stopped worker"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be released after cancel"
+        );
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        // Case 2: user pauses/stops while quit is prepared -> cancel must NOT
+        // restart background sync.
+        let stop_token2 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker2 = tokio::spawn(async move {
+            stop_token2.cancelled().await;
+        });
+        {
+            let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
+            guard.handle = Some(worker2);
+        }
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("second prepare must succeed");
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_millis(30)).await;
+        let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_clone = restarts2.clone();
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_clone.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !did_restart2 && restarts2.load(Ordering::SeqCst) == 0,
+            "cancel after stop/pause must not restart sync"
+        );
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+    }
+
+    /// Regression for concurrent stop vs admit (Apollo L2 R1): stop acquires
+    /// `BACKGROUND_SYNC_HANDLE` before bumping the epoch and clearing
+    /// `BACKGROUND_SYNC_RUNNING`, so a concurrent admit can never leave
+    /// `BACKGROUND_SYNC_RUNNING == true` with `BACKGROUND_SYNC_HANDLE == None`,
+    /// and a refused admit never overwrites the live worker's cancel token.
+    #[tokio::test]
+    async fn stop_and_admit_race_never_strands_running_flag_or_clobbers_cancel_token() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        // Part 1: refused admit must not clobber the active worker's cancel token.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker_for_epoch(None, move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("initial admit must succeed");
+        let live_token = background_sync_cancel_token();
+        let refused =
+            admit_background_sync_worker_for_epoch(None, || tokio::spawn(async move {})).await;
+        assert!(refused.is_err(), "concurrent admit must be refused");
+        cancel_background_sync_waits();
+        assert!(
+            live_token.is_cancelled(),
+            "refused admit must not have replaced the live worker's cancel token"
+        );
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        // Part 2: concurrent admit + stop loop must never end with
+        // BACKGROUND_SYNC_RUNNING == true and BACKGROUND_SYNC_HANDLE == None.
+        for _ in 0..32 {
+            let epoch = BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst);
+            let admit_fut = admit_background_sync_worker_for_epoch(Some(epoch), || {
+                let tok = background_sync_cancel_token();
+                tokio::spawn(async move {
+                    tok.cancelled().await;
+                })
+            });
+            let stop_fut = stop_background_sync_worker_state(std::time::Duration::from_secs(2));
+            let (_admit_res, _stop_res) = tokio::join!(admit_fut, stop_fut);
+            let running = BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst);
+            let has_handle = BACKGROUND_SYNC_HANDLE.lock().await.is_busy();
+            assert!(
+                !(running && !has_handle),
+                "stop/admit race must never strand BACKGROUND_SYNC_RUNNING=true with no handle"
+            );
+            // Clean up any worker admitted after stop completed.
+            if running || has_handle {
+                let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+            }
+        }
+    }
+
+    /// CodeRabbit #1685 (7AWzX_): while `await_background_sync_stop` is
+    /// waiting on a draining worker, `draining = true` must stay visible so
+    /// normal admission is refused and a second Stop waits (returning
+    /// `StillDraining` on timeout or `Stopped` on exit), never `NotRunning`;
+    /// once the worker exits, admission succeeds cleanly.
+    #[tokio::test]
+    async fn draining_worker_blocks_admission_and_second_stop_during_wait() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .expect("initial admit");
+
+        // Start a long first stop so it holds the JoinHandle outside the mutex.
+        let first_stop = tokio::spawn(stop_background_sync_worker_state(
+            std::time::Duration::from_secs(2),
+        ));
+        // Wait until first_stop has entered the drain wait.
+        for _ in 0..50 {
+            if BACKGROUND_SYNC_HANDLE.lock().await.draining {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            BACKGROUND_SYNC_HANDLE.lock().await.draining,
+            "draining flag must be true during the stop wait"
+        );
+
+        // Normal admission DURING the stop wait must be refused.
+        let admit_during = admit_background_sync_worker(|| tokio::spawn(async move {})).await;
+        assert!(
+            admit_during.is_err(),
+            "normal admission must be refused while a previous worker is draining"
+        );
+
+        // Second Stop DURING the stop wait must report StillDraining, never NotRunning.
+        let second_stop =
+            stop_background_sync_worker_state(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            second_stop,
+            StopWorkerState::StillDraining,
+            "second Stop during an active drain wait must not answer NotRunning"
+        );
+
+        // Release worker: first Stop finishes, and subsequent admission succeeds.
+        release.notify_one();
+        assert_eq!(first_stop.await.unwrap(), StopWorkerState::Stopped);
+        admit_background_sync_worker(|| tokio::spawn(async move {}))
+            .await
+            .expect("admission must succeed once the draining worker exits");
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await,
+            StopWorkerState::Stopped
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzX9): Stop -> Quit -> Cancel must NOT restart a
+    /// worker that the user explicitly stopped, while Quit -> Cancel and
+    /// Quit -> Quit -> Cancel preserve restart ownership.
+    #[tokio::test]
+    async fn stop_then_quit_cancel_does_not_restart_while_quit_cancel_restarts() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: User Stop times out (UserStop drain) -> Quit waits for drain
+        // to finish -> Cancel must NOT restart sync!
+        let release1 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release1_w = release1.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release1_w.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+        // Release worker right as Quit prepares so Quit finishes waiting on
+        // UserStop's drain.
+        let r1 = release1.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            r1.notify_one();
+        });
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("Quit should finish waiting on UserStop drain");
+        let restarts1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts1_c = restarts1.clone();
+        let did_restart1 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts1_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !did_restart1 && restarts1.load(Ordering::SeqCst) == 0,
+            "Stop -> Quit -> Cancel must NOT restart user-stopped worker"
+        );
+
+        // Case 2: Repeated Quit (first Quit times out, second Quit finishes
+        // waiting) -> Cancel MUST still restart sync.
+        let release2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release2_w = release2.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release2_w.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        let first_quit = prepare_quit_state(std::time::Duration::from_millis(20))
+            .await
+            .expect_err("first Quit should time out while worker drains");
+        assert!(matches!(
+            first_quit,
+            QuitRefusal::WorkerDraining {
+                should_recover: true,
+                ..
+            }
+        ));
+        let r2 = release2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            r2.notify_one();
+        });
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("second Quit finishes waiting on Quit drain");
+        let restarts2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_c = restarts2.clone();
+        let did_restart2 = cancel_prepared_quit_state(move |_epoch| {
+            let r = restarts2_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            did_restart2 && restarts2.load(Ordering::SeqCst) == 1,
+            "Quit -> Quit -> Cancel must preserve restart ownership"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzX4): if Pause/Stop supersedes a Start after
+    /// admission and before the `active` status emit, `should_emit_background_sync_active`
+    /// returns false so the UI is never told AeroCloud resumed.
+    #[tokio::test]
+    async fn start_racing_with_pause_skips_stale_active_emit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let admitted_epoch = admit_background_sync_worker(|| {
+            let tok = background_sync_cancel_token();
+            tokio::spawn(async move {
+                tok.cancelled().await;
+            })
+        })
+        .await
+        .expect("start must admit");
+        assert!(
+            should_emit_background_sync_active(admitted_epoch),
+            "unsuperseded start should emit active"
+        );
+
+        // Concurrent Pause/Stop drains the worker before the start emits status.
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await,
+            StopWorkerState::Stopped
+        );
+        assert!(
+            !should_emit_background_sync_active(admitted_epoch),
+            "superseded start must skip active status emit"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzXy): Resume during a previous worker's drain must
+    /// keep persisted `paused = true` and remain retryable; once the worker
+    /// finishes, retrying Resume clears `paused` and admits the worker.
+    #[tokio::test]
+    async fn resume_during_drain_keeps_paused_and_succeeds_after_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            stop_background_sync_worker_state(std::time::Duration::from_millis(20)).await,
+            StopWorkerState::StillDraining
+        );
+
+        let persisted_paused = std::sync::Arc::new(AtomicBool::new(true));
+        let p_ref = persisted_paused.clone();
+        let err = resume_aerocloud_with(
+            |paused| {
+                p_ref.store(paused, Ordering::SeqCst);
+                Ok(cloud_config::CloudConfig {
+                    enabled: true,
+                    paused,
+                    ..Default::default()
+                })
+            },
+            || async { Ok("started".to_string()) },
+        )
+        .await
+        .expect_err("Resume during drain must fail");
+        assert!(err.contains("still finishing"), "{err}");
+        assert!(
+            persisted_paused.load(Ordering::SeqCst),
+            "persisted paused flag must stay true when Resume is rejected during drain"
+        );
+
+        // Release draining worker and retry Resume.
+        release.notify_one();
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        let p_ref2 = persisted_paused.clone();
+        let cfg = resume_aerocloud_with(
+            |paused| {
+                p_ref2.store(paused, Ordering::SeqCst);
+                Ok(cloud_config::CloudConfig {
+                    enabled: true,
+                    paused,
+                    ..Default::default()
+                })
+            },
+            || async {
+                admit_background_sync_worker(|| tokio::spawn(async move {}))
+                    .await
+                    .map(|_| "started".to_string())
+            },
+        )
+        .await
+        .expect("retry after drain must succeed");
+        assert!(!cfg.paused);
+        assert!(!persisted_paused.load(Ordering::SeqCst));
+        assert!(BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+
+        // cleanup
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXu): if dispatching Quit onto the main thread
+    /// fails after preparation stopped an idle worker, CloudSyncGuard must be
+    /// released, EXITING cleared, and background sync restored unless a newer
+    /// Stop/Pause intervened.
+    #[tokio::test]
+    async fn quit_dispatch_failure_releases_guard_and_restores_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+        EXITING.store(false, Ordering::SeqCst);
+
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        let state = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare succeeds");
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let err = commit_prepared_quit_on(
+            &exiting,
+            &active,
+            state,
+            move || async move {
+                run_exit_teardown_on(
+                    &exiting_t,
+                    &active_t,
+                    || true,
+                    || async { Ok(()) },
+                    || async { Ok(()) },
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+            },
+            |_state| Err("main thread event loop closed".to_string()),
+            move |epoch| {
+                let r = restarts_c.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch(Some(epoch), || {
+                        tokio::spawn(async move {})
+                    })
+                    .await
+                    .map(|_| ())
+                }
+            },
+        )
+        .await
+        .expect_err("dispatch failure must surface");
+        assert!(err.contains("event loop closed"), "{err}");
+        assert!(!exiting.load(Ordering::SeqCst), "EXITING must be cleared");
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be released on dispatch failure"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1, "worker must restart");
+        // Verify retry teardown succeeds after dispatch failure cleared EXITING.
+        let retry_ok = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || true,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("retry after dispatch failure should succeed");
+        assert!(retry_ok);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXp): losing the requesting main page after
+    /// preparation releases PREPARED_QUIT + CloudSyncGuard and restores the
+    /// worker; losing the page DURING drain rejects late publication too.
+    #[tokio::test]
+    async fn prepared_quit_released_on_page_loss_after_and_during_drain() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Part 1: page lost AFTER prepare succeeds.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare succeeds");
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held");
+
+        let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let recovered = cancel_prepared_quit_for_page_loss(new_gen, move |_epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            recovered,
+            "page loss must release prepared quit and restore sync"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 1);
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must be free for the replacement page"
+        );
+
+        // Part 2: page lost DURING drain -> late publication rejected.
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_worker = release.clone();
+        admit_background_sync_worker(move || {
+            tokio::spawn(async move {
+                release_worker.notified().await;
+            })
+        })
+        .await
+        .unwrap();
+
+        let prep_task = tokio::spawn(prepare_quit_state(std::time::Duration::from_secs(2)));
+        for _ in 0..50 {
+            if BACKGROUND_SYNC_HANDLE.lock().await.draining {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Main page reloads while prepare is still awaiting drain.
+        MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        release.notify_one();
+
+        let refusal = prep_task
+            .await
+            .unwrap()
+            .expect_err("late publication after page loss must be rejected");
+        assert!(
+            matches!(
+                refusal,
+                QuitRefusal::PageLost {
+                    stopped_worker: true,
+                    ..
+                }
+            ),
+            "expected PageLost refusal, got {refusal:?}"
+        );
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(
+            CloudSyncGuard::acquire().is_some(),
+            "CloudSyncGuard must NOT stay leaked after rejected late publication"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AWzXp, reload -> immediate re-prepare -> cancel):
+    /// if the new page generation calls `prepare_quit_state` before the old
+    /// page's async cleanup runs, replacing the stale `PREPARED_QUIT` must
+    /// inherit its `(stopped_worker, stop_epoch)` recovery tuple so a
+    /// subsequent cancel still restarts AeroCloud instead of leaving it stopped.
+    #[tokio::test]
+    async fn reload_then_immediate_reprepare_and_cancel_still_restarts_sync() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Page generation G prepares quit and stops the idle worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G prepares quit");
+
+        // Page reloads to G+1 and immediately calls prepare_quit_state BEFORE
+        // cancel_prepared_quit_for_page_loss runs.
+        MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst);
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("page G+1 re-prepares quit cleanly");
+
+        // Page G+1 cancels quit (e.g. unsaved edit or active transfer): must
+        // inherit page G's stop ownership and restart AeroCloud.
+        let restarts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = restarts.clone();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                admit_background_sync_worker_for_epoch(Some(epoch), || tokio::spawn(async move {}))
+                    .await
+                    .map(|_| ())
+            }
+        })
+        .await;
+        assert!(
+            did_restart && restarts.load(Ordering::SeqCst) == 1,
+            "cancel after reload + immediate re-prepare must still restart AeroCloud"
+        );
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// CodeRabbit #1685 (7AWzXr): watcher edits queued in `ChangeBacklog`
+    /// before Quit stops the worker must survive Quit cancel (and timeout
+    /// recovery) so the restarted worker dispatches them without a second
+    /// filesystem event even when `sync_on_startup == false` and schedule is paused.
+    #[tokio::test]
+    async fn queued_watcher_backlog_survives_quit_cancel_without_second_event() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+        let _ = cloud_scan_schedule::take_preserved_backlog();
+
+        let root = tempfile::tempdir().unwrap();
+        let edited_file = root.path().join("notes.txt");
+        std::fs::write(&edited_file, b"pending edit").unwrap();
+
+        // Worker 1 absorbs a filesystem edit during cooldown, then Quit stops it.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let edited_for_w1 = edited_file.clone();
+        let worker1 = tokio::spawn(async move {
+            let mut backlog = cloud_scan_schedule::take_preserved_backlog();
+            backlog.absorb(file_watcher::WatcherEvent {
+                paths: vec![edited_for_w1],
+                renames: Vec::new(),
+                overflow: false,
+                kind: file_watcher::WatcherEventKind::Modified,
+            });
+            stop_token.cancelled().await;
+            // Same cleanup step `background_sync_worker` runs on exit.
+            let _ = cloud_scan_schedule::preserve_backlog(backlog);
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker1);
+        tokio::task::yield_now().await;
+
+        // Quit prepares (stops worker 1), then Quit is cancelled (restarts worker 2).
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker cleanly");
+
+        let synced_paths =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::<std::path::PathBuf>::new()));
+        let synced_for_w2 = synced_paths.clone();
+        let root_path = root.path().to_path_buf();
+        let did_restart = cancel_prepared_quit_state(move |epoch| {
+            let rp = root_path.clone();
+            let sw = synced_for_w2.clone();
+            async move {
+                admit_background_sync_worker_for_epoch(Some(epoch), move || {
+                    tokio::spawn(async move {
+                        // Restarted worker takes preserved backlog with sync_on_startup=false
+                        // and no second filesystem event.
+                        let backlog = cloud_scan_schedule::take_preserved_backlog();
+                        let cfg = cloud_config::CloudConfig {
+                            enabled: true,
+                            local_folder: rp.clone(),
+                            remote_folder: "/remote".to_string(),
+                            sync_on_startup: false,
+                            ..Default::default()
+                        };
+                        let key = cloud_scan_schedule::pair_key(&cfg);
+                        let now = std::time::Instant::now();
+                        let job = cloud_scan_schedule::choose_pair_job(
+                            &cloud_scan_schedule::ScanLedger::default(),
+                            &key,
+                            now,
+                            std::time::Duration::from_secs(3600),
+                            false, // sync_on_startup == false
+                            false, // schedule paused / not due
+                            true,  // cooldown elapsed
+                        );
+                        assert_eq!(job, cloud_scan_schedule::PairJob::Changes);
+                        let changes = backlog.changes_for(&key, &rp, now);
+                        sw.lock().unwrap().extend(changes.paths);
+                    })
+                })
+                .await
+                .map(|_| ())
+            }
+        })
+        .await;
+        assert!(did_restart);
+        assert!(await_background_sync_stop(std::time::Duration::from_secs(2)).await);
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+
+        assert_eq!(
+            *synced_paths.lock().unwrap(),
+            vec![edited_file],
+            "restarted worker must pick up the queued edit without a second filesystem event"
+        );
+    }
+
+    /// CodeRabbit #1685 (outside-diff mount_manager.rs:958): failed mount
+    /// teardown during exit keeps EXITING cleared so quit stays retryable, and
+    /// a subsequent retry completes cleanly.
+    #[tokio::test]
+    async fn exit_teardown_failure_keeps_quit_retryable_then_retry_exits() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = AtomicBool::new(false);
+        let active = std::sync::Mutex::new(None);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let err = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Err(vec!["Mount 'm1' did not exit in time".to_string()]) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect_err("teardown failure must abort exit");
+        assert!(err.contains("m1"), "{err}");
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING guard must be cleared after failed teardown so user can retry"
+        );
+
+        let should_exit = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("retry teardown should succeed");
+        assert!(should_exit, "successful retry must proceed to exit");
+    }
+
+    /// CodeRabbit #1685 (7AWzYf): once EXITING is set, new native local copy
+    /// and rename admissions are refused so a drop or paste during shutdown
+    /// cannot start a partial write.
+    #[tokio::test]
+    async fn exiting_flag_refuses_new_local_copy_and_rename_admissions() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        std::fs::write(&src, b"hello").unwrap();
+
+        let exiting = AtomicBool::new(true);
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                copy_local_file_admitted(
+                    guard,
+                    Arc::new(AtomicBool::new(false)),
+                    src.to_string_lossy().into_owned(),
+                    dst.to_string_lossy().into_owned(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let rename_res = match crate::sync_run_lease::admit_with_counters(None, &exiting, &work) {
+            Ok(guard) => {
+                rename_local_file_admitted(
+                    guard,
+                    &src.to_string_lossy(),
+                    &dst.to_string_lossy(),
+                    Some(false),
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+
+        assert!(
+            copy_res.is_err() && copy_res.unwrap_err().contains("quitting"),
+            "copy_local_file must be refused while EXITING"
+        );
+        assert!(
+            rename_res.is_err() && rename_res.unwrap_err().contains("quitting"),
+            "rename_local_file must be refused while EXITING"
+        );
+        assert!(
+            !dst.exists(),
+            "refused operations must not create destination"
+        );
+        assert_eq!(work.load(Ordering::SeqCst), 0);
+    }
+
+    /// CodeRabbit #1685 (7AKkGg): an upload attempted via `provider_upload_file`
+    /// while mount teardown is waiting is refused because `sync_run_lease::admit`
+    /// checks `EXITING`; an upload admitted right before `EXITING` holds back
+    /// mount teardown until it settles; and the post-mount native-work recheck
+    /// refuses to exit if work is still unsettled after mounts stop.
+    #[tokio::test(start_paused = true)]
+    async fn provider_upload_refused_during_mount_teardown_and_post_mount_rechecked() {
+        use tauri::Manager;
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Phase A: upload starts after frontend check, just before EXITING.
+        let pre_exit_upload =
+            crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_entered = Arc::new(tokio::sync::Notify::new());
+        let mounts_release = Arc::new(tokio::sync::Notify::new());
+        let mounts_started = Arc::new(AtomicBool::new(false));
+
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let work_t = Arc::clone(&work);
+        let entered_t = Arc::clone(&mounts_entered);
+        let release_t = Arc::clone(&mounts_release);
+        let started_t = Arc::clone(&mounts_started);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                &active_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    started_t.store(true, Ordering::SeqCst);
+                    entered_t.notify_one();
+                    release_t.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+
+        // Give teardown a few ticks: pre-exit upload keeps stop_mounts waiting.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(exiting.load(Ordering::SeqCst), "EXITING must be set");
+        assert!(
+            !mounts_started.load(Ordering::SeqCst),
+            "stop_mounts must wait for already-admitted upload"
+        );
+
+        // Release pre-exit upload; teardown now enters mount stop and pauses there.
+        drop(pre_exit_upload);
+        mounts_entered.notified().await;
+        assert!(mounts_started.load(Ordering::SeqCst));
+
+        // While mount teardown is waiting, `provider_upload_file` must refuse admission.
+        let app = tauri::test::mock_app();
+        app.manage(crate::provider_commands::ProviderState::new());
+        let upload_err = crate::provider_commands::provider_upload_file_with_counters(
+            app.handle().clone(),
+            app.state::<crate::provider_commands::ProviderState>(),
+            "/tmp/local.bin".to_string(),
+            "/remote/local.bin".to_string(),
+            None,
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &exiting,
+            &work,
+        )
+        .await
+        .expect_err("provider_upload_file must refuse upload during mount teardown");
+        assert!(
+            upload_err.contains("quitting"),
+            "unexpected error: {upload_err}"
+        );
+        assert_eq!(
+            work.load(Ordering::SeqCst),
+            0,
+            "refused upload must not leave NATIVE_WORK incremented"
+        );
+
+        // Phase B: simulate unsettled native work detected on post-mount recheck.
+        work.fetch_add(1, Ordering::SeqCst);
+        mounts_release.notify_one();
+        let err = teardown
+            .await
+            .unwrap()
+            .expect_err("post-mount unsettled native work must abort exit");
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must clear when post-mount recheck aborts exit"
+        );
+
+        // Once work settles, retry succeeds cleanly.
+        work.fetch_sub(1, Ordering::SeqCst);
+        let ok = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async { Ok(()) },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("retry after work settles must succeed");
+        assert!(ok);
+    }
+
+    /// CodeRabbit #1685 (7AOzGJ): a local copy admitted after the final
+    /// frontend check and before `EXITING` is set blocks teardown. If it ends
+    /// within the 5s wait, teardown proceeds; if it is still running after the
+    /// 5s timeout, teardown aborts without stopping mounts or exiting and clears
+    /// `EXITING` so the copy finishes unharmed and quit stays retryable.
+    #[tokio::test(start_paused = true)]
+    async fn local_copy_started_before_exiting_waits_and_aborts_teardown_on_timeout() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Case 1: copy still running past the 5s native-work timeout -> abort.
+        let long_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let mounts_called = Arc::new(AtomicBool::new(false));
+        let mounts_called_c = Arc::clone(&mounts_called);
+        let t0 = tokio::time::Instant::now();
+        let err = run_exit_teardown_on(
+            &exiting,
+            &active,
+            || work.load(Ordering::SeqCst) == 0,
+            || async move {
+                mounts_called_c.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async { Ok(()) },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect_err("still-running local copy past timeout must abort quit");
+        assert!(
+            t0.elapsed() >= std::time::Duration::from_secs(5),
+            "must wait the full 5s native-work window before aborting"
+        );
+        assert!(err.contains("Active file transfer"), "{err}");
+        assert!(
+            !mounts_called.load(Ordering::SeqCst),
+            "mounts must not be torn down when native work timed out"
+        );
+        assert!(
+            !exiting.load(Ordering::SeqCst),
+            "EXITING must be cleared so copy finishes and quit stays retryable"
+        );
+        // Copy finishes cleanly.
+        drop(long_copy);
+
+        // Case 2: copy admitted before EXITING finishes within the 5s window -> exits cleanly.
+        let short_copy = crate::sync_run_lease::admit_with_counters(None, &exiting, &work).unwrap();
+        let exiting_t = Arc::clone(&exiting);
+        let active_t = Arc::clone(&active);
+        let work_t = Arc::clone(&work);
+        let mounts_called2 = Arc::new(AtomicBool::new(false));
+        let mounts_called2_c = Arc::clone(&mounts_called2);
+        let teardown = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &exiting_t,
+                &active_t,
+                || work_t.load(Ordering::SeqCst) == 0,
+                || async move {
+                    mounts_called2_c.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !mounts_called2.load(Ordering::SeqCst),
+            "teardown must wait while short local copy is still active"
+        );
+        drop(short_copy);
+        let exited = teardown.await.unwrap().expect("teardown should succeed");
+        assert!(exited);
+        assert!(mounts_called2.load(Ordering::SeqCst));
+    }
+
+    /// CodeRabbit #1685 (7AYfRO): watcher stop cleanup must resolve enabled
+    /// configs BEFORE taking the scan ledger mutex, so an unlocked-vault config
+    /// loader that locks `cloud_scan_schedule::ledger()` never deadlocks.
+    #[test]
+    fn watcher_stop_full_scans_does_not_deadlock_when_config_loader_locks_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: dir.path().to_path_buf(),
+            remote_folder: "/remote-7ayfro".to_string(),
+            ..Default::default()
+        };
+        let key = cloud_scan_schedule::pair_key(&cfg);
+        let cfg_clone = cfg.clone();
+        record_watcher_stop_full_scans(true, move || {
+            // Re-acquiring `cloud_scan_schedule::ledger()` here mimics
+            // `enabled_cloud_configs()` with an unlocked vault and enabled pair.
+            // If the caller already held the ledger guard, this would deadlock.
+            let _nested = cloud_scan_schedule::ledger();
+            vec![cfg_clone]
+        });
+        let ledger = cloud_scan_schedule::ledger();
+        let now = std::time::Instant::now();
+        assert!(
+            ledger.pending_full_scan_due(&key, now),
+            "lost/overflowed watcher stop must record pending full scan in ledger"
+        );
+        let job = cloud_scan_schedule::choose_pair_job(
+            &ledger,
+            &key,
+            now,
+            std::time::Duration::from_secs(3600),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(
+            job,
+            cloud_scan_schedule::PairJob::FullScan,
+            "lost/overflowed watcher stop must enqueue a full scan without deadlocking"
+        );
+    }
+
+    /// CodeRabbit #1685 (7AYfRJ): if a concurrent quit (e.g. File > Quit)
+    /// stopped the AeroCloud worker while another quit (tray/native) already
+    /// owns `EXITING`, it waits for the owning teardown's outcome:
+    /// - if the owning teardown fails, the waiting quit receives `Err` and
+    ///   restarts the stopped worker (and does NOT restart while the owner is
+    ///   still running);
+    /// - if the owning teardown succeeds, exit is dispatched only once and the
+    ///   worker is not restarted.
+    #[tokio::test]
+    async fn concurrent_quit_waits_for_owning_teardown_and_recovers_worker_on_failure() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Part 1: owning teardown FAILS -> waiting quit restarts its stopped worker.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+
+        let prepared = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let owner_entered = Arc::new(tokio::sync::Notify::new());
+        let owner_release = Arc::new(tokio::sync::Notify::new());
+
+        let e1 = Arc::clone(&exiting);
+        let a1 = Arc::clone(&active);
+        let entered1 = Arc::clone(&owner_entered);
+        let release1 = Arc::clone(&owner_release);
+        let owner = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e1,
+                &a1,
+                || true,
+                || async move {
+                    entered1.notify_one();
+                    release1.notified().await;
+                    Err(vec!["Mount 'm1' failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        owner_entered.notified().await;
+
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatches_c = Arc::clone(&dispatches);
+        let e2 = Arc::clone(&exiting);
+        let a2 = Arc::clone(&active);
+        let waiter = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e2,
+                &a2,
+                prepared,
+                || async {
+                    run_exit_teardown_on(
+                        &e2,
+                        &a2,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    dispatches_c.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |epoch| {
+                    let r = restarts_c.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        admit_background_sync_worker_for_epoch(Some(epoch), || {
+                            tokio::spawn(async move {})
+                        })
+                        .await
+                        .map(|_| ())
+                    }
+                },
+            )
+            .await
+        });
+
+        // While owning teardown is still running, waiter must NOT restart worker yet.
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "worker must not restart while owning teardown can still succeed"
+        );
+
+        // Now fail the owning teardown -> waiter wakes with Err and restarts worker.
+        owner_release.notify_one();
+        assert!(owner.await.unwrap().is_err());
+        let waiter_err = waiter
+            .await
+            .unwrap()
+            .expect_err("waiting quit must receive owning teardown error");
+        assert!(waiter_err.contains("m1"), "{waiter_err}");
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            1,
+            "waiting quit must restart the worker it stopped after owner failure"
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Part 2: owning teardown SUCCEEDS -> exit dispatched ONCE, no restart.
+        let stop_token2 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker2 = tokio::spawn(async move {
+            stop_token2.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker2);
+        let prepared2 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 2 stops idle worker");
+
+        let exiting2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(std::sync::Mutex::new(None));
+        let owner2_entered = Arc::new(tokio::sync::Notify::new());
+        let owner2_release = Arc::new(tokio::sync::Notify::new());
+        let dispatches2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e3 = Arc::clone(&exiting2);
+        let a3 = Arc::clone(&active2);
+        let ent3 = Arc::clone(&owner2_entered);
+        let rel3 = Arc::clone(&owner2_release);
+        let disp3 = Arc::clone(&dispatches2);
+        let owner2 = tokio::spawn(async move {
+            let should_exit = run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    ent3.notify_one();
+                    rel3.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+            .unwrap();
+            if should_exit {
+                disp3.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        owner2_entered.notified().await;
+
+        let e4 = Arc::clone(&exiting2);
+        let a4 = Arc::clone(&active2);
+        let disp4 = Arc::clone(&dispatches2);
+        let rest4 = Arc::clone(&restarts2);
+        let waiter2 = tokio::spawn(async move {
+            commit_prepared_quit_on(
+                &e4,
+                &a4,
+                prepared2,
+                || async {
+                    run_exit_teardown_on(
+                        &e4,
+                        &a4,
+                        || true,
+                        || async { Ok(()) },
+                        || async { Ok(()) },
+                        std::time::Duration::from_millis(50),
+                    )
+                    .await
+                },
+                move |_state| {
+                    disp4.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                move |_epoch| {
+                    let r = rest4.clone();
+                    async move {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), String>(())
+                    }
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        owner2_release.notify_one();
+        owner2.await.unwrap();
+        waiter2
+            .await
+            .unwrap()
+            .expect("waiting quit succeeds quietly once owner exits");
+        assert_eq!(
+            dispatches2.load(Ordering::SeqCst),
+            1,
+            "two concurrent successful quits must dispatch exit exactly once"
+        );
+        assert_eq!(
+            restarts2.load(Ordering::SeqCst),
+            0,
+            "successful concurrent quit must not restart worker"
+        );
+    }
+
+    /// 7AaEWb: if a second Quit retry claims `EXITING` after the first Quit
+    /// fails and before refused-quit recovery restarts sync, recovery must
+    /// defer until the retry finishes: if the retry succeeds, sync never
+    /// restarts; if the retry also fails, sync restores once no retry is active.
+    #[tokio::test]
+    async fn refused_quit_recovery_defers_while_quit_retry_owns_exiting() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Case 1: Retry #2 succeeds -> recovery must never restart sync.
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let w1 = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(w1);
+        let prepared = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare stops idle worker");
+        let stop_epoch = prepared.stop_epoch;
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let retry_entered = Arc::new(tokio::sync::Notify::new());
+        let retry_release = Arc::new(tokio::sync::Notify::new());
+        let e_r = Arc::clone(&exiting);
+        let a_r = Arc::clone(&active);
+        let ent_r = Arc::clone(&retry_entered);
+        let rel_r = Arc::clone(&retry_release);
+        let retry_task = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e_r,
+                &a_r,
+                || true,
+                || async move {
+                    ent_r.notify_one();
+                    rel_r.notified().await;
+                    Ok(())
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry_entered.notified().await;
+
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let e_rec = Arc::clone(&exiting);
+        let e_adm = Arc::clone(&exiting);
+        let a_rec = Arc::clone(&active);
+        let rec_task = tokio::spawn(async move {
+            drop(prepared);
+            restart_after_refused_exit_on(&e_rec, &a_rec, true, stop_epoch, move |ep| {
+                let r = Arc::clone(&restarts_c);
+                let e_adm_c = Arc::clone(&e_adm);
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(
+            restarts.load(Ordering::SeqCst),
+            0,
+            "recovery must not start sync while Quit retry owns EXITING"
+        );
+        retry_release.notify_one();
+        assert!(retry_task.await.unwrap().unwrap());
+        assert!(
+            !rec_task.await.unwrap(),
+            "when Quit retry succeeds, deferred recovery must not restart sync"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+
+        // Case 2: Retry #2 also fails -> deferred recovery restores sync once retry clears.
+        let exiting2 = Arc::new(AtomicBool::new(false));
+        let active2 = Arc::new(std::sync::Mutex::new(None));
+        let retry2_entered = Arc::new(tokio::sync::Notify::new());
+        let retry2_release = Arc::new(tokio::sync::Notify::new());
+        let e2 = Arc::clone(&exiting2);
+        let a2 = Arc::clone(&active2);
+        let ent2 = Arc::clone(&retry2_entered);
+        let rel2 = Arc::clone(&retry2_release);
+        let retry2 = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e2,
+                &a2,
+                || true,
+                || async move {
+                    ent2.notify_one();
+                    rel2.notified().await;
+                    Err(vec!["retry mount failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry2_entered.notified().await;
+
+        let restarts2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts2_c = Arc::clone(&restarts2);
+        let e_rec2 = Arc::clone(&exiting2);
+        let e_adm2 = Arc::clone(&exiting2);
+        let a_rec2 = Arc::clone(&active2);
+        let rec2 = tokio::spawn(async move {
+            restart_after_refused_exit_on(&e_rec2, &a_rec2, true, stop_epoch, move |ep| {
+                let r = Arc::clone(&restarts2_c);
+                let e_adm2_c = Arc::clone(&e_adm2);
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm2_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(restarts2.load(Ordering::SeqCst), 0);
+        retry2_release.notify_one();
+        assert!(retry2.await.unwrap().is_err());
+        assert!(
+            rec2.await.unwrap(),
+            "once Quit retry fails, deferred recovery must restore sync"
+        );
+        assert_eq!(restarts2.load(Ordering::SeqCst), 1);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+
+        // Case 3 (Greptile 7AavKD / CodeRabbit 7Aa1Qb): Quit retry #3 claims
+        // EXITING AFTER recovery passed its pre-check and right BEFORE
+        // admission runs -> first admission returns SyncRestartError::Quitting,
+        // recovery MUST stay alive, await retry #3's failure, and retry
+        // admission once EXITING clears.
+        let stop_token3 = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker3 = tokio::spawn(async move {
+            stop_token3.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker3);
+        let prepared3 = prepare_quit_for_cloud_sync(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare 3 stops idle worker");
+        let stop_epoch3 = prepared3.stop_epoch;
+        drop(prepared3);
+
+        let exiting3 = Arc::new(AtomicBool::new(false));
+        let active3 = Arc::new(std::sync::Mutex::new(None));
+        let retry3_entered = Arc::new(tokio::sync::Notify::new());
+        let retry3_release = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_entered = Arc::new(tokio::sync::Notify::new());
+        let first_attempt_proceed = Arc::new(tokio::sync::Notify::new());
+        let attempts3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let e_rec3 = Arc::clone(&exiting3);
+        let e_adm3 = Arc::clone(&exiting3);
+        let a_rec3 = Arc::clone(&active3);
+        let fa_ent = Arc::clone(&first_attempt_entered);
+        let fa_go = Arc::clone(&first_attempt_proceed);
+        let att3 = Arc::clone(&attempts3);
+        let rec3 = tokio::spawn(async move {
+            restart_after_refused_exit_on(&e_rec3, &a_rec3, true, stop_epoch3, move |ep| {
+                let att = Arc::clone(&att3);
+                let e_adm_c = Arc::clone(&e_adm3);
+                let ent = Arc::clone(&fa_ent);
+                let go = Arc::clone(&fa_go);
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Pause after pre-check so Quit #3 claims EXITING
+                        // before admission runs.
+                        ent.notify_one();
+                        go.notified().await;
+                    }
+                    admit_background_sync_worker_for_epoch_with_exiting_typed(
+                        &e_adm_c,
+                        Some(ep),
+                        || tokio::spawn(async move {}),
+                    )
+                    .await
+                    .map(|_| ())
+                }
+            })
+            .await
+        });
+
+        first_attempt_entered.notified().await;
+        let e3 = Arc::clone(&exiting3);
+        let a3 = Arc::clone(&active3);
+        let r3_ent = Arc::clone(&retry3_entered);
+        let r3_rel = Arc::clone(&retry3_release);
+        let retry3 = tokio::spawn(async move {
+            run_exit_teardown_on(
+                &e3,
+                &a3,
+                || true,
+                || async move {
+                    r3_ent.notify_one();
+                    r3_rel.notified().await;
+                    Err(vec!["retry3 mount failed".to_string()])
+                },
+                || async { Ok(()) },
+                std::time::Duration::from_millis(50),
+            )
+            .await
+        });
+        retry3_entered.notified().await;
+        // Now let the first admission attempt run while EXITING is true.
+        first_attempt_proceed.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(attempts3.load(Ordering::SeqCst), 1);
+        assert!(
+            !rec3.is_finished(),
+            "recovery must loop and wait on active when admission loses to a racing Quit"
+        );
+        // Fail Quit #3 -> recovery must retry and restore background sync.
+        retry3_release.notify_one();
+        assert!(retry3.await.unwrap().is_err());
+        assert!(
+            rec3.await.unwrap(),
+            "recovery must restore background sync after racing Quit #3 fails"
+        );
+        assert_eq!(attempts3.load(Ordering::SeqCst), 2);
+        let _ = stop_background_sync_worker_state(std::time::Duration::from_secs(2)).await;
+    }
+
+    /// 7AaE89: a delayed prepare from an older page generation must revalidate
+    /// `MAIN_PAGE_GENERATION` under `PREPARED_QUIT` before touching the slot so
+    /// it cannot evict a newer page's already-prepared quit state.
+    #[tokio::test]
+    async fn delayed_old_page_prepare_cannot_evict_newer_page_prepared_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        let old_gen = MAIN_PAGE_GENERATION.load(Ordering::SeqCst);
+        let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+
+        prepare_quit_state_for_page(new_gen, std::time::Duration::from_secs(2))
+            .await
+            .expect("new page prepares quit");
+        assert_eq!(
+            PREPARED_QUIT.lock().await.as_ref().map(|s| s.page_gen),
+            Some(new_gen)
+        );
+
+        let err = prepare_quit_state_for_page(old_gen, std::time::Duration::from_secs(2))
+            .await
+            .expect_err("delayed old page prepare must be rejected");
+        assert!(matches!(
+            err,
+            QuitRefusal::PageLost {
+                stopped_worker: false,
+                ..
+            }
+        ));
+
+        // New page's prepared state must still be intact and committable.
+        let taken = PREPARED_QUIT.lock().await.take();
+        assert_eq!(
+            taken.as_ref().map(|s| s.page_gen),
+            Some(new_gen),
+            "delayed old prepare must not evict new page's prepared state"
+        );
+    }
+
+    /// 7AaEWc, 7Aa1Qg, 7Aa1Qi: an edit made on disk while watchers were stopped
+    /// during a failed Quit must be reconciled on worker restart ONLY for pairs
+    /// covered by a running watcher (including nested subfolders under a
+    /// watched root), without scheduling unsolicited full scans for unwatched
+    /// pairs or when sync_on_change is disabled (unless events were lost or
+    /// overflowed).
+    #[test]
+    fn watcher_stop_requests_reconciliation_scan_for_edits_during_shutdown_gap() {
+        let watched_dir = tempfile::tempdir().unwrap();
+        let nested_dir = watched_dir.path().join("nested-pair");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let unwatched_dir = tempfile::tempdir().unwrap();
+        let edited = watched_dir.path().join("gap-edit.txt");
+        std::fs::write(&edited, b"v1").unwrap();
+
+        let watched_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: watched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-watched".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let nested_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: nested_dir.clone(),
+            remote_folder: "/remote-gap-nested".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let unwatched_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: unwatched_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-unwatched".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let watched_key = cloud_scan_schedule::pair_key(&watched_cfg);
+        let nested_key = cloud_scan_schedule::pair_key(&nested_cfg);
+        let unwatched_key = cloud_scan_schedule::pair_key(&unwatched_cfg);
+
+        // Case 1: Clean stop with active watcher on watched_dir (covers nested_dir)
+        // and NO active watcher on unwatched_dir.
+        let mut watched_folders = std::collections::HashSet::new();
+        watched_folders.insert(watched_dir.path().to_path_buf());
+        let cfgs = vec![
+            watched_cfg.clone(),
+            nested_cfg.clone(),
+            unwatched_cfg.clone(),
+        ];
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &watched_folders,
+            move || cfgs,
+        );
+
+        // Another app edits the file while watchers are stopped (no watcher event).
+        std::fs::write(&edited, b"v2-during-gap").unwrap();
+
+        let now = std::time::Instant::now();
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &watched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "watched pair must run a reconciliation scan after watcher stop"
+            );
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &nested_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "nested pair under a watched root must also reconcile gap edits"
+            );
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "unwatched pair must NOT receive an unsolicited full scan on clean stop"
+            );
+        }
+
+        // Case 2: sync_on_change=false (empty watched_folders) with no lost/overflowed
+        // events schedules nothing at all.
+        let sync_off_dir = tempfile::tempdir().unwrap();
+        let sync_off_cfg = cloud_config::CloudConfig {
+            enabled: true,
+            local_folder: sync_off_dir.path().to_path_buf(),
+            remote_folder: "/remote-gap-sync-off".to_string(),
+            sync_on_startup: false,
+            ..Default::default()
+        };
+        let sync_off_key = cloud_scan_schedule::pair_key(&sync_off_cfg);
+        let sync_off_c = sync_off_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            false,
+            &std::collections::HashSet::new(),
+            move || vec![sync_off_c],
+        );
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_ne!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &sync_off_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "sync_on_change=false must not request a full scan when no watcher ran"
+            );
+        }
+
+        // Case 3: lost_while_waiting=true still schedules all enabled configs.
+        let lost_c = unwatched_cfg.clone();
+        finish_watcher_shutdown(
+            cloud_scan_schedule::ChangeBacklog::default(),
+            true,
+            &std::collections::HashSet::new(),
+            move || vec![lost_c],
+        );
+        {
+            let ledger = cloud_scan_schedule::ledger();
+            assert_eq!(
+                cloud_scan_schedule::choose_pair_job(
+                    &ledger,
+                    &unwatched_key,
+                    now,
+                    std::time::Duration::from_secs(3600),
+                    false,
+                    false,
+                    true,
+                ),
+                cloud_scan_schedule::PairJob::FullScan,
+                "lost watcher events must still request a full scan for every enabled pair"
+            );
+        }
+    }
+
+    /// Drive clean watcher shutdown, a failed FTP connect, and automatic
+    /// reconciliation through the same worker loop used by the desktop.
+    #[test]
+    fn worker_reconciles_watcher_gap_after_a_failed_connection_and_backoff() {
+        use cloud_scan_schedule::{ledger, FAILED_SCAN_RETRY_BACKOFF};
+        use cloud_service::baseline_tests::{
+            aerocloud_config, open_test_vault, scripted_ftp_server, seed_ftp_profile,
+            with_isolated_index,
+        };
+
+        with_isolated_index(async {
+            let _serial = TEST_SERIALIZE.lock().await;
+            struct ResetWorker(u64);
+            impl Drop for ResetWorker {
+                fn drop(&mut self) {
+                    BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+                    background_sync_cancel_token().cancel();
+                    LAST_SYNC_EPOCH.store(self.0, Ordering::SeqCst);
+                }
+            }
+            let _reset = ResetWorker(LAST_SYNC_EPOCH.load(Ordering::SeqCst));
+            let ftp = scripted_ftp_server("/").await;
+            let (_vault_dir, store, _vault) = open_test_vault();
+            seed_ftp_profile(&store, "srv_watcher_gap", ftp.port, None);
+            let dir = tempfile::tempdir().unwrap();
+            let edited = dir.path().join("gap-edit.txt");
+            std::fs::write(&edited, b"before watcher stopped").unwrap();
+
+            let mut config = aerocloud_config(dir.path(), "/watcher-gap", "srv_watcher_gap");
+            config.sync_on_startup = false;
+            config.sync_on_change = true;
+            config.watcher_cooldown_secs = 0;
+            config.sync_interval_secs = 3600;
+            config.sync_direction = sync::CompareDirection::LocalToRemote;
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            sync_scheduler::save_sync_schedule(&sync_scheduler::SyncSchedule {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+            let key = cloud_scan_schedule::pair_key(&enabled_cloud_configs().remove(0));
+            let interval = Duration::from_secs(config.sync_interval_secs);
+
+            tokio::time::pause();
+            let initial_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let mut initial = Box::pin(background_sync_worker(None));
+            assert!(
+                futures_util::poll!(&mut initial).is_pending(),
+                "watcher should be running"
+            );
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+            initial_stop.cancel();
+            initial.await;
+            let now = tokio::time::Instant::now().into_std();
+            assert!(
+                ledger().pending_full_scan_due(&key, now),
+                "clean worker shutdown must arm reconciliation"
+            );
+
+            // This edit happens with the watcher stopped. It is the only
+            // write to this path after startup, including across both scans.
+            std::fs::write(&edited, b"written during the watcher gap").unwrap();
+            ftp.control.reject_connections.store(true, Ordering::SeqCst);
+            let retry_stop = reset_background_sync_cancel_token();
+            BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+            let attempt_at = tokio::time::Instant::now().into_std();
+            let worker = tokio::spawn(background_sync_worker(None));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while SYNC_IN_PROGRESS.load(Ordering::SeqCst)
+                || ledger().scheduled_full_scan_due(&key, attempt_at, interval)
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "failed worker scan did not record its attempt"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(ftp.control.refused_connections.load(Ordering::SeqCst) > 0);
+            let before_retry = FAILED_SCAN_RETRY_BACKOFF - Duration::from_secs(1);
+            assert!(!ledger().pending_full_scan_due(&key, attempt_at + before_retry));
+            assert!(ledger().pending_full_scan_due(&key, attempt_at + FAILED_SCAN_RETRY_BACKOFF));
+            assert!(!ledger().scheduled_full_scan_due(
+                &key,
+                attempt_at + FAILED_SCAN_RETRY_BACKOFF,
+                interval
+            ));
+
+            ftp.control
+                .reject_connections
+                .store(false, Ordering::SeqCst);
+            tokio::time::advance(before_retry).await;
+            assert!(ftp.control.received.lock().unwrap().is_empty());
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while ledger().pending_full_scan_due(&key, tokio::time::Instant::now().into_std()) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "automatic worker retry did not settle"
+                );
+                tokio::task::yield_now().await;
+            }
+            {
+                let received = ftp.control.received.lock().unwrap();
+                assert_eq!(received.len(), 1);
+                assert!(received[0].0.ends_with("gap-edit.txt"), "{received:?}");
+                assert_eq!(received[0].1, b"written during the watcher gap");
+            }
+
+            assert!(
+                !ledger().pending_full_scan_due(
+                    &key,
+                    tokio::time::Instant::now().into_std() + FAILED_SCAN_RETRY_BACKOFF,
+                ),
+                "success must clear reconciliation even beyond the next backoff"
+            );
+
+            // Disable the test pair before stopping, so shutdown does not
+            // leave a new reconciliation request for a discarded temp root.
+            config.enabled = false;
+            cloud_config::with_cloud_config_mut(|c| {
+                *c = config.clone();
+                Ok(())
+            })
+            .unwrap();
+            retry_stop.cancel();
+            worker.await.unwrap();
+        });
+    }
+
+    /// Greptile P1 7Aom0X: native/tray Quit delegates to the frontend's
+    /// guarded `handleQuit` flow (editor lock + dirty check) when acknowledged,
+    /// and falls back to backend teardown when no window exists or the WebView
+    /// does not acknowledge in time.
+    #[tokio::test]
+    async fn native_quit_delegates_to_frontend_when_acked_and_falls_back_when_unresponsive() {
+        let fallbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Case 1: main window is alive and frontend ACKs -> ack returns true and fallback MUST NOT run.
+        let fb1 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(200),
+            |request_id| {
+                assert!(
+                    ack_native_quit_request(request_id),
+                    "timely frontend ACK must be accepted"
+                );
+                Ok(())
+            },
+            move || async move {
+                fb1.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 0);
+
+        // Case 2: main window is unresponsive (no ACK before timeout) -> fallback runs
+        // AND a late ACK after timeout returns false so frontend does not race fallback.
+        let fb2 = Arc::clone(&fallbacks);
+        let timed_out_id = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let timed_out_id_c = Arc::clone(&timed_out_id);
+        request_native_quit_with(
+            true,
+            std::time::Duration::from_millis(30),
+            move |request_id| {
+                timed_out_id_c.store(request_id, Ordering::SeqCst);
+                Ok(())
+            },
+            move || async move {
+                fb2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 1);
+        assert!(
+            !ack_native_quit_request(timed_out_id.load(Ordering::SeqCst)),
+            "late ACK after timeout must return false to prevent dual execution"
+        );
+
+        // Case 3: no main window exists -> fallback runs immediately.
+        let fb3 = Arc::clone(&fallbacks);
+        request_native_quit_with(
+            false,
+            std::time::Duration::from_millis(200),
+            |_request_id| panic!("must not emit when no window exists"),
+            move || async move {
+                fb3.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+        assert_eq!(fallbacks.load(Ordering::SeqCst), 2);
+    }
+
+    /// 7AbgmM: native menu and tray Quit (`run_native_exit_with`, called by
+    /// `exit_app`) must quiesce AeroCloud just like frontend `quit_app`,
+    /// refusing while a replacement cycle holds `CloudSyncGuard` and succeeding
+    /// once the cycle settles and only an idle worker remains.
+    #[tokio::test]
+    async fn native_and_tray_quit_quiesces_aerocloud_and_refuses_active_replacement_cycle() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        // Replacement worker is running and actively uploading (holds CloudSyncGuard).
+        let stop_token = reset_background_sync_cancel_token();
+        BACKGROUND_SYNC_RUNNING.store(true, Ordering::SeqCst);
+        let worker = tokio::spawn(async move {
+            stop_token.cancelled().await;
+        });
+        BACKGROUND_SYNC_HANDLE.lock().await.handle = Some(worker);
+        let active_cycle_guard = CloudSyncGuard::acquire().expect("replacement holds cloud guard");
+
+        let exiting = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(std::sync::Mutex::new(None));
+        let dispatches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let disp_c = Arc::clone(&dispatches);
+        let refused = run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect_err("native/tray Quit must refuse while replacement cycle holds CloudSyncGuard");
+        assert!(refused.to_lowercase().contains("sync"), "{refused}");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert!(
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            "refused native Quit must leave active replacement worker running"
+        );
+
+        // Once the active cycle settles, native/tray Quit quiesces the idle
+        // worker and exits cleanly.
+        drop(active_cycle_guard);
+        let disp_c2 = Arc::clone(&dispatches);
+        run_native_exit_with(
+            &exiting,
+            &active,
+            std::time::Duration::from_secs(2),
+            |_ep| {},
+            || async { Ok(true) },
+            move |_state| {
+                disp_c2.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            |_ep| async { Ok::<(), String>(()) },
+        )
+        .await
+        .expect("native/tray Quit must succeed once active cycle settles");
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        assert!(!BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst));
+    }
+
+    /// 7Aa1Ql: hold a real folder upload at the FTP data transfer reply while
+    /// Quit owns EXITING. Teardown must wait, and a second command must refuse.
+    #[tokio::test]
+    async fn legacy_upload_folder_native_admission_blocks_teardown_and_refuses_during_exit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        struct ResetExit;
+        impl Drop for ResetExit {
+            fn drop(&mut self) {
+                EXITING.store(false, Ordering::SeqCst);
+                *EXIT_ACTIVE.lock().unwrap() = None;
+            }
+        }
+        let _reset = ResetExit;
+        let ftp = cloud_service::baseline_tests::scripted_ftp_server("/").await;
+        ftp.control.hold_upload_reply.store(true, Ordering::SeqCst);
+        let app = tauri::test::mock_app();
+        app.manage(AppState::new());
+        app.manage(provider_commands::ProviderState::new());
+        let state = app.state::<AppState>();
+        {
+            let mut manager = state.ftp_manager.lock().await;
+            manager
+                .connect(&format!("127.0.0.1:{}", ftp.port))
+                .await
+                .unwrap();
+            manager.login("u", "pw").await.unwrap();
+        }
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("payload.txt"), b"folder upload payload").unwrap();
+        let params = |local_path| UploadFolderParams {
+            expected_gui_target: None,
+            local_path,
+            remote_path: "/".to_string(),
+            file_exists_action: "overwrite".to_string(),
+            max_concurrent: Some(1),
+            retry_count: Some(0),
+            timeout_seconds: None,
+        };
+        let handle = app.handle().clone();
+        let upload_params = params(source.path().to_string_lossy().into_owned());
+        let mut upload = tokio::spawn(async move {
+            upload_folder(
+                handle.clone(),
+                handle.state(),
+                handle.state(),
+                upload_params,
+            )
+            .await
+        });
+        tokio::select! {
+            _ = ftp.control.uploaded.notified() => {}
+            outcome = &mut upload => panic!("upload exited before the server held its reply: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("FTP upload did not reach the server")
+        }
+
+        let mounts_started = AtomicBool::new(false);
+        let release_mounts = tokio::sync::Notify::new();
+        let (mounts_entered, mounts_waiting) = tokio::sync::oneshot::channel();
+        let mut teardown = Box::pin(run_exit_teardown_with(
+            || async {
+                mounts_started.store(true, Ordering::SeqCst);
+                mounts_entered.send(()).unwrap();
+                release_mounts.notified().await;
+                Ok(())
+            },
+            || async { Ok(()) },
+            Duration::from_secs(5),
+        ));
+        assert!(futures_util::poll!(&mut teardown).is_pending());
+        assert!(EXITING.load(Ordering::SeqCst));
+        assert!(
+            !mounts_started.load(Ordering::SeqCst),
+            "in-flight upload must delay mount teardown"
+        );
+        assert!(!upload.is_finished());
+
+        ftp.control.release_upload_reply.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(5), upload)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((result.completed, result.failed), (1, 0));
+        assert_eq!(
+            ftp.control.received.lock().unwrap()[0].1,
+            b"folder upload payload"
+        );
+
+        tokio::select! {
+            entered = mounts_waiting => entered.unwrap(),
+            outcome = &mut teardown => panic!("teardown exited before reaching mounts: {outcome:?}"),
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                panic!("mount teardown did not start once the upload settled");
+            }
+        }
+        let refused = upload_folder(
+            app.handle().clone(),
+            app.state(),
+            app.state(),
+            params(source.path().to_string_lossy().into_owned()),
+        )
+        .await
+        .expect_err("the real command must refuse once teardown owns EXITING");
+        assert!(refused.contains("quitting"), "{refused}");
+        assert_eq!(ftp.control.received.lock().unwrap().len(), 1);
+        release_mounts.notify_one();
+        assert!(teardown.await.unwrap());
+    }
+
+    /// CodeRabbit review 6213152952 (lib.rs:17643): an older page-reload
+    /// cleanup running late must never cancel a newer page's prepared quit.
+    #[tokio::test]
+    async fn older_reload_cleanup_does_not_cancel_newer_page_prepared_quit() {
+        let _serial = TEST_SERIALIZE.lock().await;
+        BACKGROUND_SYNC_RUNNING.store(false, Ordering::SeqCst);
+        *BACKGROUND_SYNC_HANDLE.lock().await = BackgroundSyncSlot::default();
+        *PREPARED_QUIT.lock().await = None;
+
+        let gen1 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen2 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(gen2 > gen1);
+
+        // Prepare quit on page generation 2.
+        prepare_quit_state(std::time::Duration::from_secs(2))
+            .await
+            .expect("prepare on gen2 succeeds");
+        assert!(PREPARED_QUIT.lock().await.is_some());
+        assert!(CloudSyncGuard::acquire().is_none(), "guard held by gen2");
+
+        // Late cleanup for gen1 arrives after gen2 prepared quit -> must NOT cancel gen2!
+        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restarts_c = Arc::clone(&restarts);
+        let cancelled = cancel_prepared_quit_for_page_loss(gen1, move |_| {
+            let r = restarts_c.clone();
+            async move {
+                r.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), String>(())
+            }
+        })
+        .await;
+        assert!(
+            !cancelled,
+            "older cleanup must not cancel newer prepared quit"
+        );
+        assert_eq!(restarts.load(Ordering::SeqCst), 0);
+        assert!(
+            PREPARED_QUIT.lock().await.is_some(),
+            "gen2 prepared quit must remain intact"
+        );
+        assert!(
+            CloudSyncGuard::acquire().is_none(),
+            "CloudSyncGuard must remain held by gen2"
+        );
+
+        // Cleanup for gen3 (newer than gen2) DOES cancel gen2 cleanly.
+        let gen3 = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = cancel_prepared_quit_for_page_loss(gen3, |_| async { Ok::<(), String>(()) }).await;
+        assert!(PREPARED_QUIT.lock().await.is_none());
+        assert!(CloudSyncGuard::acquire().is_some());
+    }
 }
 
 #[tauri::command]
@@ -24544,26 +28958,84 @@ fn write_oauth_app<S: profile_import_plan::SecretSlots>(
     profile_import_plan::apply_secret_writes(slots, writes).map(|_| ())
 }
 
+/// Resolve a launch secret handle in this process: the cleartext secret of a
+/// launch URL never crosses IPC. `target` is the connection the link named
+/// (`protocol`, `server`, `port`, `username`, optional `providerId` and
+/// `options`), the same fields the connect sends back.
+fn resolve_launch_secret_handle(
+    handle: &str,
+    target: &serde_json::Value,
+) -> Result<String, String> {
+    let text = |key: &str| target.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let protocol = text("protocol").to_string();
+    let server = text("server").to_string();
+    let username = text("username").to_string();
+    let port = target.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+    let provider_id = target.get("providerId").and_then(|v| v.as_str());
+    let options: std::collections::BTreeMap<String, serde_json::Value> = target
+        .get("options")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|err| err.to_string())?
+        .unwrap_or_default();
+    let destination = crate::open_request::launch_destination(
+        &protocol,
+        &server,
+        port,
+        &username,
+        provider_id,
+        &options,
+    )?;
+    Ok(
+        crate::launch_url::launch_secret::resolve(handle, &protocol, &destination, &username)?
+            .secret,
+    )
+}
+
 #[tauri::command]
 async fn store_credential(
     webview: tauri::Webview,
     account: String,
     password: String,
+    expected_user_id: Option<i64>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
 ) -> Result<(), String> {
     only_main_window(webview.label(), "store_credential")?;
+    // A launch handle resolves here, in this process: the cleartext secret of
+    // a launch URL never crosses IPC, the webview passes only the handle and
+    // the connection the link named. Both a cleartext password and a handle
+    // together are refused.
+    let password = match secret_handle.as_deref().filter(|h| !h.is_empty()) {
+        Some(handle) => {
+            if !password.is_empty() {
+                return Err("pass either password or secretHandle, not both".to_string());
+            }
+            let target =
+                launch_target.ok_or_else(|| "secretHandle requires launchTarget".to_string())?;
+            resolve_launch_secret_handle(handle, &target)?
+        }
+        None => password,
+    };
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    // Dual-write. The vault is written for every key (source of truth +
-    // fallback); `server_*` (MUV-3) and `ai_apikey_*` (MUV-5) keys are also
-    // mirrored into the active user's partition by the prefix classifier, as
-    // are the four per-profile overlay secret prefixes. OAuth
-    // and GitHub tokens stay vault-only on this generic path: they are mirrored
-    // by their own type-explicit call-sites (MUV-4/5).
+    // Partition-aware write. Private tokens (`private_token_type`, including
+    // `filen_api_key_*` and `aws_session_token_*`) owned by a non-owner
+    // account write strictly to that account's partition without touching the
+    // shared vault. The legacy owner and MUV-3/MUV-5 keys (`server_*`,
+    // `ai_apikey_*`, and the four per-profile overlay secret prefixes) write
+    // the vault and mirror into the active user's partition. Unclassified keys
+    // stay vault-only on this generic path.
     // The vault write may wait for another process's lock: keep it off the
     // async workers. The account is the one active now, not when the blocking
     // job runs or its write gets the lock.
     let user_id = user_partitions::active_user_for_save()
         .map_err(|e| format!("Failed to store credential: {}", e))?;
+    // A caller that read the data it pairs this secret with under one account
+    // passes that account here: when the active one changed since, refuse
+    // instead of writing the secret into the new account's partition.
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::store_credential_dual_as(&store, user_id, &account, &password)
     })
@@ -24577,7 +29049,10 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
     only_main_window(webview.label(), "get_credential")?;
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    if account.starts_with("server_") || account.starts_with("ai_apikey_") {
+    if account.starts_with("server_")
+        || account.starts_with("ai_apikey_")
+        || user_partitions::private_token_type(&account).is_some()
+    {
         let secret = user_partitions::resolve_active_credential_owner_aware(&store, &account)
             .map_err(|e| format!("Failed to get credential: {}", e))?
             .ok_or_else(|| {
@@ -24594,26 +29069,92 @@ async fn get_credential(webview: tauri::Webview, account: String) -> Result<Stri
     }
 }
 
+/// File > Connect to URL... "Save to My Servers": store the profile list and
+/// the vault credential in ONE backend step, bound to the account and the
+/// revision the frontend read. Either both land or neither does: a refused
+/// write (account switch, stale revision, vault failure) preserves the
+/// previous profile and credential exactly as they were. The credential may
+/// arrive as a launch handle, resolved here in this process like in
+/// `store_credential`, so no cleartext secret crosses IPC.
 #[tauri::command]
-async fn delete_credential(webview: tauri::Webview, account: String) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)] // The GUI save dialog's fields travel as one approved request.
+async fn save_launch_url_profile_atomic(
+    webview: tauri::Webview,
+    app: tauri::AppHandle,
+    profiles: Vec<serde_json::Value>,
+    credential_account: Option<String>,
+    credential_secret: Option<String>,
+    secret_handle: Option<String>,
+    launch_target: Option<serde_json::Value>,
+    expected_user_id: Option<i64>,
+    expected_revision: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    only_main_window(webview.label(), "save_launch_url_profile_atomic")?;
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to save profile: {e}"))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
+    let secret = match credential_account.as_deref().filter(|a| !a.is_empty()) {
+        Some(_) => match (
+            credential_secret.as_deref().filter(|s| !s.is_empty()),
+            secret_handle.as_deref().filter(|h| !h.is_empty()),
+            launch_target,
+        ) {
+            (Some(secret), _, _) => secret.to_string(),
+            (None, Some(handle), Some(target)) => resolve_launch_secret_handle(handle, &target)?,
+            _ => {
+                return Err(
+                    "a credential needs credentialSecret or secretHandle with launchTarget"
+                        .to_string(),
+                )
+            }
+        },
+        None => String::new(),
+    };
+    let credential = credential_account
+        .filter(|a| !a.is_empty())
+        .map(|account| (account, secret));
+    user_partitions::user_partitions_save_profiles_and_credential(
+        app,
+        profiles,
+        credential,
+        expected_user_id,
+        expected_revision,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn delete_credential(
+    webview: tauri::Webview,
+    account: String,
+    expected_user_id: Option<i64>,
+) -> Result<(), String> {
     only_main_window(webview.label(), "delete_credential")?;
     let store = credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "STORE_NOT_READY".to_string())?;
-    delete_credential_for_active_account(store, account).await
+    // Like store_credential: a caller that read the data under one account
+    // passes it here, and an account that changed since is refused instead of
+    // deleting from the wrong partition. The checked account is passed on to
+    // the deletion itself, which must not read the active account again: a
+    // switch between the two reads would delete from the new account.
+    let user_id = user_partitions::active_user_for_save()
+        .map_err(|e| format!("Failed to delete credential: {}", e))?;
+    user_partitions::credential_write_user_guard(user_id, expected_user_id)?;
+    delete_credential_for_active_account(store, account, user_id).await
 }
 
-/// Dual-delete. Removes from the vault and, best-effort, the active user's
+/// Dual-delete. Removes from the vault and, best-effort, the account's
 /// partition copy, which readers prefer to the vault. Not a mass purge
-/// (that is MUV-6). The account is the one active now, whatever the key:
-/// the call-sites that mirror with an explicit type (OAuth, Jottacloud)
-/// are not prefix-classified, and a copy left behind is read first. A lookup
-/// that fails is an error before either copy changes, never no account.
+/// (that is MUV-6). `user_id` is the account `delete_credential` just checked
+/// against `expected_user_id`: it is used as is, never read again. The
+/// call-sites that mirror with an explicit type (OAuth, Jottacloud) are not
+/// prefix-classified, and a copy left behind is read first. A lookup that
+/// fails is an error before either copy changes, never no account.
 async fn delete_credential_for_active_account(
     store: credential_store::CredentialStore,
     account: String,
+    user_id: Option<i64>,
 ) -> Result<(), String> {
-    let user_id = user_partitions::active_user_id_for_write()
-        .map_err(|e| format!("Failed to delete credential: {}", e))?;
     tauri::async_runtime::spawn_blocking(move || {
         user_partitions::delete_credential_dual_as(&store, user_id, &account)
     })
@@ -24888,9 +29429,7 @@ pub(crate) fn copy_profile_secrets_for(
             // Owner-aware: a shared vault entry under the same key may be another
             // account's (an imported profile keeps its id), so only the proven
             // legacy owner falls back to it.
-            Some(user) => {
-                user_partitions::resolve_credential_for_user_owner_aware(store, user, key)
-            }
+            Some(user) => profile_secret_copy::read_owner_aware_secret(store, user, key),
             None => profile_secret_copy::read_vault_secret(store, key),
         },
         |base, target_key, value| {
@@ -24904,6 +29443,11 @@ pub(crate) fn copy_profile_secrets_for(
                 .map_err(|error| error.to_string());
             }
             match (user_id, profile_secret_copy::copied_secret_type(base)) {
+                (Some(user), Some(kind)) if kind == "filen_api_key" => {
+                    user_partitions::store_signed_in_credential_for_user_typed_dual(
+                        store, user, target_key, kind, value,
+                    )
+                }
                 (Some(user), Some(kind)) => user_partitions::store_credential_for_user_typed_dual(
                     store, user, target_key, kind, value,
                 ),
@@ -25110,6 +29654,110 @@ mod copy_profile_secrets_for_tests {
                 "{key}"
             );
         }
+    }
+
+    /// MAY-06 regression: verified Filen API keys written by bridge import or
+    /// profile duplication for a non-owner account carry the sign-in stamp so
+    /// they survive private-token alignment even when the legacy owner holds a
+    /// profile with the same id.
+    #[test]
+    fn imported_and_duplicated_filen_api_keys_survive_realignment_on_shared_profile_id() {
+        let env = Accounts::new();
+        let owner_profile = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": id,
+                "protocol": "filen",
+                "host": "filen.io",
+                "port": 443,
+                "username": "a@example.test",
+            })
+        };
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.owner,
+            &[owner_profile("srv_imp"), owner_profile("srv_dup")],
+        )
+        .unwrap();
+        user_partitions::cli_replace_server_profiles_for_user(
+            &env.store,
+            env.other,
+            &[
+                owner_profile("srv_src"),
+                owner_profile("srv_imp"),
+                owner_profile("srv_dup"),
+            ],
+        )
+        .unwrap();
+        // Legacy owner holds its own keys in the shared vault for both shared ids.
+        env.store
+            .store("filen_api_key_srv_imp", "OWNER-IMP-KEY")
+            .unwrap();
+        env.store
+            .store("filen_api_key_srv_dup", "OWNER-DUP-KEY")
+            .unwrap();
+
+        // Non-owner B imports srv_imp and duplicates srv_src -> srv_dup.
+        bridge_commands::store_bridge_import_secret_for_user(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_imp",
+            "BOB-IMP-KEY",
+        )
+        .unwrap();
+        user_partitions::store_credential_dual_as(
+            &env.store,
+            Some(env.other),
+            "filen_api_key_srv_src",
+            "BOB-DUP-KEY",
+        )
+        .unwrap();
+        copy_profile_secrets_for(&env.store, Some(env.other), "srv_src", "srv_dup", None).unwrap();
+
+        // Force a full private-token + Filen realignment pass for account B.
+        {
+            let conn = user_partitions::open_or_init_cli().unwrap();
+            conn.execute(
+                "DELETE FROM global_state WHERE key IN (?1, ?2)",
+                rusqlite::params![
+                    format!("private_tokens_aligned_{}", env.other),
+                    format!("filen_api_keys_aligned_{}", env.other),
+                ],
+            )
+            .unwrap();
+        }
+        user_partitions::init_or_migrate_cli(&env.store).unwrap();
+
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_imp",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-IMP-KEY".to_string()),
+            "imported non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_dup",
+            )
+            .unwrap()
+            .map(|v| v.to_string()),
+            Some("BOB-DUP-KEY".to_string()),
+            "duplicated non-owner Filen key on shared id must survive alignment"
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_imp").ok().as_deref(),
+            Some("OWNER-IMP-KEY")
+        );
+        assert_eq!(
+            env.store.get("filen_api_key_srv_dup").ok().as_deref(),
+            Some("OWNER-DUP-KEY")
+        );
     }
 
     #[test]
@@ -25381,6 +30029,121 @@ mod copy_profile_secrets_for_tests {
         );
     }
 
+    /// CodeRabbit r4931246070: a pre-4.2.9 Filen key of an account other
+    /// than the legacy owner waits in the shared vault while profile tags are
+    /// pending, and the account's owner-aware read finds nothing. The copy
+    /// fails with nothing written, instead of reporting the key as absent and
+    /// leaving a duplicate no later alignment gives a key. Red if the copy
+    /// reports `filen_api_key -> false`.
+    #[test]
+    fn a_duplicate_of_a_filen_key_awaiting_alignment_is_refused() {
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        let error = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        )
+        .unwrap_err();
+        assert!(
+            error.ends_with(profile_secret_copy::FILEN_KEY_AWAITS_ALIGNMENT),
+            "{error}"
+        );
+        assert_eq!(rows_of(env.other, "filen_api_key_srv_pre_copy"), 0);
+        assert!(env.store.get("filen_api_key_srv_pre_copy").is_err());
+        assert_eq!(
+            env.store.get(key).ok().as_deref(),
+            Some("PRE-UPGRADE-KEY"),
+            "the source key stays for its alignment"
+        );
+    }
+
+    /// CodeRabbit on e387d05e5: the alignment check of a duplicate's source
+    /// Filen key may itself complete the account's alignment. A key moved
+    /// into the account's partition between that check and the read is
+    /// copied, not taken for absent nor refused. Red if the read comes
+    /// before the check.
+    #[test]
+    fn a_filen_key_aligned_between_the_check_and_the_read_is_copied() {
+        // Runs for every source key the copy reads: only the Filen key moves.
+        fn complete_alignment(store: &CredentialStore, user: i64, key: &str) {
+            if !key.starts_with("filen_api_key_") {
+                return;
+            }
+            user_partitions::open_or_init_cli()
+                .unwrap()
+                .execute_batch(&format!(
+                    "DELETE FROM global_state WHERE key LIKE 'profile_tags_pending_%';
+                     INSERT OR REPLACE INTO global_state(key, value, updated_at)
+                     VALUES ('filen_api_keys_aligned_{user}', '1', 0);"
+                ))
+                .unwrap();
+            user_partitions::store_signed_in_credential_for_user_typed_dual(
+                store,
+                user,
+                key,
+                "filen_api_key",
+                "PRE-UPGRADE-KEY",
+            )
+            .unwrap();
+            // A pass the write itself ran may have removed it already.
+            let _ = store.delete(key);
+            assert!(store.get(key).is_err(), "the vault let go of the key");
+        }
+        let env = Accounts::new();
+        let key = "filen_api_key_srv_pre";
+        env.store.store(key, "PRE-UPGRADE-KEY").unwrap();
+        user_partitions::open_or_init_cli()
+            .unwrap()
+            .execute_batch(&format!(
+                "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{other}';
+                 INSERT INTO global_state(key, value, updated_at)
+                 VALUES ('profile_tags_pending_{owner}', '1', 0);",
+                other = env.other,
+                owner = env.owner,
+            ))
+            .unwrap();
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ
+            .with(|between| between.set(Some(complete_alignment)));
+        let copied = copy_profile_secrets_for(
+            &env.store,
+            Some(env.other),
+            "srv_pre",
+            "srv_pre_copy",
+            Some("filen"),
+        );
+        profile_secret_copy::BETWEEN_ALIGNMENT_CHECK_AND_READ.with(|between| between.set(None));
+        assert_eq!(copied.unwrap().get("filen_api_key"), Some(&true));
+        assert_eq!(
+            user_partitions::resolve_credential_for_user_owner_aware(
+                &env.store,
+                env.other,
+                "filen_api_key_srv_pre_copy"
+            )
+            .unwrap()
+            .map(|value| value.to_string())
+            .as_deref(),
+            Some("PRE-UPGRADE-KEY")
+        );
+        assert!(
+            env.store.get("filen_api_key_srv_pre_copy").is_err(),
+            "the copy stays out of the shared vault"
+        );
+    }
+
     #[test]
     fn a_duplicated_oauth_token_stays_private_to_its_account() {
         let env = Accounts::new();
@@ -25475,23 +30238,17 @@ async fn unlock_credential_store(
     state: State<'_, master_password::MasterPasswordState>,
     totp_state: State<'_, totp::TotpState>,
 ) -> Result<(), String> {
-    // Step 0: Check throttle (M69: brute-force protection)
-    if let Err(wait_secs) = state.check_throttle() {
-        return Err(format!("THROTTLED:{}", wait_secs));
-    }
-
-    // A2-08: Step 1: Verify master password WITHOUT caching vault key.
-    // The vault key is only cached after TOTP verification succeeds.
+    // A2-08: Verify master password WITHOUT caching vault key.
+    // The vault key is only cached after TOTP verification succeeds. The
+    // wrong-password throttle (M69) is the credential store's, shared with
+    // every other check of the master password.
     let (vault_path, mut vault_key) =
         match credential_store::CredentialStore::verify_master(&password) {
-            Ok(result) => {
-                state.reset_throttle();
-                result
+            Ok(result) => result,
+            Err(credential_store::CredentialError::Throttled(wait_secs)) => {
+                return Err(format!("THROTTLED:{}", wait_secs));
             }
-            Err(e) => {
-                state.record_failed_attempt();
-                return Err(e.to_string());
-            }
+            Err(e) => return Err(e.to_string()),
         };
 
     let totp_secret =
@@ -27258,7 +32015,11 @@ pub(crate) fn redact_imported_server(
     // outside `prepare_import`.
     let mut sanitized_options = s.options.clone();
     let _ = extract_and_strip_inline_s3_session_token(&mut sanitized_options);
-    serde_json::json!({
+    let dav_answer = s
+        .jianguoyun_dav_folder
+        .as_deref()
+        .and_then(jianguoyun_dav_folder::answer_value);
+    let mut profile = serde_json::json!({
         "id": s.id,
         "name": s.name,
         "host": s.host,
@@ -27302,7 +32063,20 @@ pub(crate) fn redact_imported_server(
         // only reads `server_modes_<id>` when this is true, and finds the
         // creds restored above (or prompts normally if the export omitted them).
         "persistModeCredentials": s.persist_mode_credentials,
-    })
+        // The Jianguoyun `dav` probe answer is a fact about the server
+        // account: it round-trips like the overlay binding, and a profile
+        // without one emits no key at all, so an overwrite keeps the stored
+        // answer instead of writing a null over it. Only the two answers the
+        // probe writes pass: any other value (a backup can carry a secret in
+        // any field) is dropped as if absent, never echoed to the webview.
+        "jianguoyunDavFolder": dav_answer,
+    });
+    if dav_answer.is_none() {
+        if let Some(object) = profile.as_object_mut() {
+            object.remove("jianguoyunDavFolder");
+        }
+    }
+    profile
 }
 
 // ============ Full Keystore Export/Import =====
@@ -27668,8 +32442,8 @@ async fn mount_save_config(
 
 #[tauri::command]
 async fn mount_delete_config(id: String) -> Result<(), String> {
-    let _ = mount_manager::stop_mount(&id).await;
-    mount_manager::delete_config(&id)
+    // Keeps the saved configuration when the mount is still running (7AOzGG).
+    mount_manager::stop_and_delete_config(&id).await
 }
 
 #[tauri::command]
@@ -28183,6 +32957,112 @@ mod per_profile_vault_keys_tests {
                 "transient auth must not be duplicated"
             );
             assert!(deleted.contains(&key), "transient auth must be purged");
+        }
+    }
+
+    /// The Jianguoyun `dav` probe answer is a fact about the server account:
+    /// an imported profile carries it into the stored list unchanged.
+    #[test]
+    fn import_keeps_the_jianguoyun_dav_folder_answer() {
+        let server = crate::profile_export::ServerProfileExport {
+            id: "srv_dav".to_string(),
+            name: "Dav".to_string(),
+            host: "https://dav.jianguoyun.com/dav".to_string(),
+            port: 443,
+            username: "a@b.c".to_string(),
+            protocol: Some("webdav".to_string()),
+            jianguoyun_dav_folder: Some("present".to_string()),
+            ..Default::default()
+        };
+        let restored = super::restored_import_secrets(
+            std::slice::from_ref(&server),
+            &std::collections::HashMap::new(),
+        );
+        let profile = super::redact_imported_server(&server, &restored);
+        assert_eq!(profile["jianguoyunDavFolder"], "present");
+        let mut list = vec![serde_json::json!({"id": "other"})];
+        crate::profile_import_plan::lay_import_over(&mut list, std::slice::from_ref(&profile));
+        assert_eq!(list[1]["jianguoyunDavFolder"], "present");
+        // An overwrite of a profile that already has the answer keeps the
+        // file's value, like every other top-level field.
+        let mut existing = vec![serde_json::json!({
+            "id": "srv_dav",
+            "jianguoyunDavFolder": "absent",
+        })];
+        let mut overwritten = profile.clone();
+        overwritten["importOutcome"] = serde_json::json!("overwritten");
+        crate::profile_import_plan::lay_import_over(
+            &mut existing,
+            std::slice::from_ref(&overwritten),
+        );
+        assert_eq!(existing[0]["jianguoyunDavFolder"], "present");
+        // A profile the probe never answered emits no key at all, never a
+        // null an overwrite could write over a stored answer.
+        let silent = super::redact_imported_server(
+            &crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: None,
+                ..Default::default()
+            },
+            &restored,
+        );
+        assert!(silent.get("jianguoyunDavFolder").is_none(), "{silent}");
+    }
+
+    /// A backup can carry anything in `jianguoyunDavFolder`: only the two
+    /// answers the probe writes pass the import. A credential-shaped value
+    /// reaches neither the preview returned to the webview nor the stored
+    /// list, and an overwrite with it keeps the stored answer, as a missing
+    /// one does.
+    #[test]
+    fn import_drops_a_jianguoyun_dav_folder_value_that_is_not_an_answer() {
+        let secret = "backup-password-that-must-never-reach-the-webview";
+        let restored = super::restored_import_secrets(&[], &std::collections::HashMap::new());
+        for value in [secret, "PRESENT", "", "present "] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                name: "Dav".to_string(),
+                host: "https://dav.jianguoyun.com/dav".to_string(),
+                port: 443,
+                username: "a@b.c".to_string(),
+                protocol: Some("webdav".to_string()),
+                jianguoyun_dav_folder: Some(value.to_string()),
+                ..Default::default()
+            };
+            let preview = super::redact_imported_server(&server, &restored);
+            assert!(preview.get("jianguoyunDavFolder").is_none(), "{value:?}");
+            assert!(!preview.to_string().contains(secret));
+            // The stored profile is the same connection the backup names, so
+            // the overwrite keeps its answer as a missing one would (an
+            // overwrite that moves the target drops it: review on #1712, I4365).
+            let mut current = preview.clone();
+            current["jianguoyunDavFolder"] = serde_json::json!("present");
+            let mut stored = vec![current];
+            let mut overwritten = preview.clone();
+            overwritten["importOutcome"] = serde_json::json!("overwritten");
+            crate::profile_import_plan::lay_import_over(
+                &mut stored,
+                std::slice::from_ref(&overwritten),
+            );
+            assert_eq!(stored[0]["jianguoyunDavFolder"], "present", "{value:?}");
+            assert!(!serde_json::to_string(&stored).unwrap().contains(secret));
+        }
+        // The two real answers pass unchanged.
+        for answer in ["present", "absent"] {
+            let server = crate::profile_export::ServerProfileExport {
+                id: "srv_dav".to_string(),
+                jianguoyun_dav_folder: Some(answer.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                super::redact_imported_server(&server, &restored)["jianguoyunDavFolder"],
+                answer
+            );
         }
     }
 
@@ -28720,7 +33600,51 @@ mod linux_renderer_tests {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 // The self-test build exits before the app: the rest of `run` is not reached.
 #[cfg_attr(feature = "page-load-selftest", allow(unreachable_code))]
+/// Every (item id, accelerator) the initial native menu binds. One
+/// accelerator must map to exactly one command: on Windows muda builds the
+/// accelerator table from a HashMap and a duplicate resolves to an arbitrary
+/// item, on macOS to the first in menu order, so a shortcut shared by two
+/// items silently steals one of the two features. The `accel` wrapper in
+/// `run` reads this table (and drops the accelerators on Linux, where the
+/// desktop's own shortcut system owns them); `menu_accelerator_tests` pins
+/// the one-to-one mapping.
+const INITIAL_MENU_ACCELERATORS: &[(&str, &str)] = &[
+    ("quit", "CmdOrCtrl+Q"),
+    ("settings", "CmdOrCtrl+,"),
+    ("refresh", "CmdOrCtrl+R"),
+    ("shortcuts", "F1"),
+    ("new_folder", "CmdOrCtrl+N"),
+    ("connect_url", "CmdOrCtrl+L"),
+    ("toggle_debug_mode", "CmdOrCtrl+Shift+F12"),
+    ("rename", "F2"),
+    ("delete", "Delete"),
+    ("toggle_devtools", "CmdOrCtrl+Shift+D"),
+    ("toggle_editor", "CmdOrCtrl+1"),
+    ("toggle_terminal", "CmdOrCtrl+2"),
+    ("toggle_agent", "CmdOrCtrl+3"),
+    ("toggle_aerofile", "CmdOrCtrl+Shift+A"),
+    ("toggle_theme", "CmdOrCtrl+T"),
+];
+
+/// The accelerator the initial menu binds to `id`, from
+/// [`INITIAL_MENU_ACCELERATORS`].
+fn initial_menu_accelerator(id: &str) -> Option<&'static str> {
+    INITIAL_MENU_ACCELERATORS
+        .iter()
+        .find(|(item, _)| *item == id)
+        .map(|(_, accel)| *accel)
+}
+
 pub fn run() {
+    // WinRT activation arguments are returned only on the FIRST call of the
+    // process, so record the StartupTask activation kind before anything else
+    // (single-instance plugin, window builder, any other WinRT activation code).
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        // is_packaged is a cached GetCurrentPackageFullName size query (no
+        // WinRT): classic MSI/NSIS/portable launches never touch AppInstance.
+        store_startup_task::record_activation_kind_early();
+    }
     // The WKWebView page-load self-test (U11): a build made with this
     // feature (CI, on demand) runs it on the main thread and exits. Never in
     // a release build.
@@ -28730,10 +33654,6 @@ pub fn run() {
     if file_associations::handle_uninstall_history_arg() {
         return;
     }
-    #[cfg(not(target_os = "linux"))]
-    use tauri::menu::IconMenuItem;
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-
     // Pin the rustls CryptoProvider for this (GUI) process before any TLS
     // connector is built. See `install_crypto_provider`.
     debug_assert!(
@@ -28870,7 +33790,7 @@ pub fn run() {
     // UI due to ATS (App Transport Security) blocking plain HTTP in WKWebView.
     // See docs/dev/platform/MACOS-UNIFIED-AUDIT-2026-03-30.md
     #[cfg(target_os = "linux")]
-    let port: u16 = 14321;
+    let port: u16 = UI_PORT;
     #[cfg(target_os = "linux")]
     let localhost_nonce = uuid::Uuid::new_v4().to_string();
 
@@ -28906,6 +33826,11 @@ pub fn run() {
                 // INFO (`write_command; command=Auth(...)`, raw Hello bytes),
                 // a dozen lines on every start; its warnings and errors stay.
                 .filter(|metadata| gui_log_admits(metadata.target(), metadata.level()))
+                // The plugin defaults (40 KB, KeepOne) delete the whole file
+                // at every rotation: see GUI_LOG_MAX_FILE_SIZE and
+                // gui_log_rotation (archives are pruned by our own pruner).
+                .max_file_size(GUI_LOG_MAX_FILE_SIZE)
+                .rotation_strategy(gui_log_rotation())
                 // Stdout, the log file and the Webview fan-out (the `log://log`
                 // event consumed by the in-app DebugPanel).
                 .targets(
@@ -28949,8 +33874,6 @@ pub fn run() {
                 .build(),
         )
         .setup(move |app| {
-            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
-
             // Bridge `tracing::*` events to the `log` facade so the
             // tauri-plugin-log Webview target picks them up too. Without this
             // bridge every provider that uses `tracing::info!` (S3, WebDAV,
@@ -28959,6 +33882,10 @@ pub fn run() {
             // subscriber is already installed (unlikely in our setup) we
             // silently keep the existing one.
             let _ = tracing::subscriber::set_global_default(TracingToLogBridge);
+
+            // The plugin keeps every rotated GUI log (KeepAll): prune them
+            // ourselves, strictly by name, now and then hourly.
+            spawn_gui_log_pruner(gui_log_dir(app.handle()));
 
             // Replay the compositing decision taken before this logger existed
             // (see `linux_egl::log_decision`): which path WebKit took is the
@@ -28972,6 +33899,12 @@ pub fn run() {
             // (e.g. the MEGAcmd warmup notice in the provider layer) can emit
             // frontend events without threading a handle through every call.
             crate::app_events::register_app_handle(app.handle().clone());
+
+            // Heal Cloud Filter sync roots owned by AeroFTP (tracker #237): in
+            // the Store package no root is registered, but a root left behind by
+            // an unpackaged 4.2.x install must be removed. Foreign roots are
+            // never touched. Off the startup critical path.
+            tauri::async_runtime::spawn(sync_badge::heal_cloud_roots_on_startup());
 
             // Remove staging leftovers of a crash or a killed transfer from
             // the on-disk scratch folder: since #1199 the crypt and compress
@@ -29027,11 +33960,13 @@ pub fn run() {
             }
             // The origin is ours from here on: release builds on Linux just
             // verified it, and the others have no shared origin to check. A
-            // second launch that came during the check is handled now.
-            let kept = second_launch_gate().own();
-            if let Some((argv, cwd)) = kept {
-                handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
-            }
+            // cold "Extract here" mode is published as the gate opens, so a
+            // launch let through from now on boots the main window it needs.
+            // A second launch that came during the check is handled below,
+            // once the windows of this launch exist.
+            let early_args: Vec<String> = std::env::args().collect();
+            let extract = parse_extract_intent(&early_args);
+            let kept = own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE);
 
             // OS "Extract here / to folder" verb on a COLD launch (no instance was
             // running): open ONLY the dedicated extract window and skip the rest of
@@ -29040,857 +33975,21 @@ pub fn run() {
             // extract.html webview needs. The process exits when that window closes.
             // Subsequent launches while running are handled by the single-instance
             // hook above. This is the Option B "skip the heavy boot" short-circuit.
-            {
-                let early_args: Vec<String> = std::env::args().collect();
-                if let Some((mode, path)) = parse_extract_intent(&early_args) {
-                    open_extract_window(app.handle(), &mode, &path);
-                    return Ok(());
+            if let Some((mode, path)) = extract {
+                open_extract_window(app.handle(), &mode, &path);
+                if let Some((argv, cwd)) = kept {
+                    handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
                 }
+                return Ok(());
+            }
+            if let Some((argv, cwd)) = kept {
+                handle_second_launch(&argv, &cwd, &mut AppSecondLaunch(app.handle()));
             }
 
-            // Ensure AppConfig directory exists with restricted permissions (0700).
-            // In portable mode this resolves to <exe-dir>/data/config; otherwise
-            // to the OS-native app config dir.
-            if let Ok(config_dir) = portable::app_config_dir(app.handle()) {
-                let _ = std::fs::create_dir_all(&config_dir);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &config_dir,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-            }
-
-            // Initialize Chat History SQLite database
-            match chat_history::init_db(app.handle()) {
-                Ok(conn) => {
-                    if let Err(e) = chat_history::migrate_from_json(&conn, app.handle()) {
-                        log::warn!("Chat history migration failed: {e}");
-                    }
-                    app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Chat history DB init failed: {e}");
-                    // Fallback: in-memory DB so commands don't panic
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = chat_history::init_db_schema(&conn);
-                    app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize the additive multi-user partition DB. Migration needs
-            // an unlocked credential vault, so startup only creates/validates
-            // schema; commands run the idempotent legacy import when possible.
-            if let Err(e) = user_partitions::init_empty_db(app.handle()) {
-                log::error!("User partitions DB init failed: {e}");
-            }
-
-            // Initialize File Tags SQLite database
-            match file_tags::init_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("File tags DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = file_tags::init_db_schema(&conn);
-                    app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Agent Memory SQLite database
-            match agent_memory_db::init_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Agent memory DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = agent_memory_db::init_db_schema(&conn);
-                    app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Speed Test History SQLite database
-            match speedtest::init_history_db(app.handle()) {
-                Ok(conn) => {
-                    app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
-                }
-                Err(e) => {
-                    log::error!("Speed test history DB init failed: {e}");
-                    let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                    let _ = speedtest::init_history_schema(&conn);
-                    app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
-                }
-            }
-
-            // Initialize Vault History SQLite database
-            {
-                let config_dir = portable::app_config_dir(app.handle()).unwrap_or_default();
-                let db_path = config_dir.join("vault_history.db");
-                match rusqlite::Connection::open(&db_path) {
-                    Ok(conn) => {
-                        if let Err(e) = vault_history::init_db(&conn) {
-                            log::error!("Vault history schema init failed: {e}");
-                        }
-                        // Restrict the unencrypted history DB to the owner (CLAUDE-AV-023).
-                        vault_history::harden_db_file(&db_path);
-                        app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
-                    }
-                    Err(e) => {
-                        log::error!("Vault history DB open failed: {e}");
-                        let conn =
-                            rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
-                        if let Err(e2) = vault_history::init_db(&conn) {
-                            log::error!("Vault history in-memory schema init failed: {e2}");
-                        }
-                        app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
-                    }
-                }
-            }
-
-            // Start mount watcher: emits 'volumes-changed' events instead of 5s polling
-            filesystem::start_mount_watcher(app.handle().clone());
-            // Portable MTP/WPD devices: debounced 'mtp-devices-changed' (Windows WPD
-            // wake; no-op elsewhere). Separate from lettered-volume LAST_DRIVE_MASK.
-            providers::mtp::start_mtp_device_watcher(app.handle().clone());
-
-            // Proactive AeroVault overlay sweeper: polls every OVERLAY_SWEEPER_INTERVAL_SECS,
-            // evicts sessions past their idle timeout and emits `aerovault-overlay-expired`
-            // so the frontend can drop overlay state without waiting for the next user action.
-            {
-                let overlay_sessions = app.state::<AeroVaultOverlayState>().sessions_handle();
-                let app_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-                        OVERLAY_SWEEPER_INTERVAL_SECS,
-                    ));
-                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        ticker.tick().await;
-                        let expired = {
-                            let mut sessions = overlay_sessions.lock().await;
-                            drain_expired_overlay_sessions(&mut sessions, Instant::now())
-                        };
-                        for (session_id, source) in expired {
-                            let _ = app_handle.emit(
-                                "aerovault-overlay-expired",
-                                serde_json::json!({
-                                    "session_id": session_id,
-                                    "source": source,
-                                }),
-                            );
-                        }
-                    }
-                });
-            }
-
-            // Local panel filesystem watcher state (one watcher slot, swapped on path change)
-            app.manage(local_panel_watcher::LocalPanelWatcherState::default());
-
-            // === Main window ===
-            // Built programmatically (not via tauri.conf.json) so the URL can
-            // be platform-specific and the window is created AFTER the UI
-            // server ownership check, with the final URL up-front and no
-            // post-creation navigation.
-            //
-            // On Linux production we load directly from the localhost server
-            // because WebKitGTK has historically had rendering issues with
-            // `tauri://` for Monaco, xterm.js and iframes; serving via HTTP
-            // avoids them entirely. Keeping `http://127.0.0.1:14321` as the
-            // webview origin also means upgrades from older AeroFTP releases
-            // preserve every localStorage/IndexedDB value (theme, local tabs,
-            // recent paths, etc.), which are origin-scoped in WebKit.
-            //
-            // Tauri is pinned to 2.11.0 in Cargo.toml, and the reason is not
-            // the one stated here before: 2.11.1 did not introduce a check
-            // that classifies `http://127.0.0.1:*` as remote. Comparing the
-            // two crate sources, the only edit to `is_local_url()` is inside
-            // the Windows/Android cfg, and neither version ever compares the
-            // host to 127.0.0.1. `is_local_url()` already returned false for
-            // this origin under 2.11.0, because `get_app_url()` yields
-            // `tauri://localhost` when `frontendDist` is a directory; what
-            // 2.11.1 changed is that the IPC gate now enforces that answer on
-            // app commands (`|| !is_local`). AeroFTP does not load
-            // remote/untrusted content, so the CVE vector does not apply to
-            // our surface. The full derivation, including why the obvious
-            // remedy erases the assets this very server exists to serve, is
-            // inline on the `tauri` pin in Cargo.toml.
-            //
-            // Window is hidden until the frontend signals `app_ready` so the
-            // splash can stay visible during initial load.
-            let main_url: WebviewUrl = {
-                #[cfg(dev)]
-                {
-                    WebviewUrl::App("index.html".into())
-                }
-                #[cfg(all(not(dev), target_os = "linux"))]
-                {
-                    WebviewUrl::External(
-                        url::Url::parse(&format!("http://127.0.0.1:{}/index.html", port))
-                            .expect("valid localhost URL"),
-                    )
-                }
-                #[cfg(all(not(dev), not(target_os = "linux")))]
-                {
-                    WebviewUrl::App("index.html".into())
-                }
-            };
-
-            // Note: `.transparent(false)` is the default and is gated behind
-            // the `macos-private-api` feature on macOS, so we omit the call
-            // to keep the build portable.
-            //
-            // Portable mode: route WebView2/WebKitGTK state to <exe-dir>/data/webview
-            // so two portable installations in different folders cannot share
-            // localStorage, IndexedDB or cookies through the identifier-scoped
-            // default. Installed builds (None branch) keep Tauri's default
-            // identifier-scoped folder for zero-migration parity.
-            // Clamp the initial inner size to the primary monitor so that on a
-            // 13.3" Retina default-scaled at 1280x800 the window does not open
-            // off-screen and the user is not forced to double-click the
-            // titlebar to fit. Falls back to the historical 1540x1050 if the
-            // monitor cannot be probed (very early startup, headless run).
-            // Margins reserve space for the menu bar / dock. Issue #241.
-            // Shared with the post-restore self-heal so a poisoned restored
-            // size falls back to the exact first-launch dimensions (#290).
-            let (initial_w, initial_h) = computed_initial_inner_size(app.handle());
-
-            let main_builder = WebviewWindowBuilder::new(app, "main", main_url)
-                .title("AeroFTP")
-                .inner_size(initial_w, initial_h)
-                .min_inner_size(MAIN_MIN_INNER_W, MAIN_MIN_INNER_H)
-                .center()
-                .resizable(true)
-                .maximizable(true)
-                .minimizable(true)
-                .closable(true)
-                .visible(false);
-            // Windows WebView2 intercepts OS file drops unless the native
-            // handler is disabled, which breaks HTML5 DnD (CHANGELOG). On
-            // Linux/WebKitGTK the opposite is true: HTML5 DataTransfer from
-            // Nautilus advertises text/uri-list but getData/files stay empty,
-            // so Hash Forge / vault / local-panel need Tauri's GTK-level
-            // onDragDropEvent paths. Keep the native handler everywhere
-            // except Windows.
-            #[cfg(windows)]
-            let main_builder = main_builder.disable_drag_drop_handler();
-            #[cfg(not(windows))]
-            let main_builder = main_builder;
-            // Window chrome (issue #290, macOS Tahoe "no window after splash").
-            // A fully borderless window (decorations(false)) cannot become the
-            // key window on macOS and fails to present after the splash closes,
-            // leaving only a Dock icon and no visible window. On macOS we keep
-            // native decorations but switch to the Overlay title-bar style with
-            // a hidden title: the native traffic lights stay (key-able window,
-            // top-left) while the frontend still draws its own title bar over the
-            // content. Linux/Windows keep the borderless custom title bar, which
-            // presents reliably there. Overlay requires decorations: true, so the
-            // macOS branch deliberately does not call decorations(false).
-            #[cfg(target_os = "macos")]
-            let main_builder = main_builder
-                .title_bar_style(tauri::TitleBarStyle::Overlay)
-                .hidden_title(true);
-            #[cfg(not(target_os = "macos"))]
-            let main_builder = main_builder.decorations(false);
-            // Linux: the compositor rounds only the windows it decorates, so
-            // this borderless one had square corners, where Windows 11 rounds
-            // them itself. A transparent window lets the page cut its own
-            // (`html.rounded-window` in styles.css, set by WindowResizeEdges),
-            // but only on a composited screen and with WebKit rendering on the
-            // GPU, which the DMA-BUF renderer switch set above also turns off;
-            // see `linux_window_corners` for why each one matters.
-            // AEROFTP_SQUARE_CORNERS=1 keeps the window opaque: the way out
-            // for a driver that cannot draw a transparent window, where the
-            // app itself might show nothing to switch it off from.
-            #[cfg(target_os = "linux")]
-            let main_builder = match linux_window_corners::decide(
-                std::env::var_os("AEROFTP_SQUARE_CORNERS").is_some(),
-                gtk::gdk::Screen::default().is_some_and(|s| s.is_composited()),
-                linux_window_corners::gpu_compositing(
-                    std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref(),
-                    std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
-                ),
-            ) {
-                linux_window_corners::Corners::Rounded => {
-                    info!("Main window: rounded corners (transparent window)");
-                    main_builder
-                        .transparent(true)
-                        .initialization_script("window.__AEROFTP_ROUNDED_CORNERS__ = true;")
-                }
-                linux_window_corners::Corners::Square(reason) => {
-                    info!("Main window: square corners, {reason}");
-                    main_builder
-                }
-            };
-            let main_builder = match portable::wait_for_startup_webview_data_dir()? {
-                Some(dir) => main_builder.data_directory(dir),
-                None => main_builder,
-            };
-            let _main = main_builder.build()?;
-            // A crashed WebKitGTK web process otherwise leaves the window grey
-            // until the app is restarted from the tray.
-            #[cfg(target_os = "linux")]
-            webview_recovery::install(&_main);
-            // A touchpad pinch magnified the whole window: hand it to the
-            // frontend instead (#1075).
-            #[cfg(target_os = "linux")]
-            webview_pinch::install(&_main);
-
-            let accel = |shortcut: &'static str| -> Option<&'static str> {
-                #[cfg(target_os = "linux")]
-                {
-                    let _ = shortcut;
-                    None
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    Some(shortcut)
-                }
-            };
-
-            // Create menu items
-            let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("CmdOrCtrl+Q"))?;
-            let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
-            let settings =
-                MenuItem::with_id(app, "settings", "Settings...", true, accel("CmdOrCtrl+,"))?;
-            let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("CmdOrCtrl+R"))?;
-            let shortcuts =
-                MenuItem::with_id(app, "shortcuts", "Keyboard Shortcuts", true, accel("F1"))?;
-            let support =
-                MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
-
-            // File menu
-            let file_menu = Submenu::with_id_and_items(
-                app,
-                "menu_file",
-                "File",
-                true,
-                &[
-                    &MenuItem::with_id(
-                        app,
-                        "new_folder",
-                        "New Folder",
-                        true,
-                        accel("CmdOrCtrl+N"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &settings,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_debug_mode",
-                        "Debug Mode",
-                        true,
-                        accel("CmdOrCtrl+Shift+F12"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "show_dependencies",
-                        "Dependencies...",
-                        true,
-                        None::<&str>,
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &quit,
-                ],
-            )?;
-
-            // Edit menu
-            let edit_menu = Submenu::with_id_and_items(
-                app,
-                "menu_edit",
-                "Edit",
-                true,
-                &[
-                    &PredefinedMenuItem::undo(app, None)?,
-                    &PredefinedMenuItem::redo(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::cut(app, None)?,
-                    &PredefinedMenuItem::copy(app, None)?,
-                    &PredefinedMenuItem::paste(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::select_all(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "rename", "Rename", true, accel("F2"))?,
-                    &MenuItem::with_id(app, "delete", "Delete", true, accel("Delete"))?,
-                ],
-            )?;
-
-            // View menu
-            let devtools_submenu = Submenu::with_id_and_items(
-                app,
-                "menu_devtools",
-                "DevTools",
-                true,
-                &[
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_devtools",
-                        "Toggle DevTools",
-                        true,
-                        accel("CmdOrCtrl+Shift+D"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_editor",
-                        "Toggle Editor",
-                        true,
-                        accel("CmdOrCtrl+1"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_terminal",
-                        "Toggle Terminal",
-                        true,
-                        accel("CmdOrCtrl+2"),
-                    )?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_agent",
-                        "Toggle Agent",
-                        true,
-                        accel("CmdOrCtrl+3"),
-                    )?,
-                ],
-            )?;
-
-            let view_menu = Submenu::with_id_and_items(
-                app,
-                "menu_view",
-                "View",
-                true,
-                &[
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_aerofile",
-                        "AeroFile",
-                        true,
-                        accel("CmdOrCtrl+L"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &refresh,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(
-                        app,
-                        "toggle_theme",
-                        "Toggle Theme",
-                        true,
-                        accel("CmdOrCtrl+T"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &devtools_submenu,
-                ],
-            )?;
-
-            // Help menu
-            let check_update =
-                MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
-
-            let help_menu = Submenu::with_id_and_items(
-                app,
-                "menu_help",
-                "Help",
-                true,
-                &[
-                    &check_update,
-                    &PredefinedMenuItem::separator(app)?,
-                    &shortcuts,
-                    &PredefinedMenuItem::separator(app)?,
-                    &support,
-                    &PredefinedMenuItem::separator(app)?,
-                    &about,
-                ],
-            )?;
-
-            // === Splash Screen ===
-            // Create splash BEFORE setting the global app menu so it never inherits it.
-            // The main window was built earlier with `visible(false)` and stays
-            // hidden until the frontend signals readiness via the `app_ready`
-            // command. An OS autostart launch must not present the splash window.
-            let show_splash = should_show_splash(is_autostart_launch());
-            if show_splash {
-                let splash_url = {
-                    // In dev the splash follows the configured `devUrl`, joined the
-                    // way Tauri resolves `WebviewUrl::App` for the main window. A dev
-                    // instance started with a `--config` devUrl override on another
-                    // port otherwise loaded its splash from whatever Vite answered on
-                    // 5173 (another session's), or a blank page if none did. The
-                    // literal is only the fallback for a config without `devUrl`;
-                    // `tests/portal-chooser/recon-session.sh` greps a binary for it
-                    // to recognise a dev build, so it must stay in this branch.
-                    #[cfg(dev)]
-                    {
-                        let dev_splash = app
-                            .config()
-                            .build
-                            .dev_url
-                            .as_ref()
-                            .and_then(|base| base.join("splash.html").ok())
-                            .unwrap_or_else(|| {
-                                url::Url::parse("http://127.0.0.1:5173/splash.html")
-                                    .expect("valid localhost URL")
-                            });
-                        WebviewUrl::External(dev_splash)
-                    }
-                    #[cfg(all(not(dev), target_os = "linux"))]
-                    {
-                        WebviewUrl::External(
-                            url::Url::parse(&format!("http://127.0.0.1:{}/splash.html", port))
-                                .unwrap(),
-                        )
-                    }
-                    #[cfg(all(not(dev), not(target_os = "linux")))]
-                    {
-                        WebviewUrl::App("splash.html".into())
-                    }
-                };
-
-                // Splash shares the same WebView data directory as main in portable
-                // mode so storage events emitted on first load don't fight a second
-                // identifier-scoped folder.
-                let splash_builder = WebviewWindowBuilder::new(app, "splashscreen", splash_url)
-                    .title("AeroFTP")
-                    .inner_size(420.0, 340.0)
-                    .resizable(false)
-                    .decorations(false)
-                    // Inject the real app version (single source of truth: the crate
-                    // version, bumped on every release) so the splash never drifts
-                    // from the published version again (#367). Runs before the page's
-                    // own scripts; splash.html reads it with a hardcoded fallback.
-                    .initialization_script(concat!(
-                        "window.__AEROFTP_VERSION__ = \"",
-                        env!("CARGO_PKG_VERSION"),
-                        "\";"
-                    ))
-                    .center();
-                let splash_builder = match portable::wait_for_startup_webview_data_dir()? {
-                    Some(dir) => splash_builder.data_directory(dir),
-                    None => splash_builder,
-                };
-                let _splash = splash_builder.build()?;
-
-                SPLASH_CREATED_AT.get_or_init(std::time::Instant::now);
-                info!("Splash screen created");
-            } else {
-                info!("Splash screen skipped for OS autostart launch");
-            }
-
-            // Build menu but do NOT set it globally yet: GTK applies global menus
-            // to ALL windows instantly, causing a menu flash on the splash screen.
-            // The menu will be set in app_ready() after the splash is closed.
-            // Connection > SITE Command, as rebuild_menu_on_main builds it:
-            // disabled until the frontend reports an active FTP/FTPS session.
-            let site_command =
-                MenuItem::with_id(app, "site_command", "SITE Command...", false, None::<&str>)?;
-            let connection_menu = Submenu::with_id_and_items(
-                app,
-                "menu_connection",
-                "Connection",
-                true,
-                &[&site_command],
-            )?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &file_menu,
-                    &edit_menu,
-                    &view_menu,
-                    &connection_menu,
-                    &help_menu,
-                ],
-            )?;
-            app.manage(std::sync::Mutex::new(Some(menu)));
-
-            // Safety timeout: if the frontend does not signal app_ready within 10
-            // seconds, finish the startup anyway through the same sequence as
-            // app_ready (splash torn down first, then the menu, then the window).
-            // Skipped when app_ready already ran or is running. This watchdog is
-            // independent of splash creation. If the frontend is unavailable its
-            // minimized preference is also unavailable, so recovery deliberately
-            // shows the main window rather than leaving startup incomplete.
-            let app_handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                if APP_READY_DONE.load(Ordering::SeqCst) {
-                    return;
-                }
-                finish_startup(app_handle, false, "safety timeout").await;
-            });
-            // ============ System Tray Icon =====            // Create tray menu.
-            // Sync Now, Pause Sync and Open Cloud Folder are only meaningful
-            // when AeroCloud is configured. When it is not, the local folder is
-            // just the unrealised default (~/AeroCloud), so those three entries
-            // start disabled. A later enable or disable updates the live items
-            // on the GTK main thread, the same marshal as the tray badge.
-            let cloud_enabled = cloud_config::load_cloud_config().enabled;
-            #[cfg(target_os = "linux")]
-            let (
-                tray_sync_now,
-                tray_pause,
-                tray_open_folder,
-                tray_check_update,
-                tray_show,
-                tray_quit,
-            ) = (
-                MenuItem::with_id(
-                    app,
-                    "tray_sync_now",
-                    "Sync Now",
-                    cloud_enabled,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(app, "tray_pause", "Pause Sync", cloud_enabled, None::<&str>)?,
-                MenuItem::with_id(
-                    app,
-                    "tray_open_folder",
-                    "Open Cloud Folder",
-                    cloud_enabled,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(
-                    app,
-                    "tray_check_update",
-                    "Check for Updates",
-                    true,
-                    None::<&str>,
-                )?,
-                MenuItem::with_id(app, "tray_show", "Show AeroFTP", true, None::<&str>)?,
-                MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?,
-            );
-            #[cfg(not(target_os = "linux"))]
-            let (
-                tray_sync_now,
-                tray_pause,
-                tray_open_folder,
-                tray_check_update,
-                tray_show,
-                tray_quit,
-            ) = (
-                IconMenuItem::with_id(
-                    app,
-                    "tray_sync_now",
-                    "Sync Now",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Sync)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_pause",
-                    "Pause Sync",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Pause)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_open_folder",
-                    "Open Cloud Folder",
-                    cloud_enabled,
-                    Some(tray_badge::tray_menu_icon(
-                        tray_badge::TrayMenuGlyph::Folder,
-                    )),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_check_update",
-                    "Check for Updates",
-                    true,
-                    Some(tray_badge::tray_menu_icon(
-                        tray_badge::TrayMenuGlyph::Update,
-                    )),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_show",
-                    "Show AeroFTP",
-                    true,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Show)),
-                    None::<&str>,
-                )?,
-                IconMenuItem::with_id(
-                    app,
-                    "tray_quit",
-                    "Quit",
-                    true,
-                    Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Quit)),
-                    None::<&str>,
-                )?,
-            );
-            tray_badge::remember_tray_cloud_items(
-                tray_sync_now.clone(),
-                tray_pause.clone(),
-                tray_open_folder.clone(),
-            );
-
-            let tray_separator = PredefinedMenuItem::separator(app)?;
-            #[cfg(target_os = "linux")]
-            tray_badge::install_linux_tray_menu_icons();
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &tray_sync_now,
-                    &tray_pause,
-                    &tray_separator,
-                    &tray_open_folder,
-                    &tray_check_update,
-                    &PredefinedMenuItem::separator(app)?,
-                    &tray_show,
-                    &tray_quit,
-                ],
-            )?;
-
-            // Build tray icon using white monochrome icon (standard for system tray)
-            let tray_png = image::load_from_memory(include_bytes!(
-                "../../icons/AeroFTP_simbol_white_120x120.png"
-            ))
-            .expect("Failed to decode tray icon");
-            let tray_rgba = tray_png.to_rgba8();
-            let (w, h) = tray_rgba.dimensions();
-            let icon = tauri::image::Image::new_owned(tray_rgba.into_raw(), w, h);
-
-            let tray_builder = TrayIconBuilder::with_id("main")
-                .icon(icon)
-                .tooltip("AeroCloud - Idle")
-                .menu(&tray_menu)
-                .on_menu_event(|app, event| {
-                    // LT1 / tracker Known #7: tray menu activation on Linux can be
-                    // delivered from a GDBus/appindicator worker whose thread is
-                    // NOT Tauri's main_thread_id. Emit is thread-safe; window
-                    // show/unminimize/focus and exit_app must not assume main.
-                    // Window ops already go through send_user_message; exit_app
-                    // is pure logic + app.exit. Keep the match lean and avoid any
-                    // direct GTK/libappindicator mutation here.
-                    let id = event.id().as_ref();
-                    info!("Tray menu event: {}", id);
-                    match id {
-                        "tray_sync_now" => {
-                            let _ = app.emit("menu-event", "cloud_sync_now");
-                        }
-                        "tray_pause" => {
-                            let _ = app.emit("menu-event", "cloud_pause");
-                        }
-                        "tray_open_folder" => {
-                            let _ = app.emit("menu-event", "cloud_open_folder");
-                        }
-                        "tray_check_update" => {
-                            let _ = app.emit("menu-event", "check_update");
-                        }
-                        "tray_show" => {
-                            let app_main = app.clone();
-                            let _ = app.run_on_main_thread(move || {
-                                if let Some(window) = app_main.get_webview_window("main") {
-                                    // unminimize() is required when the window was
-                                    // sent to the taskbar via the minimize (-)
-                                    // button: show() alone only un-hides a hidden
-                                    // (close-to-tray) window, so a minimized window
-                                    // would stay minimized (#270 comment 17195020).
-                                    let _ = window.show();
-                                    let _ = window.unminimize();
-                                    let _ = window.set_focus();
-                                }
-                            });
-                        }
-                        "tray_quit" => {
-                            exit_app(app);
-                        }
-                        _ => {}
-                    }
-                })
-                .on_tray_icon_event(|tray, event| {
-                    // LT1 / tracker Known #7: same thread discipline as on_menu_event.
-                    // Click on tray icon shows the window.
-                    if let tauri::tray::TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app_main = tray.app_handle().clone();
-                        let _ = tray.app_handle().run_on_main_thread(move || {
-                            if let Some(window) = app_main.get_webview_window("main") {
-                                // Mirror the tray "Show AeroFTP" menu: unminimize()
-                                // so a left-click also restores a window that was
-                                // minimized via the (-) button, not just one that
-                                // was hidden to tray (#270 comment 17195020).
-                                let _ = window.show();
-                                let _ = window.unminimize();
-                                let _ = window.set_focus();
-                            }
-                        });
-                    }
-                });
-
-            // libappindicator-sys panics (it `expect`s, it does not return a
-            // Result) when it cannot dlopen the appindicator library, so `?`
-            // never sees it. Minimal or immutable distros such as Fedora
-            // Silverblue ship without libappindicator, so probe the library
-            // first and run tray-less instead of crashing on launch (#362).
-            #[cfg(target_os = "linux")]
-            fn appindicator_available() -> bool {
-                use std::ffi::CString;
-                const CANDIDATES: [&str; 4] = [
-                    "libayatana-appindicator3.so.1",
-                    "libappindicator3.so.1",
-                    "libayatana-appindicator3.so",
-                    "libappindicator3.so",
-                ];
-                for name in CANDIDATES {
-                    if let Ok(c) = CString::new(name) {
-                        // SAFETY: dlopen with a valid NUL-terminated name; the
-                        // handle is released immediately on a successful probe.
-                        unsafe {
-                            let handle =
-                                libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
-                            if !handle.is_null() {
-                                libc::dlclose(handle);
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
-            #[cfg(not(target_os = "linux"))]
-            fn appindicator_available() -> bool {
-                true
-            }
-
-            let tray_available = appindicator_available();
-            TRAY_AVAILABLE.store(tray_available, std::sync::atomic::Ordering::SeqCst);
-            if tray_available {
-                let _tray = tray_builder.build(app)?;
-                info!("System tray icon initialized");
-                let cloud = cloud_config::load_cloud_config();
-                let initial = tray_badge::TrayBadgeState::at_startup(cloud.enabled, cloud.paused);
-                if initial != tray_badge::TrayBadgeState::Default {
-                    tray_badge::update_tray_badge(app.handle(), initial);
-                }
-            } else {
-                log::warn!(
-                    "System tray unavailable: libappindicator / ayatana-appindicator3 \
-                     not found. Running without a tray icon (install \
-                     libayatana-appindicator3 to enable it). See \
-                     https://github.com/axpdev-lab/aeroftp/issues/362"
-                );
-            }
-
-            // Paths passed on the first launch. The window drains the queue
-            // when its boot is done and the app is unlocked, so no delay is
-            // guessed here.
-            open_request::deliver(
-                app.handle(),
-                open_request::from_argv(&std::env::args().collect::<Vec<_>>(), None),
-            );
-
-            Ok(())
+            // Everything else: the main window, splash, menus, tray, stores.
+            // An extract-only process runs the same boot later, on demand
+            // (see `ensure_app_booted`).
+            start_app(app.handle(), BootFrom::Launch)
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
@@ -29917,7 +34016,26 @@ pub fn run() {
             // One handler for both events, the one the page-load self-test
             // replays the engine's real events through (U11).
             let finished = payload.event() == tauri::webview::PageLoadEvent::Finished;
-            let orphans = sync_run_lease::page_load_event(webview.window().label(), finished);
+            let label = webview.window().label().to_string();
+            let orphans = sync_run_lease::page_load_event(&label, finished);
+            if label == "main" && (!finished || !orphans.is_empty()) {
+                // Main page reloaded or was replaced: invalidate any
+                // PREPARED_QUIT bound to the old page and restore background
+                // sync unless a Stop/Pause superseded it (7AWzXp).
+                let new_gen = MAIN_PAGE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+                let app_for_quit = webview.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = cancel_prepared_quit_for_page_loss(new_gen, move |stop_epoch| {
+                        let app_c = app_for_quit.clone();
+                        async move {
+                            do_start_background_sync_for_epoch_typed(app_c, Some(stop_epoch))
+                                .await
+                                .map(|_| ())
+                        }
+                    })
+                    .await;
+                });
+            }
             if orphans.is_empty() {
                 return;
             }
@@ -30010,6 +34128,10 @@ pub fn run() {
             transfer_queue_scan::transfer_queue_scan_remote_tree,
             app_ready,
             set_close_to_tray,
+            ack_native_quit_request,
+            prepare_quit_app,
+            cancel_prepared_quit,
+            quit_app,
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
@@ -30072,8 +34194,17 @@ pub fn run() {
             file_associations::file_associations_status,
             file_associations::file_associations_set_integration,
             open_request::take_open_requests,
+            open_launch_url,
+            parse_launch_url,
             file_associations::file_associations_set_default,
             file_associations::file_associations_open_settings,
+            // OS URL-scheme handler registration (native protocol handlers)
+            url_handlers::url_handlers_status,
+            url_handlers::url_handlers_apply,
+            // Microsoft Store (MSIX) autostart via the manifest StartupTask
+            store_startup_task::store_startup_task_state,
+            store_startup_task::store_startup_task_enable,
+            store_startup_task::store_startup_task_disable,
             ftp_read_file_base64,
             read_local_file,
             read_local_file_base64,
@@ -30185,6 +34316,7 @@ pub fn run() {
             flatpak_config_import_status,
             flatpak_config_import_apply,
             store_credential,
+            save_launch_url_profile_atomic,
             store_oauth_app,
             store_overlay_metadata,
             get_credential,
@@ -30211,6 +34343,7 @@ pub fn run() {
             user_partitions::user_partitions_store_legacy_server_profiles,
             user_partitions::user_partitions_read_legacy_server_profiles,
             user_partitions::user_partitions_relocate_server_profile,
+            user_partitions::settle_saved_jianguoyun_dav_folder,
             user_partitions::user_partitions_add_user,
             user_partitions::user_partitions_copy_user,
             user_partitions::user_partitions_unlock_user,
@@ -30227,7 +34360,6 @@ pub fn run() {
             user_partitions::user_partitions_storage_stats,
             user_partitions::user_partitions_get_active_setting,
             user_partitions::user_partitions_set_active_setting,
-            user_partitions::user_partitions_delete_active_setting,
             mcp_client_commands::mcp_client_list_servers,
             mcp_client_commands::mcp_client_upsert_server,
             mcp_client_commands::mcp_client_remove_server,
@@ -30510,6 +34642,7 @@ pub fn run() {
             provider_commands::provider_crypt_cwd_in_view,
             provider_commands::provider_login_folder,
             provider_commands::provider_start_folder,
+            provider_commands::provider_place_path,
             provider_commands::provider_probe_alive,
             provider_commands::provider_list_files,
             provider_commands::provider_change_dir,
@@ -30901,21 +35034,1078 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|_app, _event| {
             // macOS hands files to a running app as an open event, not argv:
-            // a Finder double-click or "Open With" lands here, cold or warm.
+            // a Finder double-click, "Open With" or a registered URL scheme
+            // lands here, cold or warm.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Opened { urls } = &_event {
-                let requests: Vec<_> = urls
-                    .iter()
-                    .filter_map(|url| url.to_file_path().ok())
-                    .filter_map(|path| open_request::classify(&path.to_string_lossy(), None))
-                    .collect();
-                if !requests.is_empty() {
-                    // A window hidden to the tray must come back to show it.
-                    open_request::raise_main_window(_app);
-                    open_request::deliver(_app, requests);
+                let requests: Vec<_> = urls.iter().filter_map(opened_url_request).collect();
+                route_opened_requests(_app, requests, ensure_app_booted);
+            }
+        });
+}
+
+/// The links and files the OS hands the running app (macOS `Opened`): a
+/// process with no main window boots it first (`ensure_booted`), a window
+/// hidden to the tray comes back, and the requests are queued for the main
+/// window, which confirms an untrusted link before anything connects.
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+fn route_opened_requests<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    requests: Vec<open_request::OpenRequest>,
+    ensure_booted: impl FnOnce(&tauri::AppHandle<R>) -> bool,
+) {
+    if requests.is_empty() {
+        return;
+    }
+    ensure_booted(app);
+    open_request::raise_main_window(app);
+    open_request::deliver(app, requests);
+}
+
+/// Where the full boot was asked from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BootFrom {
+    /// The normal start: the paths of the first launch are opened too.
+    Launch,
+    /// A link or a file that reached a process with no main window: an
+    /// extract-only one, or one whose main window was closed. The process's
+    /// own argv (the archive being extracted, the first launch's paths) is
+    /// not reopened.
+    OnDemand,
+}
+
+/// Where the app boot stands in this process. The process-wide services and
+/// the main window are tracked apart: the services start once, whatever
+/// happens to the window, and the window is built again when it is missing.
+struct AppBootState {
+    /// This process took the cold "Extract here" short-circuit: the boot it
+    /// skipped runs on demand. Set before the second-launch gate opens.
+    extract_only: std::sync::atomic::AtomicBool,
+    /// The process-wide services (config folder, stores, watchers) started.
+    services: std::sync::atomic::AtomicBool,
+    /// A boot completed: a main window missing since then was closed, and
+    /// the next open builds it again.
+    booted: std::sync::atomic::AtomicBool,
+    /// An on-demand boot is queued on the main thread and has not run yet.
+    queued: std::sync::atomic::AtomicBool,
+}
+
+impl AppBootState {
+    /// Nothing started yet.
+    const fn new() -> Self {
+        Self {
+            extract_only: std::sync::atomic::AtomicBool::new(false),
+            services: std::sync::atomic::AtomicBool::new(false),
+            booted: std::sync::atomic::AtomicBool::new(false),
+            queued: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// This process's app boot.
+static APP_BOOT: AppBootState = AppBootState::new();
+
+/// The UI origin port the release builds serve the frontend on.
+const UI_PORT: u16 = 14321;
+
+/// The whole app boot: the process-wide services, then the windows (see
+/// [`run_app_boot`]). `setup` runs it on a normal start; a process with no
+/// main window runs it on the main thread when a link or a file reaches it
+/// (see [`ensure_app_booted`]).
+fn start_app(app: &tauri::AppHandle, from: BootFrom) -> Result<(), Box<dyn std::error::Error>> {
+    run_app_boot(
+        &APP_BOOT,
+        || init_process_services(app),
+        |rebuild| boot_app(app, from, rebuild),
+    )
+}
+
+/// One attempt at the app boot. `init_services` runs the first time only, so
+/// a failed attempt retried later, or a main window rebuilt after it was
+/// closed, never starts the process-wide services twice. `boot` builds what
+/// is missing; `rebuild` tells it that an earlier attempt completed, so only
+/// a closed main window is missing. The boot counts as completed only once
+/// `boot` succeeds.
+fn run_app_boot<E>(
+    state: &AppBootState,
+    init_services: impl FnOnce(),
+    boot: impl FnOnce(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    use std::sync::atomic::Ordering;
+    if !state.services.swap(true, Ordering::SeqCst) {
+        init_services();
+    }
+    boot(state.booted.load(Ordering::SeqCst))?;
+    state.booted.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+/// The process-wide part of the app boot: config folder, stores, watchers
+/// and the background tasks that serve every window. Runs once per process.
+fn init_process_services(app: &tauri::AppHandle) {
+    // Ensure AppConfig directory exists with restricted permissions (0700).
+    // In portable mode this resolves to <exe-dir>/data/config; otherwise
+    // to the OS-native app config dir.
+    if let Ok(config_dir) = portable::app_config_dir(app) {
+        let _ = std::fs::create_dir_all(&config_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    // Initialize Chat History SQLite database
+    match chat_history::init_db(app) {
+        Ok(conn) => {
+            if let Err(e) = chat_history::migrate_from_json(&conn, app) {
+                log::warn!("Chat history migration failed: {e}");
+            }
+            app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Chat history DB init failed: {e}");
+            // Fallback: in-memory DB so commands don't panic
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = chat_history::init_db_schema(&conn);
+            app.manage(chat_history::ChatHistoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize the additive multi-user partition DB. Migration needs
+    // an unlocked credential vault, so startup only creates/validates
+    // schema; commands run the idempotent legacy import when possible.
+    if let Err(e) = user_partitions::init_empty_db(app) {
+        log::error!("User partitions DB init failed: {e}");
+    }
+
+    // Initialize File Tags SQLite database
+    match file_tags::init_db(app) {
+        Ok(conn) => {
+            app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("File tags DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = file_tags::init_db_schema(&conn);
+            app.manage(file_tags::FileTagsDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Agent Memory SQLite database
+    match agent_memory_db::init_db(app) {
+        Ok(conn) => {
+            app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Agent memory DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = agent_memory_db::init_db_schema(&conn);
+            app.manage(agent_memory_db::AgentMemoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Speed Test History SQLite database
+    match speedtest::init_history_db(app) {
+        Ok(conn) => {
+            app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
+        }
+        Err(e) => {
+            log::error!("Speed test history DB init failed: {e}");
+            let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+            let _ = speedtest::init_history_schema(&conn);
+            app.manage(speedtest::SpeedTestHistoryDb(std::sync::Mutex::new(conn)));
+        }
+    }
+
+    // Initialize Vault History SQLite database
+    {
+        let config_dir = portable::app_config_dir(app).unwrap_or_default();
+        let db_path = config_dir.join("vault_history.db");
+        match rusqlite::Connection::open(&db_path) {
+            Ok(conn) => {
+                if let Err(e) = vault_history::init_db(&conn) {
+                    log::error!("Vault history schema init failed: {e}");
+                }
+                // Restrict the unencrypted history DB to the owner (CLAUDE-AV-023).
+                vault_history::harden_db_file(&db_path);
+                app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
+            }
+            Err(e) => {
+                log::error!("Vault history DB open failed: {e}");
+                let conn = rusqlite::Connection::open_in_memory().expect("in-memory SQLite");
+                if let Err(e2) = vault_history::init_db(&conn) {
+                    log::error!("Vault history in-memory schema init failed: {e2}");
+                }
+                app.manage(vault_history::VaultHistoryDb(std::sync::Mutex::new(conn)));
+            }
+        }
+    }
+
+    // Start mount watcher: emits 'volumes-changed' events instead of 5s polling
+    filesystem::start_mount_watcher(app.clone());
+    // Portable MTP/WPD devices: debounced 'mtp-devices-changed' (Windows WPD
+    // wake; no-op elsewhere). Separate from lettered-volume LAST_DRIVE_MASK.
+    providers::mtp::start_mtp_device_watcher(app.clone());
+
+    // Proactive AeroVault overlay sweeper: polls every OVERLAY_SWEEPER_INTERVAL_SECS,
+    // evicts sessions past their idle timeout and emits `aerovault-overlay-expired`
+    // so the frontend can drop overlay state without waiting for the next user action.
+    {
+        let overlay_sessions = app.state::<AeroVaultOverlayState>().sessions_handle();
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                OVERLAY_SWEEPER_INTERVAL_SECS,
+            ));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let expired = {
+                    let mut sessions = overlay_sessions.lock().await;
+                    drain_expired_overlay_sessions(&mut sessions, Instant::now())
+                };
+                for (session_id, source) in expired {
+                    let _ = app_handle.emit(
+                        "aerovault-overlay-expired",
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "source": source,
+                        }),
+                    );
                 }
             }
         });
+    }
+
+    // Local panel filesystem watcher state (one watcher slot, swapped on path change)
+    app.manage(local_panel_watcher::LocalPanelWatcherState::default());
+}
+
+/// Builds the main window, hidden until the startup or the rebuild shows it.
+fn build_main_window(
+    app: &tauri::AppHandle,
+) -> Result<tauri::WebviewWindow, Box<dyn std::error::Error>> {
+    // === Main window ===
+    // Built programmatically (not via tauri.conf.json) so the URL can
+    // be platform-specific and the window is created AFTER the UI
+    // server ownership check, with the final URL up-front and no
+    // post-creation navigation.
+    //
+    // On Linux production we load directly from the localhost server
+    // because WebKitGTK has historically had rendering issues with
+    // `tauri://` for Monaco, xterm.js and iframes; serving via HTTP
+    // avoids them entirely. Keeping `http://127.0.0.1:14321` as the
+    // webview origin also means upgrades from older AeroFTP releases
+    // preserve every localStorage/IndexedDB value (theme, local tabs,
+    // recent paths, etc.), which are origin-scoped in WebKit.
+    //
+    // Tauri is pinned to 2.11.0 in Cargo.toml, and the reason is not
+    // the one stated here before: 2.11.1 did not introduce a check
+    // that classifies `http://127.0.0.1:*` as remote. Comparing the
+    // two crate sources, the only edit to `is_local_url()` is inside
+    // the Windows/Android cfg, and neither version ever compares the
+    // host to 127.0.0.1. `is_local_url()` already returned false for
+    // this origin under 2.11.0, because `get_app_url()` yields
+    // `tauri://localhost` when `frontendDist` is a directory; what
+    // 2.11.1 changed is that the IPC gate now enforces that answer on
+    // app commands (`|| !is_local`). AeroFTP does not load
+    // remote/untrusted content, so the CVE vector does not apply to
+    // our surface. The full derivation, including why the obvious
+    // remedy erases the assets this very server exists to serve, is
+    // inline on the `tauri` pin in Cargo.toml.
+    //
+    // Window is hidden until the frontend signals `app_ready` so the
+    // splash can stay visible during initial load.
+    let main_url: WebviewUrl = {
+        #[cfg(dev)]
+        {
+            WebviewUrl::App("index.html".into())
+        }
+        #[cfg(all(not(dev), target_os = "linux"))]
+        {
+            WebviewUrl::External(
+                url::Url::parse(&format!("http://127.0.0.1:{}/index.html", UI_PORT))
+                    .expect("valid localhost URL"),
+            )
+        }
+        #[cfg(all(not(dev), not(target_os = "linux")))]
+        {
+            WebviewUrl::App("index.html".into())
+        }
+    };
+
+    // Note: `.transparent(false)` is the default and is gated behind
+    // the `macos-private-api` feature on macOS, so we omit the call
+    // to keep the build portable.
+    //
+    // Portable mode: route WebView2/WebKitGTK state to <exe-dir>/data/webview
+    // so two portable installations in different folders cannot share
+    // localStorage, IndexedDB or cookies through the identifier-scoped
+    // default. Installed builds (None branch) keep Tauri's default
+    // identifier-scoped folder for zero-migration parity.
+    // Clamp the initial inner size to the primary monitor so that on a
+    // 13.3" Retina default-scaled at 1280x800 the window does not open
+    // off-screen and the user is not forced to double-click the
+    // titlebar to fit. Falls back to the historical 1540x1050 if the
+    // monitor cannot be probed (very early startup, headless run).
+    // Margins reserve space for the menu bar / dock. Issue #241.
+    // Shared with the post-restore self-heal so a poisoned restored
+    // size falls back to the exact first-launch dimensions (#290).
+    let (initial_w, initial_h) = computed_initial_inner_size(app);
+
+    let main_builder = WebviewWindowBuilder::new(app, "main", main_url)
+        .title("AeroFTP")
+        .inner_size(initial_w, initial_h)
+        .min_inner_size(MAIN_MIN_INNER_W, MAIN_MIN_INNER_H)
+        .center()
+        .resizable(true)
+        .maximizable(true)
+        .minimizable(true)
+        .closable(true)
+        .visible(false);
+    // Windows WebView2 intercepts OS file drops unless the native
+    // handler is disabled, which breaks HTML5 DnD (CHANGELOG). On
+    // Linux/WebKitGTK the opposite is true: HTML5 DataTransfer from
+    // Nautilus advertises text/uri-list but getData/files stay empty,
+    // so Hash Forge / vault / local-panel need Tauri's GTK-level
+    // onDragDropEvent paths. Keep the native handler everywhere
+    // except Windows.
+    #[cfg(windows)]
+    let main_builder = main_builder.disable_drag_drop_handler();
+    #[cfg(not(windows))]
+    let main_builder = main_builder;
+    // Window chrome (issue #290, macOS Tahoe "no window after splash").
+    // A fully borderless window (decorations(false)) cannot become the
+    // key window on macOS and fails to present after the splash closes,
+    // leaving only a Dock icon and no visible window. On macOS we keep
+    // native decorations but switch to the Overlay title-bar style with
+    // a hidden title: the native traffic lights stay (key-able window,
+    // top-left) while the frontend still draws its own title bar over the
+    // content. Linux/Windows keep the borderless custom title bar, which
+    // presents reliably there. Overlay requires decorations: true, so the
+    // macOS branch deliberately does not call decorations(false).
+    #[cfg(target_os = "macos")]
+    let main_builder = main_builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
+    #[cfg(not(target_os = "macos"))]
+    let main_builder = main_builder.decorations(false);
+    // Linux: the compositor rounds only the windows it decorates, so
+    // this borderless one had square corners, where Windows 11 rounds
+    // them itself. A transparent window lets the page cut its own
+    // (`html.rounded-window` in styles.css, set by WindowResizeEdges),
+    // but only on a composited screen and with WebKit rendering on the
+    // GPU, which the DMA-BUF renderer switch set above also turns off;
+    // see `linux_window_corners` for why each one matters.
+    // AEROFTP_SQUARE_CORNERS=1 keeps the window opaque: the way out
+    // for a driver that cannot draw a transparent window, where the
+    // app itself might show nothing to switch it off from.
+    #[cfg(target_os = "linux")]
+    let main_builder = match linux_window_corners::decide(
+        std::env::var_os("AEROFTP_SQUARE_CORNERS").is_some(),
+        gtk::gdk::Screen::default().is_some_and(|s| s.is_composited()),
+        linux_window_corners::gpu_compositing(
+            std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").as_deref(),
+            std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").as_deref(),
+        ),
+    ) {
+        linux_window_corners::Corners::Rounded => {
+            info!("Main window: rounded corners (transparent window)");
+            main_builder
+                .transparent(true)
+                .initialization_script("window.__AEROFTP_ROUNDED_CORNERS__ = true;")
+        }
+        linux_window_corners::Corners::Square(reason) => {
+            info!("Main window: square corners, {reason}");
+            main_builder
+        }
+    };
+    let main_builder = match portable::wait_for_startup_webview_data_dir()? {
+        Some(dir) => main_builder.data_directory(dir),
+        None => main_builder,
+    };
+    let main = main_builder.build()?;
+    // A crashed WebKitGTK web process otherwise leaves the window grey
+    // until the app is restarted from the tray.
+    #[cfg(target_os = "linux")]
+    webview_recovery::install(&main);
+    // A touchpad pinch magnified the whole window: hand it to the
+    // frontend instead (#1075).
+    #[cfg(target_os = "linux")]
+    webview_pinch::install(&main);
+    Ok(main)
+}
+
+/// The windows of the app boot after the cold-extract short-circuit: the
+/// main window when it is missing, then splash, menus and tray. A
+/// `rebuild` (an earlier boot completed, and its main window was closed
+/// since) builds the main window again and shows it at once, since the
+/// startup sequence that shows the first one does not run twice; the splash,
+/// menus and tray it left are kept. A retried boot after the startup
+/// finished shows the main window it builds the same way (see
+/// [`presents_built_main_window`]). The main window, the splash and the
+/// tray are not built again when an earlier failed attempt built them, so
+/// the boot can be retried.
+fn boot_app(
+    app: &tauri::AppHandle,
+    from: BootFrom,
+    rebuild: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "linux"))]
+    use tauri::menu::IconMenuItem;
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder};
+    if app.get_webview_window("main").is_none() {
+        let main = build_main_window(app)?;
+        if presents_built_main_window(rebuild, STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst)) {
+            // The open that rebuilt it raised a window that did not exist:
+            // that raise is answered here.
+            open_request::take_deferred_raise();
+            present_main_window(&main, true, "main window rebuilt");
+        }
+    }
+    if rebuild {
+        return Ok(());
+    }
+    let port = UI_PORT;
+
+    let accel = |id: &'static str| -> Option<&'static str> {
+        // The table is read on every platform (and pinned by its
+        // test); Linux then drops the accelerators, as the desktop's
+        // own shortcut system owns them.
+        let bound = initial_menu_accelerator(id);
+        #[cfg(target_os = "linux")]
+        {
+            let _ = bound;
+            None
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bound
+        }
+    };
+
+    // Create menu items
+    let quit = MenuItem::with_id(app, "quit", "Quit AeroFTP", true, accel("quit"))?;
+    let about = MenuItem::with_id(app, "about", "About AeroFTP", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings...", true, accel("settings"))?;
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, accel("refresh"))?;
+    let shortcuts = MenuItem::with_id(
+        app,
+        "shortcuts",
+        "Keyboard Shortcuts",
+        true,
+        accel("shortcuts"),
+    )?;
+    let support = MenuItem::with_id(app, "support", "Support Development ❤️", true, None::<&str>)?;
+
+    // File menu
+    let file_menu = Submenu::with_id_and_items(
+        app,
+        "menu_file",
+        "File",
+        true,
+        &[
+            &MenuItem::with_id(app, "new_folder", "New Folder", true, accel("new_folder"))?,
+            &MenuItem::with_id(
+                app,
+                "connect_url",
+                "Connect to URL...",
+                true,
+                accel("connect_url"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &settings,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_debug_mode",
+                "Debug Mode",
+                true,
+                accel("toggle_debug_mode"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "show_dependencies",
+                "Dependencies...",
+                true,
+                None::<&str>,
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+
+    // Edit menu
+    let edit_menu = Submenu::with_id_and_items(
+        app,
+        "menu_edit",
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(app, "rename", "Rename", true, accel("rename"))?,
+            &MenuItem::with_id(app, "delete", "Delete", true, accel("delete"))?,
+        ],
+    )?;
+
+    // View menu
+    let devtools_submenu = Submenu::with_id_and_items(
+        app,
+        "menu_devtools",
+        "DevTools",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                "toggle_devtools",
+                "Toggle DevTools",
+                true,
+                accel("toggle_devtools"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_editor",
+                "Toggle Editor",
+                true,
+                accel("toggle_editor"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "toggle_terminal",
+                "Toggle Terminal",
+                true,
+                accel("toggle_terminal"),
+            )?,
+            &MenuItem::with_id(
+                app,
+                "toggle_agent",
+                "Toggle Agent",
+                true,
+                accel("toggle_agent"),
+            )?,
+        ],
+    )?;
+
+    let view_menu = Submenu::with_id_and_items(
+        app,
+        "menu_view",
+        "View",
+        true,
+        &[
+            &MenuItem::with_id(
+                app,
+                "toggle_aerofile",
+                "AeroFile",
+                true,
+                accel("toggle_aerofile"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &refresh,
+            &PredefinedMenuItem::separator(app)?,
+            &MenuItem::with_id(
+                app,
+                "toggle_theme",
+                "Toggle Theme",
+                true,
+                accel("toggle_theme"),
+            )?,
+            &PredefinedMenuItem::separator(app)?,
+            &devtools_submenu,
+        ],
+    )?;
+
+    // Help menu
+    let check_update =
+        MenuItem::with_id(app, "check_update", "Check for Updates", true, None::<&str>)?;
+
+    let help_menu = Submenu::with_id_and_items(
+        app,
+        "menu_help",
+        "Help",
+        true,
+        &[
+            &check_update,
+            &PredefinedMenuItem::separator(app)?,
+            &shortcuts,
+            &PredefinedMenuItem::separator(app)?,
+            &support,
+            &PredefinedMenuItem::separator(app)?,
+            &about,
+        ],
+    )?;
+
+    // === Splash Screen ===
+    // Create splash BEFORE setting the global app menu so it never inherits it.
+    // The main window was built earlier with `visible(false)` and stays
+    // hidden until the frontend signals readiness via the `app_ready`
+    // command. An OS autostart launch must not present the splash window,
+    // and a retried boot builds none after an earlier one or after the
+    // startup was finished (see `should_create_splash`).
+    let show_splash = should_create_splash(
+        is_autostart_launch(),
+        SPLASH_CREATED_AT.get().is_some(),
+        STARTUP_FINISH_CLAIMED.load(Ordering::SeqCst),
+    );
+    if show_splash {
+        let splash_url = {
+            // In dev the splash follows the configured `devUrl`, joined the
+            // way Tauri resolves `WebviewUrl::App` for the main window. A dev
+            // instance started with a `--config` devUrl override on another
+            // port otherwise loaded its splash from whatever Vite answered on
+            // 5173 (another session's), or a blank page if none did. The
+            // literal is only the fallback for a config without `devUrl`;
+            // `tests/portal-chooser/recon-session.sh` greps a binary for it
+            // to recognise a dev build, so it must stay in this branch.
+            #[cfg(dev)]
+            {
+                let dev_splash = app
+                    .config()
+                    .build
+                    .dev_url
+                    .as_ref()
+                    .and_then(|base| base.join("splash.html").ok())
+                    .unwrap_or_else(|| {
+                        url::Url::parse("http://127.0.0.1:5173/splash.html")
+                            .expect("valid localhost URL")
+                    });
+                WebviewUrl::External(dev_splash)
+            }
+            #[cfg(all(not(dev), target_os = "linux"))]
+            {
+                WebviewUrl::External(
+                    url::Url::parse(&format!("http://127.0.0.1:{}/splash.html", port)).unwrap(),
+                )
+            }
+            #[cfg(all(not(dev), not(target_os = "linux")))]
+            {
+                WebviewUrl::App("splash.html".into())
+            }
+        };
+
+        // Splash shares the same WebView data directory as main in portable
+        // mode so storage events emitted on first load don't fight a second
+        // identifier-scoped folder.
+        let splash_builder = WebviewWindowBuilder::new(app, "splashscreen", splash_url)
+            .title("AeroFTP")
+            .inner_size(420.0, 340.0)
+            .resizable(false)
+            .decorations(false)
+            // Inject the real app version (single source of truth: the crate
+            // version, bumped on every release) so the splash never drifts
+            // from the published version again (#367). Runs before the page's
+            // own scripts; splash.html reads it with a hardcoded fallback.
+            .initialization_script(concat!(
+                "window.__AEROFTP_VERSION__ = \"",
+                env!("CARGO_PKG_VERSION"),
+                "\";"
+            ))
+            .center();
+        let splash_builder = match portable::wait_for_startup_webview_data_dir()? {
+            Some(dir) => splash_builder.data_directory(dir),
+            None => splash_builder,
+        };
+        let _splash = splash_builder.build()?;
+
+        SPLASH_CREATED_AT.get_or_init(std::time::Instant::now);
+        info!("Splash screen created");
+    } else {
+        info!("Splash screen skipped (OS autostart launch, or a retried boot)");
+    }
+
+    // Build menu but do NOT set it globally yet: GTK applies global menus
+    // to ALL windows instantly, causing a menu flash on the splash screen.
+    // The menu will be set in app_ready() after the splash is closed.
+    // Connection > SITE Command, as rebuild_menu_on_main builds it:
+    // disabled until the frontend reports an active FTP/FTPS session.
+    let site_command =
+        MenuItem::with_id(app, "site_command", "SITE Command...", false, None::<&str>)?;
+    let connection_menu =
+        Submenu::with_id_and_items(app, "menu_connection", "Connection", true, &[&site_command])?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &file_menu,
+            &edit_menu,
+            &view_menu,
+            &connection_menu,
+            &help_menu,
+        ],
+    )?;
+    app.manage(std::sync::Mutex::new(Some(menu)));
+    // A boot retried after the startup already finished (an earlier attempt
+    // failed before this point, then app_ready ran with no menu to install)
+    // installs its menu itself: no finisher will run again. This boot runs on
+    // the main thread, as the finisher's install does, so the two never
+    // interleave: before the finisher ran, the finisher takes the menu.
+    if APP_READY_DONE.load(Ordering::SeqCst) {
+        install_deferred_app_menu(app);
+        if let Some(main_window) = app.get_webview_window("main") {
+            if !MAIN_MENU_BAR_VISIBLE.load(Ordering::SeqCst) {
+                let _ = main_window.remove_menu();
+            }
+        }
+    }
+
+    // Safety timeout: if the frontend does not signal app_ready within 10
+    // seconds, finish the startup anyway through the same sequence as
+    // app_ready (splash torn down first, then the menu, then the window).
+    // Skipped when app_ready already ran or is running. This watchdog is
+    // independent of splash creation. If the frontend is unavailable its
+    // minimized preference is also unavailable, so recovery deliberately
+    // shows the main window rather than leaving startup incomplete.
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        if APP_READY_DONE.load(Ordering::SeqCst) {
+            return;
+        }
+        finish_startup(app_handle, false, "safety timeout").await;
+    });
+    // ============ System Tray Icon =====            // Create tray menu.
+    // Sync Now, Pause Sync and Open Cloud Folder are only meaningful
+    // when AeroCloud is configured. When it is not, the local folder is
+    // just the unrealised default (~/AeroCloud), so those three entries
+    // start disabled. A later enable or disable updates the live items
+    // on the GTK main thread, the same marshal as the tray badge.
+    let cloud_enabled = cloud_config::load_cloud_config().enabled;
+    #[cfg(target_os = "linux")]
+    let (tray_sync_now, tray_pause, tray_open_folder, tray_check_update, tray_show, tray_quit) = (
+        MenuItem::with_id(
+            app,
+            "tray_sync_now",
+            "Sync Now",
+            cloud_enabled,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(app, "tray_pause", "Pause Sync", cloud_enabled, None::<&str>)?,
+        MenuItem::with_id(
+            app,
+            "tray_open_folder",
+            "Open Cloud Folder",
+            cloud_enabled,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(
+            app,
+            "tray_check_update",
+            "Check for Updates",
+            true,
+            None::<&str>,
+        )?,
+        MenuItem::with_id(app, "tray_show", "Show AeroFTP", true, None::<&str>)?,
+        MenuItem::with_id(app, "tray_quit", "Quit", true, None::<&str>)?,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (tray_sync_now, tray_pause, tray_open_folder, tray_check_update, tray_show, tray_quit) = (
+        IconMenuItem::with_id(
+            app,
+            "tray_sync_now",
+            "Sync Now",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Sync)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_pause",
+            "Pause Sync",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Pause)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_open_folder",
+            "Open Cloud Folder",
+            cloud_enabled,
+            Some(tray_badge::tray_menu_icon(
+                tray_badge::TrayMenuGlyph::Folder,
+            )),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_check_update",
+            "Check for Updates",
+            true,
+            Some(tray_badge::tray_menu_icon(
+                tray_badge::TrayMenuGlyph::Update,
+            )),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_show",
+            "Show AeroFTP",
+            true,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Show)),
+            None::<&str>,
+        )?,
+        IconMenuItem::with_id(
+            app,
+            "tray_quit",
+            "Quit",
+            true,
+            Some(tray_badge::tray_menu_icon(tray_badge::TrayMenuGlyph::Quit)),
+            None::<&str>,
+        )?,
+    );
+    tray_badge::remember_tray_cloud_items(
+        tray_sync_now.clone(),
+        tray_pause.clone(),
+        tray_open_folder.clone(),
+    );
+
+    let tray_separator = PredefinedMenuItem::separator(app)?;
+    #[cfg(target_os = "linux")]
+    tray_badge::install_linux_tray_menu_icons();
+    let tray_menu = Menu::with_items(
+        app,
+        &[
+            &tray_sync_now,
+            &tray_pause,
+            &tray_separator,
+            &tray_open_folder,
+            &tray_check_update,
+            &PredefinedMenuItem::separator(app)?,
+            &tray_show,
+            &tray_quit,
+        ],
+    )?;
+
+    // Build tray icon using white monochrome icon (standard for system tray)
+    let tray_png = image::load_from_memory(include_bytes!(
+        "../../icons/AeroFTP_simbol_white_120x120.png"
+    ))
+    .expect("Failed to decode tray icon");
+    let tray_rgba = tray_png.to_rgba8();
+    let (w, h) = tray_rgba.dimensions();
+    let icon = tauri::image::Image::new_owned(tray_rgba.into_raw(), w, h);
+
+    let tray_builder = TrayIconBuilder::with_id("main")
+        .icon(icon)
+        .tooltip("AeroCloud - Idle")
+        .menu(&tray_menu)
+        .on_menu_event(|app, event| {
+            // LT1 / tracker Known #7: tray menu activation on Linux can be
+            // delivered from a GDBus/appindicator worker whose thread is
+            // NOT Tauri's main_thread_id. Emit is thread-safe; window
+            // show/unminimize/focus and exit_app must not assume main.
+            // Window ops already go through send_user_message; exit_app
+            // is pure logic + app.exit. Keep the match lean and avoid any
+            // direct GTK/libappindicator mutation here.
+            let id = event.id().as_ref();
+            info!("Tray menu event: {}", id);
+            match id {
+                "tray_sync_now" => {
+                    let _ = app.emit("menu-event", "cloud_sync_now");
+                }
+                "tray_pause" => {
+                    let _ = app.emit("menu-event", "cloud_pause");
+                }
+                "tray_open_folder" => {
+                    let _ = app.emit("menu-event", "cloud_open_folder");
+                }
+                "tray_check_update" => {
+                    let _ = app.emit("menu-event", "check_update");
+                }
+                "tray_show" => {
+                    let app_main = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Some(window) = app_main.get_webview_window("main") {
+                            // unminimize() is required when the window was
+                            // sent to the taskbar via the minimize (-)
+                            // button: show() alone only un-hides a hidden
+                            // (close-to-tray) window, so a minimized window
+                            // would stay minimized (#270 comment 17195020).
+                            let _ = window.show();
+                            let _ = window.unminimize();
+                            let _ = window.set_focus();
+                        }
+                    });
+                }
+                "tray_quit" => {
+                    exit_app(app);
+                }
+                _ => {}
+            }
+        })
+        .on_tray_icon_event(|tray, event| {
+            // LT1 / tracker Known #7: same thread discipline as on_menu_event.
+            // Click on tray icon shows the window.
+            if let tauri::tray::TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                let app_main = tray.app_handle().clone();
+                let _ = tray.app_handle().run_on_main_thread(move || {
+                    if let Some(window) = app_main.get_webview_window("main") {
+                        // Mirror the tray "Show AeroFTP" menu: unminimize()
+                        // so a left-click also restores a window that was
+                        // minimized via the (-) button, not just one that
+                        // was hidden to tray (#270 comment 17195020).
+                        let _ = window.show();
+                        let _ = window.unminimize();
+                        let _ = window.set_focus();
+                    }
+                });
+            }
+        });
+
+    // libappindicator-sys panics (it `expect`s, it does not return a
+    // Result) when it cannot dlopen the appindicator library, so `?`
+    // never sees it. Minimal or immutable distros such as Fedora
+    // Silverblue ship without libappindicator, so probe the library
+    // first and run tray-less instead of crashing on launch (#362).
+    #[cfg(target_os = "linux")]
+    fn appindicator_available() -> bool {
+        use std::ffi::CString;
+        const CANDIDATES: [&str; 4] = [
+            "libayatana-appindicator3.so.1",
+            "libappindicator3.so.1",
+            "libayatana-appindicator3.so",
+            "libappindicator3.so",
+        ];
+        for name in CANDIDATES {
+            if let Ok(c) = CString::new(name) {
+                // SAFETY: dlopen with a valid NUL-terminated name; the
+                // handle is released immediately on a successful probe.
+                unsafe {
+                    let handle = libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                    if !handle.is_null() {
+                        libc::dlclose(handle);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    fn appindicator_available() -> bool {
+        true
+    }
+
+    let tray_available = appindicator_available();
+    TRAY_AVAILABLE.store(tray_available, std::sync::atomic::Ordering::SeqCst);
+    if tray_available && app.tray_by_id("main").is_none() {
+        let _tray = tray_builder.build(app)?;
+        info!("System tray icon initialized");
+        let cloud = cloud_config::load_cloud_config();
+        let initial = tray_badge::TrayBadgeState::at_startup(cloud.enabled, cloud.paused);
+        if initial != tray_badge::TrayBadgeState::Default {
+            tray_badge::update_tray_badge(app, initial);
+        }
+    } else {
+        log::warn!(
+            "System tray unavailable: libappindicator / ayatana-appindicator3 \
+                     not found. Running without a tray icon (install \
+                     libayatana-appindicator3 to enable it). See \
+                     https://github.com/axpdev-lab/aeroftp/issues/362"
+        );
+    }
+
+    // Paths passed on the first launch. The window drains the queue
+    // when its boot is done and the app is unlocked, so no delay is
+    // guessed here.
+    if from == BootFrom::Launch {
+        // Paths passed on the first launch. The window drains the queue
+        // when its boot is done and the app is unlocked, so no delay is
+        // guessed here.
+        open_request::deliver(
+            app,
+            open_request::from_argv(&std::env::args().collect::<Vec<_>>(), None),
+        );
+    }
+    let _ = port;
+    Ok(())
+}
+
+/// Before a link or a file is delivered: a process with no main window (an
+/// extract-only one, or one whose main window was closed) has nothing to
+/// confirm or open it, so it runs the app boot on the main thread. The
+/// request waits in the queue meanwhile, and the main window drains it at
+/// the end of its own boot. Returns whether a boot was queued.
+fn ensure_app_booted(app: &tauri::AppHandle) -> bool {
+    schedule_app_boot(app, &APP_BOOT, |handle: tauri::AppHandle| {
+        if let Err(error) = start_app(&handle, BootFrom::OnDemand) {
+            log::error!("AeroFTP could not start its main window: {error}");
+        }
+    })
+}
+
+/// A task queued on the main thread.
+type MainThreadTask = Box<dyn FnOnce() + Send>;
+
+/// What the on-demand boot reads and drives: whether the main window exists,
+/// and the main thread the boot runs on. The app handle in production; the
+/// tests also use a host whose main window can be closed and whose main
+/// thread can refuse a task, which a mock app cannot do.
+trait BootHost: Clone + Send + 'static {
+    /// Whether the main window exists.
+    fn has_main_window(&self) -> bool;
+    /// Queue `task` on the main thread.
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()>;
+}
+
+impl<R: tauri::Runtime> BootHost for tauri::AppHandle<R> {
+    fn has_main_window(&self) -> bool {
+        self.get_webview_window("main").is_some()
+    }
+    fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+        self.run_on_main_thread(task)
+    }
+}
+
+/// The decision and the scheduling of [`ensure_app_booted`], with the state
+/// and the boot passed in so a test drives them. A boot is queued while an
+/// extract-only process has not completed one (a failed attempt is tried
+/// again), and once a boot completed, whenever its main window was closed
+/// since. A full launch before its own boot, a booted process whose main
+/// window exists, or one whose boot is already queued, delivers as it is.
+/// Returns whether a boot was queued: a refused dispatch is reported as not
+/// queued, and leaves the next open free to try again.
+fn schedule_app_boot<H: BootHost>(
+    host: &H,
+    state: &'static AppBootState,
+    boot: impl FnOnce(H) + Send + 'static,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let wanted = if state.booted.load(Ordering::SeqCst) {
+        !host.has_main_window()
+    } else {
+        state.extract_only.load(Ordering::SeqCst)
+    };
+    if !wanted || state.queued.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let handle = host.clone();
+    let task = Box::new(move || {
+        boot(handle);
+        state.queued.store(false, Ordering::SeqCst);
+    });
+    match host.run_on_main(task) {
+        Ok(()) => true,
+        Err(error) => {
+            state.queued.store(false, Ordering::SeqCst);
+            log::error!("AeroFTP could not schedule its main window: {error}");
+            false
+        }
+    }
 }
 
 /// The GUI's log file target. It is an explicit folder rather than the
@@ -30934,6 +36124,105 @@ fn gui_log_file_target() -> Option<tauri_plugin_log::TargetKind> {
         }),
         None if !portable::is_confirmed_installed() => None,
         None => Some(tauri_plugin_log::TargetKind::LogDir { file_name: None }),
+    }
+}
+
+/// Size at which the GUI log file rotates. The plugin default is 40 KB with
+/// `RotationStrategy::KeepOne`, which deletes the file at every rotation: at
+/// the Trace level our crates log at, one start (heal, register, first sync)
+/// passed 40 KB, so the log restarted mid-session and the diagnostic bundle,
+/// the MCP debug snapshot and bug reports lost the lines that mattered.
+const GUI_LOG_MAX_FILE_SIZE: u128 = 5 * 1024 * 1024;
+
+/// Rotated GUI log archives kept beside the active `AeroFTP.log`.
+const GUI_LOG_ARCHIVES_KEPT: usize = 3;
+
+/// How often the archive pruner runs after its first pass at start: a long
+/// session can rotate more than once.
+const GUI_LOG_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Rotation for the GUI log: the plugin renames a full file to
+/// `AeroFTP_<date>.log` and never deletes anything. Pruning is ours
+/// ([`prune_gui_log_archives`]): the plugin's `KeepSome` deletes every
+/// `AeroFTP_*.log` in the folder without checking that the rest of the name is
+/// a timestamp, and never prunes the `.log.bak` copy it makes when two
+/// rotations land in the same second.
+fn gui_log_rotation() -> tauri_plugin_log::RotationStrategy {
+    tauri_plugin_log::RotationStrategy::KeepAll
+}
+
+/// The folder the GUI log file target writes to, resolved the way the plugin
+/// resolves [`gui_log_file_target`] (`LogDir` is the app log dir).
+fn gui_log_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
+    match gui_log_file_target()? {
+        tauri_plugin_log::TargetKind::Folder { path, .. } => Some(path),
+        tauri_plugin_log::TargetKind::LogDir { .. } => app.path().app_log_dir().ok(),
+        _ => None,
+    }
+}
+
+/// The timestamp of a GUI log archive the plugin wrote, and whether the name
+/// is its `.bak` copy: exactly `AeroFTP_YYYY-MM-DD_HH-MM-SS.log` or
+/// `AeroFTP_YYYY-MM-DD_HH-MM-SS.log.bak`. Any other name is not an archive.
+fn gui_log_archive_stamp(name: &str) -> Option<(&str, bool)> {
+    let stem = portable::APP_LOG_FILE.strip_suffix(".log")?;
+    let rest = name.strip_prefix(stem)?.strip_prefix('_')?;
+    let (stamp, bak) = match rest.strip_suffix(".log.bak") {
+        Some(stamp) => (stamp, true),
+        None => (rest.strip_suffix(".log")?, false),
+    };
+    let timestamp_shaped = stamp.len() == 19
+        && stamp.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 | 13 | 16 => b == b'-',
+            10 => b == b'_',
+            _ => b.is_ascii_digit(),
+        });
+    timestamp_shaped.then_some((stamp, bak))
+}
+
+/// Delete the GUI log archives beyond the newest `keep`. Only names accepted
+/// by [`gui_log_archive_stamp`] are candidates: the active `AeroFTP.log` and
+/// any other file in the folder are never touched. Returns the number of
+/// files removed.
+fn prune_gui_log_archives(dir: &std::path::Path, keep: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut archives: Vec<(String, bool, std::path::PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (stamp, bak) = gui_log_archive_stamp(&name)?;
+            Some((stamp.to_string(), bak, entry.path()))
+        })
+        .collect();
+    // Newest first; within one second the `.bak` copy is the older file.
+    archives.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    archives
+        .iter()
+        .skip(keep)
+        .filter(|(_, _, path)| std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// Prune the GUI log archives now and then every [`GUI_LOG_PRUNE_INTERVAL`],
+/// on a thread of its own (file system calls only).
+fn spawn_gui_log_pruner(dir: Option<std::path::PathBuf>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("gui-log-pruner".into())
+        .spawn(move || loop {
+            let removed = prune_gui_log_archives(&dir, GUI_LOG_ARCHIVES_KEPT);
+            if removed > 0 {
+                log::debug!("GUI log: {} old archive(s) pruned", removed);
+            }
+            std::thread::sleep(GUI_LOG_PRUNE_INTERVAL);
+        });
+    if let Err(e) = spawned {
+        log::warn!("GUI log pruner not started: {}", e);
     }
 }
 
@@ -30957,10 +36246,100 @@ fn gui_log_admits(target: &str, level: log::Level) -> bool {
 #[cfg(test)]
 mod gui_log_filter_tests {
     use super::{
-        decide_extract_webview_lookup, gui_log_admits, should_exit_on_extract_exhaustion,
-        ExtractWebviewLookup,
+        decide_extract_webview_lookup, gui_log_admits, gui_log_archive_stamp, gui_log_rotation,
+        prune_gui_log_archives, should_exit_on_extract_exhaustion, ExtractWebviewLookup,
+        GUI_LOG_ARCHIVES_KEPT, GUI_LOG_MAX_FILE_SIZE,
     };
     use log::Level;
+
+    /// The GUI log rotates at 5 MiB and the plugin only archives (KeepAll):
+    /// never the plugin defaults (40 KB, KeepOne deletes the file).
+    #[test]
+    fn gui_log_rotates_at_five_mib_by_archiving() {
+        assert_eq!(GUI_LOG_MAX_FILE_SIZE, 5 * 1024 * 1024);
+        assert_eq!(GUI_LOG_ARCHIVES_KEPT, 3);
+        assert!(
+            matches!(
+                gui_log_rotation(),
+                tauri_plugin_log::RotationStrategy::KeepAll
+            ),
+            "{:?}",
+            gui_log_rotation()
+        );
+    }
+
+    /// Only the exact archive names the plugin writes are archives.
+    #[test]
+    fn gui_log_archive_names_are_strict() {
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log"),
+            Some(("2026-12-05_10-04-59", false))
+        );
+        assert_eq!(
+            gui_log_archive_stamp("AeroFTP_2026-12-05_10-04-59.log.bak"),
+            Some(("2026-12-05_10-04-59", true))
+        );
+        for name in [
+            "AeroFTP.log",
+            "AeroFTP_000notes.log",
+            "AeroFTP_2026-12-05.log",
+            "AeroFTP_2026-12-05_10-04-5x.log",
+            "AeroFTP_2026-12-05 10-04-59.log",
+            "AeroFTP_2026-12-05_10-04-59.txt",
+            "AeroFTP_2026-12-05_10-04-59.log.bak.bak",
+            "aeroftp_2026-12-05_10-04-59.log",
+            "Other_2026-12-05_10-04-59.log",
+        ] {
+            assert_eq!(gui_log_archive_stamp(name), None, "{name}");
+        }
+    }
+
+    /// The pruner keeps the newest archives (a `.bak` copy counts as the older
+    /// of its second) and never touches the active log or a foreign file that
+    /// only looks like `AeroFTP_*.log`.
+    #[test]
+    fn gui_log_pruner_keeps_the_newest_archives_and_foreign_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = [
+            "AeroFTP.log",
+            "AeroFTP_2026-12-01_09-00-00.log",
+            "AeroFTP_2026-12-02_09-00-00.log",
+            "AeroFTP_2026-12-03_09-00-00.log",
+            "AeroFTP_2026-12-04_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log",
+            "AeroFTP_2026-12-05_09-00-00.log.bak",
+            "AeroFTP_000notes.log",
+            "notes.txt",
+        ];
+        for name in names {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("AeroFTP_2026-11-30_09-00-00.log")).unwrap();
+
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 3);
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "AeroFTP.log",
+                "AeroFTP_000notes.log",
+                "AeroFTP_2026-11-30_09-00-00.log",
+                "AeroFTP_2026-12-04_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log",
+                "AeroFTP_2026-12-05_09-00-00.log.bak",
+                "notes.txt",
+            ]
+        );
+        // Nothing beyond `keep`: a second pass removes nothing.
+        assert_eq!(prune_gui_log_archives(dir.path(), 3), 0);
+        // A missing folder is not an error.
+        assert_eq!(prune_gui_log_archives(&dir.path().join("missing"), 3), 0);
+    }
 
     #[test]
     fn extract_window_lookup_retries_while_pending_and_opens_on_recovery() {
@@ -31403,6 +36782,8 @@ mod overlay_helpers_tests {
             idle_timeout_secs,
             last_activity,
             busy_holds: 0,
+            busy_since: None,
+            native_calls: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -31668,6 +37049,7 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         let mut busy = make_session(30, now - Duration::from_secs(300), "local");
         busy.busy_holds = 1;
+        busy.busy_since = Some(now);
         sessions.insert("busy".to_string(), busy);
         sessions.insert(
             "free".to_string(),
@@ -31688,6 +37070,7 @@ mod overlay_helpers_tests {
         let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
         let mut session = make_session(30, now - Duration::from_secs(120), "local");
         session.busy_holds = 1;
+        session.busy_since = Some(now);
         sessions.insert("s".to_string(), session);
         assert!(drain_expired_overlay_sessions(&mut sessions, now).is_empty());
         if let Some(s) = sessions.get_mut("s") {
@@ -31696,6 +37079,113 @@ mod overlay_helpers_tests {
         let evicted = drain_expired_overlay_sessions(&mut sessions, now);
         assert_eq!(evicted.len(), 1);
         assert!(sessions.is_empty());
+    }
+
+    #[test]
+    fn a_call_during_a_held_transfer_does_not_expire_the_session() {
+        // A refresh that arrives while a long file holds the session must not
+        // expire it: every command checks expiry through `is_expired`, which
+        // respects the hold the same way the sweeper does.
+        let now = Instant::now();
+        let mut session = make_session(30, now - Duration::from_secs(300), "local");
+        session.busy_holds = 1;
+        session.busy_since = Some(now);
+        assert!(!session.is_expired(now), "held: never expired");
+        session.busy_holds = 0;
+        assert!(session.is_expired(now), "released and idle: expired");
+        let fresh = make_session(30, now - Duration::from_secs(10), "local");
+        assert!(!fresh.is_expired(now));
+    }
+
+    #[test]
+    fn a_hold_whose_release_never_came_stops_protecting_the_session() {
+        // A webview reload mid-transfer loses the release: past the hold
+        // limit the session expires again, so the vault password does not
+        // stay in memory past the auto-lock for good (Greptile on #1698).
+        let now = Instant::now();
+        let limit = Duration::from_secs(OVERLAY_BUSY_HOLD_MAX_SECS);
+        let mut session = make_session(30, now - limit - Duration::from_secs(60), "local");
+        session.busy_holds = 1;
+        session.busy_since = Some(now - limit);
+        assert!(
+            !session.is_expired(now),
+            "at the limit the hold still counts"
+        );
+        session.busy_since = Some(now - limit - Duration::from_secs(1));
+        assert!(
+            session.is_expired(now),
+            "past the limit the idle session expires"
+        );
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert("lost".to_string(), session);
+        assert_eq!(drain_expired_overlay_sessions(&mut sessions, now).len(), 1);
+    }
+
+    #[test]
+    fn a_native_call_keeps_its_session_past_the_hold_limit() {
+        // CodeRabbit on #1698: an extract running longer than the frontend
+        // hold limit lost its session to the sweeper mid-call. The native call
+        // itself holds the session for as long as it runs, with no limit.
+        let now = Instant::now();
+        let limit = Duration::from_secs(OVERLAY_BUSY_HOLD_MAX_SECS);
+        let mut session = make_session(30, now - limit - Duration::from_secs(60), "local");
+        session.busy_holds = 1;
+        session.busy_since = Some(now - limit - Duration::from_secs(60));
+        let call = NativeOverlayCall::enter(&session);
+        assert!(!session.is_expired(now), "a running native call holds it");
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert("busy".to_string(), session);
+        assert!(drain_expired_overlay_sessions(&mut sessions, now).is_empty());
+        drop(call);
+        assert_eq!(
+            drain_expired_overlay_sessions(&mut sessions, now).len(),
+            1,
+            "once the call ends, the lost hold no longer protects it"
+        );
+    }
+
+    #[test]
+    fn a_hold_cannot_revive_a_session_that_expired_before_the_sweep() {
+        // CodeRabbit on #1698: a first hold acquired after the idle timeout,
+        // before the sweeper ran, used to refresh the session and let the
+        // file call reach the vault without a new unlock.
+        let now = Instant::now();
+        let mut sessions: HashMap<String, AeroVaultOverlaySessionRuntime> = HashMap::new();
+        sessions.insert(
+            "idle".to_string(),
+            make_session(30, now - Duration::from_secs(40), "local"),
+        );
+        assert!(acquire_overlay_busy_hold(&mut sessions, "idle", now).is_err());
+        assert!(
+            !sessions.contains_key("idle"),
+            "the expired session is dropped"
+        );
+
+        // A live session takes nested holds, and a held one stays admitted
+        // past its idle timeout.
+        sessions.insert(
+            "live".to_string(),
+            make_session(30, now - Duration::from_secs(10), "local"),
+        );
+        assert_eq!(acquire_overlay_busy_hold(&mut sessions, "live", now), Ok(1));
+        let later = now + Duration::from_secs(300);
+        assert_eq!(
+            acquire_overlay_busy_hold(&mut sessions, "live", later),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn every_overlay_expiry_check_goes_through_is_expired() {
+        // A command that compared `last_activity` itself would expire a held
+        // session again (Greptile on #1698).
+        let source = include_str!("lib.rs");
+        let needle = concat!("last_activity).as_secs()", " > ");
+        assert_eq!(
+            source.matches(needle).count(),
+            1,
+            "only is_expired compares the idle time"
+        );
     }
 }
 
@@ -31869,16 +37359,19 @@ mod sevenz_mhe_tests {
     const EARLY_END_WRONG: &str = "wrong-388";
 
     // The deterministic form of the wrong-password early end: the entry decodes
-    // to nothing, sevenz-rust2 checks the CRC only after the full declared size,
-    // and the extraction used to write an empty payload.txt and succeed. Both
-    // the whole-archive path and the single-entry browse path must now refuse it
-    // as a wrong password and leave the destination as it was.
+    // to nothing. Up to sevenz-rust2 0.24 the library checked the CRC only after
+    // the full declared size, and the extraction used to write an empty
+    // payload.txt and succeed. Both the whole-archive path and the single-entry
+    // browse path must refuse it as a wrong password and leave the destination
+    // as it was.
     #[tokio::test]
     async fn wrong_7z_password_that_decodes_to_an_early_end_is_refused() {
         // Precondition, measured on the library itself: with the wrong password
-        // the entry yields 0 of its 512 bytes and no error. Should a decoder
-        // change turn this into an error, this fails here instead of the test
-        // quietly no longer exercising the early end.
+        // the entry yields 0 of its 512 bytes, and sevenz-rust2 (0.25 and later)
+        // refuses the early end with an `UnexpectedEof` read error that it reports
+        // as `MaybeBadPassword`. Should a decoder change make the fixture decode
+        // further, or the early end pass silently again, this fails here instead
+        // of the test quietly no longer exercising the early end.
         {
             use sevenz_rust2::{ArchiveReader, Password};
             let mut reader = ArchiveReader::new(
@@ -31887,15 +37380,32 @@ mod sevenz_mhe_tests {
             )
             .expect("the header is in the clear");
             let mut seen = Vec::new();
-            reader
+            let err = reader
                 .for_each_entries(|entry, stream| {
                     let mut buf = Vec::new();
-                    stream.read_to_end(&mut buf)?;
-                    seen.push((entry.size(), buf.len()));
+                    let read = stream.read_to_end(&mut buf);
+                    seen.push((
+                        entry.size(),
+                        buf.len(),
+                        read.as_ref().err().map(|e| e.kind()),
+                    ));
+                    read?;
                     Ok(true)
                 })
-                .expect("the early end carries no error of its own");
-            assert_eq!(seen, vec![(512, 0)], "fixture no longer ends early");
+                .expect_err("sevenz-rust2 refuses the early end");
+            assert_eq!(
+                seen,
+                vec![(512, 0, Some(std::io::ErrorKind::UnexpectedEof))],
+                "fixture no longer ends early"
+            );
+            assert!(
+                matches!(
+                    &err,
+                    sevenz_rust2::Error::MaybeBadPassword(e)
+                        if e.kind() == std::io::ErrorKind::UnexpectedEof
+                ),
+                "unexpected library error: {err:?}"
+            );
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -33039,6 +38549,68 @@ mod standalone_stream_tests {
             copy_entry_bounded(&mut &b""[..], &mut Vec::new(), 0).unwrap(),
             0
         );
+    }
+
+    /// A decoder that refuses an early end itself (sevenz-rust2 0.25 and later)
+    /// hands back an `UnexpectedEof` read error instead of a short stream: it is
+    /// worded like the short stream, with the bytes received before it. The same
+    /// error after the full declared payload is not an early end and is passed on
+    /// unchanged, so the entry still fails. A write error, even one of the same
+    /// kind, stays the error it is.
+    #[test]
+    fn copy_entry_bounded_words_a_decoder_early_end_and_leaves_write_errors_alone() {
+        struct EndsEarly(u8);
+        impl std::io::Read for EndsEarly {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "decoded data shorter than declared CRC size",
+                    ));
+                }
+                self.0 -= 1;
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(3), &mut out, 64)
+            .expect_err("a decoder early end must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            err.to_string(),
+            "archive entry ended before its declared size (3 of 64 bytes): \
+             the archive is truncated or corrupt"
+        );
+
+        // The full declared payload, then the same read error on the next read:
+        // the error is kept as it is, never turned into a successful copy.
+        let mut out = Vec::new();
+        let err = crate::copy_entry_bounded(&mut EndsEarly(64), &mut out, 64)
+            .expect_err("a read error after the declared payload must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            err.to_string(),
+            "decoded data shorter than declared CRC size"
+        );
+        assert_eq!(out.len(), 64);
+
+        struct RefusesWrites;
+        impl std::io::Write for RefusesWrites {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "destination closed",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = crate::copy_entry_bounded(&mut &[b'x'; 16][..], &mut RefusesWrites, 16)
+            .expect_err("a write error must fail the copy");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "destination closed");
     }
 
     /// One regular 2000-byte entry, `doc.txt`, as a complete plain tar.
@@ -34636,6 +40208,36 @@ mod arch_install_format_tests {
         ));
     }
 
+    /// A Store (MSIX) install is updated by the Microsoft Store. The in-app
+    /// updater must never pick the MSI, NSIS or portable asset for it: that
+    /// would install a second, unpackaged copy beside the packaged one.
+    #[test]
+    fn msix_is_notify_only_and_selects_no_windows_asset() {
+        let format = crate::windows_packaging::MSIX_INSTALL_FORMAT;
+        assert!(!update_download_supported(format));
+        let mut assets = Vec::new();
+        for name in [
+            "AeroFTP_4.1.3_x64_en-US.msi",
+            "AeroFTP_4.1.3_x64-setup.exe",
+            "AeroFTP-4.1.3-portable-windows-x64.zip",
+        ] {
+            for suffix in ["", ".sigstore.json"] {
+                let file = format!("{name}{suffix}");
+                assets.push(GitHubAsset {
+                    browser_download_url: format!("https://example.invalid/{file}"),
+                    name: file,
+                });
+            }
+        }
+        let release = GitHubRelease {
+            tag_name: "4.1.3".to_string(),
+            assets,
+        };
+        assert!(select_release_asset(&release, format).is_none());
+        // Discriminating guard: the same fixture resolves for the MSI build.
+        assert!(select_release_asset(&release, "msi").is_some());
+    }
+
     /// `snap` and `flatpak` already degrade to notify-only. `pacman` joins them,
     /// and must behave identically on both halves of the contract.
     #[test]
@@ -36174,18 +41776,589 @@ mod start_refusal_tests {
 
     /// Records what a second launch opened.
     #[derive(Default)]
-    struct Opened(Vec<String>);
+    struct Opened {
+        steps: Vec<String>,
+        delivered: Vec<open_request::OpenRequest>,
+    }
 
     impl SecondLaunch for Opened {
         fn open_extract(&mut self, mode: &str, _path: &str) {
-            self.0.push(format!("extract:{mode}"));
+            self.steps.push(format!("extract:{mode}"));
+        }
+        fn ensure_app(&mut self) {
+            self.steps.push("ensure".to_string());
         }
         fn raise_main(&mut self) {
-            self.0.push("raise".to_string());
+            self.steps.push("raise".to_string());
         }
-        fn deliver(&mut self, argv: &[String], _cwd: &str) {
-            self.0.push(format!("deliver:{}", argv.len()));
+        fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+            self.steps.push(format!("deliver:{}", requests.len()));
+            self.delivered.extend(requests);
         }
+    }
+
+    /// Restores the data root a test replaced.
+    struct RestoreRoot(Option<std::path::PathBuf>);
+
+    impl Drop for RestoreRoot {
+        fn drop(&mut self) {
+            let _ = crate::portable::set_test_data_root(self.0.take());
+        }
+    }
+
+    /// An empty data root: every catalog scheme is enabled, whatever the
+    /// developer's own settings say. The caller holds `test_env::lock()`.
+    fn empty_data_root() -> (tempfile::TempDir, RestoreRoot) {
+        let root = tempfile::tempdir().unwrap();
+        let previous = crate::portable::set_test_data_root(Some(root.path().to_path_buf()));
+        (root, RestoreRoot(previous))
+    }
+
+    /// Empties both open-request queues and the deferred raise, which are
+    /// process-wide. The caller holds `test_env::lock()` until its last
+    /// assertion.
+    fn drain_open_state() {
+        let _ = tauri::async_runtime::block_on(open_request::take_open_requests());
+        let _ = open_request::take_deferred_raise();
+    }
+
+    /// A fresh boot state for one test (the scheduled task needs it for the
+    /// life of the process).
+    fn fresh_boot_state() -> &'static AppBootState {
+        Box::leak(Box::new(AppBootState::new()))
+    }
+
+    /// A host whose main window is a flag the test opens and closes (a mock
+    /// app never forgets a closed window), and whose main thread runs a task
+    /// at once, holds it for later, or refuses it.
+    #[derive(Clone, Default)]
+    struct TestHost {
+        main: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        held: std::sync::Arc<std::sync::Mutex<Vec<MainThreadTask>>>,
+    }
+
+    impl BootHost for TestHost {
+        fn has_main_window(&self) -> bool {
+            self.main.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn run_on_main(&self, task: MainThreadTask) -> tauri::Result<()> {
+            use std::sync::atomic::Ordering;
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(tauri::Error::FailedToReceiveMessage);
+            }
+            if self.hold.load(Ordering::SeqCst) {
+                self.held.lock().unwrap().push(task);
+            } else {
+                task();
+            }
+            Ok(())
+        }
+    }
+
+    /// The app boot on a [`TestHost`], through the real [`run_app_boot`]:
+    /// counts the process-wide services and the attempts, fails while
+    /// `failing` is set, and otherwise opens the host's main window. Records
+    /// the `rebuild` flag of every attempt.
+    #[derive(Clone, Default)]
+    struct TestBoot {
+        services: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        failing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        attempts: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl TestBoot {
+        fn run(&self, state: &'static AppBootState) -> impl FnOnce(TestHost) + Send + 'static {
+            let this = self.clone();
+            move |host: TestHost| {
+                use std::sync::atomic::Ordering;
+                let _ = run_app_boot(
+                    state,
+                    || {
+                        this.services.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |rebuild| {
+                        this.attempts.lock().unwrap().push(rebuild);
+                        if this.failing.load(Ordering::SeqCst) {
+                            return Err("the main window could not be built");
+                        }
+                        host.main.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                );
+            }
+        }
+        fn services(&self) -> usize {
+            self.services.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn attempts(&self) -> Vec<bool> {
+            self.attempts.lock().unwrap().clone()
+        }
+    }
+
+    // An extract-only process (cold "Extract here") boots the app once when
+    // a link or a file reaches it, then the request is queued for the main
+    // window that boot creates; the extraction window stays open.
+    #[test]
+    fn a_link_to_an_extract_only_process_boots_the_app_and_is_queued() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        let boots = Arc::new(AtomicUsize::new(0));
+        let boot = |boots: &Arc<AtomicUsize>| {
+            let boots = boots.clone();
+            move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
+                boots.fetch_add(1, Ordering::SeqCst);
+                tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                    .build()
+                    .unwrap();
+                state.booted.store(true, Ordering::SeqCst);
+            }
+        };
+        // A full launch: nothing to boot here, requests just queue for the
+        // main window its own boot creates.
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 0);
+        // An "Extract here" launch, before its extract window is built (the
+        // build waits for the main thread): a link held during the origin
+        // check already boots the app.
+        state.extract_only.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran");
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        // With the extract window open too: once, never twice.
+        assert!(!schedule_app_boot(&handle, state, boot(&boots)));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
+        // The link reaches the queue the main window drains into the
+        // confirmation dialog, as an untrusted url-handler request.
+        let link = open_request::external_url("sftp://bob@h.example/x/").expect("enabled scheme");
+        open_request::deliver(&handle, vec![link]);
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+    }
+
+    #[test]
+    fn a_link_opened_while_an_extraction_runs_boots_the_main_window_that_confirms_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tauri::Listener;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        // An "Extract here" launch whose extract window is already open, and
+        // whose boot has not run yet.
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let seen = notified.clone();
+        handle.listen_any(open_request::OPEN_REQUEST_EVENT, move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        });
+        // The boot creates the main window, the consumer of the queue.
+        let boots = Arc::new(AtomicUsize::new(0));
+        let ran = boots.clone();
+        let boot = move |app: tauri::AppHandle<tauri::test::MockRuntime>| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+            state.booted.store(true, Ordering::SeqCst);
+        };
+        // The macOS path: an `Opened` URL, through the shared routing.
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        assert_eq!(requests.len(), 1);
+        route_opened_requests(&handle, requests, |app| schedule_app_boot(app, state, boot));
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the boot ran once");
+        assert!(
+            app.get_webview_window("main").is_some(),
+            "the consumer exists"
+        );
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        assert_eq!(
+            notified.load(Ordering::SeqCst),
+            1,
+            "the main window was told"
+        );
+        // What the main window drains is one untrusted link: the frontend
+        // shows the confirmation for this origin before any connect.
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(queued[0].protocol.as_deref(), Some("sftp"));
+        // A second link boots nothing more and is queued the same way.
+        let again: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, again, |app| {
+            schedule_app_boot(app, state, |_| panic!("booted twice"))
+        });
+        assert_eq!(
+            tauri::async_runtime::block_on(open_request::take_open_requests()).len(),
+            1
+        );
+        assert!(!open_request::take_deferred_raise(), "the window was there");
+    }
+
+    // A refused dispatch is reported as no boot queued, and does not leave
+    // the boot marked as queued: the next open tries again. While a boot is
+    // queued and has not run, a second open queues no second one.
+    #[test]
+    fn a_refused_boot_dispatch_is_reported_and_the_next_open_tries_again() {
+        let state = fresh_boot_state();
+        state
+            .extract_only
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        host.refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert!(boot.attempts().is_empty(), "nothing ran");
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        // The main thread takes tasks again, slowly: the open queues the
+        // boot, and a second open meanwhile queues nothing more.
+        host.refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        host.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "one boot queued");
+        for task in held {
+            task();
+        }
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+        assert!(!state.queued.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.booted.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A boot that fails leaves the promotion open: the next open boots again,
+    // and the process-wide services the failed attempt started are not
+    // started twice.
+    #[test]
+    fn a_failed_boot_is_retried_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        boot.failing.store(true, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false]);
+        assert_eq!(boot.services(), 1);
+        assert!(!host.has_main_window());
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // The next open retries, and this attempt succeeds.
+        boot.failing.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, false], "a first boot again");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window());
+        assert!(state.booted.load(Ordering::SeqCst));
+        // Booted, with its main window: nothing more to do.
+        assert!(!schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts().len(), 2);
+    }
+
+    // A boot that fails on its splash, after the main window was built: that
+    // window still loads and its `app_ready` claims the startup finisher.
+    // The retry the next link schedules completes the boot without a
+    // splash, since nothing would ever close one built then. The fixture
+    // follows `boot_app`: the main window first, then the splash decision
+    // through the same `should_create_splash`.
+    #[test]
+    fn a_boot_retried_after_app_ready_builds_no_splash_nobody_closes() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let splashes = Arc::new(AtomicUsize::new(0));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        let boot = |host: &TestHost| {
+            let (splash_fails, splashes, finish_claimed) = (
+                splash_fails.clone(),
+                splashes.clone(),
+                finish_claimed.clone(),
+            );
+            let host = host.clone();
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        host.main.store(true, Ordering::SeqCst);
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(
+                            false,
+                            splashes.load(Ordering::SeqCst) > 0,
+                            finish_claimed.load(Ordering::SeqCst),
+                        ) {
+                            if splash_fails.load(Ordering::SeqCst) {
+                                return Err("the splash could not be built");
+                            }
+                            splashes.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window, then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window(), "the failure came after the window");
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        assert_eq!(splashes.load(Ordering::SeqCst), 0);
+        // The surviving main window runs `app_ready`, which claims the
+        // finisher (`finish_startup`).
+        finish_claimed.store(true, Ordering::SeqCst);
+        // The next link retries, and the splash would build now: the retry
+        // completes the boot and builds none.
+        splash_fails.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(state.booted.load(Ordering::SeqCst), "the retry completed");
+        assert_eq!(
+            splashes.load(Ordering::SeqCst),
+            0,
+            "no splash after the startup finished"
+        );
+        // The first start still builds its splash.
+        assert!(should_create_splash(false, false, false));
+    }
+
+    // A first boot that fails after its main window was built leaves the
+    // boot not completed, so the next one is a first boot again, not a
+    // rebuild. Its page runs `app_ready`, which claims the finisher and
+    // shows that window; the user closes it. A later link queues the retry,
+    // which builds a new main window: nothing else will ever show it, so the
+    // retry shows it at once and answers the link's raise, as a rebuild does.
+    // The fixture follows `boot_app`: the main window and its presentation
+    // through the same `presents_built_main_window`, then the splash.
+    #[test]
+    fn a_main_window_built_by_a_retry_after_app_ready_is_shown() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let splash_fails = Arc::new(AtomicBool::new(true));
+        let finish_claimed = Arc::new(AtomicBool::new(false));
+        // Each attempt's `rebuild` flag, and for each window shown at once
+        // whether a raise was waiting for it.
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let presented = Arc::new(Mutex::new(Vec::new()));
+        let boot = |host: &TestHost| {
+            let (host, splash_fails, finish_claimed, attempts, presented) = (
+                host.clone(),
+                splash_fails.clone(),
+                finish_claimed.clone(),
+                attempts.clone(),
+                presented.clone(),
+            );
+            move |_: TestHost| {
+                let _ = run_app_boot(
+                    state,
+                    || {},
+                    |rebuild| {
+                        attempts.lock().unwrap().push(rebuild);
+                        if !host.main.swap(true, Ordering::SeqCst)
+                            && presents_built_main_window(
+                                rebuild,
+                                finish_claimed.load(Ordering::SeqCst),
+                            )
+                        {
+                            presented
+                                .lock()
+                                .unwrap()
+                                .push(open_request::take_deferred_raise());
+                        }
+                        if rebuild {
+                            return Ok(());
+                        }
+                        if should_create_splash(false, false, finish_claimed.load(Ordering::SeqCst))
+                            && splash_fails.load(Ordering::SeqCst)
+                        {
+                            return Err("the splash could not be built");
+                        }
+                        Ok(())
+                    },
+                );
+            }
+        };
+        // The first attempt builds the main window hidden (the finisher
+        // shows it), then fails on the splash.
+        assert!(schedule_app_boot(&host, state, boot(&host)));
+        assert!(host.has_main_window());
+        assert!(
+            presented.lock().unwrap().is_empty(),
+            "the finisher shows it"
+        );
+        assert!(!state.booted.load(Ordering::SeqCst), "not completed");
+        // Its page runs `app_ready`, which claims the finisher; the user
+        // closes the window, and the extraction keeps the process alive.
+        finish_claimed.store(true, Ordering::SeqCst);
+        splash_fails.store(false, Ordering::SeqCst);
+        host.main.store(false, Ordering::SeqCst);
+        // A link: the boot is queued on the main thread, the raise finds no
+        // window and waits, and the link waits in the queue.
+        host.hold.store(true, Ordering::SeqCst);
+        let url = url::Url::parse("sftp://bob@h.example/x/").unwrap();
+        let requests: Vec<_> = opened_url_request(&url).into_iter().collect();
+        route_opened_requests(&handle, requests, |_| {
+            schedule_app_boot(&host, state, boot(&host))
+        });
+        let held: Vec<_> = std::mem::take(&mut *host.held.lock().unwrap());
+        assert_eq!(held.len(), 1, "the retry is queued");
+        for task in held {
+            task();
+        }
+        // The retry is a first boot, not a rebuild, and it completes.
+        assert_eq!(*attempts.lock().unwrap(), [false, false]);
+        assert!(state.booted.load(Ordering::SeqCst));
+        assert!(host.has_main_window());
+        // Its new main window is shown at once, and the raise the link left
+        // is answered by it, so nothing is left waiting.
+        assert_eq!(*presented.lock().unwrap(), [true], "shown, with the raise");
+        assert!(!open_request::take_deferred_raise());
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+    }
+
+    // After the promotion, closing the main window leaves the extraction
+    // running; the next open builds the main window again, as a rebuild,
+    // without starting the process-wide services again or touching the
+    // extraction window. A full launch whose main window was closed (an
+    // extraction opened by a second launch keeps the process alive) is
+    // rebuilt the same way.
+    #[test]
+    fn a_closed_main_window_is_rebuilt_without_restarting_the_process_services() {
+        use std::sync::atomic::Ordering;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        let state = fresh_boot_state();
+        state.extract_only.store(true, Ordering::SeqCst);
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        // The promotion: a link boots the app for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert!(host.has_main_window());
+        assert_eq!(boot.services(), 1);
+        // The user closes the main window; the extraction goes on.
+        host.main.store(false, Ordering::SeqCst);
+        assert!(app.get_webview_window("extract").is_some());
+        // A second link: the main window comes back for its confirmation.
+        assert!(schedule_app_boot(&host, state, boot.run(state)));
+        assert_eq!(boot.attempts(), [false, true], "the second is a rebuild");
+        assert_eq!(boot.services(), 1, "the services started once");
+        assert!(host.has_main_window(), "the main window is back");
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let link = open_request::external_url("sftp://bob@h.example/y/").expect("enabled scheme");
+        open_request::deliver(&handle, vec![link]);
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].origin, open_request::LaunchOrigin::UrlHandler);
+        // A full launch: no boot before its own one, a rebuild once its main
+        // window is closed.
+        let full = fresh_boot_state();
+        let host = TestHost::default();
+        let boot = TestBoot::default();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        run_app_boot(
+            full,
+            || {
+                boot.services.fetch_add(1, Ordering::SeqCst);
+            },
+            |_| {
+                host.main.store(true, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+        assert!(!schedule_app_boot(&host, full, boot.run(full)));
+        host.main.store(false, Ordering::SeqCst);
+        assert!(schedule_app_boot(&host, full, boot.run(full)));
+        assert_eq!(boot.attempts(), [true]);
+        assert_eq!(boot.services(), 1);
+        assert!(host.has_main_window());
+    }
+
+    // A raise asked before the main window exists (a link handled during the
+    // startup, whose confirmation waits in the queue) is kept: the startup
+    // shows the window even on an autostart launch that starts it hidden.
+    // With the window there, the raise acts at once and keeps nothing.
+    #[test]
+    fn a_raise_before_the_main_window_exists_shows_it_when_the_startup_finishes() {
+        let _guard = crate::test_env::lock();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        open_request::raise_main_window(&handle);
+        let deferred = open_request::take_deferred_raise();
+        assert!(deferred, "kept for the window to come");
+        assert!(!open_request::take_deferred_raise(), "taken once");
+        assert!(!startup_keeps_main_hidden(true, deferred));
+        assert!(startup_keeps_main_hidden(true, false));
+        assert!(!startup_keeps_main_hidden(false, false));
+        let _main = tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        open_request::raise_main_window(&handle);
+        assert!(!open_request::take_deferred_raise(), "raised at once");
+        // The startup reads the kept raise once it has claimed the finish.
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"));
+        let start = src
+            .find(concat!("async fn ", "finish_startup("))
+            .expect("finish_startup");
+        let finish = &src[start..start + src[start..].find("\n}\n").expect("its end")];
+        let claim = finish
+            .find("STARTUP_FINISH_CLAIMED.swap(true")
+            .expect("claim");
+        let decided = finish
+            .find("startup_keeps_main_hidden(start_minimized, open_request::take_deferred_raise())")
+            .expect("the kept raise is read");
+        assert!(claim < decided);
     }
 
     fn launches(dir: &std::path::Path) -> (Vec<String>, Vec<String>) {
@@ -36217,7 +42390,7 @@ mod start_refusal_tests {
         let kept = gate.own().expect("the kept launch");
         let mut opened = Opened::default();
         handle_second_launch(&kept.0, &kept.1, &mut opened);
-        assert_eq!(opened.0, ["extract:here"]);
+        assert_eq!(opened.steps, ["extract:here"]);
         // Once owned, a launch is handled at once, and nothing stays kept.
         assert!(gate.own().is_none());
         let now = gate
@@ -36225,7 +42398,107 @@ mod start_refusal_tests {
             .expect("handled now");
         let mut opened = Opened::default();
         handle_second_launch(&now.0, &now.1, &mut opened);
-        assert_eq!(opened.0, ["raise", "deliver:2"]);
+        assert_eq!(opened.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(opened.delivered[0].kind, open_request::OpenKind::Archive);
+    }
+
+    // A cold "Extract here" start publishes its mode as the second-launch gate
+    // opens. A link kept during the origin check, and one let through right
+    // as the gate opens (before the extract window exists), both reach a
+    // process that knows it has no main window: each boots it (once) for the
+    // confirmation, and the extraction keeps its window.
+    #[test]
+    fn a_link_at_the_gate_opening_or_kept_before_it_boots_the_main_window_beside_the_extraction() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        drain_open_state();
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let state = fresh_boot_state();
+        let boots = Arc::new(AtomicUsize::new(0));
+
+        /// The running app as a second launch reaches it, with the boot of
+        /// the test and its own state.
+        struct Promoting {
+            app: tauri::AppHandle<tauri::test::MockRuntime>,
+            state: &'static AppBootState,
+            boots: Arc<AtomicUsize>,
+        }
+        impl SecondLaunch for Promoting {
+            fn open_extract(&mut self, _mode: &str, _path: &str) {
+                panic!("a link is no extraction");
+            }
+            fn ensure_app(&mut self) {
+                let boots = self.boots.clone();
+                let state = self.state;
+                schedule_app_boot(&self.app, state, move |app| {
+                    boots.fetch_add(1, Ordering::SeqCst);
+                    tauri::WebviewWindowBuilder::new(&app, "main", tauri::WebviewUrl::default())
+                        .build()
+                        .unwrap();
+                    state.booted.store(true, Ordering::SeqCst);
+                });
+            }
+            fn raise_main(&mut self) {
+                open_request::raise_main_window(&self.app);
+            }
+            fn deliver(&mut self, requests: Vec<open_request::OpenRequest>) {
+                open_request::deliver(&self.app, requests);
+            }
+        }
+        let mut running = Promoting {
+            app: handle.clone(),
+            state,
+            boots: boots.clone(),
+        };
+        let link = |url: &str| -> Launch {
+            (
+                vec![
+                    "aeroftp".to_string(),
+                    "--url-handler".to_string(),
+                    url.to_string(),
+                ],
+                String::new(),
+            )
+        };
+        let gate = std::sync::Mutex::new(SecondLaunchGate::default());
+        // Kept during the origin check.
+        assert!(gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/kept/"))
+            .is_none());
+        // The origin is ours: the mode is published as the gate opens.
+        let kept = own_ui_origin(true, state, &gate).expect("the kept launch");
+        assert!(state.extract_only.load(Ordering::SeqCst));
+        // At the boundary: let through before the extract window exists.
+        let now = gate
+            .lock()
+            .unwrap()
+            .offer(link("sftp://bob@h.example/now/"))
+            .expect("handled now");
+        handle_second_launch(&now.0, &now.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "the main window booted");
+        // `setup` goes on: the extract window, then the kept launch.
+        let _extract =
+            tauri::WebviewWindowBuilder::new(&app, "extract", tauri::WebviewUrl::default())
+                .build()
+                .unwrap();
+        handle_second_launch(&kept.0, &kept.1, &mut running);
+        assert_eq!(boots.load(Ordering::SeqCst), 1, "booted once");
+        assert!(app.get_webview_window("main").is_some());
+        assert!(
+            app.get_webview_window("extract").is_some(),
+            "the extraction keeps its window"
+        );
+        let queued = tauri::async_runtime::block_on(open_request::take_open_requests());
+        assert_eq!(queued.len(), 2, "both links wait for their confirmation");
+        assert!(queued
+            .iter()
+            .all(|request| request.origin == open_request::LaunchOrigin::UrlHandler));
+        let _ = open_request::take_deferred_raise();
     }
 
     // After a refused start this process never owns the origin: the launch
@@ -36240,6 +42513,94 @@ mod start_refusal_tests {
         assert!(gate.pending.is_none());
         assert!(gate.offer((open, String::new())).is_none());
         assert!(!gate.owned);
+    }
+
+    // An OS handler launch (`--url-handler <url>`, `--desktop-open
+    // <target>...`) exists to open what it names: when nothing of it is
+    // accepted, the running app is neither booted nor raised. An ordinary
+    // activation with no argument still raises the app, and a desktop-open
+    // batch with one accepted file opens it. What is delivered is what
+    // `from_argv` read from the argv, flags included.
+    #[test]
+    fn an_os_handler_launch_boots_and_raises_only_for_what_it_opens() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file = file.to_string_lossy().to_string();
+        let run = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| arg.to_string()).collect();
+            let mut opened = Opened::default();
+            handle_second_launch(&argv, "", &mut opened);
+            opened
+        };
+        let accepted = run(&["aeroftp", "--url-handler", "ftp://host/path"]);
+        assert_eq!(accepted.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(
+            accepted.delivered[0].origin,
+            open_request::LaunchOrigin::UrlHandler
+        );
+        for nothing in [
+            vec!["aeroftp", "--url-handler", "gopher://host/path"],
+            vec!["aeroftp", "--url-handler", "ftp://host/path", "extra"],
+            vec!["aeroftp", "--url-handler"],
+            vec![
+                "aeroftp",
+                "--desktop-open",
+                "gopher://host/p",
+                "/no/such/file",
+            ],
+            vec!["aeroftp", "--desktop-open"],
+        ] {
+            assert!(run(&nothing).steps.is_empty(), "{nothing:?} raised the app");
+        }
+        let batch = run(&["aeroftp", "--desktop-open", "gopher://host/p", &file]);
+        assert_eq!(batch.steps, ["ensure", "raise", "deliver:1"]);
+        assert_eq!(batch.delivered[0].kind, open_request::OpenKind::Local);
+        assert_eq!(run(&["aeroftp"]).steps, ["ensure", "raise", "deliver:0"]);
+    }
+
+    // The macOS Opened split: a file URL is read as its path, any other URL
+    // goes to the remote-link parser; a file path is never an untrusted link.
+    #[test]
+    fn an_opened_url_splits_file_paths_from_remote_links() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a b.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let request = opened_url_request(&file_url).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::Local);
+        assert_eq!(request.name, "a b.txt");
+        let link = url::Url::parse("sftp://host/a.zip").unwrap();
+        let request = opened_url_request(&link).unwrap();
+        assert_eq!(request.kind, open_request::OpenKind::RemoteUrl);
+    }
+
+    // The scheme decides, not whether a path can be read out of the URL:
+    // `ftp://localhost/<path>` also converts to a local path, and must stay a
+    // remote link for the confirmation; only the `file:` URL of the same path
+    // opens the local file.
+    #[test]
+    fn a_url_of_another_scheme_is_never_read_as_a_local_path() {
+        let _guard = crate::test_env::lock();
+        let (_root, _restore) = empty_data_root();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let file_url = url::Url::from_file_path(&file).unwrap();
+        let ftp_url = url::Url::parse(&format!("ftp://localhost{}", file_url.path())).unwrap();
+        assert!(ftp_url.to_file_path().is_ok(), "the trap this guards");
+        let local = opened_url_request(&file_url).unwrap();
+        assert_eq!(local.kind, open_request::OpenKind::Local);
+        assert_eq!(local.name, "a.txt");
+        let remote = opened_url_request(&ftp_url).unwrap();
+        assert_eq!(remote.kind, open_request::OpenKind::RemoteUrl);
+        assert_eq!(remote.origin, open_request::LaunchOrigin::UrlHandler);
+        assert_eq!(remote.protocol.as_deref(), Some("ftp"));
+        assert_eq!(remote.server.as_deref(), Some("localhost"));
     }
 
     // #1519 review: a launch that arrived during the ownership check queued an
@@ -36274,7 +42635,7 @@ mod start_refusal_tests {
             .expect("refusal");
         let verified = after.find("Verified AeroFTP UI server").expect("verified");
         let own = after
-            .find("second_launch_gate().own()")
+            .find("own_ui_origin(extract.is_some(), &APP_BOOT, &SECOND_LAUNCH_GATE)")
             .expect("owned once verified");
         assert!(refuse < refusal && refusal < verified && verified < own);
         assert_eq!(production.matches(".own()").count(), 1);
@@ -37724,5 +44085,48 @@ mod inline_session_token_selector_tests {
         assert_eq!(inline_s3_session_token(Some(&json!({"other": "x"}))), None);
         let non_string = json!({"sessionToken": 42});
         assert_eq!(inline_s3_session_token(Some(&non_string)), None);
+    }
+}
+
+#[cfg(test)]
+mod menu_accelerator_tests {
+    use super::*;
+
+    #[test]
+    fn every_initial_menu_accelerator_maps_to_exactly_one_command() {
+        let mut seen: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for (id, accel) in INITIAL_MENU_ACCELERATORS {
+            let previous = seen.insert(accel, id);
+            assert!(
+                previous.is_none(),
+                "accelerator {accel} is bound to both {previous:?} and {id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_menu_item_with_an_accelerator_is_in_the_table() {
+        for id in [
+            "quit",
+            "settings",
+            "refresh",
+            "shortcuts",
+            "new_folder",
+            "connect_url",
+            "toggle_debug_mode",
+            "rename",
+            "delete",
+            "toggle_devtools",
+            "toggle_editor",
+            "toggle_terminal",
+            "toggle_agent",
+            "toggle_aerofile",
+            "toggle_theme",
+        ] {
+            assert!(
+                initial_menu_accelerator(id).is_some(),
+                "menu item {id} has no accelerator row"
+            );
+        }
     }
 }

@@ -227,7 +227,6 @@ const JSX_NEUTRAL: Record<string, string[]> = {
     'src/components/SiteCommand/SiteCommandDialog.tsx': ['· TLS', 'SITE'],
     // The player badge: its cyber theme and the OpenGL visualizer mode.
     'src/components/Preview/viewers/AudioPlayer.tsx': ['// CYBER', 'GL', '// GL:'],
-    'src/components/DevTools/GeminiCodeBlock.tsx': ['OK'],
     // End of file, where a patch hunk expected more lines.
     'src/components/DevTools/CodingPatchReview.tsx': ['EOF'],
     // Pricing tier badges.
@@ -313,7 +312,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
     'src/components/ProviderLogos.tsx': [
         'Koofr', 'OpenDrive', 'Filebase', 'Tigris', 'Fastly', 'Coritan', 'Neon', 'Puter', 'Yandex Disk', 'Proton Drive', 'Jianguoyun', 'PixelUnion', 'Twake Drive',
         'DriveHQ', 'FileLu', 'Felicloud', 'S3Drive', 'Blomp', 'AWS', 'MinIO', 'Quotaless', 'Hetzner', 'ASPnix',
-        'ImageKit', 'Uploadcare', 'Cloudinary', 'IBM Cloud', 'Mail.ru Cloud', 'LifetimeCloud',
+        'ImageKit', 'Uploadcare', 'Cloudinary', 'IBM Cloud', 'Mail.ru Cloud', 'LifetimeCloud', 'Murena',
     ],
     // The PRO tier badge and the S3/Azure badge.
     'src/components/ProvidersDialog.tsx': [
@@ -323,7 +322,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
         'Uploadcare', 'Cloudinary', 'Amazon Web Services (AWS)', 'Backblaze B2', 'Cloudflare R2', 'Wasabi',
         'IDrive e2', 'Filebase', 'Tigris', 'Fastly Object Storage', 'Coritan Object Storage', 'Neon', 'Storj', 'DigitalOcean Spaces', 'Oracle Cloud', 'Alibaba OSS', 'Tencent COS',
         'FileLu S5', 'MEGA S4 Object Storage', 'MinIO', 'CloudMe', 'Puter', 'DriveHQ', 'Koofr (WebDAV)', 'Jianguoyun',
-        'InfiniCloud', 'Seafile', 'FileLu WebDAV', 'Nextcloud', 'Felicloud', 'LifetimeCloud', 'Hetzner Storage Box', 'Blomp', 'Drime',
+        'InfiniCloud', 'Seafile', 'FileLu WebDAV', 'Nextcloud', 'Felicloud', 'Murena Workspace', 'LifetimeCloud', 'Hetzner Storage Box', 'Blomp', 'Drime',
     ],
     // The protocol id shown when a session has no provider.
     'src/components/SessionTabs.tsx': ['FTP'],
@@ -361,7 +360,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
     // The provider a new connection tab is named after.
     'src/components/IntroHub/IntroHub.tsx': ['PixelUnion'],
     // Protocol class names.
-    'src/types.ts': ['WebDAV', 'FTPS', 'FTP', 'SFTP', 'SCP', 'Azure', 'MTP', 'API', 'OAuth'],
+    'src/types.ts': ['WebDAV', 'FTPS', 'FTP', 'SFTP', 'SCP', 'Azure', 'MTP', 'API', 'OAuth', 'Swift'],
     // Cipher names.
     'src/utils/archiveCipher.ts': ['AES', 'ZipCrypto'],
     // Font family names.

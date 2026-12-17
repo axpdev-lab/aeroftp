@@ -130,7 +130,6 @@ it('GitHubActionsBrowser: the guard stays busy until every workflow action finis
 });
 
 it('FileVersionsDialog: the guard stays busy until every version operation finishes', async () => {
-    const d1 = deferred<unknown>(); const d2 = deferred<unknown>();
     const pending = new Map<string, ReturnType<typeof deferred>>();
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
         if (cmd === 'provider_list_versions') return [

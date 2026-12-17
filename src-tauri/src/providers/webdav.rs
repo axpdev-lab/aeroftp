@@ -466,42 +466,122 @@ impl std::fmt::Display for InsecureRedirect {
 
 impl std::error::Error for InsecureRedirect {}
 
-/// What an error may show of a WebDAV server's reply: its message element
-/// (Sabre `<s:message>`, OCS `<message>`, a JSON `"message"`), sanitized and
-/// with the profile's base path replaced by `<base>`, or only its length.
-/// The rest of a reply can echo the request (an href, the form, a path below
-/// a base URL that holds a token, as MEGAcmd's does).
-///
-/// `sent` is what the request sent as a secret (the account password, a
-/// generated share password): an echo of it is removed in any spelling once
-/// the message is decoded, see `without_sent_values`.
-fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
+/// The day an OCS share expires, from its `expiration` (`2026-11-28
+/// 00:00:00`): Nextcloud keeps a date, so the day is what the link gets.
+fn ocs_share_expiry(json: &serde_json::Value) -> Option<String> {
+    let expiration = json.pointer("/ocs/data/expiration")?.as_str()?;
+    let day = expiration.get(..10)?;
+    chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .ok()
+        .map(|_| day.to_string())
+}
+
+/// The message element of an error reply (Sabre/OCS `<message>`, a JSON
+/// `"message"`), trimmed and read as the text it spells.
+enum MessageElement {
+    /// The message, with whether it came from JSON text: there an escape
+    /// can still spell a sent value once the text is decoded.
+    Text { text: String, from_json: bool },
+    /// A JSON `"message"` whose escapes do not decode: not shown.
+    Undecodable,
+}
+
+fn message_element(body: &str) -> Option<MessageElement> {
     static ELEMENT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"<(?:[A-Za-z0-9_]+:)?message(?:\s[^>]*)?>([^<]*)</").unwrap()
     });
     static JSON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#""message"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap()
     });
-    let message = ELEMENT
-        .captures(body)
-        .or_else(|| JSON.captures(body))
-        .and_then(|found| found.get(1))
-        .map(|found| found.as_str().trim())
-        .filter(|message| !message.is_empty());
-    let Some(message) = message else {
-        return if body.is_empty() {
-            "no message".to_string()
-        } else {
-            format!("a reply of {} bytes with no message", body.len())
-        };
+    // A JSON `"message"` is read as the string it spells: the raw capture
+    // keeps JSON's escapes (`\"`, `\\`, `\/`), and a value echoed through
+    // them matches no spelling the scrub knows. A message element found
+    // inside a JSON body is JSON text all the same: its escapes are not
+    // decoded, so `scrubbed_whole` withholds one that holds any.
+    let (text, from_json) = match ELEMENT.captures(body).and_then(|found| found.get(1)) {
+        Some(found) => (found.as_str().to_string(), is_json(body)),
+        None => {
+            let found = JSON.captures(body).and_then(|found| found.get(1))?;
+            match serde_json::from_str::<String>(&format!("\"{}\"", found.as_str())) {
+                Ok(text) => (text, true),
+                Err(_) => return Some(MessageElement::Undecodable),
+            }
+        }
     };
+    let text = text.trim();
+    (!text.is_empty()).then(|| MessageElement::Text {
+        text: text.to_string(),
+        from_json,
+    })
+}
+
+fn is_json(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok()
+}
+
+fn undecodable_message(body_len: usize) -> String {
+    format!("a reply of {body_len} bytes, withheld: its message does not decode")
+}
+
+/// A short single-line plain-text body (1..=200 bytes, no CR/LF, no `<`, no
+/// control chars): some servers (LifetimeCloud) answer a plan-limit refusal
+/// as `text/html` with the reason as the whole body. An HTML page is not a
+/// reason.
+fn plain_text_reason(body: &str) -> Option<&str> {
+    let trimmed = body.trim();
+    let plain_text = (1..=200).contains(&trimmed.len())
+        && !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && !trimmed.contains('<')
+        && trimmed.chars().all(|c| !c.is_control());
+    plain_text.then_some(trimmed)
+}
+
+/// Shared scrub of a server reason: fully decode, strip the sent secrets,
+/// replace the base path and the saved query values, sanitize.
+fn scrubbed(
+    message: &str,
+    from_json: bool,
+    body_len: usize,
+    base_url: &str,
+    sent: &[String],
+) -> String {
+    super::sanitize_plain_error(&scrubbed_whole(
+        message, from_json, body_len, base_url, sent,
+    ))
+}
+
+/// `scrubbed` without its last step: every line at full length, with the
+/// sent secrets, the base path and the saved query values already removed.
+/// A refusal is classified on this; it is shown only through
+/// `sanitize_plain_error`.
+fn scrubbed_whole(
+    message: &str,
+    from_json: bool,
+    body_len: usize,
+    base_url: &str,
+    sent: &[String],
+) -> String {
     // Fully decoded before scrubbing, so an entity-escaped path or query
     // value (`AB&amp;CD` for `AB%26CD`) matches.
     let Some(decoded) = super::fully_unescaped(message) else {
-        return super::deeply_escaped_reply(body.len());
+        return super::deeply_escaped_reply(body_len);
     };
+    // A `\` left in a JSON message once its entities are decoded
+    // (`&#92;u002f`) can still spell a sent value in an escape no matcher
+    // reads, as `json_reply_without_sent_values` holds. A saved URL's query
+    // is a secret too (an anonymous profile's `?token=`), cut out below in
+    // its raw and decoded spellings only.
+    let query_secret = url::Url::parse(base_url)
+        .ok()
+        .and_then(|url| url.query().map(|query| !query.is_empty()))
+        .unwrap_or(false);
+    let any_secret = sent.iter().any(|value| !value.is_empty()) || query_secret;
+    if from_json && any_secret && decoded.contains('\\') {
+        return format!("a reply of {body_len} bytes, withheld: its message holds an escape");
+    }
     let Some(mut shown) = super::without_sent_values(&decoded, sent) else {
-        return super::reply_with_a_sent_value(body.len());
+        return super::reply_with_a_sent_value(body_len);
     };
     if let Ok(url) = url::Url::parse(base_url) {
         let path = url.path().trim_end_matches('/');
@@ -573,7 +653,159 @@ fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
             }
         }
     }
-    super::sanitize_plain_error(&shown)
+    shown
+}
+
+/// What an error may show of a WebDAV server's reply: its message element
+/// (Sabre `<s:message>`, OCS `<message>`, a JSON `"message"`), sanitized and
+/// with the profile's base path replaced by `<base>`, or only its length.
+/// The rest of a reply can echo the request (an href, the form, a path below
+/// a base URL that holds a token, as MEGAcmd's does).
+///
+/// `sent` is what the request sent as a secret (the account password, a
+/// generated share password): an echo of it is removed in any spelling once
+/// the message is decoded, see `without_sent_values`.
+fn server_message(body: &str, base_url: &str, sent: &[String]) -> String {
+    match message_element(body) {
+        Some(MessageElement::Text { text, from_json }) => {
+            scrubbed(&text, from_json, body.len(), base_url, sent)
+        }
+        Some(MessageElement::Undecodable) => undecodable_message(body.len()),
+        None if body.is_empty() => "no message".to_string(),
+        None => format!("a reply of {} bytes with no message", body.len()),
+    }
+}
+
+/// The server's own reason from an error reply, scrubbed as `server_message`
+/// does but kept whole (every line, any length), or `None` when the reply
+/// carries neither a message element nor a short plain-text reason. Kept
+/// whole because the refusal is classified on it: a decisive phrase past the
+/// 200 bytes an error shows still counts. Never shown as it is:
+/// `upload_failure_error` quotes it through `sanitize_plain_error`. A JSON
+/// message is read as the text it spells, as `server_message` reads it.
+fn server_reason(body: &str, base_url: &str, sent: &[String]) -> Option<String> {
+    match message_element(body) {
+        Some(MessageElement::Text { text, from_json }) => {
+            Some(scrubbed_whole(&text, from_json, body.len(), base_url, sent))
+        }
+        Some(MessageElement::Undecodable) => Some(undecodable_message(body.len())),
+        None => plain_text_reason(body)
+            .map(|message| scrubbed_whole(message, is_json(body), body.len(), base_url, sent)),
+    }
+}
+
+/// Largest error reply the upload paths read for the server's reason. A
+/// Sabre or Nextcloud error document is well under this; a longer reply is
+/// not read, and the status-based error stands.
+const REFUSAL_BODY_CAP: usize = 8 * 1024;
+/// How long the upload paths wait for that reply before giving up on it.
+const REFUSAL_BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The body of an upload refusal, or `None` when it is longer than
+/// `REFUSAL_BODY_CAP`, does not arrive within `REFUSAL_BODY_DEADLINE`, or
+/// fails to read. Never truncated: a cut reason could pass the eligibility
+/// checks and produce a false file-size or quota error.
+async fn bounded_refusal_body(mut response: reqwest::Response) -> Option<String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > REFUSAL_BODY_CAP as u64)
+    {
+        return None;
+    }
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if body.len() + chunk.len() > REFUSAL_BODY_CAP {
+                return None;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Some(String::from_utf8_lossy(&body).into_owned())
+    };
+    tokio::time::timeout(REFUSAL_BODY_DEADLINE, read)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Largest Depth 0 PROPFIND body read on the discovery path: the
+/// Jianguoyun `dav` probe (`stat_reporting` in probe mode) and the
+/// connect-time single-file check (`probe_single_file`). A Depth 0 answer
+/// names one resource and is normally a few hundred bytes, so 1 MiB is
+/// generous headroom; a longer body is not read to its end, so a hostile
+/// or runaway reply cannot buffer unbounded memory inside the probe
+/// deadline (review on #1712).
+const DISCOVERY_PROPFIND_BODY_CAP: usize = 1024 * 1024;
+
+/// Read a discovery PROPFIND body, refusing it once it grows past
+/// [`DISCOVERY_PROPFIND_BODY_CAP`]: the Content-Length shortcut first,
+/// then the cap inside the chunk loop, so a streamed reply with no
+/// Content-Length is bounded too. An oversized body is a `ServerError`
+/// (unknown to the probe), never a truncated parse: the caller decides
+/// what "unknown" means, and a cut document must not read as an answer.
+/// What the connect-time single-file check found at the configured URL
+/// (`WebDavProvider::single_file_probe`).
+enum SingleFileProbe {
+    /// A file: the connection runs in single-file mode on it.
+    File(Box<RemoteEntry>),
+    /// A collection, or no usable answer: the standard flow decides.
+    NotAFile,
+    /// Every answer was over the discovery cap and none named the resource.
+    TooLarge,
+    /// The server confirmed a file at the exact URL, but no HEAD gave its
+    /// size: the connect ends here, never on another resource such as the
+    /// collection form of that URL (review on #1712, D1).
+    FileWithoutSize,
+}
+
+/// What a HEAD of a single-file URL reports
+/// (`WebDavProvider::single_file_head`).
+struct SingleFileHead {
+    size: u64,
+    modified: Option<String>,
+    mime_type: Option<String>,
+    etag: Option<String>,
+}
+
+/// The error [`read_discovery_body`] gives a reply over
+/// [`DISCOVERY_PROPFIND_BODY_CAP`], told apart from a reply that could not be
+/// read at all.
+const DISCOVERY_BODY_TOO_LARGE: &str = "PROPFIND response exceeded the discovery size limit";
+
+/// Whether `error` is [`read_discovery_body`]'s size limit.
+fn is_discovery_body_too_large(error: &ProviderError) -> bool {
+    matches!(error, ProviderError::ServerError(message) if message == DISCOVERY_BODY_TOO_LARGE)
+}
+
+async fn read_discovery_body(mut response: reqwest::Response) -> Result<String, ProviderError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > DISCOVERY_PROPFIND_BODY_CAP as u64)
+    {
+        return Err(ProviderError::ServerError(
+            DISCOVERY_BODY_TOO_LARGE.to_string(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_http_err(body_read_error)? {
+        if body.len() + chunk.len() > DISCOVERY_PROPFIND_BODY_CAP {
+            return Err(ProviderError::ServerError(
+                DISCOVERY_BODY_TOO_LARGE.to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The server's message from a refusal body read through
+/// `bounded_refusal_body`, or a fixed phrase when the body was not read
+/// (longer than the cap, slower than the deadline, or unreadable).
+fn bounded_server_message(body: Option<&str>, base_url: &str, sent: &[String]) -> String {
+    match body {
+        Some(body) => server_message(body, base_url, sent),
+        None => "a reply too long or too slow to read".to_string(),
+    }
 }
 
 /// The value of a response header as the download diagnostic logs it. A
@@ -829,9 +1061,10 @@ mod webdav_methods {
 /// `boundary` is the effective root (auto-detected `server_root` if known,
 /// otherwise the user-supplied `initial_path`). Issue #175.
 ///
-/// The check trims trailing slashes for case-insensitive prefix matching,
-/// and short-circuits on empty / "/" boundaries (no-op since the WebDAV
-/// server has effectively no boundary to enforce in those cases).
+/// The check trims trailing slashes and compares case-sensitively, step by
+/// step (`/Docsx` is not under `/Docs`), and short-circuits on empty / "/"
+/// boundaries (no-op since the WebDAV server has effectively no boundary to
+/// enforce in those cases).
 fn path_violates_root(path: &str, boundary: Option<&str>) -> bool {
     let Some(boundary) = boundary else {
         return false;
@@ -971,6 +1204,14 @@ fn body_cut_short(error: reqwest::Error, received: u64, announced: u64) -> Strin
         format!("the download stopped after {received} bytes ({cause})")
     }
 }
+
+/// Hosted Nextcloud presets whose versions app is off: the versions
+/// collection answers 404 (cloud.felicloud.com and murena.io, measured on
+/// 2026-11-16), so their file menu must not offer versions. Their registry rows
+/// declare `versioning: false`, and `featureClaims.test.ts` holds the registry
+/// and this list equal. `felicloud-webdav` is the id a Felicloud profile saved
+/// on the generic WebDAV form is matched to.
+const VERSIONS_OFF_PRESETS: &[&str] = &["felicloud", "felicloud-webdav", "murena"];
 
 /// #958: the Filen Desktop bridge never answers `Depth: infinity`, so asking
 /// it cost every used-storage scan the whole header cap.
@@ -1805,6 +2046,78 @@ impl WebDavProvider {
         }
     }
 
+    /// The Nextcloud files root the configured URL itself ends with
+    /// (`/remote.php/dav/files/<user>` or the legacy `/remote.php/webdav`,
+    /// after any install subpath), decoded, without a trailing slash. `None`
+    /// when the URL stops anywhere else.
+    fn url_files_root(&self) -> Option<String> {
+        let segments = Self::dav_path_segments(Self::url_path_component(&self.config.url), &[]);
+        let n = segments.len();
+        let files = n >= 4 && segments[n - 4..n - 1] == ["remote.php", "dav", "files"];
+        let legacy = n >= 2 && segments[n - 2..] == ["remote.php", "webdav"];
+        (files || legacy).then(|| format!("/{}", segments.join("/")))
+    }
+
+    /// `path` spelled from the configured URL when that URL already carries
+    /// the files root: the full form `/remote.php/dav/files/<user>/Docs` of a
+    /// profile saved under a bare origin is `/Docs` here, since the URL
+    /// supplies the root. Any other path comes back as given.
+    fn without_url_files_root(&self, path: &str) -> String {
+        let Some(root) = self.url_files_root() else {
+            return path.to_string();
+        };
+        match path.strip_prefix(root.as_str()) {
+            Some("") => "/".to_string(),
+            Some(rest) if rest.starts_with('/') => rest.to_string(),
+            _ => path.to_string(),
+        }
+    }
+
+    /// `path` in the spelling the `cd` boundary compares: its `.` and `..`
+    /// steps resolved as the request URL resolves them (`/Docs/../Other` is
+    /// `/Other`), a files root the URL carries read from the URL and, under a
+    /// start folder written relative (`relative_root`), a relative folder
+    /// (`docs`) the absolute folder (`/docs`) a request names. Under an
+    /// absolute start folder a relative path stays relative, so the boundary
+    /// refuses it as before.
+    fn boundary_form(&self, path: &str, relative_root: bool) -> String {
+        let path = self.without_url_files_root(&Self::without_dot_steps(path));
+        let path = if !relative_root || path.is_empty() || path.starts_with('/') {
+            path
+        } else {
+            format!("/{path}")
+        };
+        Self::without_dot_steps(&path)
+    }
+
+    /// `path` with its `.` and `..` steps resolved, as a URL resolves them
+    /// before the request leaves: a `..` at the top of an absolute path stays
+    /// at the top, and a relative path keeps the `..` steps it starts with.
+    /// A path without such a step comes back as given.
+    fn without_dot_steps(path: &str) -> String {
+        if !path.split('/').any(|step| step == "." || step == "..") {
+            return path.to_string();
+        }
+        let absolute = path.starts_with('/');
+        let mut steps: Vec<&str> = Vec::new();
+        for step in path.split('/').filter(|step| !step.is_empty()) {
+            match step {
+                "." => {}
+                ".." if steps.last().is_some_and(|last| *last != "..") => {
+                    steps.pop();
+                }
+                ".." if absolute => {}
+                other => steps.push(other),
+            }
+        }
+        let joined = steps.join("/");
+        if absolute {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    }
+
     /// Compose a caller path under the auto-detected `server_root`.
     ///
     /// On Nextcloud / ownCloud the real WebDAV root lives under a versioned
@@ -1822,7 +2135,16 @@ impl WebDavProvider {
     /// so non-Nextcloud backends and the connect-time auto-detection probes
     /// (which run before `server_root` is set) are unaffected.
     fn resolve_root(&self, path: &str) -> String {
-        let root = match self.server_root.as_deref() {
+        // A URL that carries the files root names it once: a path or a start
+        // folder written in the full form is read from that URL, never
+        // composed onto it a second time.
+        let path = self.without_url_files_root(path);
+        let path = path.as_str();
+        let root = self
+            .server_root
+            .as_deref()
+            .map(|r| self.without_url_files_root(r));
+        let root = match root.as_deref() {
             Some(r) if !r.is_empty() && r != "/" => r,
             _ => return path.to_string(),
         };
@@ -1834,13 +2156,28 @@ impl WebDavProvider {
             return p.to_string();
         }
 
+        // A start folder written relative (`docs`) is requested at `/docs`
+        // like an absolute one: an absolute path names it in that form, and
+        // is composed under it in that form, never under `docs` a second
+        // time. A relative path keeps the relative form it always had.
+        let root_abs = format!("/{}", root_trim.trim_start_matches('/'));
+        let absolute = p.starts_with('/');
+        if absolute && (p_norm == root_abs || p.starts_with(&format!("{root_abs}/"))) {
+            return p.to_string();
+        }
+        let base = if absolute {
+            root_abs.as_str()
+        } else {
+            root_trim
+        };
+
         let rel = p.trim_start_matches('/');
         if rel.is_empty() {
-            format!("{}/", root_trim)
+            format!("{}/", base)
         } else if p.ends_with('/') {
-            format!("{}/{}/", root_trim, rel.trim_end_matches('/'))
+            format!("{}/{}/", base, rel.trim_end_matches('/'))
         } else {
-            format!("{}/{}", root_trim, rel)
+            format!("{}/{}", base, rel)
         }
     }
 
@@ -1851,6 +2188,13 @@ impl WebDavProvider {
     pub(crate) fn start_folder_request_url(config: &crate::providers::ProviderConfig) -> String {
         let provider = Self::new(WebDavConfig::from_provider_config(config).unwrap()).unwrap();
         provider.build_url(provider.config.initial_path.as_deref().unwrap_or("/"))
+    }
+
+    /// The server URL this provider was built to open, for the tests that
+    /// check every config producer opens the endpoint its identity names.
+    #[cfg(test)]
+    pub(crate) fn configured_url(&self) -> &str {
+        &self.config.url
     }
 
     /// Build full URL for a path
@@ -1942,8 +2286,13 @@ impl WebDavProvider {
     /// separates segments) as it does in `http` and `https`. None for an
     /// href of another origin, of another scheme (a `blob:` URL takes the
     /// origin of the URL inside it) or one that does not parse. Its path,
-    /// read from the same parse, is the resource the href names.
+    /// read from the same parse, is the resource the href names. A blank
+    /// href names nothing the server gave: rejected before resolution,
+    /// where it would resolve to `base` itself (review on #1712).
     fn href_of_our_origin(href: &str, base: &str, own: &str) -> Option<url::Url> {
+        if href.trim().is_empty() {
+            return None;
+        }
         let own = url::Url::parse(own).ok()?;
         let base = url::Url::parse(base).ok()?;
         // The parser drops a leading or trailing space and every tab or
@@ -1963,6 +2312,57 @@ impl WebDavProvider {
         let origin = own.origin();
         (origin.is_tuple() && href.scheme() == own.scheme() && href.origin() == origin)
             .then_some(href)
+    }
+
+    /// Whether a PROPFIND row's `href` names `path` on this server: resolved
+    /// against the URL the answer came from as a browser resolves it
+    /// ([`Self::href_of_our_origin`]), of this server's origin, and the same
+    /// decoded segments as the request URL (a trailing slash, the collection
+    /// form, is no segment). Only the request URL: under a server URL with a
+    /// path (`/dav`), the path relative to it (`dav`) is that URL itself, so
+    /// a row for the root would pass for its `dav` child.
+    fn href_names(&self, href: &str, answered_from: &str, path: &str) -> bool {
+        Self::href_names_url(href, answered_from, &self.build_url(path))
+    }
+
+    /// Whether a HEAD whose final URL is `answered` was answered by the
+    /// configured URL itself: the same URL exactly, query and trailing slash
+    /// included, once the parts the client never sends as part of the URL
+    /// are set aside: the fragment, and the user info reqwest moves into the
+    /// `Authorization` header (review on #1712).
+    fn head_answered_for(answered: &url::Url, configured: &str) -> bool {
+        let Ok(asked) = url::Url::parse(configured) else {
+            return false;
+        };
+        let bare = |url: &url::Url| {
+            let mut url = url.clone();
+            url.set_fragment(None);
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+            url
+        };
+        bare(answered) == bare(&asked)
+    }
+
+    /// [`Self::href_names`] for a request URL as it was sent: the exact
+    /// configured URL of a single-file probe, which has no trailing slash.
+    fn href_names_url(href: &str, answered_from: &str, own: &str) -> bool {
+        let Some(resolved) = Self::href_of_our_origin(href, answered_from, own) else {
+            return false;
+        };
+        let Ok(request) = url::Url::parse(own) else {
+            return false;
+        };
+        // A collection may add a final slash. Interior empty segments can
+        // distinguish resources on a DAV bridge. Decode each segment only
+        // after splitting so an encoded slash remains part of its name.
+        fn segments(path: &str) -> impl Iterator<Item = std::borrow::Cow<'_, [u8]>> {
+            path.strip_suffix('/')
+                .unwrap_or(path)
+                .split('/')
+                .map(|part| urlencoding::decode_binary(part.as_bytes()))
+        }
+        segments(request.path()).eq(segments(resolved.path()))
     }
 
     /// The path a PROPFIND href names, as its decoded segments, for an exact
@@ -2013,13 +2413,31 @@ impl WebDavProvider {
     ///   any error — the standard flow handles those);
     /// - the response indicates a collection resource (traditional WebDAV
     ///   server with a non-trailing-slash root URL).
+    #[cfg(test)]
     async fn probe_single_file(&self) -> Option<RemoteEntry> {
+        match self.single_file_probe().await {
+            SingleFileProbe::File(entry) => Some(*entry),
+            SingleFileProbe::NotAFile
+            | SingleFileProbe::TooLarge
+            | SingleFileProbe::FileWithoutSize => None,
+        }
+    }
+
+    /// [`Self::probe_single_file`] with the outcome of an oversized reply
+    /// kept apart (review on #1712, M09): a file whose Depth 0 answer at its
+    /// exact URL is over [`DISCOVERY_PROPFIND_BODY_CAP`] is asked again at
+    /// the same URL for its type alone, still under the cap. A file found
+    /// then opens in single-file mode, a collection goes on with the
+    /// standard flow, and an answer that still names neither is
+    /// [`SingleFileProbe::TooLarge`]: the connect reports the size limit
+    /// instead of failing on the collection form of the URL, which such an
+    /// endpoint answers with 404.
+    async fn single_file_probe(&self) -> SingleFileProbe {
         let url_path = Self::url_path_component(&self.config.url);
         if url_path.is_empty() || url_path == "/" {
-            return None;
+            return SingleFileProbe::NotAFile;
         }
-
-        let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?>
+        const FULL: &str = r#"<?xml version="1.0" encoding="utf-8"?>
             <d:propfind xmlns:d="DAV:">
                 <d:prop>
                     <d:resourcetype/>
@@ -2029,11 +2447,158 @@ impl WebDavProvider {
                     <d:getetag/>
                 </d:prop>
             </d:propfind>"#;
+        const TYPE_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+                <d:prop>
+                    <d:resourcetype/>
+                </d:prop>
+            </d:propfind>"#;
+        match self.single_file_propfind(FULL).await {
+            Ok(Some((xml, _))) => match Self::extract_single_file_entry(&xml, url_path) {
+                Some(entry) => SingleFileProbe::File(Box::new(entry)),
+                None => SingleFileProbe::NotAFile,
+            },
+            Ok(None) => SingleFileProbe::NotAFile,
+            // The retry trusts only a type the server confirmed (a 2xx
+            // propstat that returned `resourcetype`): an answer without one,
+            // or with a failed propstat, identifies nothing. A confirmed file
+            // takes its size, date and type from a HEAD of the same URL, as
+            // the type-only answer carries none: without a length the file
+            // is not opened, rather than shown empty (review on #1712, M09),
+            // and the connect ends (D1). A type counts only for the resource
+            // its href names: the exact URL, resolved against the URL that
+            // answered, of this server's origin (D2).
+            Err(()) => match self.single_file_propfind(TYPE_ONLY).await {
+                Ok(Some((xml, answered_from))) => {
+                    match confirmed_resourcetype(&xml).filter(|(_, href)| {
+                        Self::href_names_url(href, &answered_from, &self.config.url)
+                    }) {
+                        Some((CONFIRMED_COLLECTION, _)) => SingleFileProbe::NotAFile,
+                        Some((CONFIRMED_FILE, _)) => {
+                            match (
+                                Self::extract_single_file_entry(&xml, url_path),
+                                self.single_file_head().await,
+                            ) {
+                                (Some(mut entry), Some(head)) => {
+                                    entry.size = head.size;
+                                    entry.modified = head.modified;
+                                    entry.mime_type = head.mime_type;
+                                    match head.etag {
+                                        Some(etag) => {
+                                            entry.metadata.insert("etag".to_string(), etag);
+                                        }
+                                        None => {
+                                            entry.metadata.remove("etag");
+                                        }
+                                    }
+                                    SingleFileProbe::File(Box::new(entry))
+                                }
+                                _ => SingleFileProbe::FileWithoutSize,
+                            }
+                        }
+                        _ => SingleFileProbe::TooLarge,
+                    }
+                }
+                Ok(None) | Err(()) => SingleFileProbe::TooLarge,
+            },
+        }
+    }
 
+    /// The size, date, type and ETag a HEAD of the configured URL reports
+    /// (bounded like the metadata requests). None without a 2xx answer or a
+    /// `Content-Length`: a file of unknown size is not opened as an empty one
+    /// (review on #1712, M09).
+    async fn single_file_head(&self) -> Option<SingleFileHead> {
+        let mut builder = self.bounded(
+            self.client.request(Method::HEAD, &self.config.url),
+            &Method::HEAD,
+        );
+        if !self.config.anonymous {
+            builder = builder.basic_auth(
+                &self.config.username,
+                Some(self.config.password.expose_secret()),
+            );
+        }
+        let response = builder.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        // A redirect can carry the HEAD to another resource: its headers
+        // then describe the URL that finally answered, not the configured
+        // one, so they are no metadata for it. Only the URL the HEAD was
+        // sent to qualifies, as written: a query (another version) or the
+        // collection form of the same path is another resource too, so the
+        // PROPFIND href's looser segment match does not apply here (review on
+        // #1712).
+        if !Self::head_answered_for(response.url(), &self.config.url) {
+            return None;
+        }
+        let header = |name: reqwest::header::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        };
+        Some(SingleFileHead {
+            size: header(reqwest::header::CONTENT_LENGTH)?.parse().ok()?,
+            modified: header(reqwest::header::LAST_MODIFIED),
+            mime_type: header(reqwest::header::CONTENT_TYPE),
+            etag: header(reqwest::header::ETAG),
+        })
+    }
+
+    /// One Depth 0 PROPFIND of the configured URL verbatim with `body`, its
+    /// reply read under [`DISCOVERY_PROPFIND_BODY_CAP`]: `Ok(Some)` the
+    /// body, `Ok(None)` no usable answer (another status, a failed request
+    /// or read), `Err(())` a reply over the cap.
+    async fn single_file_propfind(
+        &self,
+        propfind_body: &'static str,
+    ) -> Result<Option<(String, String)>, ()> {
+        self.bounded_propfind_at(&self.config.url, propfind_body)
+            .await
+    }
+
+    /// Whether the collection form of the configured URL (the one the
+    /// standard flow opens) answers a Depth 0 PROPFIND for its type, its
+    /// reply bounded like the rest of discovery: the check a single-file
+    /// probe that was over the cap makes before giving the connect up
+    /// (review on #1712, M09), so a real folder still opens.
+    async fn collection_form_answers(&self) -> bool {
+        const TYPE_ONLY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+                <d:prop>
+                    <d:resourcetype/>
+                </d:prop>
+            </d:propfind>"#;
+        let collection = self.build_url("/");
+        // Only a confirmed collection counts: any 2xx, or another reply over
+        // the cap, does not make the URL a folder (review on #1712, M09),
+        // nor does a collection the answer names for another resource (D2).
+        match self.bounded_propfind_at(&collection, TYPE_ONLY).await {
+            Ok(Some((xml, answered_from))) => matches!(
+                confirmed_resourcetype(&xml),
+                Some((CONFIRMED_COLLECTION, href))
+                    if Self::href_names_url(&href, &answered_from, &collection)
+            ),
+            _ => false,
+        }
+    }
+
+    /// One Depth 0 PROPFIND of `url` with `propfind_body`, read as
+    /// [`Self::single_file_propfind`] reads it: the body and the URL that
+    /// answered (after any redirect), which a relative href resolves against.
+    async fn bounded_propfind_at(
+        &self,
+        url: &str,
+        propfind_body: &'static str,
+    ) -> Result<Option<(String, String)>, ()> {
         let mut builder = self
             .bounded(
-                self.client
-                    .request(webdav_methods::propfind(), &self.config.url),
+                self.client.request(webdav_methods::propfind(), url),
                 &webdav_methods::propfind(),
             )
             .header("Depth", "0")
@@ -2047,18 +2612,26 @@ impl WebDavProvider {
             );
         }
 
-        let response = builder.send().await.ok()?;
+        let Ok(response) = builder.send().await else {
+            return Ok(None);
+        };
         let status = response.status();
         if status != StatusCode::MULTI_STATUS && status != StatusCode::OK {
             tracing::debug!(
                 "[WebDAV] single-file probe: status {}, falling through to PROPFIND /",
                 status
             );
-            return None;
+            return Ok(None);
         }
 
-        let xml = response.text().await.ok()?;
-        Self::extract_single_file_entry(&xml, url_path)
+        // Bounded like the probe body: never buffered whole; an oversized
+        // reply is told apart from one that could not be read.
+        let answered_from = response.url().to_string();
+        match read_discovery_body(response).await {
+            Ok(xml) => Ok(Some((xml, answered_from))),
+            Err(error) if is_discovery_body_too_large(&error) => Err(()),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Parse the body of a `Depth: 0` PROPFIND against a single-file URL.
@@ -2785,14 +3358,16 @@ impl WebDavProvider {
     //   PUT    https://host/remote.php/dav/uploads/<userid>/<transferId>/<NNNNNNNNNNNNNNNNNNNN>
     //          OC-Total-Length: <total_size>
     //   MOVE   https://host/remote.php/dav/uploads/<userid>/<transferId>/.file
-    //          Destination: https://host/remote.php/dav/files/<userid>/<final_path>
+    //          Destination: <the URL a plain PUT of final_path is sent to>
     //          OC-Total-Length: <total_size>
     //   DELETE https://host/remote.php/dav/uploads/<userid>/<transferId>/   (abort)
     //
     // The chunked endpoint lives OUTSIDE the per-user `/files/` root,
-    // under `/uploads/<userid>/`, so we build absolute URLs against
+    // under `/uploads/<userid>/`, so the upload URLs are built against
     // `nextcloud_chunked_base_url()` directly instead of going through
-    // `build_url()` (which would prefix `server_root`).
+    // `build_url()` (which would prefix `server_root`). The Destination is
+    // the file's own URL, `build_url(final_path)`, so a profile URL that
+    // carries the files root keeps it.
 
     /// Detect a Nextcloud-class WebDAV server for DAG chunked upload purposes.
     ///
@@ -2913,11 +3488,6 @@ impl WebDavProvider {
         Some(format!("{}.file", folder))
     }
 
-    /// Build the destination URL the MOVE finalization sends in the
-    /// `Destination:` header. This is the final user-visible path under
-    /// `/remote.php/dav/files/<userid>/`. `final_path` must be `resolve_root`
-    /// applied already (i.e. start with `/remote.php/dav/files/<userid>/`
-    /// when the server uses the well-known root).
     /// The handle of an upload this connection began for this destination:
     /// one of another user, or one whose destination URL is not the one this
     /// connection would assemble it at (the profile's root changed since the
@@ -2943,11 +3513,14 @@ impl WebDavProvider {
         Ok(payload)
     }
 
+    /// The URL the assembled file is moved to: the one an ordinary upload of
+    /// `final_path` writes, so a profile whose URL already carries the files
+    /// root (`https://host/remote.php/dav/files/<user>/`, every hosted
+    /// Nextcloud preset) keeps it. Composing the path onto the bare origin
+    /// dropped that root and moved the file to `https://host/<path>`.
     fn nextcloud_chunked_destination_url(&self, final_path: &str) -> Option<String> {
-        let base = self.nextcloud_chunked_base_url()?;
-        let rooted = self.resolve_root(final_path);
-        let path = rooted.trim_start_matches('/');
-        Some(format!("{}/{}", base, Self::encode_path(path)))
+        self.nextcloud_chunked_base_url()?;
+        Some(self.build_url(final_path))
     }
 
     /// Make an authenticated request to an arbitrary URL (for OCS / trashbin endpoints
@@ -2994,7 +3567,7 @@ impl WebDavProvider {
         }
         let part_len = body.len();
         let source = match body {
-            PartBody::Owned(data) => Replay::Owned(bytes::Bytes::from(data)),
+            PartBody::Owned(data) => Replay::Owned(data),
             PartBody::DiskSlice(slice) => Replay::DiskSlice(slice),
         };
         let config = HttpRetryConfig::default();
@@ -3250,9 +3823,10 @@ impl WebDavProvider {
             .unwrap_or(false))
     }
 
-    /// OCS: Create a public share link for a file/folder.
-    /// If the Nextcloud instance enforces passwords on share links (HTTP 403),
-    /// retries automatically with a generated password and returns "url\npassword".
+    /// OCS: Create a public share link for a file/folder, with the password
+    /// asked for. Without one, a Nextcloud that enforces passwords on links
+    /// (HTTP 403) gets a generated one, returned with the link; a password
+    /// the user chose and the server refuses is the error, never replaced.
     pub async fn nextcloud_create_share(
         &mut self,
         path: &str,
@@ -3272,13 +3846,21 @@ impl WebDavProvider {
             let expire = chrono::Utc::now() + chrono::Duration::days(days as i64);
             form_body.push_str(&format!("&expireDate={}", expire.format("%Y-%m-%d")));
         }
+        let chosen_password = options.password.filter(|p| !p.is_empty());
+        // The secrets a reply must not repeat: the account's and the link's.
+        let mut sent = self.sent_secrets();
+        let mut first_form = form_body.clone();
+        if let Some(ref password) = chosen_password {
+            first_form.push_str(&format!("&password={}", urlencoding::encode(password)));
+            sent.push(password.clone());
+        }
 
         let resp: reqwest::Response = self
             .request_url(Method::POST, &url)
             .header("OCS-APIREQUEST", "true")
             .header("Accept", "application/json")
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(form_body.clone())
+            .body(first_form)
             .send()
             .await
             .map_err(send_error)?;
@@ -3297,6 +3879,7 @@ impl WebDavProvider {
         // URL, and an installation path can hold a token (CodeRabbit, #1520).
         let mut capability_unreadable = false;
         let password_needed = status == StatusCode::FORBIDDEN
+            && chosen_password.is_none()
             && match self.nextcloud_link_password_enforced(&base).await {
                 Ok(enforced) => enforced,
                 Err(_) => {
@@ -3354,7 +3937,7 @@ impl WebDavProvider {
             return Ok(ShareLinkResult {
                 url: share_url.to_string(),
                 password: Some(password),
-                expires_at: None,
+                expires_at: ocs_share_expiry(&json),
             });
         }
 
@@ -3362,7 +3945,7 @@ impl WebDavProvider {
             return Err(ProviderError::ServerError(format!(
                 "OCS share failed: HTTP {} - {}",
                 status,
-                server_message(&text, &self.config.url, &self.sent_secrets())
+                server_message(&text, &self.config.url, &sent)
             )));
         }
         let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
@@ -3379,7 +3962,7 @@ impl WebDavProvider {
         Ok(ShareLinkResult {
             url: share_url.to_string(),
             password: None,
-            expires_at: None,
+            expires_at: ocs_share_expiry(&json),
         })
     }
 
@@ -3721,17 +4304,20 @@ impl WebDavProvider {
 
     /// Whether this server keeps file versions AeroFTP can read: the
     /// Nextcloud versions DAV collection. ownCloud, also Nextcloud-class for
-    /// the file root, keeps versions under another path, so it is left out.
+    /// the file root, keeps versions under another path, so it is left out,
+    /// and so is a hosted preset whose versions app is off
+    /// ([`VERSIONS_OFF_PRESETS`]).
     fn supports_nextcloud_versions(&self) -> bool {
-        let owncloud = self
-            .config
-            .provider_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|id| {
-                id.eq_ignore_ascii_case("owncloud") || id.eq_ignore_ascii_case("owncloud-webdav")
-            });
-        self.is_nextcloud_for_dav() && !owncloud
+        let id = self.config.provider_id.as_deref().map(str::trim);
+        let owncloud = id.is_some_and(|id| {
+            id.eq_ignore_ascii_case("owncloud") || id.eq_ignore_ascii_case("owncloud-webdav")
+        });
+        let versions_off = id.is_some_and(|id| {
+            VERSIONS_OFF_PRESETS
+                .iter()
+                .any(|off| id.eq_ignore_ascii_case(off))
+        });
+        self.is_nextcloud_for_dav() && !owncloud && !versions_off
     }
 
     /// `oc:fileid` of `path` ([`Self::nextcloud_file_of`]). Versions are
@@ -4922,8 +5508,198 @@ impl WebDavProvider {
             }
             buf.clear();
         }
+        if let Some((confirmed, href)) = confirmed_resourcetype(xml) {
+            props.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.to_string());
+            props.insert(CONFIRMED_HREF.to_string(), href);
+        }
         Ok(props)
     }
+}
+
+/// Set in a [`RemoteEntry`]'s `metadata` by `stat` when the server returned
+/// `resourcetype` in a propstat with a 2xx status: [`CONFIRMED_COLLECTION`]
+/// or [`CONFIRMED_FILE`], the type that propstat gave. A `resourcetype` in a
+/// failed propstat (403, 500) leaves it unset, whatever it holds, so the
+/// type is the server's answer and not an unreadable property. So does a
+/// document that describes more than one resource (the Depth 0 `stat` asks
+/// about one, so another `response` cannot be told from the requested one)
+/// or whose successful propstats disagree on the type.
+pub const RESOURCETYPE_CONFIRMED: &str = "dav:resourcetype-confirmed";
+/// [`RESOURCETYPE_CONFIRMED`] for a collection.
+pub const CONFIRMED_COLLECTION: &str = "collection";
+/// [`RESOURCETYPE_CONFIRMED`] for anything that is not a collection.
+pub const CONFIRMED_FILE: &str = "file";
+/// The `DAV:href` of the one response whose type [`confirmed_resourcetype`]
+/// confirmed, read by that same parser: `stat` keeps the confirmation only
+/// when it names the path asked for ([`WebDavProvider::href_names`]).
+const CONFIRMED_HREF: &str = "dav:resourcetype-confirmed-href";
+
+/// The type a Depth 0 PROPFIND answer confirms for the one resource it
+/// describes ([`RESOURCETYPE_CONFIRMED`]), read with namespaces and
+/// structure: a `DAV:resourcetype` that is a property of a `DAV:propstat`
+/// (`multistatus/response/propstat/prop/resourcetype`) whose own
+/// `DAV:status` (a direct child, read whole across text, CDATA and
+/// character references) is 2xx, a collection when it holds a
+/// `DAV:collection`. None when the document describes other than exactly
+/// one `DAV:response`, when no such propstat confirms a type, when the
+/// confirming propstats disagree, when a confirming propstat holds other
+/// than exactly one `DAV:resourcetype`, or when the document is not one
+/// complete well-formed XML document (the check `stat` applies first):
+/// an extension property that shares the local name, or a status
+/// elsewhere, confirms nothing. With the type comes the response's own `DAV:href`
+/// (its one direct child, read whole the same way): an `href` nested in
+/// another property is not it, and a response without exactly one confirms
+/// nothing.
+fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
+    use quick_xml::name::ResolveResult;
+    use quick_xml::reader::NsReader;
+    // The same complete-document check `stat` applies before reading a
+    // reply: a body that ends with elements still open, or that is not
+    // one well-formed document, confirms no type (review on #1712).
+    inspect_propfind_document(xml).ok()?;
+    const SHAPE: [&str; 5] = [
+        "multistatus",
+        "response",
+        "propstat",
+        "prop",
+        "resourcetype",
+    ];
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    // The open elements, `None` for one outside DAV:.
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let is_at = |stack: &[Option<String>], shape: &[&str]| {
+        stack.len() == shape.len()
+            && stack
+                .iter()
+                .zip(shape)
+                .all(|(open, want)| open.as_deref() == Some(*want))
+    };
+    let mut responses = 0usize;
+    // The `resourcetype` elements of the propstat being read: a confirming
+    // propstat has exactly one (review on #1712), so two that disagree
+    // (an empty one and a collection one) confirm nothing.
+    let mut type_elements = 0usize;
+    let mut collection = false;
+    let mut status = String::new();
+    // The direct `DAV:status` children of the propstat being read: a
+    // confirming propstat has exactly one (review on #1712, M11), so a
+    // `200 OK` followed by a `403 Forbidden` confirms nothing.
+    let mut statuses = 0usize;
+    let mut confirmations: Vec<&'static str> = Vec::new();
+    let mut hrefs = 0usize;
+    let mut href = String::new();
+    let in_href = |stack: &[Option<String>]| is_at(stack, &["multistatus", "response", "href"]);
+    loop {
+        let (namespace, event) = reader.read_resolved_event().ok()?;
+        let dav = matches!(namespace, ResolveResult::Bound(ns) if ns.into_inner() == "DAV:");
+        match event {
+            Event::Eof => break,
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                let empty = matches!(event, Event::Empty(_));
+                let local = element.local_name().into_inner().to_string();
+                let open = dav.then_some(local);
+                stack.push(open);
+                if is_at(&stack, &SHAPE[..2]) {
+                    responses += 1;
+                }
+                if in_href(&stack) {
+                    hrefs += 1;
+                }
+                if is_at(&stack, &SHAPE[..3]) {
+                    type_elements = 0;
+                    collection = false;
+                    status.clear();
+                    statuses = 0;
+                }
+                if in_status(&stack) {
+                    statuses += 1;
+                }
+                if is_at(&stack, &SHAPE) {
+                    type_elements += 1;
+                }
+                if stack.len() == SHAPE.len() + 1
+                    && is_at(&stack[..SHAPE.len()], &SHAPE)
+                    && stack
+                        .last()
+                        .is_some_and(|o| o.as_deref() == Some("collection"))
+                {
+                    collection = true;
+                }
+                if empty {
+                    stack.pop();
+                }
+            }
+            Event::End(_) => {
+                if is_at(&stack, &SHAPE[..3])
+                    && type_elements == 1
+                    && statuses == 1
+                    && propstat_status_is_success(&status)
+                {
+                    confirmations.push(if collection {
+                        CONFIRMED_COLLECTION
+                    } else {
+                        CONFIRMED_FILE
+                    });
+                }
+                stack.pop();
+            }
+            Event::Text(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::CData(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::GeneralRef(ref reference) if in_status(&stack) => {
+                status.push_str(&super::xml_text::xml_entity_to_str(reference.as_ref())?);
+            }
+            Event::Text(ref text) if in_href(&stack) => href.push_str(text.as_ref()),
+            Event::CData(ref text) if in_href(&stack) => href.push_str(text.as_ref()),
+            Event::GeneralRef(ref reference) if in_href(&stack) => {
+                href.push_str(&super::xml_text::xml_entity_to_str(reference.as_ref())?);
+            }
+            _ => {}
+        }
+    }
+    let (first, rest) = confirmations.split_first()?;
+    // A blank href names no resource the server gave: resolved against the
+    // answer's URL it would read as that URL itself, so it confirms
+    // nothing (review on #1712). A nonblank one goes to the resolver as the
+    // server wrote it: a space around it can be part of the name (`/dav/dav `
+    // is another resource than `/dav/dav`), so it is never trimmed away
+    // (review on #1712, M10).
+    (responses == 1
+        && hrefs == 1
+        && !href.trim().is_empty()
+        && rest.iter().all(|other| other == first))
+    .then_some((*first, href))
+}
+
+/// Whether `stack` is inside the `DAV:status` that is a direct child of a
+/// `DAV:propstat` ([`confirmed_resourcetype`]).
+fn in_status(stack: &[Option<String>]) -> bool {
+    let shape = ["multistatus", "response", "propstat", "status"];
+    stack.len() == shape.len()
+        && stack
+            .iter()
+            .zip(shape)
+            .all(|(open, want)| open.as_deref() == Some(want))
+}
+
+/// Whether a propstat `status` is an HTTP status line (RFC 9110 section
+/// 4: `HTTP/<major>.<minor> <three digits> <reason>`, or `HTTP/<major>` as
+/// some servers write for HTTP/2) that reports a 2xx.
+/// Anything else (`Unknown 200 OK`, a bare `200`) confirms nothing.
+fn propstat_status_is_success(status: &str) -> bool {
+    let mut parts = status.split_whitespace();
+    let digit = |n: &str| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit());
+    let version_ok = parts
+        .next()
+        .and_then(|version| version.strip_prefix("HTTP/"))
+        .is_some_and(|number| match number.split_once('.') {
+            Some((major, minor)) => digit(major) && digit(minor),
+            None => digit(number),
+        });
+    version_ok
+        && parts.next().is_some_and(|code| {
+            code.len() == 3 && code.starts_with('2') && code.bytes().all(|b| b.is_ascii_digit())
+        })
 }
 
 #[derive(Debug, PartialEq)]
@@ -5301,8 +6077,285 @@ impl NextcloudMultipartHandle {
     }
 }
 
+impl WebDavProvider {
+    /// [`StorageProvider::stat`] for the Jianguoyun `dav` probe: a 404 that
+    /// answered another URL than the one asked (the request was redirected)
+    /// does not show the requested resource missing, so it is a
+    /// `ServerError` here, an unknown answer. Every other caller keeps
+    /// `stat`'s `NotFound`, as `exists` reads it (review on #1712).
+    pub(crate) async fn stat_where_404_answered(
+        &mut self,
+        path: &str,
+    ) -> Result<RemoteEntry, ProviderError> {
+        self.stat_reporting(path, true).await
+    }
+
+    async fn stat_reporting(
+        &mut self,
+        path: &str,
+        redirected_not_found_is_unknown: bool,
+    ) -> Result<RemoteEntry, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+
+        // Issue #264 — single-file mode: return the cached entry. The bridge
+        // would 404 on any path other than the exact file URL.
+        if let Some(ref entry) = self.single_file_mode {
+            return Ok(entry.clone());
+        }
+
+        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+                <d:propfind xmlns:d="DAV:">
+                    <d:prop>
+                        <d:resourcetype/>
+                        <d:getcontentlength/>
+                        <d:getlastmodified/>
+                        <d:getcontenttype/>
+                        <d:getetag/>
+                    </d:prop>
+                </d:propfind>"#;
+
+        // `stat` is path-type-ambiguous (it is called for both files and
+        // directories). Try the path verbatim first: that is correct for
+        // files, where a trailing slash would instead point at a
+        // non-existent collection. If the server answers `404` or a
+        // redirect-stripped `401` (Apache mod_dav `301`s a slash-less
+        // *collection* to a scheme-downgraded URL that loses the
+        // `Authorization` header: the same class fixed for
+        // `list`/`mkdir`/`rmdir`, see `collection_path`), retry once in the
+        // collection (trailing-slash) form, which is what real directories
+        // need. `name` always derives from the original `path`.
+        let collection_form = Self::collection_path(path);
+        let mut attempts: Vec<&str> = vec![path];
+        if collection_form != path {
+            attempts.push(collection_form.as_str());
+        }
+
+        let mut last_status = StatusCode::NOT_FOUND;
+        let mut authentication_failed = false;
+        let mut refused_redirect = None;
+        // A 404 that answered another URL than the one asked (the request
+        // was redirected) does not show the requested resource missing.
+        // Only the fact and the status are kept: the destination URL can
+        // carry a signed query or a token in its path, and it must never
+        // reach an error message.
+        let mut redirected_not_found = false;
+        let mut redirected_status = StatusCode::NOT_FOUND;
+        let attempt_count = attempts.len();
+        for (index, attempt) in attempts.into_iter().enumerate() {
+            let sent = self
+                .request(webdav_methods::propfind(), attempt)
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml")
+                .body(PROPFIND_BODY)
+                .send()
+                .await;
+            // The same collection signal arrives as a refused redirect when
+            // the server's `301` leaves HTTPS (see `InsecureRedirect`): the
+            // slash form is the next attempt.
+            let mut response = match sent {
+                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => {
+                    refused_redirect = Some(send_error(e));
+                    continue;
+                }
+                other => other.map_err(send_error)?,
+            };
+
+            // A 401 is ambiguous twice over here: a rotated nonce, or the
+            // slash-stripped redirect the second attempt form exists for.
+            // Settle the rotation first, once, because the collection form
+            // cannot repair a dead nonce; a 401 that survives the replay
+            // still falls through to that second form below.
+            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
+            {
+                response = self
+                    .request(webdav_methods::propfind(), attempt)
+                    .header("Depth", "0")
+                    .header("Content-Type", "application/xml")
+                    .body(PROPFIND_BODY)
+                    .send()
+                    .await
+                    .map_err(send_error)?;
+            }
+
+            match response.status() {
+                StatusCode::OK | StatusCode::MULTI_STATUS => {
+                    // A relative href is relative to where the answer came
+                    // from: after a redirect, the server redirected to.
+                    let answered_from = response.url().to_string();
+                    // On the discovery (probe) path the body is read with
+                    // a byte cap, streamed: an oversized reply is unknown,
+                    // never buffered whole inside the probe deadline.
+                    let xml = if redirected_not_found_is_unknown {
+                        read_discovery_body(response).await?
+                    } else {
+                        response.text().await.map_http_err(body_read_error)?
+                    };
+
+                    // Probe mode only: a NotFound read out of a DAV error
+                    // document inside this successful response is not a
+                    // certain absence of the requested resource (the error
+                    // document may name another URL), so it is unknown here.
+                    // Ordinary `stat` keeps the body-derived NotFound.
+                    let props = match self.extract_xml_properties(&xml, path) {
+                        Ok(props) => props,
+                        Err(ProviderError::NotFound(_)) if redirected_not_found_is_unknown => {
+                            return Err(ProviderError::ServerError(format!(
+                                "PROPFIND for {path} answered a DAV error document in a successful response: the requested resource was not shown missing"
+                            )));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    let is_dir = props.contains_key("_is_collection");
+                    let mut metadata = HashMap::new();
+                    // The confirmed type is about the resource the one row
+                    // names: kept only when its href names the path asked for.
+                    if let Some(confirmed) = props.get(RESOURCETYPE_CONFIRMED) {
+                        if props
+                            .get(CONFIRMED_HREF)
+                            .is_some_and(|href| self.href_names(href, &answered_from, path))
+                        {
+                            metadata.insert(RESOURCETYPE_CONFIRMED.to_string(), confirmed.clone());
+                        }
+                    }
+                    let size: u64 = props
+                        .get("getcontentlength")
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    let modified = props.get("getlastmodified").cloned();
+                    let mime_type = props.get("getcontenttype").cloned();
+
+                    let name = std::path::Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string());
+
+                    return Ok(RemoteEntry {
+                        name,
+                        path: path.to_string(),
+                        is_dir,
+                        size,
+                        modified,
+                        permissions: None,
+                        owner: None,
+                        group: None,
+                        is_symlink: false,
+                        link_target: None,
+                        mime_type,
+                        metadata,
+                    });
+                }
+                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
+                    // Ambiguous: may be a collection that needs the
+                    // trailing-slash form. Fall through to the retry.
+                    authentication_failed |= response.status() == StatusCode::UNAUTHORIZED;
+                    if response.status() == StatusCode::NOT_FOUND
+                        && !answered_the_url_asked(&self.build_url(attempt), response.url())
+                    {
+                        redirected_not_found = true;
+                        redirected_status = response.status();
+                    }
+                    last_status = response.status();
+                    continue;
+                }
+                status => {
+                    return Err(ProviderError::ServerError(format!(
+                        "PROPFIND failed with status: {}",
+                        status
+                    )));
+                }
+            }
+        }
+
+        if authentication_failed {
+            Err(ProviderError::AuthenticationFailed(format!(
+                "PROPFIND could not verify {path}: an authentication failure was not resolved"
+            )))
+        } else if let Some(error) = refused_redirect {
+            Err(error)
+        } else if redirected_not_found && redirected_not_found_is_unknown {
+            Err(ProviderError::ServerError(format!(
+                "PROPFIND for {path} was redirected (HTTP {redirected_status}): the requested resource was not shown missing"
+            )))
+        } else if last_status == StatusCode::NOT_FOUND {
+            Err(ProviderError::NotFound(path.to_string()))
+        } else {
+            Err(ProviderError::ServerError(format!(
+                "PROPFIND failed with status: {}",
+                last_status
+            )))
+        }
+    }
+}
+
+/// Whether a response at `answered` came from the URL `asked` itself, not a
+/// redirect: the user name and password are left out on both sides, as the
+/// HTTP client moves the credentials of a configured `user@host` URL into
+/// the `Authorization` header and answers at the URL without them.
+fn answered_the_url_asked(asked: &str, answered: &reqwest::Url) -> bool {
+    let without_userinfo = |url: &reqwest::Url| {
+        let mut url = url.clone();
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+        url
+    };
+    reqwest::Url::parse(asked)
+        .is_ok_and(|asked| without_userinfo(&asked) == without_userinfo(answered))
+}
+
 #[async_trait]
 impl StorageProvider for WebDavProvider {
+    /// A URL that already ends in the files root reads a path under that root
+    /// as the path without it, and under the root plus the start folder as
+    /// the path inside the start folder: both are spellings of `/`.
+    fn root_aliases(&self) -> Vec<String> {
+        let Some(files_root) = self.url_files_root() else {
+            return Vec::new();
+        };
+        let start = self.canonical_path("/");
+        let start = start.trim_end_matches('/');
+        let mut roots = vec![files_root.clone()];
+        if !start.is_empty() {
+            roots.push(format!("{files_root}{start}"));
+        }
+        roots
+    }
+
+    /// An absolute path in the form every request resolves it to: under the
+    /// files root found at connect time (`/docs` and `<root>docs` are one
+    /// folder on Nextcloud), with its empty and `.` steps dropped first, as
+    /// a server reads them (`/./<root>docs` and `<root>/docs` are that
+    /// folder too, never one below the root a second time). The answer is
+    /// absolute even when the root is a start folder written relative. A
+    /// `..` step is kept: the callers that map a path refuse it. Under a
+    /// start folder written relative (`docs`), a relative path is requested
+    /// under that folder ([`Self::resolve_root`]: `docs/x` and `x` are
+    /// `/docs/x`), so it is spelled in that absolute form too; any other
+    /// relative path is left as it is.
+    fn canonical_path(&self, path: &str) -> String {
+        if !path.starts_with('/') {
+            let relative_root = self
+                .server_root
+                .as_deref()
+                .is_some_and(|root| !root.starts_with('/') && !root.trim_matches('/').is_empty());
+            if relative_root && !path.is_empty() && !path.starts_with('~') {
+                let requested = self.resolve_root(path);
+                return self.canonical_path(&format!("/{}", requested.trim_start_matches('/')));
+            }
+            return path.to_string();
+        }
+        let steps: Vec<&str> = path
+            .split('/')
+            .filter(|step| !step.is_empty() && *step != ".")
+            .collect();
+        let mut tidy = format!("/{}", steps.join("/"));
+        if path.ends_with('/') && tidy != "/" {
+            tidy.push('/');
+        }
+        self.resolve_root(&tidy)
+    }
+
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         use secrecy::ExposeSecret;
         if upstream_account_unverified(self.config.provider_id.as_deref(), &self.config.url) {
@@ -5485,11 +6538,28 @@ impl StorageProvider for WebDavProvider {
         // <file>` is the canonical case). PROPFIND on the URL verbatim; if the
         // server answers 207 with a non-collection resource, switch to
         // single-file mode and skip the root discovery below.
-        if let Some(entry) = self.probe_single_file().await {
+        let entry = match self.single_file_probe().await {
+            SingleFileProbe::File(entry) => Some(*entry),
+            SingleFileProbe::NotAFile => None,
+            // Every answer at the exact URL was over the cap: a folder whose
+            // collection form answers goes on with the standard flow; else
+            // the limit is the reason, not that form's 404.
+            SingleFileProbe::TooLarge if self.collection_form_answers().await => None,
+            SingleFileProbe::TooLarge => {
+                return Err(ProviderError::ServerError(format!(
+                    "{DISCOVERY_BODY_TOO_LARGE}: the server URL could not be identified as a file or a folder"
+                )));
+            }
+            SingleFileProbe::FileWithoutSize => {
+                return Err(ProviderError::ServerError(format!(
+                    "{DISCOVERY_BODY_TOO_LARGE}: the server URL is a file whose size the server does not report"
+                )));
+            }
+        };
+        if let Some(entry) = entry {
             tracing::info!(
-                "[WebDAV] Detected single-file resource at {} ({}, {} bytes); enabling single-file mode",
+                "[WebDAV] Detected single-file resource at {} ({} bytes); enabling single-file mode",
                 crate::local_bridge::url_origin(&self.config.url),
-                entry.name,
                 entry.size
             );
             self.single_file_mode = Some(entry);
@@ -5588,7 +6658,8 @@ impl StorageProvider for WebDavProvider {
                             );
                             self.digest_auth = None;
                             Err(ProviderError::AuthenticationFailed(
-                                "Invalid credentials".to_string(),
+                                rejected_credentials_message(self.config.provider_id.as_deref())
+                                    .to_string(),
                             ))
                         }
                         status => {
@@ -5601,12 +6672,13 @@ impl StorageProvider for WebDavProvider {
                     }
                 } else {
                     Err(ProviderError::AuthenticationFailed(
-                        "Invalid credentials".to_string(),
+                        rejected_credentials_message(self.config.provider_id.as_deref())
+                            .to_string(),
                     ))
                 }
             }
             StatusCode::FORBIDDEN => Err(ProviderError::AuthenticationFailed(
-                "Invalid credentials".to_string(),
+                rejected_credentials_message(self.config.provider_id.as_deref()).to_string(),
             )),
             StatusCode::METHOD_NOT_ALLOWED => {
                 tracing::debug!("[WebDAV] PROPFIND / returned 405, trying well-known WebDAV paths");
@@ -5820,7 +6892,14 @@ impl StorageProvider for WebDavProvider {
             .unwrap_or("/")
             .to_string();
         let path = if path == "/" { root.as_str() } else { path };
-        if path_violates_root(path, boundary) {
+        // The target and the boundary are compared in the spelling a request
+        // names (`canonical_path` hands the overlay the short form under a URL
+        // that carries the files root, and `/docs` for a start folder written
+        // `docs`), so a folder inside the start folder is inside it however
+        // either is written.
+        let relative_root = boundary.is_some_and(|b| !b.is_empty() && !b.starts_with('/'));
+        let bounded = boundary.map(|b| self.boundary_form(b, relative_root));
+        if path_violates_root(&self.boundary_form(path, relative_root), bounded.as_deref()) {
             return Err(ProviderError::InvalidPath(format!(
                 "Cannot navigate above WebDAV root: {}",
                 boundary.unwrap_or("/")
@@ -5937,11 +7016,18 @@ impl StorageProvider for WebDavProvider {
             .or(self.config.initial_path.as_deref())
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
+        // The folder, its parent and the root are compared in the spelling
+        // `cd` compares them: under a URL that carries the files root the
+        // short form `/Docs/a` lies inside a start folder saved in the full
+        // form, and under a start folder written `docs` the folder `/docs/a`
+        // lies inside it, so either goes up one level, not to the root.
+        let relative_root = !root.starts_with('/') && !root.trim_matches('/').is_empty();
+        let bounded = self.boundary_form(root, relative_root);
 
         // Already at root: cannot go higher
-        let current_trimmed = self.current_path.trim_end_matches('/');
-        let root_trimmed = root.trim_end_matches('/');
-        if current_trimmed == root_trimmed || current_trimmed.is_empty() {
+        let current = self.boundary_form(&self.current_path, relative_root);
+        let current_trimmed = current.trim_end_matches('/');
+        if current_trimmed == bounded.trim_end_matches('/') || current_trimmed.is_empty() {
             return Ok(());
         }
 
@@ -5956,8 +7042,10 @@ impl StorageProvider for WebDavProvider {
         };
 
         // Clamp: if parent would go above root, stay at root
-        let parent_trimmed = parent.trim_end_matches('/');
-        if !parent_trimmed.starts_with(root_trimmed) {
+        if path_violates_root(
+            &self.boundary_form(&parent, relative_root),
+            Some(bounded.as_str()),
+        ) {
             self.current_path = root.to_string();
         } else {
             self.current_path = parent;
@@ -6258,7 +7346,24 @@ impl StorageProvider for WebDavProvider {
                 progress.complete();
                 Ok(())
             }
-            status => Err(upload_failure_error(status)),
+            status => {
+                // Only the plan-limit answers quote the server; the body is
+                // read nowhere else here, so other statuses keep their
+                // message unchanged.
+                let reason = if matches!(
+                    status,
+                    StatusCode::PAYLOAD_TOO_LARGE
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::INSUFFICIENT_STORAGE
+                ) {
+                    bounded_refusal_body(response).await.and_then(|body| {
+                        server_reason(&body, &self.config.url, &self.sent_secrets())
+                    })
+                } else {
+                    None
+                };
+                Err(upload_failure_error(status, reason.as_deref()))
+            }
         }
     }
 
@@ -6460,147 +7565,13 @@ impl StorageProvider for WebDavProvider {
         self.single_file_mode.is_none()
     }
 
+    /// Yes once the connect's discovery found a file at the configured URL.
+    fn serves_single_file(&self) -> bool {
+        self.single_file_mode.is_some()
+    }
+
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        // Issue #264 — single-file mode: return the cached entry. The bridge
-        // would 404 on any path other than the exact file URL.
-        if let Some(ref entry) = self.single_file_mode {
-            return Ok(entry.clone());
-        }
-
-        const PROPFIND_BODY: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-                <d:propfind xmlns:d="DAV:">
-                    <d:prop>
-                        <d:resourcetype/>
-                        <d:getcontentlength/>
-                        <d:getlastmodified/>
-                        <d:getcontenttype/>
-                        <d:getetag/>
-                    </d:prop>
-                </d:propfind>"#;
-
-        // `stat` is path-type-ambiguous (it is called for both files and
-        // directories). Try the path verbatim first: that is correct for
-        // files, where a trailing slash would instead point at a
-        // non-existent collection. If the server answers `404` or a
-        // redirect-stripped `401` (Apache mod_dav `301`s a slash-less
-        // *collection* to a scheme-downgraded URL that loses the
-        // `Authorization` header: the same class fixed for
-        // `list`/`mkdir`/`rmdir`, see `collection_path`), retry once in the
-        // collection (trailing-slash) form, which is what real directories
-        // need. `name` always derives from the original `path`.
-        let collection_form = Self::collection_path(path);
-        let mut attempts: Vec<&str> = vec![path];
-        if collection_form != path {
-            attempts.push(collection_form.as_str());
-        }
-
-        let mut last_status = StatusCode::NOT_FOUND;
-        let mut authentication_failed = false;
-        let mut refused_redirect = None;
-        let attempt_count = attempts.len();
-        for (index, attempt) in attempts.into_iter().enumerate() {
-            let sent = self
-                .request(webdav_methods::propfind(), attempt)
-                .header("Depth", "0")
-                .header("Content-Type", "application/xml")
-                .body(PROPFIND_BODY)
-                .send()
-                .await;
-            // The same collection signal arrives as a refused redirect when
-            // the server's `301` leaves HTTPS (see `InsecureRedirect`): the
-            // slash form is the next attempt.
-            let mut response = match sent {
-                Err(e) if refused_collection_redirect(&e) && index + 1 < attempt_count => {
-                    refused_redirect = Some(send_error(e));
-                    continue;
-                }
-                other => other.map_err(send_error)?,
-            };
-
-            // A 401 is ambiguous twice over here: a rotated nonce, or the
-            // slash-stripped redirect the second attempt form exists for.
-            // Settle the rotation first, once, because the collection form
-            // cannot repair a dead nonce; a 401 that survives the replay
-            // still falls through to that second form below.
-            if response.status() == StatusCode::UNAUTHORIZED && self.adopt_rotated_nonce(&response)
-            {
-                response = self
-                    .request(webdav_methods::propfind(), attempt)
-                    .header("Depth", "0")
-                    .header("Content-Type", "application/xml")
-                    .body(PROPFIND_BODY)
-                    .send()
-                    .await
-                    .map_err(send_error)?;
-            }
-
-            match response.status() {
-                StatusCode::OK | StatusCode::MULTI_STATUS => {
-                    let xml = response.text().await.map_http_err(body_read_error)?;
-
-                    let props = self.extract_xml_properties(&xml, path)?;
-                    let is_dir = props.contains_key("_is_collection");
-                    let size: u64 = props
-                        .get("getcontentlength")
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                    let modified = props.get("getlastmodified").cloned();
-                    let mime_type = props.get("getcontenttype").cloned();
-
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.to_string());
-
-                    return Ok(RemoteEntry {
-                        name,
-                        path: path.to_string(),
-                        is_dir,
-                        size,
-                        modified,
-                        permissions: None,
-                        owner: None,
-                        group: None,
-                        is_symlink: false,
-                        link_target: None,
-                        mime_type,
-                        metadata: Default::default(),
-                    });
-                }
-                StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED => {
-                    // Ambiguous: may be a collection that needs the
-                    // trailing-slash form. Fall through to the retry.
-                    authentication_failed |= response.status() == StatusCode::UNAUTHORIZED;
-                    last_status = response.status();
-                    continue;
-                }
-                status => {
-                    return Err(ProviderError::ServerError(format!(
-                        "PROPFIND failed with status: {}",
-                        status
-                    )));
-                }
-            }
-        }
-
-        if authentication_failed {
-            Err(ProviderError::AuthenticationFailed(format!(
-                "PROPFIND could not verify {path}: an authentication failure was not resolved"
-            )))
-        } else if let Some(error) = refused_redirect {
-            Err(error)
-        } else if last_status == StatusCode::NOT_FOUND {
-            Err(ProviderError::NotFound(path.to_string()))
-        } else {
-            Err(ProviderError::ServerError(format!(
-                "PROPFIND failed with status: {}",
-                last_status
-            )))
-        }
+        self.stat_reporting(path, false).await
     }
 
     fn supports_checksum(&self) -> bool {
@@ -7353,19 +8324,38 @@ impl StorageProvider for WebDavProvider {
                     .unwrap_or_else(|| nextcloud_chunk_filename(part_number));
                 Ok(UploadedPart { part_number, etag })
             }
-            StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => Err(
-                ProviderError::PermissionDenied("Nextcloud rejected chunk upload".to_string()),
-            ),
-            StatusCode::INSUFFICIENT_STORAGE => Err(ProviderError::ServerError(
-                "Insufficient storage on Nextcloud server".to_string(),
+            StatusCode::UNAUTHORIZED => Err(ProviderError::PermissionDenied(
+                "Nextcloud rejected chunk upload".to_string(),
             )),
+            StatusCode::FORBIDDEN => {
+                let reason = bounded_refusal_body(response)
+                    .await
+                    .and_then(|body| server_reason(&body, &self.config.url, &self.sent_secrets()));
+                if reason.as_deref().is_some_and(reason_says_file_too_large) {
+                    Err(upload_failure_error(
+                        StatusCode::FORBIDDEN,
+                        reason.as_deref(),
+                    ))
+                } else {
+                    Err(ProviderError::PermissionDenied(
+                        "Nextcloud rejected chunk upload".to_string(),
+                    ))
+                }
+            }
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::INSUFFICIENT_STORAGE => {
+                let status = response.status();
+                let reason = bounded_refusal_body(response)
+                    .await
+                    .and_then(|body| server_reason(&body, &self.config.url, &self.sent_secrets()));
+                Err(upload_failure_error(status, reason.as_deref()))
+            }
             status => {
-                let body = response.text().await.unwrap_or_default();
+                let body = bounded_refusal_body(response).await;
                 Err(ProviderError::TransferFailed(format!(
                     "Nextcloud chunk {} upload failed: {} {}",
                     part_number,
                     status,
-                    server_message(&body, &self.config.url, &self.sent_secrets())
+                    bounded_server_message(body.as_deref(), &self.config.url, &self.sent_secrets())
                 )))
             }
         }
@@ -7423,15 +8413,41 @@ impl StorageProvider for WebDavProvider {
             StatusCode::CONFLICT => Err(ProviderError::InvalidPath(
                 "Destination parent does not exist".to_string(),
             )),
-            StatusCode::INSUFFICIENT_STORAGE => Err(ProviderError::ServerError(
-                "Insufficient storage on Nextcloud server".to_string(),
-            )),
+            StatusCode::PAYLOAD_TOO_LARGE | StatusCode::INSUFFICIENT_STORAGE => {
+                let status = response.status();
+                let reason = bounded_refusal_body(response)
+                    .await
+                    .and_then(|body| server_reason(&body, &self.config.url, &self.sent_secrets()));
+                Err(upload_failure_error(status, reason.as_deref()))
+            }
+            StatusCode::FORBIDDEN => {
+                let body = bounded_refusal_body(response).await;
+                let reason = body
+                    .as_deref()
+                    .and_then(|body| server_reason(body, &self.config.url, &self.sent_secrets()));
+                if reason.as_deref().is_some_and(reason_says_file_too_large) {
+                    Err(upload_failure_error(
+                        StatusCode::FORBIDDEN,
+                        reason.as_deref(),
+                    ))
+                } else {
+                    Err(ProviderError::TransferFailed(format!(
+                        "Nextcloud assemble failed: {} {}",
+                        StatusCode::FORBIDDEN,
+                        bounded_server_message(
+                            body.as_deref(),
+                            &self.config.url,
+                            &self.sent_secrets()
+                        )
+                    )))
+                }
+            }
             status => {
-                let body = response.text().await.unwrap_or_default();
+                let body = bounded_refusal_body(response).await;
                 Err(ProviderError::TransferFailed(format!(
                     "Nextcloud assemble failed: {} {}",
                     status,
-                    server_message(&body, &self.config.url, &self.sent_secrets())
+                    bounded_server_message(body.as_deref(), &self.config.url, &self.sent_secrets())
                 )))
             }
         }
@@ -7861,7 +8877,18 @@ fn whole_object_total_from_content_range(headers: &reqwest::header::HeaderMap) -
 /// (discussion #277). Both `409` and `404` are folded into one actionable,
 /// non-retryable `InvalidPath` error so the message is clear and a sync/retry
 /// loop does not keep re-uploading a file that can never land at that path.
-fn upload_failure_error(status: StatusCode) -> ProviderError {
+///
+/// `413` and a `403` whose server reason names a size limit become the typed,
+/// non-retried `FileTooLarge`; a `413` whose reason says the account storage
+/// is full and names no per-file limit, and `507`, become the typed,
+/// non-retried `QuotaExceeded`. All
+/// name the plan limit and quote the server's own reason; `reason` comes
+/// whole from `server_reason`: the classification reads all of it, and the
+/// error quotes its first line, shortened and sanitized.
+fn upload_failure_error(status: StatusCode, reason: Option<&str>) -> ProviderError {
+    let says = reason
+        .map(|reason| format!(" Server says: {}", super::sanitize_plain_error(reason)))
+        .unwrap_or_default();
     match status {
         StatusCode::CONFLICT | StatusCode::NOT_FOUND => ProviderError::InvalidPath(
             "Upload target is not a writable file: the parent directory is missing or the \
@@ -7869,11 +8896,61 @@ fn upload_failure_error(status: StatusCode) -> ProviderError {
              409 here)"
                 .to_string(),
         ),
-        StatusCode::INSUFFICIENT_STORAGE => {
-            ProviderError::ServerError("Insufficient storage space".to_string())
+        StatusCode::PAYLOAD_TOO_LARGE
+            if reason.is_some_and(|reason| {
+                reason_says_storage_full(reason) && !reason_says_file_too_large(reason)
+            }) =>
+        {
+            ProviderError::QuotaExceeded(format!(
+                "the account is full or has reached its storage limit (HTTP 413).{says}"
+            ))
         }
+        StatusCode::PAYLOAD_TOO_LARGE => ProviderError::FileTooLarge(format!(
+            "the server refused this file as larger than it accepts, often a per-file \
+             limit of the account plan (HTTP 413).{says}"
+        )),
+        StatusCode::FORBIDDEN if reason.is_some_and(reason_says_file_too_large) => {
+            ProviderError::FileTooLarge(format!(
+                "the server refused this file as larger than the account plan allows \
+                 (HTTP 403).{says}"
+            ))
+        }
+        StatusCode::INSUFFICIENT_STORAGE => ProviderError::QuotaExceeded(format!(
+            "the account is full or has reached a plan limit, such as a storage quota \
+             or a maximum number of files (HTTP 507).{says}"
+        )),
         other => ProviderError::TransferFailed(format!("Upload failed with status: {}", other)),
     }
+}
+
+/// A reason that names a per-file size limit ("File too large. Max 50MB on
+/// Free.", LifetimeCloud; "the per-file quota is 50 MB"). Narrow on
+/// purpose: any other 403 keeps its mapping, and on a 413 it wins over the
+/// storage-full words, because a per-file quota is not a full account.
+/// "per-file" counts only as a size limit named as such, and not where that
+/// phrase is itself denied ("no per-file limit applies"): a per-file ACL is
+/// a permission, and "no per-file limit applies" leaves the account limit
+/// as the reason.
+fn reason_says_file_too_large(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    // Each named phrase counts unless that occurrence is itself denied
+    // ("no per-file limit applies"); a "no per-file ..." elsewhere in the
+    // reason does not cancel a per-file quota stated before it.
+    let per_file_size_limit = ["per-file quota", "per-file limit", "per-file size"]
+        .iter()
+        .any(|phrase| {
+            lower
+                .match_indices(phrase)
+                .any(|(at, _)| !lower[..at].ends_with("no "))
+        });
+    lower.contains("too large") || lower.contains("file size limit") || per_file_size_limit
+}
+
+/// A 413 reason that says the account is full ("Storage limit reached",
+/// Puter): the whole quota, not this file, is the limit.
+fn reason_says_storage_full(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    lower.contains("storage limit") || lower.contains("quota") || lower.contains("storage full")
 }
 
 /// `Depth` of every MOVE, file or collection. RFC 4918 section 9.9.2: a MOVE
@@ -7885,8 +8962,34 @@ fn upload_failure_error(status: StatusCode) -> ProviderError {
 /// valid for both also drops the PROPFIND that picked between them.
 const MOVE_DEPTH: &str = "infinity";
 
+/// What a connect says when the server refuses the credentials. Puter takes
+/// an API token only since 4.2.9, while the 4.2.8 form asked for the account
+/// password: a profile saved then is refused with a plain 401, so the message
+/// names the token and where to create it instead of "Invalid credentials".
+fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
+    if provider_id == Some("puter-webdav") {
+        "Puter refused the sign-in. Puter now signs in with an API token, not your password: create one in Puter under Settings > Account > API Token and paste it into the API token field"
+    } else {
+        "Invalid credentials"
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn puter_rejected_credentials_name_the_api_token() {
+        let puter = super::rejected_credentials_message(Some("puter-webdav"));
+        assert!(puter.contains("API token") && puter.contains("Settings > Account > API Token"));
+        assert_eq!(
+            super::rejected_credentials_message(Some("nextcloud")),
+            "Invalid credentials"
+        );
+        assert_eq!(
+            super::rejected_credentials_message(None),
+            "Invalid credentials"
+        );
+    }
     #[tokio::test]
     async fn probe_contract_webdav_does_not_erase_an_auth_failure() {
         const UNAUTHORIZED: &str =
@@ -8643,9 +9746,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = axum::Router::new().fallback(axum::routing::any(
             |req: axum::extract::Request| async move {
-                if req.method().as_str() == "PROPFIND"
-                    && req.uri().path() == "/remote.php/dav/files/user/"
-                {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
                     axum::http::StatusCode::MULTI_STATUS
                 } else {
                     axum::http::StatusCode::METHOD_NOT_ALLOWED
@@ -8660,6 +9766,46 @@ mod tests {
         server.abort();
         outcome.expect("connect");
         assert_eq!(provider.current_path, "/remote.php/dav/files/user/reports ");
+    }
+
+    /// A legacy start folder read as the root on a server URL without the
+    /// WebDAV root still opens the user's root: the connect discovers it.
+    #[tokio::test]
+    async fn a_stripped_nextcloud_start_folder_opens_the_discovered_root() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |req: axum::extract::Request| async move {
+                let propfind_root = req.method().as_str() == "PROPFIND"
+                    && req.uri().path() == "/remote.php/dav/files/user/";
+                // Read the request body before answering: a reply sent while
+                // the client still writes can reset the connection (Windows).
+                let _ = axum::body::to_bytes(req.into_body(), 1 << 16).await;
+                if propfind_root {
+                    axum::http::StatusCode::MULTI_STATUS
+                } else {
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let start = crate::profile_loader::start_and_scope(
+            "/remote.php/dav/files/user/",
+            "",
+            "nextcloud",
+            "user",
+            &base,
+            false,
+        )
+        .start;
+        assert_eq!(start, "/");
+        let mut config = test_config(&base);
+        config.initial_path = Some(start);
+        let mut provider = WebDavProvider::new(config).expect("provider");
+        let outcome = provider.connect().await;
+        server.abort();
+        outcome.expect("connect");
+        assert_eq!(provider.current_path, "/remote.php/dav/files/user/");
     }
 
     /// A Nextcloud with `password.enforced` refusing a link share without a
@@ -8714,6 +9860,255 @@ mod tests {
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, posts, server)
+    }
+
+    /// Requested 183 (deep-scan item 64): the password chosen for a link is
+    /// sent with the share, the expiry Nextcloud stores is reported, and a
+    /// chosen password the server refuses is the error: it is not replaced
+    /// by a generated one, and the reply does not repeat it.
+    #[tokio::test]
+    async fn a_chosen_link_password_is_the_one_the_share_gets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = posts.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let seen = seen.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
+                    let body = String::from_utf8_lossy(&body).to_string();
+                    if path == "/ocs/v1.php/cloud/capabilities" {
+                        return (
+                            axum::http::StatusCode::OK,
+                            r#"{"ocs":{"data":{"capabilities":{"files_sharing":{"public":{"password":{"enforced":true}}}}}}}"#.to_string(),
+                        );
+                    }
+                    seen.lock().unwrap().push(body.clone());
+                    if body.contains("&password=weak") {
+                        return (
+                            axum::http::StatusCode::FORBIDDEN,
+                            r#"{"ocs":{"meta":{"status":"failure","statuscode":403,"message":"Password weak is too short"}}}"#.to_string(),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        r#"{"ocs":{"data":{"url":"https://cloud.example.test/s/abc","expiration":"2026-11-28 00:00:00"}}}"#.to_string(),
+                    )
+                }
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("{base}/remote.php/dav/files/user/")))
+                .unwrap();
+        let chosen = provider
+            .nextcloud_create_share(
+                "/report.pdf",
+                ShareLinkOptions {
+                    password: Some("Chosen pw&1".into()),
+                    expires_in_secs: Some(86_400),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let refused = provider
+            .nextcloud_create_share(
+                "/report.pdf",
+                ShareLinkOptions {
+                    password: Some("weak".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+        let posts = posts.lock().unwrap().clone();
+        server.abort();
+        let link = chosen.expect("the share with the chosen password");
+        assert_eq!(link.url, "https://cloud.example.test/s/abc");
+        assert_eq!(link.password, None);
+        assert_eq!(link.expires_at.as_deref(), Some("2026-11-28"));
+        assert!(
+            posts[0].contains("&password=Chosen%20pw%261"),
+            "{}",
+            posts[0]
+        );
+        assert!(posts[0].contains("&expireDate="), "{}", posts[0]);
+        let err = refused.expect_err("a refused chosen password is the error");
+        assert!(!err.to_string().contains("weak"), "{err}");
+        assert_eq!(
+            posts.len(),
+            2,
+            "no retry with a generated password: {posts:?}"
+        );
+    }
+
+    /// A chosen password the server refuses and echoes back is not in the
+    /// error in any spelling: JSON-escaped (`\"`, `\\`, `\/`), or with some of
+    /// its characters percent-encoded and the rest raw (`ab%2Fcd+secret` for
+    /// `ab/cd+secret`). The reason around the echo is still shown when the
+    /// echo can be cut out; a message that keeps a `\` is withheld whole.
+    /// An anonymous profile sends no secret of its own, but the saved URL's
+    /// query can hold one (`?token=`): a JSON message that still holds an
+    /// escape once decoded (`&#92;u002d`) is withheld, as with a sent value;
+    /// one without an escape is still read.
+    #[test]
+    fn a_saved_query_echoed_through_a_json_escape_is_withheld() {
+        let base = "https://dav.example.com/remote.php/dav/files/u/?token=abc-def-ghi-123";
+        let shown = server_message(
+            // `&#92;` is a `\`: decoded, the message spells `abc\u002d...`,
+            // which no matcher reads (a plain `\u002d` the JSON read decodes).
+            r#"{"message":"bad token abc&#92;u002ddef-ghi-123"}"#,
+            base,
+            &[],
+        );
+        for spelling in ["abc-def-ghi-123", r"abc\u002ddef-ghi-123", "def-ghi-123"] {
+            assert!(!shown.contains(spelling), "{shown}");
+        }
+        assert!(shown.contains("withheld"), "{shown}");
+        let plain = server_message(r#"{"message":"Quota exceeded"}"#, base, &[]);
+        assert_eq!(plain, "Quota exceeded");
+    }
+
+    /// A message element inside a JSON body is JSON text: an escape in it
+    /// (`\u002f` for `/`) can spell a sent value no matcher reads, so it is
+    /// withheld, as a JSON `"message"` holding one is. The same element in
+    /// an XML reply is shown.
+    #[test]
+    fn a_message_element_inside_json_is_read_as_json() {
+        let sent = vec!["Chosen/Secret42".to_string()];
+        let base = "https://cloud.example.com/remote.php/dav/files/user/";
+        let shown = server_message(
+            r#"{"message":"<message>Chosen\u002fSecret42</message>"}"#,
+            base,
+            &sent,
+        );
+        for spelling in ["Chosen/Secret42", r"Chosen\u002fSecret42", "Secret42"] {
+            assert!(!shown.contains(spelling), "{shown}");
+        }
+        assert!(shown.contains("withheld"), "{shown}");
+        let xml = server_message(
+            "<d:error><s:message>Share not allowed here</s:message></d:error>",
+            base,
+            &sent,
+        );
+        assert_eq!(xml, "Share not allowed here");
+    }
+
+    /// The refusal reason an upload error is classified on reads a JSON
+    /// message as the text it spells, as `server_message` does: a sent
+    /// value echoed through JSON escapes (`\"`, `\\`, `\u002f`) is cut
+    /// out or withheld, never kept in its escaped spelling.
+    #[test]
+    fn a_refusal_reason_reads_a_json_message_as_json() {
+        let sent = vec![r#"pa"ss\wo/rd42"#.to_string()];
+        let base = "https://cloud.example.com/remote.php/dav/files/user/";
+        for body in [
+            r#"{"message":"Refused pa\"ss\\wo/rd42 for this plan"}"#,
+            r#"{"message":"Refused pa\"ss\\wo\/rd42 for this plan"}"#,
+            r#"{"message":"Refused pa\"ss\\wo\u002frd42 for this plan"}"#,
+            r#"{"message":"<message>pa\"ss\\wo\u002frd42</message>"}"#,
+            // No message element: the whole short body is the reason, and it
+            // is JSON text all the same.
+            r#"{"error":"Refused pa\"ss\\wo\u002frd42"}"#,
+        ] {
+            let reason = server_reason(body, base, &sent).expect("a reason");
+            for spelling in ["rd42", r"\u002f", r#"\""#] {
+                assert!(!reason.contains(spelling), "{body}: {reason}");
+            }
+        }
+        // A JSON message that does not decode is withheld, not read raw.
+        let undecodable = r#"{"message":"bad \x escape"}"#;
+        assert_eq!(
+            server_reason(undecodable, base, &sent),
+            Some(format!(
+                "a reply of {} bytes, withheld: its message does not decode",
+                undecodable.len()
+            ))
+        );
+        // A plain reason with no JSON in it still classifies.
+        assert_eq!(
+            server_reason("File too large. Max 50MB on Free.", base, &sent).as_deref(),
+            Some("File too large. Max 50MB on Free.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_chosen_password_is_not_echoed_in_any_spelling() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |req: axum::extract::Request| async move {
+                let path = req.uri().path().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
+                if path == "/ocs/v1.php/cloud/capabilities" {
+                    return (axum::http::StatusCode::OK, "{}".to_string());
+                }
+                let password = url::form_urlencoded::parse(&body)
+                    .find(|(key, _)| key == "password")
+                    .map(|(_, value)| value.into_owned())
+                    .unwrap_or_default();
+                // The echo as each kind of server spells it in a JSON message.
+                let echo = match password.as_str() {
+                    "ab/cd+secret" => "ab%2Fcd+secret".to_string(),
+                    "slash/and/more" => r"slash\/and\/more".to_string(),
+                    other => {
+                        let quoted = serde_json::to_string(other).unwrap();
+                        quoted[1..quoted.len() - 1].to_string()
+                    }
+                };
+                (
+                    axum::http::StatusCode::FORBIDDEN,
+                    format!(
+                        r#"{{"ocs":{{"meta":{{"status":"failure","statuscode":403,"message":"Password {echo} rejected: too common"}}}}}}"#
+                    ),
+                )
+            },
+        ));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("{base}/remote.php/dav/files/user/")))
+                .unwrap();
+        // (password, whether the reason around it is still shown)
+        let cases = [
+            ("Q\"uoted-pw42", true),
+            ("slash/and/more", true),
+            ("ab/cd+secret", true),
+            ("Q\"uote\\back/sl", false),
+        ];
+        for (password, reason_shown) in cases {
+            let err = provider
+                .nextcloud_create_share(
+                    "/report.pdf",
+                    ShareLinkOptions {
+                        password: Some(password.into()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect_err("a refused chosen password is the error")
+                .to_string();
+            let quoted = serde_json::to_string(password).unwrap();
+            let spellings = [
+                password.to_string(),
+                quoted[1..quoted.len() - 1].to_string(),
+                quoted[1..quoted.len() - 1].replace('/', r"\/"),
+                urlencoding::encode(password).into_owned(),
+                "ab%2Fcd+secret".to_string(),
+            ];
+            for spelling in spellings.iter().filter(|s| s.len() >= 8) {
+                if spelling == "ab%2Fcd+secret" && password != "ab/cd+secret" {
+                    continue;
+                }
+                assert!(!err.contains(spelling.as_str()), "{password:?}: {err}");
+            }
+            assert_eq!(
+                err.contains("rejected: too common"),
+                reason_shown,
+                "{password:?}: {err}"
+            );
+        }
+        server.abort();
     }
 
     /// #1506 row 164: the retry with a generated password follows the
@@ -10848,7 +12243,7 @@ exit 1
         // or the target is a directory. Both must become the same actionable,
         // non-retryable InvalidPath error rather than an opaque "status: 404".
         for status in [StatusCode::NOT_FOUND, StatusCode::CONFLICT] {
-            match upload_failure_error(status) {
+            match upload_failure_error(status, None) {
                 ProviderError::InvalidPath(msg) => {
                     assert!(msg.contains("parent directory is missing"), "msg: {}", msg)
                 }
@@ -10857,13 +12252,709 @@ exit 1
         }
         // Other failures keep their existing mappings.
         assert!(matches!(
-            upload_failure_error(StatusCode::INSUFFICIENT_STORAGE),
-            ProviderError::ServerError(_)
+            upload_failure_error(StatusCode::INSUFFICIENT_STORAGE, None),
+            ProviderError::QuotaExceeded(_)
         ));
         assert!(matches!(
-            upload_failure_error(StatusCode::BAD_GATEWAY),
+            upload_failure_error(StatusCode::BAD_GATEWAY, None),
             ProviderError::TransferFailed(_)
         ));
+    }
+
+    #[test]
+    fn upload_413_is_a_typed_file_too_large_that_names_the_limit() {
+        match upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, None) {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {}", msg);
+                assert!(!msg.contains("Server says:"), "msg: {}", msg);
+            }
+            other => panic!("413 should map to FileTooLarge, got {:?}", other),
+        }
+        match upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, Some("File exceeds 50 MB")) {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(
+                    msg.ends_with("Server says: File exceeds 50 MB"),
+                    "msg: {}",
+                    msg
+                );
+            }
+            other => panic!("413 should map to FileTooLarge, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn upload_413_that_says_the_storage_is_full_is_a_quota_error_and_never_retried() {
+        // Real Puter body when the account is full (live GUI test 2026-11-27).
+        let err =
+            upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, Some("Storage limit reached"));
+        let ProviderError::QuotaExceeded(msg) = &err else {
+            panic!(
+                "413 with a storage-full reason should map to QuotaExceeded, got {:?}",
+                err
+            )
+        };
+        assert!(msg.contains("HTTP 413"), "msg: {}", msg);
+        assert!(
+            msg.ends_with("Server says: Storage limit reached"),
+            "msg: {}",
+            msg
+        );
+        let transfer = crate::transfer_dag::TransferError::from_provider(&err);
+        assert_eq!(
+            transfer.kind,
+            crate::transfer_dag::TransferErrorKind::QuotaExceeded
+        );
+        assert_eq!(transfer.retry, crate::transfer_dag::RetryDirective::Never);
+    }
+
+    #[test]
+    fn put_413_per_file_quota_is_file_too_large_not_a_full_account() {
+        for reason in [
+            "File too large. The per-file quota is 50 MB; account storage remains available.",
+            "Per-file quota of 50 MB exceeded",
+        ] {
+            match upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, Some(reason)) {
+                ProviderError::FileTooLarge(msg) => {
+                    assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                    assert!(
+                        msg.ends_with(&format!("Server says: {reason}")),
+                        "msg: {msg}"
+                    );
+                }
+                other => panic!("{reason}: expected FileTooLarge, got {other:?}"),
+            }
+        }
+        // Control: an account-full reason stays QuotaExceeded.
+        assert!(matches!(
+            upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, Some("Storage limit reached")),
+            ProviderError::QuotaExceeded(_)
+        ));
+    }
+
+    #[test]
+    fn per_file_words_that_name_no_size_limit_keep_their_mapping() {
+        // A per-file ACL is a permission, not a size limit: the 403 keeps
+        // the mapping a plain 403 has.
+        assert!(matches!(
+            upload_failure_error(StatusCode::FORBIDDEN, Some("Access denied by per-file ACL")),
+            ProviderError::TransferFailed(_)
+        ));
+        // A reason that says no per-file limit applies leaves the account
+        // limit: the 413 stays QuotaExceeded.
+        assert!(matches!(
+            upload_failure_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Some("Storage limit reached; no per-file limit applies")
+            ),
+            ProviderError::QuotaExceeded(_)
+        ));
+    }
+
+    #[test]
+    fn a_denial_elsewhere_does_not_cancel_a_stated_per_file_quota() {
+        let reason = "Per-file quota of 50 MB exceeded; no per-file override is available.";
+        // Shared by the PUT mapping and the Nextcloud chunk/assemble 403 checks.
+        assert!(reason_says_file_too_large(reason));
+        for status in [StatusCode::FORBIDDEN, StatusCode::PAYLOAD_TOO_LARGE] {
+            assert!(
+                matches!(
+                    upload_failure_error(status, Some(reason)),
+                    ProviderError::FileTooLarge(_)
+                ),
+                "{status}"
+            );
+        }
+        // Control: a denied phrase still does not count.
+        assert!(!reason_says_file_too_large(
+            "Storage limit reached; no per-file limit applies"
+        ));
+    }
+
+    #[tokio::test]
+    async fn put_413_per_file_quota_past_200_bytes_is_file_too_large() {
+        let message = late_phrase(
+            "File too large. The per-file quota is 50 MB; account storage remains available.",
+        );
+        assert!(message.find("per-file quota").unwrap() > 200);
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            padded_sabre_refusal(&message, 800),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                assert!(!msg.contains("per-file quota"), "msg: {msg}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    /// A server whose PUT /up answers `status` with `body`.
+    /// A Sabre error document whose `<s:message>` is `message`, padded with an
+    /// XML comment to `total` bytes: `message_element` reads the message at
+    /// any body length, so only the cap can keep it out.
+    fn padded_sabre_refusal(message: &str, total: usize) -> String {
+        let head = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:error xmlns:d=\"DAV:\" xmlns:s=\"http://sabredav.org/ns\"><s:message>{message}</s:message><!--"
+        );
+        let tail = "--></d:error>";
+        let pad = total.saturating_sub(head.len() + tail.len());
+        format!("{head}{}{tail}", "x".repeat(pad))
+    }
+
+    async fn serve_put_refusal(
+        status: axum::http::StatusCode,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = axum::Router::new().route(
+            "/up",
+            axum::routing::put(move |_upload: axum::body::Bytes| {
+                let body = body.clone();
+                async move { (status, body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (base, server)
+    }
+
+    async fn put_to_refusal(base: &str) -> Result<(), ProviderError> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let mut provider = WebDavProvider::new(test_config(base)).unwrap();
+        provider.connected = true;
+        provider.upload(file.to_str().unwrap(), "/up", None).await
+    }
+
+    /// A server whose PUT and MOVE answers carry `status` with the body from
+    /// `body`, and every other method gets 201 Created, so
+    /// begin_multipart_upload works.
+    async fn serve_on_put_and_move(
+        status: axum::http::StatusCode,
+        body: impl Fn() -> axum::body::Body + Clone + Send + Sync + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::response::IntoResponse;
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let body = body.clone();
+                async move {
+                    if req.method() == axum::http::Method::PUT || req.method().as_str() == "MOVE" {
+                        (status, body()).into_response()
+                    } else {
+                        axum::http::StatusCode::CREATED.into_response()
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (base, server)
+    }
+
+    /// A chunked body with no Content-Length: `text` split in two chunks.
+    fn streamed_body(text: String) -> axum::body::Body {
+        let bytes = text.into_bytes();
+        let (first, rest) = bytes.split_at(64.min(bytes.len()));
+        axum::body::Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(first)),
+            Ok(bytes::Bytes::copy_from_slice(rest)),
+        ]))
+    }
+
+    async fn nextcloud_provider(base: &str) -> WebDavProvider {
+        let mut cfg = test_config(base);
+        cfg.provider_id = Some("nextcloud".to_string());
+        let mut p = WebDavProvider::new(cfg).expect("provider");
+        p.server_root = Some("/remote.php/dav/files/alice/".to_string());
+        p.connected = true;
+        p
+    }
+
+    #[tokio::test]
+    async fn put_refusal_body_over_the_cap_is_discarded_never_classified() {
+        // 413 with a Sabre document of REFUSAL_BODY_CAP + 1 bytes whose
+        // <s:message> says "Quota full": message_element would extract it at
+        // any length, so only the cap keeps it out. The status mapping stands.
+        let body = padded_sabre_refusal("Quota full", REFUSAL_BODY_CAP + 1);
+        let (base, server) =
+            serve_put_refusal(axum::http::StatusCode::PAYLOAD_TOO_LARGE, body).await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                assert!(!msg.contains("Server says:"), "msg: {msg}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_refusal_streamed_body_over_the_cap_is_discarded() {
+        // No Content-Length (chunked): the cap must hold inside the chunk
+        // loop, not only at the Content-Length shortcut.
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/up",
+            axum::routing::put(|_upload: axum::body::Bytes| async {
+                let body = padded_sabre_refusal("Quota full", REFUSAL_BODY_CAP + 1).into_bytes();
+                let (first, rest) = body.split_at(64);
+                let stream = futures_util::stream::iter([
+                    Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(first)),
+                    Ok(bytes::Bytes::copy_from_slice(rest)),
+                ]);
+                (
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                assert!(!msg.contains("Server says:"), "msg: {msg}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_refusal_short_reason_is_quoted() {
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "Quota full".to_string(),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::QuotaExceeded(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                assert!(msg.ends_with("Server says: Quota full"), "msg: {msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_refusal_short_sabre_reason_is_quoted() {
+        // Control: the same XML form IS classified when it fits under the
+        // cap, so the over-cap tests are green for the right reason.
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            padded_sabre_refusal("Quota full", 300),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::QuotaExceeded(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                assert!(msg.ends_with("Server says: Quota full"), "msg: {msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_refusal_stalled_body_falls_back_to_the_status_error() {
+        use axum::response::IntoResponse;
+        use futures_util::StreamExt;
+        let app = axum::Router::new().route(
+            "/up",
+            axum::routing::put(|_upload: axum::body::Bytes| async {
+                // One chunk, then the stream never ends: the read must give
+                // up on its own deadline instead of waiting for EOF.
+                let stalled = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"partial"))
+                })
+                .chain(futures_util::stream::pending());
+                (
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::body::Body::from_stream(stalled),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        let mut provider = WebDavProvider::new(test_config(&base)).unwrap();
+        provider.connected = true;
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            provider.upload(file.to_str().unwrap(), "/up", None),
+        )
+        .await
+        .expect("the refusal must be reported within 20 s");
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(!msg.contains("Server says:"), "msg: {msg}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    /// A Sabre message whose decisive phrase starts past byte 200.
+    fn late_phrase(phrase: &str) -> String {
+        format!("{} {phrase}", "Upload rejected by policy.".repeat(9))
+    }
+
+    #[tokio::test]
+    async fn put_413_storage_phrase_past_200_bytes_is_quota() {
+        let message = late_phrase("Storage limit reached");
+        assert!(message.find("Storage limit").unwrap() > 200);
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            padded_sabre_refusal(&message, 600),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("413 must fail") {
+            ProviderError::QuotaExceeded(msg) => {
+                assert!(msg.contains("HTTP 413"), "msg: {msg}");
+                // The quote is shortened: the phrase past 200 bytes decided
+                // the kind without being shown.
+                assert!(msg.contains("Server says: Upload rejected"), "msg: {msg}");
+                assert!(!msg.contains("Storage limit reached"), "msg: {msg}");
+            }
+            other => panic!("expected QuotaExceeded, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_403_size_phrase_past_200_bytes_is_file_too_large() {
+        let message = late_phrase("File too large for this plan");
+        assert!(message.find("File too large").unwrap() > 200);
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::FORBIDDEN,
+            padded_sabre_refusal(&message, 600),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        match outcome.expect_err("403 must fail") {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 403"), "msg: {msg}");
+                assert!(!msg.contains("File too large for this plan"), "msg: {msg}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn put_long_reasons_without_a_phrase_keep_the_status_mapping() {
+        // Controls: a long reason with no decisive phrase changes nothing.
+        let message = late_phrase("Contact your administrator");
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            padded_sabre_refusal(&message, 600),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        assert!(
+            matches!(outcome, Err(ProviderError::FileTooLarge(_))),
+            "{outcome:?}"
+        );
+        let (base, server) = serve_put_refusal(
+            axum::http::StatusCode::FORBIDDEN,
+            padded_sabre_refusal(&message, 600),
+        )
+        .await;
+        let outcome = put_to_refusal(&base).await;
+        server.abort();
+        assert!(
+            matches!(outcome, Err(ProviderError::TransferFailed(_))),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nextcloud_chunk_403_quotes_a_size_limit_but_a_plain_403_stays_permission_denied() {
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::FORBIDDEN, || {
+            axum::body::Body::from("File too large. Max 50MB on Free.")
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let part = p.upload_part(&handle, 1, b"abc".to_vec()).await;
+        assert!(
+            matches!(&part, Err(ProviderError::FileTooLarge(msg)) if msg.ends_with("Server says: File too large. Max 50MB on Free.")),
+            "{part:?}"
+        );
+        server.abort();
+
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::FORBIDDEN, || {
+            axum::body::Body::from("Forbidden")
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let part = p.upload_part(&handle, 1, b"abc".to_vec()).await;
+        assert!(
+            matches!(&part, Err(ProviderError::PermissionDenied(m)) if m == "Nextcloud rejected chunk upload"),
+            "{part:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nextcloud_assemble_403_quotes_a_size_limit_but_a_plain_403_stays_transfer_failed() {
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::FORBIDDEN, || {
+            axum::body::Body::from("File too large. Max 50MB on Free.")
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let done = p.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(
+            matches!(&done, Err(ProviderError::FileTooLarge(_))),
+            "{done:?}"
+        );
+        server.abort();
+
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::FORBIDDEN, || {
+            axum::body::Body::from("Forbidden")
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let done = p.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(
+            matches!(&done, Err(ProviderError::TransferFailed(m)) if m.contains("Nextcloud assemble failed: 403")),
+            "{done:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nextcloud_chunk_fallback_reads_a_bounded_body() {
+        // Oversized streamed 423 with no Content-Length: the body is not read,
+        // and the error says so instead of quoting "Locked by test".
+        let oversized = padded_sabre_refusal("Locked by test", REFUSAL_BODY_CAP + 1);
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::LOCKED, move || {
+            streamed_body(oversized.clone())
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let part = p.upload_part(&handle, 1, b"abc".to_vec()).await;
+        assert!(
+            matches!(&part, Err(ProviderError::TransferFailed(m)) if m.contains("Nextcloud chunk 1 upload failed: 423") && m.contains("too long or too slow to read") && !m.contains("Locked by test")),
+            "{part:?}"
+        );
+        server.abort();
+
+        // Control: a short 423 body IS read and quoted.
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::LOCKED, || {
+            axum::body::Body::from(padded_sabre_refusal("Locked by test", 300))
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let part = p.upload_part(&handle, 1, b"abc".to_vec()).await;
+        assert!(
+            matches!(&part, Err(ProviderError::TransferFailed(m)) if m.contains("Nextcloud chunk 1 upload failed: 423") && m.contains("Locked by test")),
+            "{part:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn nextcloud_assemble_fallback_reads_a_bounded_body() {
+        // Oversized streamed 423 with no Content-Length on the assemble MOVE.
+        let oversized = padded_sabre_refusal("Locked by test", REFUSAL_BODY_CAP + 1);
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::LOCKED, move || {
+            streamed_body(oversized.clone())
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let done = p.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(
+            matches!(&done, Err(ProviderError::TransferFailed(m)) if m.contains("Nextcloud assemble failed: 423") && m.contains("too long or too slow to read") && !m.contains("Locked by test")),
+            "{done:?}"
+        );
+        server.abort();
+
+        // Control: a short 423 body IS read and quoted.
+        let (base, server) = serve_on_put_and_move(axum::http::StatusCode::LOCKED, || {
+            axum::body::Body::from(padded_sabre_refusal("Locked by test", 300))
+        })
+        .await;
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, None)
+            .await
+            .expect("begin");
+        let done = p.complete_multipart_upload(handle, Vec::new()).await;
+        assert!(
+            matches!(&done, Err(ProviderError::TransferFailed(m)) if m.contains("Nextcloud assemble failed: 423") && m.contains("Locked by test")),
+            "{done:?}"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn upload_403_with_a_size_limit_reason_is_file_too_large_but_a_plain_403_is_not() {
+        // Real LifetimeCloud free-plan body (probe 2026-11-26).
+        match upload_failure_error(
+            StatusCode::FORBIDDEN,
+            Some("File too large. Max 50MB on Free."),
+        ) {
+            ProviderError::FileTooLarge(msg) => {
+                assert!(msg.contains("HTTP 403"), "msg: {}", msg);
+                assert!(
+                    msg.ends_with("Server says: File too large. Max 50MB on Free."),
+                    "msg: {}",
+                    msg
+                );
+            }
+            other => panic!(
+                "403 with a size-limit reason should map to FileTooLarge, got {:?}",
+                other
+            ),
+        }
+        assert!(matches!(
+            upload_failure_error(StatusCode::FORBIDDEN, Some("Forbidden")),
+            ProviderError::TransferFailed(_)
+        ));
+        assert!(matches!(
+            upload_failure_error(StatusCode::FORBIDDEN, None),
+            ProviderError::TransferFailed(_)
+        ));
+    }
+
+    #[test]
+    fn upload_507_stays_a_non_retried_quota_and_quotes_the_server() {
+        // Real LifetimeCloud file-count body (probe 2026-11-26); the reply
+        // carries an em dash (U+2014), written here as an escape.
+        let reason = "File limit reached \u{2014} upgrade your plan";
+        let err = upload_failure_error(StatusCode::INSUFFICIENT_STORAGE, Some(reason));
+        let ProviderError::QuotaExceeded(msg) = &err else {
+            panic!("507 should map to QuotaExceeded, got {:?}", err)
+        };
+        assert!(msg.contains("HTTP 507"), "msg: {}", msg);
+        assert!(
+            msg.ends_with("Server says: File limit reached \u{2014} upgrade your plan"),
+            "msg: {}",
+            msg
+        );
+        // The whole chain on the rendered error: the text classifier keeps
+        // it a non-retried quota error and the transfer engine maps the
+        // typed variant to RetryDirective::Never.
+        let rendered = err.to_string();
+        let info = crate::sync::classify_sync_error(&rendered, None);
+        assert_eq!(info.kind, crate::sync::SyncErrorKind::QuotaExceeded);
+        assert!(!info.retryable);
+        let transfer = crate::transfer_dag::TransferError::from_provider(&err);
+        assert_eq!(
+            transfer.kind,
+            crate::transfer_dag::TransferErrorKind::QuotaExceeded
+        );
+        assert_eq!(transfer.retry, crate::transfer_dag::RetryDirective::Never);
+    }
+
+    #[test]
+    fn upload_413_chain_is_typed_file_too_large_and_never_retried() {
+        let err = upload_failure_error(StatusCode::PAYLOAD_TOO_LARGE, None);
+        let transfer = crate::transfer_dag::TransferError::from_provider(&err);
+        assert_eq!(
+            transfer.kind,
+            crate::transfer_dag::TransferErrorKind::FileTooLarge
+        );
+        assert_eq!(transfer.retry, crate::transfer_dag::RetryDirective::Never);
+    }
+
+    #[test]
+    fn server_reason_none_without_message_and_sanitized_with_one() {
+        let base = "https://cloud.example.com/remote.php/dav/files/alice/";
+        assert_eq!(server_reason("", base, &[]), None);
+        assert_eq!(server_reason("<html>oops</html>", base, &[]), None);
+        // Over 200 bytes, two lines, or a control character: no reason.
+        assert_eq!(server_reason(&"x".repeat(201), base, &[]), None);
+        assert_eq!(server_reason("one\ntwo", base, &[]), None);
+        assert_eq!(server_reason("bad\u{0007}text", base, &[]), None);
+        // The real LifetimeCloud bodies are short plain text and count.
+        assert_eq!(
+            server_reason("File too large. Max 50MB on Free.", base, &[]),
+            Some("File too large. Max 50MB on Free.".to_string())
+        );
+        // A Sabre body: the base path is replaced by <base>.
+        let sabre = r#"<d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns"><s:message>Quota exceeded for /remote.php/dav/files/alice</s:message></d:error>"#;
+        assert_eq!(
+            server_reason(sabre, base, &[]),
+            Some("Quota exceeded for <base>".to_string())
+        );
+        // A message that echoes the sent password is not shown verbatim.
+        let sent = vec!["Acc0unt&Pass!word".to_string()];
+        let echoed =
+            "<d:error><s:message>Bad credentials Acc0unt&amp;Pass&#x21;word</s:message></d:error>";
+        assert_eq!(
+            server_reason(echoed, base, &sent),
+            Some("Bad credentials [REDACTED]".to_string())
+        );
+        // A plain-text reason naming the base path shows <base> too.
+        assert_eq!(
+            server_reason("quota exceeded for /remote.php/dav/files/alice", base, &[]),
+            Some("quota exceeded for <base>".to_string())
+        );
+        // R1 regression: server_message keeps its placeholders for a
+        // plain-text body; only server_reason shows it.
+        assert_eq!(
+            server_message("Quota full", base, &[]),
+            "a reply of 10 bytes with no message"
+        );
+        assert_eq!(
+            server_reason("Quota full", base, &[]),
+            Some("Quota full".to_string())
+        );
     }
 
     #[test]
@@ -10898,6 +12989,1128 @@ exit 1
             provider.router_hint(),
             crate::transfer_router::ProviderHint::WebDavNextcloud
         );
+    }
+
+    /// `resourcetype` is confirmed only by a 2xx propstat: a 200 empty
+    /// `resourcetype` is a regular file the server described, a 403 one is a
+    /// property it did not return, which says nothing about the type.
+    #[test]
+    fn resourcetype_is_confirmed_only_by_a_successful_propstat() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let doc = |propstats: &str| {
+            format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{propstats}</d:response></d:multistatus>"#
+            )
+        };
+        let file_ok = doc(
+            r#"<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&file_ok, "/dav").unwrap();
+        assert!(!props.contains_key("_is_collection"));
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
+
+        // A document that describes another resource besides the requested
+        // one (a Depth 0 answer describes one) confirms nothing: the other
+        // `response` cannot be told from the one asked about.
+        let ok_file = r#"<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        let ok_dir = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        let two_resources = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{ok_file}</d:response><d:response><d:href>/other</d:href>{ok_file}</d:response></d:multistatus>"#
+        );
+        let props = provider
+            .extract_xml_properties(&two_resources, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // Only `DAV:resourcetype` is the type: an extension property that
+        // shares the local name, in a successful propstat, confirms nothing.
+        let foreign = r#"<d:multistatus xmlns:d="DAV:" xmlns:x="urn:example"><d:response><d:href>/dav</d:href><d:propstat><d:prop><x:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let props = provider.extract_xml_properties(foreign, "/dav").unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // The status is the propstat's own: a 200 elsewhere (the response's,
+        // or one nested in a property) does not make a propstat succeed.
+        let status_elsewhere = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:resourcetype/><d:displayname><d:status>HTTP/1.1 200 OK</d:status></d:displayname></d:prop></d:propstat><d:status>HTTP/1.1 200 OK</d:status></d:response></d:multistatus>"#;
+        let props = provider
+            .extract_xml_properties(status_elsewhere, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // The same answer under another DAV: prefix still confirms.
+        let other_prefix = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+        let props = provider
+            .extract_xml_properties(other_prefix, "/dav")
+            .unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+
+        // The href that comes with the type is the response's own direct
+        // `DAV:href`: one nested in an extension property is not appended to
+        // it, and a response without exactly one confirms nothing.
+        let nested_href = r#"<d:multistatus xmlns:d="DAV:" xmlns:x="urn:example"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><x:link><d:href>/elsewhere</d:href></x:link></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#;
+        let props = provider
+            .extract_xml_properties(nested_href, "/dav")
+            .unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+        assert_eq!(props.get(CONFIRMED_HREF).map(String::as_str), Some("/dav/"));
+        for hrefs in ["", "<d:href>/dav</d:href><d:href>/other</d:href>"] {
+            let body = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response>{hrefs}{ok_dir}</d:response></d:multistatus>"#
+            );
+            let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+            assert!(!props.contains_key(RESOURCETYPE_CONFIRMED), "{hrefs}");
+        }
+
+        // Successful propstats that disagree on the type confirm nothing.
+        let props = provider
+            .extract_xml_properties(&doc(&format!("{ok_dir}{ok_file}")), "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+        // Two that agree still confirm.
+        let props = provider
+            .extract_xml_properties(&doc(&format!("{ok_file}{ok_file}")), "/dav")
+            .unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
+
+        let type_forbidden = doc(
+            r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&type_forbidden, "/dav")
+            .unwrap();
+        assert!(!props.contains_key("_is_collection"));
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        let type_failed = doc(
+            r#"<d:propstat><d:prop><d:resourcetype></d:resourcetype></d:prop><d:status>HTTP/1.1 500 Internal Server Error</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&type_failed, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        let dir_ok = doc(
+            r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&dir_ok, "/dav").unwrap();
+        assert!(props.contains_key("_is_collection"));
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+
+        // A collection in a failed propstat is not a confirmed type either.
+        let collection_forbidden = doc(
+            r#"<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#,
+        );
+        let props = provider
+            .extract_xml_properties(&collection_forbidden, "/dav")
+            .unwrap();
+        assert!(!props.contains_key(RESOURCETYPE_CONFIRMED));
+
+        // The confirmed type is the one the successful propstat gave: a
+        // collection seen only in an earlier failed propstat does not turn it
+        // into one.
+        let mixed = doc(
+            r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        let props = provider.extract_xml_properties(&mixed, "/dav").unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_FILE)
+        );
+        // The status is read whole when it arrives as an expanded reference
+        // or as CDATA, not only as its first text piece; a failed status in
+        // the same forms stays unconfirmed.
+        for (status, confirmed) in [
+            ("HTTP/1.1 2&#48;0 OK", Some(CONFIRMED_COLLECTION)),
+            ("<![CDATA[HTTP/1.1 200 OK]]>", Some(CONFIRMED_COLLECTION)),
+            ("HTTP/1.1 4&#48;3 Forbidden", None),
+            ("<![CDATA[HTTP/1.1 403 Forbidden]]>", None),
+            // Only an HTTP status line confirms: a 2xx code in another form
+            // is not one (RFC 9110 section 4).
+            ("HTTP/2 200", Some(CONFIRMED_COLLECTION)),
+            ("Unknown 200 OK", None),
+            ("200 OK", None),
+            ("HTTP/1.1 2000 OK", None),
+            ("HTTP/one 200 OK", None),
+            // Exactly one direct status confirms (review on #1712, M11): two
+            // statuses, in either order, are a contradiction, not a 2xx.
+            (
+                "HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 403 Forbidden",
+                None,
+            ),
+            (
+                "HTTP/1.1 403 Forbidden</d:status><d:status>HTTP/1.1 200 OK",
+                None,
+            ),
+            ("HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 200 OK", None),
+            ("HTTP/1.1 200 OK</d:status><d:status/><d:status>", None),
+        ] {
+            let body = doc(&format!(
+                r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>{status}</d:status></d:propstat>"#
+            ));
+            let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+            assert_eq!(
+                props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+                confirmed,
+                "{status}"
+            );
+        }
+    }
+
+    /// The Jianguoyun `dav` probe through a real `stat`: a regular file whose
+    /// `resourcetype` a 200 propstat returned is a certain "no folder"; the
+    /// same answer with `resourcetype` in a 403 propstat is unknown, so the
+    /// stored answer is not overwritten with "absent".
+    #[tokio::test]
+    async fn the_dav_probe_reads_a_file_as_absent_only_when_the_type_was_returned() {
+        use axum::response::IntoResponse;
+        async fn probe_with(propstats: &'static str) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{propstats}</d:response></d:multistatus>"#
+                    ),
+                )
+                    .into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:getcontentlength>3</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#
+            )
+            .await,
+            Some(true)
+        );
+        // The row's own href names the request: an href nested in an
+        // extension property is not mixed into it, so the confirmed folder
+        // stays confirmed.
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype><x:link xmlns:x="urn:example"><d:href>/elsewhere</d:href></x:link></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#
+            )
+            .await,
+            Some(true)
+        );
+        // A collection in a 403 propstat is unknown too, not "present".
+        assert_eq!(
+            probe_with(
+                r#"<d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 403 Forbidden</d:status></d:propstat>"#
+            )
+            .await,
+            None
+        );
+    }
+
+    /// A DAV error document inside a successful HTTP response is not a
+    /// certain absence for the probe: the error may name another URL, so
+    /// the answer stays unknown and a stored "present" is kept. A direct
+    /// HTTP 404 of the requested resource still reads as certain absence.
+    /// Ordinary `stat` keeps the body-derived NotFound.
+    #[tokio::test]
+    async fn a_body_derived_not_found_is_unknown_to_the_probe() {
+        use axum::response::IntoResponse;
+        const DAV_NOT_FOUND: &str = r#"<?xml version="1.0"?><d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns"><s:exception>Sabre\DAV\Exception\NotFound</s:exception><s:message>No such file: /elsewhere</s:message><d:href>/elsewhere</d:href></d:error>"#;
+        async fn serve(status: axum::http::StatusCode) -> (String, tokio::task::JoinHandle<()>) {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (status, DAV_NOT_FOUND).into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            (format!("http://{addr}/"), server)
+        }
+        for status in [
+            axum::http::StatusCode::OK,
+            axum::http::StatusCode::MULTI_STATUS,
+        ] {
+            let (base, server) = serve(status).await;
+            let mut provider = WebDavProvider::new(test_config(&base)).unwrap();
+            provider.connected = true;
+            assert_eq!(
+                crate::jianguoyun_dav_folder::probe(&mut provider).await,
+                None,
+                "HTTP {status} with a DAV not-found body must stay unknown to the probe"
+            );
+            // Ordinary stat on the same answer keeps the body-derived
+            // NotFound, as `exists` reads it.
+            let stat = provider.stat("/dav").await;
+            assert!(
+                matches!(stat, Err(ProviderError::NotFound(_))),
+                "HTTP {status}: plain stat must keep NotFound, got {stat:?}"
+            );
+            server.abort();
+        }
+        // The control: a direct HTTP 404 of the requested resource is a
+        // certain "no folder".
+        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        assert_eq!(
+            crate::jianguoyun_dav_folder::probe(&mut provider).await,
+            Some(false),
+            "a direct HTTP 404 stays a certain absence"
+        );
+        server.abort();
+    }
+
+    /// A streamed (chunked, no Content-Length) PROPFIND body larger than
+    /// the discovery cap is read only to the cap and answers unknown to
+    /// the probe, never a certain presence from the whole buffered body.
+    /// The control, the same document under the cap, still parses.
+    #[tokio::test]
+    async fn an_oversized_streamed_probe_body_reads_unknown() {
+        use axum::response::IntoResponse;
+        fn streamed(text: String) -> axum::body::Body {
+            let bytes = text.into_bytes();
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = bytes
+                .chunks(64 * 1024)
+                .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+                .collect();
+            axum::body::Body::from_stream(futures_util::stream::iter(chunks))
+        }
+        async fn probe_serving(body: String) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || {
+                let body = streamed(body.clone());
+                async move { (axum::http::StatusCode::MULTI_STATUS, body).into_response() }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        let collection = |pad: usize| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        };
+        assert_eq!(probe_serving(collection(0)).await, Some(true));
+        assert_eq!(
+            probe_serving(collection(DISCOVERY_PROPFIND_BODY_CAP + 1)).await,
+            None,
+            "a streamed body over the cap must read unknown, not be buffered whole"
+        );
+    }
+
+    /// M09 (review on #1712), through `connect`: a file whose full Depth 0
+    /// answer at its exact URL is over the cap, and whose collection form
+    /// answers 404, is asked again for its type alone and opens in
+    /// single-file mode only when that answer confirms a file and a HEAD
+    /// gives its real size and date. An answer that confirms no type (none
+    /// returned, a failed propstat, over the cap again) or a file whose size
+    /// is unknown fails with the size limit, not the 404, without asking
+    /// the collection form (D1). A type counts only for the resource its
+    /// href names (D2). A folder opens only when its collection form
+    /// confirms a collection for itself. The file name,
+    /// the last URL segment (a share token on some servers), never reaches
+    /// the log.
+    #[tokio::test]
+    async fn an_oversized_single_file_answer_is_asked_again_for_its_type() {
+        use axum::response::IntoResponse;
+        const FILE: &str = "/77YnXboS/share-token-4711";
+        /// Where a redirected HEAD lands: another resource of the server,
+        /// answering 200 with a `Content-Length` of its own.
+        const HEAD_TARGET: &str = "/77YnXboS/elsewhere";
+        #[derive(Clone, Copy, Debug)]
+        enum TypeOnly {
+            File,
+            /// A file confirmed under an equivalent spelling of its href.
+            FileEncoded,
+            FileExtraSlash,
+            /// A file confirmed for another resource of the server.
+            FileOther,
+            /// A file confirmed for the same path on another origin.
+            FileOtherOrigin,
+            /// A confirming propstat in a body cut before the root closes.
+            Truncated,
+            NoType,
+            Failed,
+            Oversized,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Head {
+            Sized,
+            /// [`Head::Sized`], with user info in the configured URL, which
+            /// the client sends as a header and not in the request URL.
+            SizedWithUserInfo,
+            Missing,
+            /// A 302 to [`HEAD_TARGET`], which answers 200 with a length.
+            Redirected,
+            /// A 302 to the same path with a query (another version of the
+            /// file), which answers 200 with another length.
+            RedirectedQuery,
+            /// A 302 to the collection form of the same path (`FILE/`),
+            /// which answers 200 with another length.
+            RedirectedSlash,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Folder {
+            Missing,
+            Confirmed,
+            /// A collection confirmed for another resource of the server.
+            Other,
+            ExtraSlash,
+            Unconfirmed,
+            Oversized,
+        }
+        fn doc(href: &str, props: &str, status: &str, pad: usize) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        }
+        /// The same document cut right after the confirming propstat:
+        /// `d:response` and `d:multistatus` never close.
+        fn doc_cut_after_propstat(href: &str, props: &str, status: &str) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop><d:status>HTTP/1.1 {status}</d:status></d:propstat>"#
+            )
+        }
+        fn streamed(body: String) -> axum::response::Response {
+            let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = body
+                .into_bytes()
+                .chunks(64 * 1024)
+                .map(|c| Ok(bytes::Bytes::copy_from_slice(c)))
+                .collect();
+            (
+                axum::http::StatusCode::MULTI_STATUS,
+                axum::body::Body::from_stream(futures_util::stream::iter(chunks)),
+            )
+                .into_response()
+        }
+        const OVER: usize = DISCOVERY_PROPFIND_BODY_CAP + 1;
+        async fn connect_to(
+            type_only: TypeOnly,
+            head: Head,
+            folder: Folder,
+        ) -> (Result<(), ProviderError>, Option<RemoteEntry>, usize) {
+            let other_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = other_requests.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+                    let counted = counted.clone();
+                    async move {
+                        let full = String::from_utf8_lossy(&body).contains("getcontentlength");
+                        let path = uri.path().to_string();
+                        let elsewhere = path == HEAD_TARGET
+                            || uri.query().is_some()
+                            || path == format!("{FILE}/");
+                        if method == axum::http::Method::HEAD && elsewhere {
+                            return ([(axum::http::header::CONTENT_LENGTH, "1")], "x".to_string())
+                                .into_response();
+                        }
+                        if path == FILE {
+                            if method == axum::http::Method::HEAD {
+                                return match head {
+                                    Head::Sized | Head::SizedWithUserInfo => (
+                                        [
+                                            (axum::http::header::CONTENT_LENGTH, "60630"),
+                                            (
+                                                axum::http::header::LAST_MODIFIED,
+                                                "Tue, 01 Dec 2026 10:00:00 GMT",
+                                            ),
+                                        ],
+                                        vec![0u8; 60630],
+                                    )
+                                        .into_response(),
+                                    Head::Missing => {
+                                        axum::http::StatusCode::NOT_FOUND.into_response()
+                                    }
+                                    Head::Redirected => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(axum::http::header::LOCATION, HEAD_TARGET.to_string())],
+                                    )
+                                        .into_response(),
+                                    Head::RedirectedQuery => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(
+                                            axum::http::header::LOCATION,
+                                            format!("{FILE}?version=2"),
+                                        )],
+                                    )
+                                        .into_response(),
+                                    Head::RedirectedSlash => (
+                                        axum::http::StatusCode::FOUND,
+                                        [(axum::http::header::LOCATION, format!("{FILE}/"))],
+                                    )
+                                        .into_response(),
+                                };
+                            }
+                            let typed = "<d:resourcetype/>";
+                            return match (full, type_only) {
+                            (true, _) | (false, TypeOnly::Oversized) => streamed(doc(
+                                FILE,
+                                "<d:resourcetype/><d:getcontentlength>60630</d:getcontentlength>",
+                                "200 OK",
+                                OVER,
+                            )),
+                            (false, TypeOnly::File) => streamed(doc(FILE, typed, "200 OK", 0)),
+                            (false, TypeOnly::FileExtraSlash) => {
+                                streamed(doc("/77YnXboS//share-token-4711", typed, "200 OK", 0))
+                            }
+                            (false, TypeOnly::FileEncoded) => streamed(doc(
+                                "/77YnXboS/share%2Dtoken%2D4711",
+                                typed,
+                                "200 OK",
+                                0,
+                            )),
+                            (false, TypeOnly::FileOther) => {
+                                streamed(doc("/77YnXboS/other", typed, "200 OK", 0))
+                            }
+                            (false, TypeOnly::FileOtherOrigin) => streamed(doc(
+                                &format!("http://other.example{FILE}"),
+                                typed,
+                                "200 OK",
+                                0,
+                            )),
+                            (false, TypeOnly::Truncated) => {
+                                streamed(doc_cut_after_propstat(FILE, typed, "200 OK"))
+                            }
+                            (false, TypeOnly::NoType) => {
+                                streamed(doc(FILE, "<d:displayname>x</d:displayname>", "200 OK", 0))
+                            }
+                            (false, TypeOnly::Failed) => {
+                                streamed(doc(FILE, typed, "403 Forbidden", 0))
+                            }
+                        };
+                        }
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let collection = "<d:resourcetype><d:collection/></d:resourcetype>";
+                        match folder {
+                            Folder::Missing => axum::http::StatusCode::NOT_FOUND.into_response(),
+                            Folder::Confirmed => streamed(doc(&path, collection, "200 OK", 0)),
+                            Folder::ExtraSlash => streamed(doc(
+                                "/77YnXboS//share-token-4711/",
+                                collection,
+                                "200 OK",
+                                0,
+                            )),
+                            Folder::Other => {
+                                streamed(doc("/77YnXboS/other/", collection, "200 OK", 0))
+                            }
+                            Folder::Unconfirmed => streamed(doc(
+                                &path,
+                                "<d:displayname>x</d:displayname>",
+                                "200 OK",
+                                0,
+                            )),
+                            Folder::Oversized => streamed(doc(&path, collection, "200 OK", OVER)),
+                        }
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let url = match head {
+                Head::SizedWithUserInfo => format!("http://user:pw@{addr}{FILE}"),
+                _ => format!("http://{addr}{FILE}"),
+            };
+            let mut provider = WebDavProvider::new(test_config(&url)).unwrap();
+            let connected = provider.connect().await;
+            server.abort();
+            (
+                connected,
+                provider.single_file_mode.clone(),
+                other_requests.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+        /// [`connect_to`] with a type-only answer that confirms the file and
+        /// a HEAD answered 200 without a `Content-Length`, which hyper never
+        /// sends: a raw HTTP/1.1 server, one request per connection.
+        async fn connect_without_length(
+            folder: Folder,
+        ) -> (Result<(), ProviderError>, Option<RemoteEntry>, usize) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            fn reply(status: &str, body: &str) -> String {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let other_requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = other_requests.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let counted = counted.clone();
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let head_end = loop {
+                            let n = socket.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break at + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        while buf.len() < head_end + length {
+                            let n = socket.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                        let mut words = head.split_whitespace();
+                        let method = words.next().unwrap_or("").to_string();
+                        let path = words.next().unwrap_or("").to_string();
+                        let answer = if path == FILE && method == "HEAD" {
+                            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+                        } else if path == FILE && body.contains("getcontentlength") {
+                            reply(
+                                "207 Multi-Status",
+                                &doc(
+                                    FILE,
+                                    "<d:resourcetype/><d:getcontentlength>60630</d:getcontentlength>",
+                                    "200 OK",
+                                    OVER,
+                                ),
+                            )
+                        } else if path == FILE {
+                            reply(
+                                "207 Multi-Status",
+                                &doc(FILE, "<d:resourcetype/>", "200 OK", 0),
+                            )
+                        } else {
+                            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            match folder {
+                                Folder::Confirmed => reply(
+                                    "207 Multi-Status",
+                                    &doc(
+                                        &path,
+                                        "<d:resourcetype><d:collection/></d:resourcetype>",
+                                        "200 OK",
+                                        0,
+                                    ),
+                                ),
+                                _ => reply("404 Not Found", ""),
+                            }
+                        };
+                        let _ = socket.write_all(answer.as_bytes()).await;
+                        let _ = socket.shutdown().await;
+                    });
+                }
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}{FILE}"))).unwrap();
+            let connected = provider.connect().await;
+            server.abort();
+            (
+                connected,
+                provider.single_file_mode.clone(),
+                other_requests.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        }
+        fn assert_size_limit(connected: Result<(), ProviderError>, case: &str) {
+            let error = connected.expect_err(case).to_string();
+            assert!(error.contains("discovery size limit"), "{case}: {error}");
+            assert!(!error.contains("404"), "{case}: {error}");
+        }
+
+        #[derive(Clone)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Sink(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        let log_guard = tracing::subscriber::set_default(subscriber);
+
+        // A confirmed file opens with the size and date its HEAD gives,
+        // under its href as written or in an equivalent spelling.
+        for type_only in [TypeOnly::File, TypeOnly::FileEncoded] {
+            let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
+            assert!(connected.is_ok(), "{type_only:?}: {connected:?}");
+            let entry = single.expect("the file opens in single-file mode");
+            assert_eq!(entry.size, 60630);
+            assert_eq!(
+                entry.modified.as_deref(),
+                Some("Tue, 01 Dec 2026 10:00:00 GMT")
+            );
+        }
+        // No answer that identifies the resource: the size limit. A type
+        // the answer names for another resource, here or on another origin,
+        // identifies nothing (D2).
+        for type_only in [
+            TypeOnly::Oversized,
+            TypeOnly::NoType,
+            TypeOnly::Failed,
+            TypeOnly::FileOther,
+            TypeOnly::FileOtherOrigin,
+            TypeOnly::FileExtraSlash,
+            TypeOnly::Truncated,
+        ] {
+            let (connected, single, _) = connect_to(type_only, Head::Sized, Folder::Missing).await;
+            assert!(single.is_none(), "{type_only:?}");
+            assert_size_limit(connected, &format!("{type_only:?}"));
+        }
+        // A confirmed file whose size the server does not give is not
+        // opened as an empty one, and the connect ends there: never on the
+        // collection form of its URL, even one that answers (D1).
+        for folder in [Folder::Missing, Folder::Confirmed] {
+            for (head, (connected, single, asked)) in [
+                (
+                    "404",
+                    connect_to(TypeOnly::File, Head::Missing, folder).await,
+                ),
+                ("no length", connect_without_length(folder).await),
+            ] {
+                let case = format!("HEAD {head}, {folder:?}");
+                assert!(single.is_none(), "{case}: {single:?}");
+                assert_size_limit(connected, &case);
+                assert_eq!(asked, 0, "{case}: no request to the collection form");
+            }
+        }
+        // A direct HEAD of a URL with user info is the configured URL: the
+        // client sends the user info as a header, so the URL it reports drops
+        // it, and the size the HEAD gives is kept (review on #1712).
+        let (connected, single, _) =
+            connect_to(TypeOnly::File, Head::SizedWithUserInfo, Folder::Missing).await;
+        assert!(connected.is_ok(), "user info: {connected:?}");
+        assert_eq!(single.expect("user info: single-file mode").size, 60630);
+        // A HEAD a redirect carried to another resource describes that
+        // URL, not the configured one: its `Content-Length` is no metadata
+        // for the file, so the connect ends on the size limit, as for a
+        // HEAD without a length (review on #1712).
+        // The same holds for a redirect that keeps the path but adds a
+        // query (another version of the file) or takes the collection form:
+        // only the exact configured URL describes the file.
+        for head in [
+            Head::Redirected,
+            Head::RedirectedQuery,
+            Head::RedirectedSlash,
+        ] {
+            let (connected, single, asked) =
+                connect_to(TypeOnly::File, head, Folder::Missing).await;
+            assert!(single.is_none(), "HEAD {head:?}: {single:?}");
+            assert_size_limit(connected, &format!("HEAD {head:?}"));
+            assert_eq!(asked, 0, "HEAD {head:?}: no request to the collection form");
+        }
+        // The collection form opens a folder only when it confirms one for
+        // itself, when the type at the exact URL stays unknown.
+        let (connected, single, _) =
+            connect_to(TypeOnly::Oversized, Head::Sized, Folder::Confirmed).await;
+        assert!(connected.is_ok(), "{connected:?}");
+        assert!(single.is_none(), "a folder is no single file");
+        for folder in [
+            Folder::Unconfirmed,
+            Folder::Oversized,
+            Folder::Other,
+            Folder::ExtraSlash,
+        ] {
+            let (connected, _, _) = connect_to(TypeOnly::Oversized, Head::Sized, folder).await;
+            assert_size_limit(connected, &format!("{folder:?}"));
+        }
+        drop(log_guard);
+        let logged = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("single-file mode"), "{logged}");
+        assert!(!logged.contains("share-token-4711"), "{logged}");
+    }
+
+    /// The connect-time single-file check reads its body with the same
+    /// cap: an oversized streamed reply is inconclusive (no entry, the
+    /// standard flow decides), while the same file document under the
+    /// cap still yields its entry.
+    #[tokio::test]
+    async fn an_oversized_single_file_probe_body_is_inconclusive() {
+        use axum::response::IntoResponse;
+        fn file_doc(pad: usize) -> String {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><!--{}--><d:response><d:href>/77YnXboS/sample.png</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>60630</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+                "x".repeat(pad)
+            )
+        }
+        async fn probe_serving(body: String) -> Option<RemoteEntry> {
+            let bytes = body.into_bytes();
+            let chunks: Vec<bytes::Bytes> = bytes
+                .chunks(64 * 1024)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            let app = axum::Router::new().fallback(axum::routing::any(move || {
+                let chunks = chunks.clone();
+                async move {
+                    let items: Vec<Result<bytes::Bytes, std::io::Error>> =
+                        chunks.into_iter().map(Ok).collect();
+                    let stream_body =
+                        axum::body::Body::from_stream(futures_util::stream::iter(items));
+                    (axum::http::StatusCode::MULTI_STATUS, stream_body).into_response()
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/77YnXboS/sample.png")))
+                    .unwrap();
+            let entry = provider.probe_single_file().await;
+            server.abort();
+            entry
+        }
+        let small = probe_serving(file_doc(0)).await.expect("the file entry");
+        assert_eq!(small.name, "sample.png");
+        assert!(
+            probe_serving(file_doc(DISCOVERY_PROPFIND_BODY_CAP + 1))
+                .await
+                .is_none(),
+            "a streamed body over the cap must be inconclusive, not buffered whole"
+        );
+    }
+
+    /// A 404 is a certain "no folder" only when it answered the URL the
+    /// probe asked for: when both forms of `/dav` redirect to another path
+    /// that answers 404, the requested folder was not shown missing, so the
+    /// probe is unknown and a stored "present" stays.
+    #[tokio::test]
+    async fn a_redirected_not_found_is_no_certain_absence() {
+        async fn probe_on(app: axum::Router) -> Option<bool> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        let redirected =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/moved-away")],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        assert_eq!(probe_on(redirected).await, None);
+        // The control: the same 404 straight from the requested URL.
+        let direct = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        assert_eq!(probe_on(direct).await, Some(false));
+    }
+
+    /// The probe error for a redirected 404 names the redirect and the
+    /// status, never the destination: a legitimate destination can carry a
+    /// signed query or a token-like path segment, and neither may reach
+    /// the error text.
+    #[tokio::test]
+    async fn a_redirected_not_found_error_keeps_the_destination_out_of_the_error() {
+        let app =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(
+                            axum::http::header::LOCATION,
+                            "/SYNTHETIC_TOKEN_PATH/moved?token=SYNTHETIC_SECRET_123",
+                        )],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        let error = match provider.stat_where_404_answered("/dav").await {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a redirected 404 must not read as a certain absence"),
+        };
+        server.abort();
+        assert!(error.contains("redirected"), "{error}");
+        assert!(error.contains("404"), "{error}");
+        assert!(!error.contains("SYNTHETIC_SECRET_123"), "{error}");
+        assert!(!error.contains("SYNTHETIC_TOKEN_PATH"), "{error}");
+        assert!(!error.contains("token="), "{error}");
+    }
+
+    /// A blank `DAV:href` confirms no type and resolves to nothing: before
+    /// resolution it read as the answer's own URL, so an empty href passed
+    /// the path check for the requested collection. A nonempty href naming
+    /// the requested collection still confirms.
+    #[test]
+    fn a_blank_href_is_rejected_before_resolution() {
+        let provider = WebDavProvider::new(test_config("https://example.com"))
+            .expect("Failed to create WebDavProvider");
+        let dir_ok = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        for blank in ["", " ", "  \t\n "] {
+            let body = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{blank}</d:href>{dir_ok}</d:response></d:multistatus>"#
+            );
+            let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+            assert!(
+                !props.contains_key(RESOURCETYPE_CONFIRMED),
+                "blank href {blank:?} must confirm nothing"
+            );
+            assert!(
+                WebDavProvider::href_of_our_origin(
+                    blank,
+                    "https://example.com/dav",
+                    "https://example.com/dav"
+                )
+                .is_none(),
+                "blank href {blank:?} must resolve to nothing"
+            );
+        }
+        let body = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href>{dir_ok}</d:response></d:multistatus>"#
+        );
+        let props = provider.extract_xml_properties(&body, "/dav").unwrap();
+        assert_eq!(
+            props.get(RESOURCETYPE_CONFIRMED).map(String::as_str),
+            Some(CONFIRMED_COLLECTION)
+        );
+        assert_eq!(props.get(CONFIRMED_HREF).map(String::as_str), Some("/dav"));
+        assert!(WebDavProvider::href_of_our_origin(
+            "/dav",
+            "https://example.com/dav",
+            "https://example.com/dav"
+        )
+        .is_some());
+    }
+
+    /// At probe level a blank href leaves the answer unknown, so nothing is
+    /// saved from that row; the same collection named by a real href is a
+    /// certain "present".
+    #[tokio::test]
+    async fn a_blank_href_leaves_the_probe_answer_unknown() {
+        use axum::response::IntoResponse;
+        async fn probe_with(href: &'static str) -> Option<bool> {
+            let app = axum::Router::new().fallback(axum::routing::any(move || async move {
+                (
+                    axum::http::StatusCode::MULTI_STATUS,
+                    format!(
+                        r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    ),
+                )
+                    .into_response()
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let mut provider =
+                WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+            provider.connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(&mut provider).await;
+            server.abort();
+            answer
+        }
+        assert_eq!(probe_with("").await, None);
+        assert_eq!(probe_with("   ").await, None);
+        assert_eq!(probe_with("/dav").await, Some(true));
+        // M10 (review on #1712): a space around a nonblank href is part of
+        // the name it gives. `/dav ` is another resource than the `/dav` the
+        // probe asked for, so its type is never read as the answer.
+        assert_eq!(probe_with("/dav ").await, None);
+        assert_eq!(probe_with(" /dav").await, None);
+        assert_eq!(probe_with("/d&#97;v").await, Some(true));
+    }
+
+    /// M10 (review on #1712): the href a confirmation carries is the one the
+    /// server wrote, only a blank one rejected: no space is trimmed away
+    /// before the resolver reads it.
+    #[test]
+    fn a_confirmed_href_keeps_its_spaces() {
+        let dir_ok = r#"<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        for href in ["/dav/dav", "/dav/dav ", " /dav/dav", "/dav/dav\n"] {
+            let written = href.replace('\n', "&#10;");
+            let body = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{written}</d:href>{dir_ok}</d:response></d:multistatus>"#
+            );
+            let (confirmed, read) = confirmed_resourcetype(&body).expect("a confirmed type");
+            assert_eq!(confirmed, CONFIRMED_COLLECTION);
+            assert_eq!(read, href, "{href:?}");
+        }
+    }
+
+    /// A confirming propstat holds exactly one `DAV:resourcetype`: two in
+    /// the same 2xx propstat (an empty one and a collection one) give two
+    /// types, not one, so nothing is confirmed. Two propstats whose single
+    /// types agree still confirm, and a document cut before the root
+    /// closes confirms nothing either (review on #1712).
+    #[test]
+    fn one_propstat_with_two_resourcetypes_confirms_nothing() {
+        let document = |propstats: &str| {
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/file.txt</d:href>{propstats}</d:response></d:multistatus>"#
+            )
+        };
+        let conflicting = document(
+            r#"<d:propstat><d:prop><d:resourcetype/><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        assert_eq!(confirmed_resourcetype(&conflicting), None);
+        let agreeing = document(
+            r#"<d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#,
+        );
+        assert_eq!(
+            confirmed_resourcetype(&agreeing),
+            Some((CONFIRMED_FILE, "/dav/file.txt".to_string()))
+        );
+        let truncated = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/file.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>"#;
+        assert_eq!(confirmed_resourcetype(truncated), None);
+    }
+
+    /// The redirect rule is the probe's alone: `stat` and `exists`, which
+    /// every other caller reads, keep a 404 after a redirect as `NotFound`
+    /// and `Ok(false)` (review on #1712). A configured `user@host` URL,
+    /// whose credentials the HTTP client moves out of the URL it answers
+    /// at, is no redirect: its direct 404 is a certain "no folder".
+    #[tokio::test]
+    async fn only_the_probe_reads_a_redirected_not_found_as_unknown() {
+        let redirected =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/moved-away")],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, redirected).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        assert!(matches!(
+            provider.stat("/dav").await,
+            Err(ProviderError::NotFound(_))
+        ));
+        assert!(!provider.exists("/dav").await.unwrap());
+        assert!(matches!(
+            provider.stat_where_404_answered("/dav").await,
+            Err(ProviderError::ServerError(_))
+        ));
+        server.abort();
+
+        let direct = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, direct).await.ok();
+        });
+        let mut provider =
+            WebDavProvider::new(test_config(&format!("http://user:secret@{addr}/"))).unwrap();
+        provider.connected = true;
+        assert_eq!(
+            crate::jianguoyun_dav_folder::probe(&mut provider).await,
+            Some(false)
+        );
+        server.abort();
+
+        let at = |url: &str| reqwest::Url::parse(url).unwrap();
+        assert!(answered_the_url_asked(
+            "http://user:secret@h.test/dav",
+            &at("http://h.test/dav")
+        ));
+        assert!(!answered_the_url_asked(
+            "http://user@h.test/dav",
+            &at("http://h.test/moved-away")
+        ));
     }
 
     #[test]
@@ -11622,6 +14835,38 @@ exit 1
         assert_eq!(resolved, "/remote.php/dav/files/testuser/");
     }
 
+    /// Up from a folder the start folder does not contain lands on the start
+    /// folder: a parent that only shares a prefix with it (`/Docsx`) is not
+    /// inside it.
+    #[tokio::test]
+    async fn up_from_outside_the_start_folder_clamps_at_the_start_folder() {
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.connected = true;
+        provider.server_root = Some("/Docs".to_string());
+        for outside in ["/Docsx/a", "/Other/a", "/Docs/../Other/a"] {
+            provider.current_path = outside.to_string();
+            provider.cd_up().await.unwrap();
+            assert_eq!(provider.current_path, "/Docs", "{outside}");
+        }
+    }
+
+    /// The boundary reads `.` and `..` steps as the request URL does.
+    #[test]
+    fn the_boundary_resolves_dot_steps_as_the_request_url_does() {
+        for (path, resolved) in [
+            ("/Docs/../Other", "/Other"),
+            ("/Docs/./Sub/..", "/Docs"),
+            ("/../../Docs", "/Docs"),
+            ("/Docs//a/../b/", "/Docs/b"),
+            ("docs/../x", "x"),
+            ("../x", "../x"),
+            ("/Docs/Sub", "/Docs/Sub"),
+            ("docs/a/", "docs/a/"),
+        ] {
+            assert_eq!(WebDavProvider::without_dot_steps(path), resolved, "{path}");
+        }
+    }
+
     #[test]
     fn cd_up_uses_server_root_over_config_initial_path() {
         // Sanity check the resolution order used by `cd_up`. Without going
@@ -11639,6 +14884,43 @@ exit 1
             .filter(|p| !p.is_empty())
             .unwrap_or("/");
         assert_eq!(chosen, "/remote.php/dav/files/testuser/");
+    }
+
+    /// The spellings the window's folder comparisons rely on
+    /// (`src/shared/placed-path-cases.json`, run by
+    /// `src/utils/cryptScope.test.ts` too): the session answers a path with
+    /// the one every request resolves it to, and the whole account and a
+    /// relative or `~` path as given, with or without the crypt overlay.
+    #[test]
+    fn the_session_spells_a_path_as_the_shared_table_says() {
+        use crate::crypt_overlay_provider::{place_remote_path, CryptOverlayProvider, OverlayKeys};
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/shared/placed-path-cases.json"))
+                .unwrap();
+        let mut provider = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        provider.server_root = Some(table["root"].as_str().unwrap().to_string());
+        let spellings = table["spellings"].as_array().unwrap();
+        assert!(spellings.len() >= 10);
+        let check = |provider: &dyn StorageProvider| {
+            for row in spellings {
+                let path = row["path"].as_str().unwrap();
+                assert_eq!(
+                    place_remote_path(provider, path),
+                    row["placed"].as_str().unwrap(),
+                    "{path}"
+                );
+            }
+        };
+        check(&provider);
+        let keys = OverlayKeys::AeroCrypt {
+            master_key: [7; 32],
+            config: crate::aerocrypt::overlay::OverlayConfig::v3_bootstrap([9; 32]),
+        };
+        check(&CryptOverlayProvider::new(
+            Box::new(provider),
+            keys,
+            "/Vault",
+        ));
     }
 
     #[test]
@@ -11677,6 +14959,88 @@ exit 1
         assert_eq!(t.resolve_root("/aeroftp-utest"), "/aeroftp-utest");
         t.server_root = Some("/".to_string());
         assert_eq!(t.resolve_root("/aeroftp-utest"), "/aeroftp-utest");
+    }
+
+    /// A caller holding WebDAV as a `dyn StorageProvider` (the pool, the
+    /// sync engine) reaches the `oc:checksums` digests: both methods belong
+    /// to the trait implementation, not to an inherent block the trait's
+    /// defaults (`false`, `NotSupported`) would shadow (review on #1712).
+    #[tokio::test]
+    async fn server_checksums_reach_a_caller_through_the_trait() {
+        let app = axum::Router::new().fallback(axum::routing::any(|| async {
+            (
+                axum::http::StatusCode::MULTI_STATUS,
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/f.txt</d:href><d:propstat><d:prop><oc:checksums><oc:checksum>SHA1:f1d2d2f924e986ac86fdf7b36c94bcdf32beec15</oc:checksum></oc:checksums></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = WebDavProvider::new(test_config(&format!("http://{addr}/"))).unwrap();
+        provider.connected = true;
+        let dynamic: &mut dyn StorageProvider = &mut provider;
+        assert!(dynamic.supports_checksum());
+        let digests = dynamic.checksum("/f.txt").await.unwrap();
+        server.abort();
+        assert_eq!(
+            digests.get("sha1").map(String::as_str),
+            Some("f1d2d2f924e986ac86fdf7b36c94bcdf32beec15")
+        );
+    }
+
+    /// The probe reads the redirect rule on the provider the connect builds
+    /// (`ProviderFactory::create`, as `settle_before_connect` does), held as
+    /// a `dyn StorageProvider`: the factory's WebDAV provider is the type the
+    /// probe looks for, so a redirected 404 stays unknown there, and a 404
+    /// from `/dav` itself is a certain "no folder" (review on #1712).
+    #[tokio::test]
+    async fn the_probe_reads_the_redirect_rule_on_the_factory_provider() {
+        async fn probe_on(app: axum::Router) -> Option<bool> {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+            let config = crate::providers::ProviderConfig {
+                name: "dav".into(),
+                provider_type: crate::providers::ProviderType::WebDav,
+                host: format!("http://{addr}/"),
+                port: Some(addr.port()),
+                username: Some("user".into()),
+                password: Some("pass".into()),
+                initial_path: Some("/".into()),
+                extra: Default::default(),
+            };
+            let mut provider = crate::providers::ProviderFactory::create(&config).unwrap();
+            provider
+                .as_any_mut()
+                .downcast_mut::<WebDavProvider>()
+                .expect("the factory builds the WebDAV provider the probe looks for")
+                .connected = true;
+            let answer = crate::jianguoyun_dav_folder::probe(provider.as_mut()).await;
+            server.abort();
+            answer
+        }
+        let redirected =
+            axum::Router::new().fallback(axum::routing::any(|uri: axum::http::Uri| async move {
+                use axum::response::IntoResponse;
+                if uri.path().starts_with("/dav") {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/moved-away")],
+                    )
+                        .into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        assert_eq!(probe_on(redirected).await, None);
+        let direct = axum::Router::new().fallback(axum::routing::any(|| async {
+            axum::http::StatusCode::NOT_FOUND
+        }));
+        assert_eq!(probe_on(direct).await, Some(false));
     }
 
     #[test]
@@ -12416,6 +15780,72 @@ exit 1
         );
     }
 
+    /// The Murena Workspace preset is Nextcloud on murena.io: its manifest
+    /// server, with the user name filled in, opens the share and trashbin
+    /// surfaces at the murena.io origin, as the twin Felicloud preset does.
+    #[test]
+    fn murena_preset_server_is_a_nextcloud_root_at_the_murena_origin() {
+        let preset = crate::connection_manifest::preset("murena").expect("murena preset");
+        let server = preset
+            .defaults
+            .get("server")
+            .and_then(|v| v.as_str())
+            .expect("preset server");
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("provider_id".to_string(), "murena".to_string());
+        let config = crate::providers::ProviderConfig {
+            name: "murena".into(),
+            provider_type: crate::providers::ProviderType::WebDav,
+            host: server.into(),
+            port: Some(443),
+            username: Some("alice".into()),
+            password: None,
+            initial_path: None,
+            extra,
+        };
+        let p = WebDavProvider::new(WebDavConfig::from_provider_config(&config).unwrap())
+            .expect("provider");
+        assert_eq!(
+            p.config.url,
+            "https://murena.io/remote.php/dav/files/alice/"
+        );
+        assert!(p.is_nextcloud());
+        assert_eq!(
+            p.nextcloud_base_url(),
+            Some("https://murena.io".to_string())
+        );
+    }
+
+    /// Murena and Felicloud answer 404 on the versions collection, so the
+    /// gate the GUI file menu, the CLI and MCP read stays shut for them,
+    /// while the same file root under the `nextcloud` id still offers versions.
+    #[test]
+    fn a_preset_with_the_versions_app_off_offers_no_versions() {
+        let at = |url: &str, id: &str| {
+            let mut config = test_config(url);
+            config.provider_id = Some(id.into());
+            WebDavProvider::new(config).unwrap()
+        };
+        let murena = "https://murena.io/remote.php/dav/files/alice/";
+        let felicloud = "https://cloud.felicloud.com/remote.php/dav/files/alice/";
+        for (url, id) in [
+            (murena, "murena"),
+            (murena, " Murena "),
+            (felicloud, "felicloud"),
+            (felicloud, "felicloud-webdav"),
+        ] {
+            let p = at(url, id);
+            assert!(p.is_nextcloud_for_dav(), "{id}: a Nextcloud file root");
+            assert!(!p.supports_versions(), "{id}: versions");
+            assert!(!p.supports_version_delete(), "{id}: version delete");
+            assert!(!p.supports_version_restore(), "{id}: version restore");
+        }
+        let nextcloud = at(murena, "nextcloud");
+        assert!(nextcloud.supports_versions());
+        assert!(nextcloud.supports_version_delete());
+        assert!(nextcloud.supports_version_restore());
+    }
+
     /// The guard must stay a guard: vanilla WebDAV is still not Nextcloud, so
     /// the trash commands keep failing closed instead of building bogus URLs.
     #[test]
@@ -12616,6 +16046,222 @@ exit 1
         assert_eq!(
             dest,
             "https://cloud.example.com/remote.php/dav/files/alice/aeroftp-utest/big.bin"
+        );
+    }
+
+    /// The assembly MOVE writes where an ordinary upload of the same path
+    /// writes, for a URL that carries the files root (a hosted Nextcloud
+    /// preset, at the root and at a start folder) and for a root the connect
+    /// discovered under a bare origin.
+    #[test]
+    fn nextcloud_chunked_destination_is_the_ordinary_upload_url() {
+        let full_root = |root: &str| {
+            let mut cfg = test_config("https://murena.io/remote.php/dav/files/alice/");
+            cfg.provider_id = Some("murena".to_string());
+            let mut p = WebDavProvider::new(cfg).unwrap();
+            p.server_root = Some(root.to_string());
+            p
+        };
+        let p = full_root("/");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin").as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/big.bin"),
+            Some(p.build_url("/big.bin"))
+        );
+        let p = full_root("/Docs");
+        assert_eq!(
+            p.nextcloud_chunked_destination_url("/Docs/big.bin")
+                .as_deref(),
+            Some("https://murena.io/remote.php/dav/files/alice/Docs/big.bin")
+        );
+        // A start folder saved in the full form (the profile was made under
+        // the bare origin) names the same folder under this URL: every
+        // spelling of the file is requested once under the files root.
+        for start in ["/remote.php/dav/files/alice/Docs", "/Docs"] {
+            let p = full_root(start);
+            for path in [
+                "/remote.php/dav/files/alice/Docs/big.bin",
+                "/Docs/big.bin",
+                "big.bin",
+            ] {
+                assert_eq!(
+                    p.nextcloud_chunked_destination_url(path).as_deref(),
+                    Some("https://murena.io/remote.php/dav/files/alice/Docs/big.bin"),
+                    "{start} {path}"
+                );
+                assert_eq!(
+                    p.nextcloud_chunked_destination_url(path),
+                    Some(p.build_url(path)),
+                    "{start} {path}"
+                );
+            }
+        }
+        // The session spells the folder from the URL, in every spelling.
+        for start in ["/remote.php/dav/files/alice/Docs", "/Docs"] {
+            let p = full_root(start);
+            for path in [
+                "/remote.php/dav/files/alice/Docs/big.bin",
+                "/remote.php//dav/files/alice/./Docs/big.bin",
+                "/Docs/big.bin",
+            ] {
+                assert_eq!(p.canonical_path(path), "/Docs/big.bin", "{start} {path}");
+            }
+        }
+        let p = full_root("/");
+        assert_eq!(
+            p.build_url("/remote.php/dav/files/alice/"),
+            "https://murena.io/remote.php/dav/files/alice/"
+        );
+        assert_eq!(
+            p.build_url("/remote.php/dav/files/alice2/x"),
+            "https://murena.io/remote.php/dav/files/alice/remote.php/dav/files/alice2/x"
+        );
+
+        let mut discovered = WebDavProvider::new(test_config("https://cloud.example.com")).unwrap();
+        discovered.config.provider_id = Some("nextcloud".to_string());
+        discovered.server_root = Some("/remote.php/dav/files/alice/".to_string());
+        assert_eq!(
+            discovered
+                .nextcloud_chunked_destination_url("/big.bin")
+                .as_deref(),
+            Some("https://cloud.example.com/remote.php/dav/files/alice/big.bin")
+        );
+        assert_eq!(
+            discovered.nextcloud_chunked_destination_url("/big.bin"),
+            Some(discovered.build_url("/big.bin"))
+        );
+    }
+
+    /// The legacy files root (`/remote.php/webdav`, after an install
+    /// subpath) is read like the per-user one: a URL that ends with it
+    /// names it once, in every spelling of a path or start folder, and a
+    /// folder only named like it stays a folder of its own.
+    #[test]
+    fn a_legacy_files_root_url_is_named_once() {
+        let mut p = WebDavProvider::new(test_config(
+            "https://cloud.example.com/nc/remote.php/webdav/",
+        ))
+        .unwrap();
+        for start in ["/nc/remote.php/webdav/Docs", "/Docs"] {
+            p.server_root = Some(start.to_string());
+            for path in ["/nc/remote.php/webdav/Docs/x.txt", "/Docs/x.txt", "x.txt"] {
+                assert_eq!(
+                    p.build_url(path),
+                    "https://cloud.example.com/nc/remote.php/webdav/Docs/x.txt",
+                    "{start} {path}"
+                );
+            }
+            assert_eq!(
+                p.canonical_path("/nc/remote.php/webdav/Docs/x.txt"),
+                "/Docs/x.txt"
+            );
+        }
+        p.server_root = Some("/".to_string());
+        assert_eq!(
+            p.build_url("/nc/remote.php/webdavX/x.txt"),
+            "https://cloud.example.com/nc/remote.php/webdav/nc/remote.php/webdavX/x.txt"
+        );
+    }
+
+    /// A chunked upload begun and finished for a start folder saved in the
+    /// full form, under a URL that already carries the files root: the
+    /// chunks go to the uploads area and the assembled file, and a plain
+    /// upload of the same folder, land in that folder, not under the files
+    /// root a second time.
+    #[tokio::test]
+    async fn a_full_form_start_folder_under_a_files_root_url_is_written_once() {
+        use axum::response::IntoResponse;
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Option<String>)>>>;
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push((
+                        req.method().to_string(),
+                        req.uri().path().to_string(),
+                        req.headers()
+                            .get("Destination")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string),
+                    ));
+                    // Read the whole body before answering: a reply sent while
+                    // the client still writes the upload resets the
+                    // connection on Windows (os error 10053).
+                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                    axum::http::StatusCode::CREATED.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let mut cfg = test_config(&format!("{base}/remote.php/dav/files/alice/"));
+        cfg.provider_id = Some("murena".to_string());
+        let mut p = WebDavProvider::new(cfg).unwrap();
+        p.server_root = Some("/remote.php/dav/files/alice/Docs".to_string());
+        p.connected = true;
+
+        let handle = p
+            .begin_multipart_upload("/remote.php/dav/files/alice/Docs/big.bin", 3, None, None)
+            .await
+            .expect("begin");
+        p.upload_part(&handle, 1, b"abc".to_vec())
+            .await
+            .expect("part");
+        p.complete_multipart_upload(handle, Vec::new())
+            .await
+            .expect("complete");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("small.txt");
+        std::fs::write(&file, b"payload").unwrap();
+        p.upload(
+            file.to_str().unwrap(),
+            "/remote.php/dav/files/alice/Docs/small.txt",
+            None,
+        )
+        .await
+        .expect("upload");
+        server.abort();
+
+        let seen = seen.lock().unwrap().clone();
+        let moved: Vec<_> = seen.iter().filter(|(m, _, _)| m == "MOVE").collect();
+        assert_eq!(moved.len(), 1, "{seen:?}");
+        assert!(
+            moved[0].1.starts_with("/remote.php/dav/uploads/alice/")
+                && moved[0].1.ends_with("/.file"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            moved[0].2.as_deref(),
+            Some(format!("{base}/remote.php/dav/files/alice/Docs/big.bin").as_str()),
+            "{seen:?}"
+        );
+        let puts: Vec<&str> = seen
+            .iter()
+            .filter(|(m, _, _)| m == "PUT")
+            .map(|(_, path, _)| path.as_str())
+            .collect();
+        assert_eq!(puts.len(), 2, "{seen:?}");
+        assert!(
+            puts[0].starts_with("/remote.php/dav/uploads/alice/"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            puts[1], "/remote.php/dav/files/alice/Docs/small.txt",
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .all(|(_, path, _)| !path.contains("files/alice/remote.php")),
+            "{seen:?}"
         );
     }
 

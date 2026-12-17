@@ -2,6 +2,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, it, expect } from 'vitest';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { CatalogCategoryId } from '../types/catalog';
 import committedCliCatalog from '../../src-tauri/src/cli_catalog.json?raw';
 import readmeRaw from '../../README.md?raw';
@@ -343,12 +345,12 @@ describe('commercial tier model: free / free-card / paid', () => {
         expect(formatFreeStorage(15)).toBe('15 GB');
     });
 
-    it('Puter is listed as its published free plan, printed as 25 MB, in the Free filter', () => {
-        // Puter publishes a Free plan of 25 MB with no card.
+    it('Puter is listed as its published free plan, printed as 200 MB, in the Free filter', () => {
+        // Puter publishes a Free plan of 200 MB with no card.
         const entry = PROVIDER_CATALOG.find(c => c.logoId === 'puter');
         expect(entry).toBeDefined();
-        expect(entry!.freeStorageGb).toBe(0.025);
-        expect(formatFreeStorage(entry!.freeStorageGb!)).toBe('25 MB');
+        expect(entry!.freeStorageGb).toBe(0.2);
+        expect(formatFreeStorage(entry!.freeStorageGb!)).toBe('200 MB');
         expect(entry!.freeNote).not.toMatch(/trial/i);
         expect(companyTier(entry!)).toBe('free');
         expect(companyTierInCategory(entry!, 'webdav')).toBe('free');
@@ -375,5 +377,71 @@ describe('commercial tier model: free / free-card / paid', () => {
             icon: 'lifetimecloud.png',
             docsPath: 'providers/lifetimecloud',
         });
+    });
+});
+
+describe('catalog: generic OpenStack Swift entry (Add Service)', () => {
+    const entry = PROVIDER_CATALOG.find(c => c.logoId === 'swift');
+
+    it('exists, is searchable by openstack/swift, and is not the Blomp preset', () => {
+        expect(entry).toBeDefined();
+        expect(entry!.company).toBe('OpenStack Swift');
+        expect(entry!.searchAliases).toEqual(expect.arrayContaining(['openstack', 'swift']));
+        // The generic entry carries no providerId: Quick Connect opens the
+        // plain Swift form, while Blomp keeps its own preset row.
+        expect(entry!.protocols).toEqual([
+            { label: 'Swift', protocol: 'swift', category: 'object-storage' },
+        ]);
+        expect(PROVIDER_CATALOG.find(c => c.logoId === 'blomp')).toBeDefined();
+    });
+
+    it('sits in the object-storage category, so the list-view category filter shows it there', () => {
+        expect(entry).toBeDefined();
+        expect(companyInCategory(entry!, 'object-storage')).toBe(true);
+        expect(companyInCategory(entry!, 'cloud-storage')).toBe(false);
+        expect(companyLaunchProtocol(entry!, 'object-storage').protocol).toBe('swift');
+        expect(companyLaunchProtocol(entry!, 'object-storage').providerId).toBeUndefined();
+    });
+
+    it('has exactly one README grid tile with a shipped icon file', () => {
+        const tiles = PROVIDER_GRID.filter(t => t.logoId === 'swift');
+        expect(tiles.length).toBe(1);
+        expect(tiles[0].label).toBe('OpenStack Swift');
+    });
+
+    it('projects into the CLI catalog with providerId null', () => {
+        const cli = buildCliCatalog().find(c => c.logoId === 'swift');
+        expect(cli).toBeDefined();
+        expect(cli!.protocols).toEqual([
+            { label: 'Swift', protocol: 'swift', providerId: null, paid: false, category: 'object-storage', note: null },
+        ]);
+    });
+});
+
+describe('README grid logos on light and dark themes', () => {
+    const gridDir = resolve(__dirname, '../../public/icons/providers/grid');
+
+    it('every file a tile names exists', () => {
+        for (const tile of PROVIDER_GRID) {
+            for (const file of [tile.icon, tile.iconLight, tile.iconDark]) {
+                if (file) expect(existsSync(resolve(gridDir, file)), `${tile.logoId}: ${file} is missing`).toBe(true);
+            }
+        }
+    });
+
+    it('a tile with a theme variant is served through <picture>, light file as the fallback', () => {
+        const html = buildProviderGridHtml();
+        for (const tile of PROVIDER_GRID.filter(t => t.iconLight || t.iconDark)) {
+            const dir = 'public/icons/providers/grid/';
+            const dark = `${dir}${tile.iconDark ?? tile.icon}`;
+            const light = `${dir}${tile.iconLight ?? tile.icon}`;
+            expect(html, tile.logoId).toContain(
+                `<picture><source media="(prefers-color-scheme: dark)" srcset="${dark}"><img src="${light}"`,
+            );
+        }
+        // A tile without variants keeps the plain <img>.
+        const plain = PROVIDER_GRID.find(t => !t.iconLight && !t.iconDark)!;
+        expect(html).toContain(`<a href="https://docs.aeroftp.app/${plain.docsPath}"`);
+        expect(html).not.toContain(`<picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/${plain.icon}"><img src="public/icons/providers/grid/${plain.icon}"`);
     });
 });

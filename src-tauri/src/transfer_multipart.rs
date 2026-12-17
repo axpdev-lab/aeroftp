@@ -152,20 +152,8 @@ impl MultipartFileState {
         self.node_to_part.get(&node_id).copied()
     }
 
-    pub fn has_part_mapping(&self, node_id: usize) -> bool {
-        self.node_to_part.contains_key(&node_id)
-    }
-
     pub fn is_begun(&self) -> bool {
         self.begun.load(Ordering::Acquire)
-    }
-
-    pub fn is_completed(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
-    }
-
-    pub fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
     }
 
     pub async fn has_failure(&self) -> bool {
@@ -184,10 +172,6 @@ impl MultipartFileState {
         self.first_failure.lock().await.take()
     }
 
-    pub async fn peek_first_failure(&self) -> Option<TransferFailure> {
-        self.first_failure.lock().await.clone()
-    }
-
     /// Claim once-per-file start event. Returns true if this caller should emit.
     pub fn claim_start_event(&self) -> bool {
         !self.start_emitted.swap(true, Ordering::SeqCst)
@@ -196,10 +180,6 @@ impl MultipartFileState {
     /// Claim once-per-file batch accounting. Returns true if this caller owns it.
     pub fn claim_account(&self) -> bool {
         !self.accounted.swap(true, Ordering::SeqCst)
-    }
-
-    pub fn was_accounted(&self) -> bool {
-        self.accounted.load(Ordering::Acquire)
     }
 
     /// Store a successful receipt for the requested part.
@@ -481,6 +461,10 @@ pub struct DiskSlicePart {
     path: Arc<PathBuf>,
     offset: u64,
     len: u64,
+    /// The identity of the file the upload observed before its first read
+    /// (see [`crate::transfer_dag::open_file_id`]). When set, every open of
+    /// this slice is refused unless the handle is that same file.
+    pinned_id: Option<(u64, u64)>,
 }
 
 impl DiskSlicePart {
@@ -490,7 +474,20 @@ impl DiskSlicePart {
             path: Arc::new(path.into()),
             offset,
             len,
+            pinned_id: None,
         }
+    }
+
+    /// Tie every read of this slice to the file identity the upload observed.
+    ///
+    /// The slice is opened by path on each read, and a provider may read one
+    /// part twice (a hash pass, then the send). Checking the identity only
+    /// before the commit misses a pathname swapped to another file and back
+    /// between two parts: both ends then match while some parts came from the
+    /// other file. Checking the handle right after each open does not.
+    pub fn pinned_to(mut self, file_id: Option<(u64, u64)>) -> Self {
+        self.pinned_id = file_id;
+        self
     }
 
     /// Exact byte length of the slice (known without reading it).
@@ -506,13 +503,35 @@ impl DiskSlicePart {
     /// Read the whole slice into an owned buffer (materialize). Used by the
     /// compat path for providers that must own the whole part.
     pub async fn read_to_vec(&self) -> Result<Vec<u8>, ProviderError> {
-        read_chunk(&self.path.to_string_lossy(), self.offset, self.len).await
+        let mut reader = self.open_reader().await.map_err(ProviderError::IoError)?;
+        let len = usize::try_from(self.len).map_err(|_| {
+            ProviderError::TransferFailed(format!(
+                "part of {} bytes does not fit in memory",
+                self.len
+            ))
+        })?;
+        let mut data = vec![0u8; len];
+        reader
+            .read_exact(&mut data)
+            .await
+            .map_err(ProviderError::IoError)?;
+        Ok(data)
     }
 
     /// A fresh bounded reader over the slice: opens the file and seeks to the
     /// part offset. Replayable, because each call re-opens from scratch.
     async fn open_reader(&self) -> std::io::Result<tokio::io::Take<tokio::fs::File>> {
         let mut file = tokio::fs::File::open(self.path.as_ref()).await?;
+        if let Some(expected) = self.pinned_id {
+            let seen = crate::transfer_dag::open_file_id(&file).await?;
+            if seen != Some(expected) {
+                return Err(std::io::Error::other(format!(
+                    "{} {} (it was replaced by another file); nothing was committed",
+                    self.path.display(),
+                    crate::providers::upload_source::UPLOAD_SOURCE_CHANGED_MARKER
+                )));
+            }
+        }
         file.seek(SeekFrom::Start(self.offset)).await?;
         Ok(file.take(self.len))
     }
@@ -569,20 +588,33 @@ fn disk_slice_window_stream(
 /// Both variants are **replayable** (owned re-sends its buffer; disk re-opens
 /// and re-seeks), so there is deliberately no one-shot variant and no provider
 /// can claim a retry-by-reread it cannot honour.
+#[derive(Clone)]
 pub enum PartBody {
-    Owned(Vec<u8>),
+    /// One shared buffer. A retry clones the handle, not the bytes.
+    Owned(bytes::Bytes),
     DiskSlice(DiskSlicePart),
 }
 
 impl PartBody {
     /// Wrap an already-read, owned buffer (compat path).
     pub fn owned(data: Vec<u8>) -> Self {
-        PartBody::Owned(data)
+        PartBody::Owned(bytes::Bytes::from(data))
     }
 
     /// Name a disk slice to stream without reading it yet.
     pub fn disk_slice(path: impl Into<PathBuf>, offset: u64, len: u64) -> Self {
         PartBody::DiskSlice(DiskSlicePart::new(path, offset, len))
+    }
+
+    /// A disk slice whose every read is refused unless the opened file is the
+    /// one with `file_id` ([`DiskSlicePart::pinned_to`]).
+    pub fn pinned_disk_slice(
+        path: impl Into<PathBuf>,
+        offset: u64,
+        len: u64,
+        file_id: Option<(u64, u64)>,
+    ) -> Self {
+        PartBody::DiskSlice(DiskSlicePart::new(path, offset, len).pinned_to(file_id))
     }
 
     /// Exact byte length of the part (known for both variants without reading).
@@ -609,8 +641,43 @@ impl PartBody {
     /// its existing owned-buffer `upload_part` behaviour byte for byte.
     pub async fn into_owned_bytes(self) -> Result<Vec<u8>, ProviderError> {
         match self {
-            PartBody::Owned(data) => Ok(data),
+            PartBody::Owned(data) => Ok(data.to_vec()),
             PartBody::DiskSlice(slice) => slice.read_to_vec().await,
+        }
+    }
+
+    /// Hand every byte of the part to `update`, in order, one bounded window
+    /// at a time for a disk slice: a digest of the part without holding it
+    /// whole. A slice the file no longer fills is an error, not a short digest.
+    pub async fn digest_with(&self, mut update: impl FnMut(&[u8])) -> Result<(), ProviderError> {
+        match self {
+            PartBody::Owned(data) => {
+                update(data);
+                Ok(())
+            }
+            PartBody::DiskSlice(slice) => {
+                let mut reader = slice.open_reader().await.map_err(ProviderError::IoError)?;
+                let mut window = vec![0u8; PART_STREAM_WINDOW_BYTES];
+                let mut seen = 0u64;
+                loop {
+                    let read = reader
+                        .read(&mut window)
+                        .await
+                        .map_err(ProviderError::IoError)?;
+                    if read == 0 {
+                        break;
+                    }
+                    seen += read as u64;
+                    update(&window[..read]);
+                }
+                if seen != slice.len() {
+                    return Err(ProviderError::IoError(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("part holds {seen} of its {} bytes", slice.len()),
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -621,7 +688,7 @@ impl PartBody {
     pub fn into_reqwest_body(self) -> reqwest::Body {
         use crate::transfer_dag::throttle;
         match self {
-            PartBody::Owned(data) => throttle::owned_body(
+            PartBody::Owned(data) => throttle::owned_body_bytes(
                 data,
                 crate::transfer_dag::governor::TransferDirection::Upload,
             ),
@@ -871,6 +938,57 @@ mod tests {
         );
     }
 
+    /// A pinned slice reads only the file it was pinned to. Swapped to another
+    /// file of the same length at the same path, every way a part is read
+    /// (whole, the hash pass, the streamed send) is refused; with the original
+    /// back, the same slice reads again. The pin follows the file, not the
+    /// path, which is what lets it see a swap that a check at both ends cannot.
+    #[tokio::test]
+    async fn a_pinned_slice_refuses_every_read_of_another_file() {
+        use futures_util::StreamExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("part.bin");
+        let aside = dir.path().join("part.original");
+        tokio::fs::write(&path, b"0123456789").await.expect("write");
+        let opened = tokio::fs::File::open(&path).await.expect("open");
+        let id = crate::transfer_dag::open_file_id(&opened)
+            .await
+            .expect("identity");
+        drop(opened);
+        assert!(id.is_some() || cfg!(not(any(unix, windows))));
+        let slice = DiskSlicePart::new(path.clone(), 2, 5).pinned_to(id);
+        assert_eq!(slice.read_to_vec().await.expect("own file"), b"23456");
+
+        std::fs::rename(&path, &aside).expect("set the original aside");
+        std::fs::write(&path, b"ABCDEFGHIJ").expect("other file");
+
+        let whole = slice.read_to_vec().await.expect_err("whole read refused");
+        assert!(
+            whole
+                .to_string()
+                .contains(crate::providers::upload_source::UPLOAD_SOURCE_CHANGED_MARKER),
+            "{whole}"
+        );
+        let body = PartBody::DiskSlice(slice.clone());
+        assert!(
+            body.digest_with(|_| {}).await.is_err(),
+            "the hash pass is refused"
+        );
+        let pool = Arc::new(PartBufferPool::new(1, PART_STREAM_WINDOW_BYTES));
+        let mut stream = Box::pin(disk_slice_window_stream(slice.clone(), pool.acquire()));
+        assert!(
+            matches!(stream.next().await, Some(Err(_))),
+            "the streamed send is refused"
+        );
+        drop(stream);
+
+        #[cfg(windows)]
+        std::fs::remove_file(&path).expect("remove the other file");
+        std::fs::rename(&aside, &path).expect("restore the original");
+        assert_eq!(slice.read_to_vec().await.expect("original back"), b"23456");
+    }
+
     #[tokio::test]
     async fn part_body_owned_and_disk_slice_agree_on_len_and_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -887,5 +1005,17 @@ mod tests {
             owned.into_owned_bytes().await.unwrap(),
             disk.into_owned_bytes().await.unwrap()
         );
+    }
+
+    #[test]
+    fn an_owned_part_clone_shares_one_buffer() {
+        let body = PartBody::owned(vec![1, 2, 3, 4]);
+        let copy = body.clone();
+        match (&body, &copy) {
+            (PartBody::Owned(original), PartBody::Owned(cloned)) => {
+                assert_eq!(original.as_ptr(), cloned.as_ptr());
+            }
+            _ => panic!("owned part"),
+        }
     }
 }

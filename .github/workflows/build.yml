@@ -71,6 +71,15 @@ jobs:
         with:
           persist-credentials: false
 
+      # Self-contained (docker only, no Node/Rust setup): it runs right after
+      # the checkout so a broken helper fails fast, before the long Rust steps.
+      # Greptile thread 4752938007 on #1647 asked for a committed regression
+      # test of the helper's rpm branch (key import before rpm -U, and a
+      # failed import must stop the update).
+      - name: Test the rpm update helper (Fedora 45, signed update)
+        timeout-minutes: 15
+        run: bash scripts/test-rpm-update-helper.sh
+
       - name: Setup Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -98,8 +107,13 @@ jobs:
         timeout-minutes: 13
         uses: ./.github/actions/apt-install
         with:
+          # libmtp-dev lets build.rs find the system libmtp and set cfg
+          # `mtp_libmtp`, so the Linux MTP backend
+          # (src/providers/mtp/linux_libmtp.rs) is compiled, linted by the
+          # clippy step and tested by cargo test here. Only this job installs
+          # it: the release legs keep building without libmtp.
           packages: >-
-            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev dbus libacl1-dev libacl1
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev dbus libacl1-dev libacl1 libmtp-dev
           cache-prefix: apt-tauri-dev
 
       - name: Install npm dependencies
@@ -291,6 +305,61 @@ jobs:
           packages: >-
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libfuse3-dev libacl1-dev libacl1 binutils rpm squashfs-tools
           cache-prefix: apt-tauri-dev
+
+      - name: Select AppImage dependency upgrades
+        id: appimage-upgrades
+        if: matrix.target == 'linux'
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          # A strict refresh of the official indexes comes first: without
+          # --error-on=any a transient index failure exits 0 and the
+          # selector would read the retained stale index and emit no pin,
+          # while the notices gate would accept the same stale candidate.
+          APT_OFFICIAL_SOURCES_ONLY=true bash "$GITHUB_WORKSPACE/.github/actions/apt-install/apt-install.sh" update-official
+          bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-select-upgrades.sh"
+
+      - name: Upgrade AppImage dependency closure
+        id: appimage-upgrade
+        if: matrix.target == 'linux' && steps.appimage-upgrades.outputs.packages != ''
+        # Recoverable: a vanished pin must not skip the reselect step below.
+        # The retry step stays blocking, so a failed retry still fails the job.
+        continue-on-error: true
+        timeout-minutes: 13
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ steps.appimage-upgrades.outputs.packages }}
+          cache-prefix: apt-tauri-dev
+          only-upgrade: 'true'
+          skip-update: 'true'
+          official-sources-only: 'true'
+
+      # One bounded retry: when an exact pin vanished from the archive
+      # between selection and download, refresh the official indexes (the
+      # same generated mirror-list sources the install and the retry use),
+      # repair against them only, and reselect, so the retry installs the
+      # new official candidate instead of the dead pin. The step keeps its
+      # own deadline, like the three apt steps around it: a stalled recovery
+      # must fail the Linux build within the intended budget, not run to the
+      # job limit.
+      - name: Refresh indexes and reselect vanished AppImage pins
+        id: appimage-upgrades-reselect
+        if: matrix.target == 'linux' && steps.appimage-upgrade.outcome == 'failure'
+        timeout-minutes: 13
+        shell: bash
+        run: |
+          bash "$GITHUB_WORKSPACE/src-tauri/scripts/appimage-reselect-upgrades.sh"
+
+      - name: Retry AppImage dependency upgrade with reselected pins
+        if: matrix.target == 'linux' && steps.appimage-upgrades-reselect.outputs.packages != ''
+        timeout-minutes: 13
+        uses: ./.github/actions/apt-install
+        with:
+          packages: ${{ steps.appimage-upgrades-reselect.outputs.packages }}
+          cache-prefix: apt-tauri-dev
+          only-upgrade: 'true'
+          skip-update: 'true'
+          official-sources-only: 'true'
 
       - name: Install npm dependencies
         run: npm ci
@@ -504,6 +573,20 @@ jobs:
             src-tauri/scripts/patch-deb-dispatch.sh "$deb"
           done
 
+      # rpm 6 (Fedora 45) refuses unsigned packages: sign with rpmsign and
+      # verify against the shipped public key. Unset key: a tag fails, any
+      # other run warns and leaves the rpm unsigned.
+      - name: Sign rpm (OpenPGP)
+        if: matrix.target == 'linux'
+        shell: bash
+        env:
+          RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+          RPM_SIGNING_KEY_PASSPHRASE: ${{ secrets.RPM_SIGNING_KEY_PASSPHRASE }}
+        run: |
+          shopt -s nullglob
+          rpms=(src-tauri/target/release/bundle/rpm/*.rpm)
+          src-tauri/scripts/sign-rpm.sh src-tauri/resources/RPM-GPG-KEY-aeroftp.asc "${rpms[@]}"
+
       # Record the size footprint of the dispatcher payload and the produced
       # Linux bundles so regressions in binary size surface in the CI log.
       # Informational only: no fail conditions. Linux-only because this step
@@ -534,6 +617,25 @@ jobs:
               printf '  %-60s %10s\n' "$(basename "$f")" "$human"
             fi
           done
+
+      # The source versions bundle-appimage-lib-notices.sh verified live
+      # through the signed Ubuntu archive chain in earlier runs on main
+      # (AEROFTP_DSC_CACHE there): a pair already verified needs no network.
+      # Every run restores the newest; only main saves, after the AppImage
+      # step and even when it failed, since the script appends only pairs it
+      # verified live through that signed chain. actions/cache never
+      # overwrites a key, so each save gets its run's own; bump v3 in both
+      # keys to start from an empty cache. The record format now carries the
+      # Ubuntu series, so a v2 proof (no series field) cannot be trusted on
+      # another series. v1 held pairs verified by the old unsigned Launchpad
+      # listing, .dsc fetch or pool checks.
+      - name: Restore verified AppImage source versions
+        if: matrix.target == 'linux'
+        uses: chainguard-actions/actions-cache/restore@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
+        with:
+          path: .appimage-sources-cache
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: appimage-sources-verified-v3-
 
       # Fix Tauri AppImage for cross-distro compatibility (issue #90).
       #
@@ -592,7 +694,8 @@ jobs:
           # usr/share/doc/<package>/, listed in usr/share/doc/BUNDLED-LIBRARIES.txt
           # with its source package and the written offer of that source.
           # A library with no package or no copyright file fails the build.
-          "$GITHUB_WORKSPACE/src-tauri/scripts/bundle-appimage-lib-notices.sh" "$(pwd)" "$AEROFTP_VERSION"
+          # Source versions verified live by earlier runs on main come from the cache restored above.
+          AEROFTP_DSC_CACHE="$GITHUB_WORKSPACE/.appimage-sources-cache/verified.txt" "$GITHUB_WORKSPACE/src-tauri/scripts/bundle-appimage-lib-notices.sh" "$(pwd)" "$AEROFTP_VERSION"
 
           # --- Fix 4: permissions every user can run ---
           # linuxdeploy leaves AppRun.wrapped 0750 (and a 0777 schemas folder,
@@ -701,6 +804,13 @@ jobs:
           # into awk: this step has no pipefail, and the script fails on a
           # listing it cannot read instead of passing it.
           "$GITHUB_WORKSPACE/scripts/appimage-permissions-check.sh" "$APPIMAGE"
+
+      - name: Save verified AppImage source versions
+        if: always() && matrix.target == 'linux' && github.ref == 'refs/heads/main' && hashFiles('.appimage-sources-cache/verified.txt') != ''
+        uses: chainguard-actions/actions-cache/save@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
+        with:
+          path: .appimage-sources-cache
+          key: appimage-sources-verified-v3-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Assert Linux ACL packaging contracts
         if: matrix.target == 'linux'
@@ -827,6 +937,45 @@ jobs:
           }
           Write-Host "The extracted portable ZIP has AeroFTP.exe with its notices, license, readme and marker beside it."
 
+      # Build the MSIX package for the Microsoft Store from the same release
+      # binaries (no second compile). The script renders the manifest, packs
+      # with makeappx and reads Identity/Version/MinVersion back from the
+      # package, failing on any mismatch. The Store re-signs, so the CI
+      # artifact stays unsigned; phase 4 sideloads a test-signed copy built
+      # with -TestSign on a Windows station. Never attached to the Release.
+      # Skipped on tag runs so a makeappx/SDK failure cannot block uploading
+      # the Windows release installers (.msi, .exe, portable .zip); pushes to
+      # main keep building it as a hard gate and supply the msix-<version>
+      # artifact for the release commit SHA.
+      - name: Build MSIX package (Microsoft Store)
+        if: matrix.target == 'windows' && !startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          & .\scripts\build-msix.ps1 -BundleDir src-tauri/target/release -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkgVersion = "$version.0"
+          $msix = "src-tauri/target/release/bundle/AeroFTP-$pkgVersion-x64.msix"
+          if (-not (Test-Path $msix)) {
+            Write-Host "::error::expected MSIX at $msix"
+            exit 1
+          }
+          Add-Content $env:GITHUB_ENV "MSIX_PKG_VERSION=$pkgVersion"
+          Write-Host "MSIX built: $msix ($((Get-Item $msix).Length) bytes)"
+
+      # Store-submission artifact only: the msix-<version> artifact feeds
+      # phase 4 (sideload on W0/W2) and the Partner Center upload. Retained
+      # longer than the installers because the submission happens after CI.
+      # Skipped on tag runs alongside the MSIX build step above.
+      - name: Upload MSIX artifact (Store submission only, not a release asset)
+        if: matrix.target == 'windows' && !startsWith(github.ref, 'refs/tags/')
+        uses: chainguard-actions/actions-upload-artifact@c91615377dcc230c6b156542d25044f9b8d80dd8 # v7.0.2
+        with:
+          name: msix-${{ env.MSIX_PKG_VERSION }}
+          path: src-tauri/target/release/bundle/AeroFTP-*-x64.msix
+          if-no-files-found: error
+          retention-days: 30
+
       # Always upload platform installers as workflow artifacts. Tag runs used
       # to skip this and publish straight from the runner; that raced
       # linux-validate after C2. Tags now publish from these artifacts in
@@ -952,14 +1101,17 @@ jobs:
           # that it is installed.
           command -v unsquashfs
 
+      # The AppImage was built on Jammy (the ubuntu-22.04 Linux leg); this
+      # job runs on ubuntu-latest, so the series is pinned explicitly.
       - name: Keep the source of the libraries the AppImage bundles
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AEROFTP_SOURCE_SERIES: jammy
         run: python3 scripts/archive-appimage-sources.py release-assets/appimage "${GITHUB_REF_NAME#v}"
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign release artifacts with Sigstore
         shell: bash
@@ -999,7 +1151,7 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Upload binaries to GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: 'AeroFTP ${{ github.ref_name }}'
           body: ${{ steps.changelog.outputs.notes }}
@@ -1276,7 +1428,7 @@ jobs:
       # Sigstore keyless signing of the .snap: only on tags.
       - name: Install Cosign
         if: startsWith(github.ref, 'refs/tags/')
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign Snap artifact with Sigstore
         if: startsWith(github.ref, 'refs/tags/')
@@ -1297,7 +1449,7 @@ jobs:
       # tag and `name` simply appends the new files.
       - name: Upload Snap to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           name: 'AeroFTP ${{ github.ref_name }}'
           draft: false

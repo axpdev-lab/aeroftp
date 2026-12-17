@@ -70,6 +70,16 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
         }
     }, [isOpen, activeTab]);
 
+    const handleSyncRunningChange = React.useCallback((running: boolean) => {
+        setSyncRunning(running);
+        onBusyChange?.(running || restoreRunning);
+    }, [onBusyChange, restoreRunning]);
+
+    const handleRestoreRunningChange = React.useCallback((running: boolean) => {
+        setRestoreRunning(running);
+        onBusyChange?.(syncRunning || running);
+    }, [onBusyChange, syncRunning]);
+
     React.useEffect(() => { onBusyChange?.(syncRunning || restoreRunning); }, [onBusyChange, syncRunning, restoreRunning]);
     React.useEffect(() => () => onBusyChange?.(false), [onBusyChange]);
 
@@ -388,7 +398,7 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
                             pairKind={context.pairKind}
                             activeProfileId={context.activeProfileId}
                             initialExcludePatterns={excludePatterns}
-                            onRunningChange={setSyncRunning}
+                            onRunningChange={handleSyncRunningChange}
                         />
                     )}
                     {isConnectedRemote && AERO_SYNC_TOOL_TABS.map(tool => (
@@ -406,7 +416,7 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
                                         // Invalidate both before writes begin and before Plan is unlocked,
                                         // including rejected restores that may have partially changed files.
                                         onInvalidateComparison();
-                                        setRestoreRunning(running);
+                                        handleRestoreRunningChange(running);
                                     }}
                                     localPath={localPath} remotePath={remotePath} isProvider={isProvider} />}
                                 {tool === 'history' && <JournalHistoryDialog embedded isOpen={activeTab === 'history'} onClose={() => selectTab('plan')}

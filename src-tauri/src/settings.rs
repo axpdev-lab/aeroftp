@@ -56,9 +56,11 @@ fn native_rsync_config_path() -> Result<PathBuf, String> {
 /// algorithm negotiation asymmetry that previously kept this OFF has been
 /// fixed by aligning the host-key algorithm preference between the libssh2
 /// leg (`ssh_transport.rs::AERORSYNC_HOST_KEY_ALGS`) and the russh leg
-/// (`russh_session_transport.rs` `Preferred.key`). Both legs now select the
-/// same host key on servers exposing multiple algorithms, so SHA-256
-/// fingerprint pinning is deterministic across reconnects.
+/// (`russh_session_transport.rs::aerorsync_preferred`, since 2026-12-09 the
+/// shared SFTP list without its trailing `ssh-rsa`, so a prefix of what the
+/// SFTP session offers). Both legs now select the same host key on servers
+/// exposing multiple algorithms, so SHA-256 fingerprint pinning is
+/// deterministic across reconnects.
 ///
 /// The function name, the persisted TOML filename (`native_rsync.toml`) and
 /// the `native_rsync_enabled` TOML key all retain the legacy naming that
@@ -85,10 +87,10 @@ pub fn load_native_rsync_mode() -> NativeRsyncMode {
 }
 
 /// The loader proper, on an explicit file. Split from the resolver so the
-/// tests can point it at a scratch file: the data root comes from
-/// `dirs::config_dir()`, which follows `XDG_CONFIG_HOME` on Linux only, so
-/// redirecting that variable left the tests reading and writing the real
-/// `%APPDATA%` / `~/Library/Application Support` settings on Windows and macOS.
+/// tests can point it at a scratch file instead of going through the data
+/// root. Release builds resolve that root with `dirs::config_dir()`, which
+/// follows `XDG_CONFIG_HOME` on Linux only; test builds honor an absolute
+/// `XDG_CONFIG_HOME` on every OS (see `portable::test_config_base`).
 #[cfg(feature = "aerorsync")]
 fn load_native_rsync_mode_from(path: &Path) -> NativeRsyncMode {
     if !path.exists() {
@@ -103,7 +105,7 @@ fn load_native_rsync_mode_from(path: &Path) -> NativeRsyncMode {
         // probe) negotiated different host-key algorithms on servers
         // exposing more than one, producing fingerprint pinning mismatches.
         // The fix lives in `AERORSYNC_HOST_KEY_ALGS` (see ssh_transport.rs)
-        // and the russh `Preferred.key` override in russh_session_transport.
+        // and `aerorsync_preferred` in russh_session_transport.
         return NativeRsyncMode::Auto;
     }
 

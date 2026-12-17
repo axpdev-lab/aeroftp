@@ -180,7 +180,7 @@ fn encode_s3_key_path(key: &str) -> String {
 /// the operation is refused with the key named instead (#1506 Requested 189).
 /// Batch deletes carry keys in the XML body and copy sources in a header, which
 /// are not rewritten.
-fn refuse_rewritten_path(url: &str, parsed: &url::Url) -> Result<(), ProviderError> {
+pub(crate) fn refuse_rewritten_path(url: &str, parsed: &url::Url) -> Result<(), ProviderError> {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let built = after_scheme.find('/').map_or("/", |i| &after_scheme[i..]);
     let built = built.split(['?', '#']).next().unwrap_or(built);
@@ -675,6 +675,22 @@ struct RetiredTokens {
     lost: bool,
 }
 
+/// Appended to a ListBuckets `AccessDenied`. Credentials limited to some
+/// buckets (a Cloudflare R2 "Object Read & Write" token, an AWS IAM policy on
+/// one bucket) connect to their bucket but may not list the account, so the
+/// refusal reads as wrong credentials when only the discovery is out of scope.
+const LIST_BUCKETS_SCOPE_HINT: &str =
+    ". If these credentials are limited to specific buckets, they cannot list the buckets of \
+     the account: type the bucket name instead of using Fetch";
+
+/// Whether a ListBuckets answer is the `AccessDenied` a bucket-scoped key gets.
+/// Only 403 with that code: a bad signature or an unknown key has its own
+/// code (`SignatureDoesNotMatch`, `InvalidAccessKeyId`) and is a real
+/// credentials error.
+fn list_buckets_denied_by_scope(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::FORBIDDEN && body.contains("<Code>AccessDenied</Code>")
+}
+
 fn format_s3_error(
     prefix: &str,
     status: reqwest::StatusCode,
@@ -959,6 +975,98 @@ fn presigned_host(url: &url::Url) -> String {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     }
+}
+
+/// A SigV4 presigned `GET` URL of `url` (as built, with `parsed` its
+/// parse), valid `expires` seconds from `now`. Shared by the S3 share link
+/// and B2's, which signs the S3-compatible URL of one object: a B2 download
+/// token opens every name it is a prefix of.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sigv4_presigned_get_url(
+    url: &str,
+    parsed: &url::Url,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    session_token: Option<&str>,
+    now: DateTime<Utc>,
+    expires: u64,
+) -> String {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+
+    type HmacSha256 = Hmac<Sha256>;
+
+    let date_stamp = now.format("%Y%m%d").to_string();
+    let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+    let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, region);
+    let credential = format!("{}/{}", access_key_id, credential_scope);
+
+    // The host a browser sends for the link: with the port when the
+    // endpoint names one that is not its scheme's default (Coritan's
+    // :7337), or the server signs another host and refuses the link.
+    let host = presigned_host(parsed);
+    let raw_path = parsed.path();
+
+    // M-13: the canonical URI is the wire path encoded once. `raw_path` is
+    // already encoded by `build_url`; encoding it again signed `a%2520b`
+    // while the URL carried `a%20b` (SignatureDoesNotMatch on every key
+    // with a space, `+`, `%`, `&` or a non-ASCII character).
+    let canonical_path = sigv4_canonical_uri(raw_path);
+
+    // Build canonical query string. SigV4 requires the query parameters to
+    // appear in alphabetical order in the canonical request; the same string
+    // is reused verbatim for the final presigned URL. With temporary
+    // credentials the session token is carried as `X-Amz-Security-Token`,
+    // which sorts between `X-Amz-Expires` and `X-Amz-SignedHeaders`.
+    let signed_headers = "host";
+    let security_token_param = session_token
+        .map(|t| format!("X-Amz-Security-Token={}&", urlencoding::encode(t)))
+        .unwrap_or_default();
+    let query_params = format!(
+        "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={}&X-Amz-Expires={}&{}X-Amz-SignedHeaders={}",
+        urlencoding::encode(&credential),
+        amz_date,
+        expires,
+        security_token_param,
+        signed_headers
+    );
+
+    // Canonical request
+    let canonical_request = format!(
+        "GET\n{}\n{}\nhost:{}\n\n{}\nUNSIGNED-PAYLOAD",
+        canonical_path, query_params, host, signed_headers
+    );
+
+    let canonical_hash = {
+        let mut hasher = Sha256::new();
+        hasher.update(canonical_request.as_bytes());
+        hex::encode(hasher.finalize())
+    };
+
+    // String to sign
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{}\n{}\n{}",
+        amz_date, credential_scope, canonical_hash
+    );
+
+    // Calculate signature
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    }
+
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_access_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    format!("{}?{}&X-Amz-Signature={}", url, query_params, signature)
 }
 
 /// A single CopyObject that failed, with what the caller needs to tell a
@@ -2104,6 +2212,34 @@ impl S3Provider {
         }
     }
 
+    /// Refuses a profile with no endpoint whose region is `auto` or empty.
+    /// `endpoint()` then builds `https://s3.{region}.amazonaws.com`, which is
+    /// only a host for real AWS regions: every S3-compatible service (R2,
+    /// Backblaze B2, MinIO, Storj, ...) needs its endpoint, and the fallback
+    /// surfaced as an opaque DNS error on `s3.auto.amazonaws.com`. Called by
+    /// `connect` and by `discover_buckets`, which runs before any connect
+    /// (the Quick Connect Fetch on an R2 form whose Account ID was empty).
+    fn require_endpoint_for_placeholder_region(&self) -> Result<(), ProviderError> {
+        let endpoint_missing = self
+            .config
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+        let region = self.config.region.trim();
+        if endpoint_missing && (region.is_empty() || region.eq_ignore_ascii_case("auto")) {
+            return Err(ProviderError::InvalidConfig(
+                "S3 endpoint required: this profile has no endpoint and the region is \
+                 'auto'/empty (which has no AWS endpoint). Set the Endpoint field (for \
+                 Cloudflare R2, fill in the Account ID; for Backblaze B2, e.g. \
+                 s3.<region>.backblazeb2.com), or use the native provider preset."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The bucket as URL path data, for path-style URLs and
     /// `x-amz-copy-source`. S3-compatible gateways accept names AWS refuses
     /// (#1461: "KDE's Kate Settings"), and there a raw `#` would cut the path,
@@ -2463,6 +2599,42 @@ impl S3Provider {
         self.config.endpoint.as_deref().is_some_and(is_tigris_host)
     }
 
+    /// What a Tigris session says at connect when the profile carries a
+    /// server-side encryption setting. Tigris encrypts every object at rest
+    /// and takes no SSE request header, so `append_upload_headers` sends
+    /// none there: an upload or a copy that succeeds did not apply the
+    /// setting, and the user is told so instead of finding out from the
+    /// object. `None` on every other endpoint, and with no SSE setting.
+    fn ignored_sse_notice(&self) -> Option<String> {
+        if !self.is_tigris_endpoint() {
+            return None;
+        }
+        match self.config.sse_mode.as_deref() {
+            Some("aws:kms") => Some(
+                "Tigris: this profile asks for SSE-KMS, which Tigris does not apply. Uploads \
+                 and copies are stored with Tigris' own encryption at rest, not with the \
+                 chosen KMS key."
+                    .to_string(),
+            ),
+            Some("AES256") => Some(
+                "Tigris: this profile asks for SSE-S3 (AES256), a setting Tigris does not \
+                 take. Every object is stored with Tigris' own encryption at rest."
+                    .to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Report [`Self::ignored_sse_notice`] for a session that just connected:
+    /// the GUI shows it as a toast and a log line, the CLI on stderr, MCP in
+    /// the tool result.
+    fn report_ignored_sse_setting(&self) {
+        if let Some(message) = self.ignored_sse_notice() {
+            warn!("[S3] {message}");
+            crate::providers::report_warning(message);
+        }
+    }
+
     /// Detect Fastly Object Storage: a host that ends in
     /// `.object.fastlystorage.app` on a domain boundary, never a substring.
     /// Host-parsed so a profile saved from the "Custom S3" form gets the same
@@ -2596,9 +2768,10 @@ impl S3Provider {
 
     /// The fallback marker PUT for a refused CopyObject: the same zero-byte
     /// body as [`Self::put_folder_marker`], but signed with the copy
-    /// operation's configured upload headers (SSE-KMS and key id, storage
-    /// class, ACL), so a bucket policy that requires them accepts the
-    /// marker too. `mkdir` keeps the plain marker PUT.
+    /// operation's configured upload headers (SSE-KMS and key id where the
+    /// endpoint takes them, storage class, ACL), so a bucket policy that
+    /// requires them accepts the marker too. `mkdir` keeps the plain marker
+    /// PUT.
     async fn put_folder_marker_as_copy(&mut self, marker: &str) -> Result<(), ProviderError> {
         let mut headers = HashMap::new();
         self.append_upload_headers(&mut headers);
@@ -3957,6 +4130,7 @@ impl S3Provider {
         // Entry-count bound for the same reason, applied after parsing.
         const MAX_DISCOVERED_BUCKETS: usize = 10_000;
 
+        self.require_endpoint_for_placeholder_region()?;
         self.ensure_fresh_credentials().await?;
         let url = format!("{}/", self.endpoint().trim_end_matches('/'));
         let payload_hash = hex::encode(Sha256::digest(b""));
@@ -3996,13 +4170,16 @@ impl S3Provider {
             if let Some(message) = self.fastly_region_mismatch_hint(status.as_u16(), &body) {
                 return Err(ProviderError::InvalidConfig(message));
             }
-            let message = format_s3_error(
+            let mut message = format_s3_error(
                 "ListBuckets failed",
                 status,
                 &body,
                 None,
                 &self.sent_secrets(),
             );
+            if list_buckets_denied_by_scope(status, &body) {
+                message.push_str(LIST_BUCKETS_SCOPE_HINT);
+            }
             return if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
                 Err(ProviderError::AuthenticationFailed(message))
             } else {
@@ -6682,34 +6859,9 @@ impl StorageProvider for S3Provider {
         // requests re-check freshness and re-assume before expiry (Fase 3).
         self.ensure_fresh_credentials().await?;
 
-        // Guard against the silent AWS auto-region fallback. With no endpoint
-        // configured, `endpoint()` builds `https://s3.{region}.amazonaws.com`,
-        // which is only correct for real AWS regions. Every other S3-compatible
-        // provider (Backblaze B2, R2, MinIO, Storj, ...) needs an explicit
-        // endpoint. A profile saved without the endpoint field and with a
-        // non-AWS placeholder region (`auto` or empty) would otherwise dial
-        // `s3.auto.amazonaws.com` and surface an opaque DNS/network error
-        // (observed on a Backblaze profile saved without the endpoint). Fail
-        // fast with an actionable message instead.
-        let endpoint_missing = self
-            .config
-            .endpoint
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or("")
-            .is_empty();
-        if endpoint_missing {
-            let region = self.config.region.trim();
-            if region.is_empty() || region.eq_ignore_ascii_case("auto") {
-                return Err(ProviderError::InvalidConfig(
-                    "S3 endpoint required: this profile has no endpoint and the \
-                     region is 'auto'/empty (which has no AWS endpoint). Set the \
-                     Endpoint field, e.g. s3.<region>.backblazeb2.com for \
-                     Backblaze B2, or use the native provider preset."
-                        .to_string(),
-                ));
-            }
-        }
+        // No silent fallback to `s3.auto.amazonaws.com` (Backblaze profile
+        // saved without its endpoint): see the method.
+        self.require_endpoint_for_placeholder_region()?;
 
         // Reset clock offset for fresh connection
         self.clock_offset_secs = 0;
@@ -6720,6 +6872,7 @@ impl StorageProvider for S3Provider {
         // valid for the actual upload workload.
         if self.no_check_bucket {
             self.connected = true;
+            self.report_ignored_sse_setting();
             if let Some(ref prefix) = self.config.prefix {
                 self.current_prefix = prefix.trim_matches('/').to_string();
             }
@@ -6769,6 +6922,7 @@ impl StorageProvider for S3Provider {
                 // left unread and the connection closes, as before.
                 drain_bounded(&mut response, CONNECT_PROBE_DRAIN_BYTES).await;
                 self.connected = true;
+                self.report_ignored_sse_setting();
                 if let Some(ref prefix) = self.config.prefix {
                     self.current_prefix = prefix.trim_matches('/').to_string();
                 }
@@ -6819,6 +6973,7 @@ impl StorageProvider for S3Provider {
                         return match retry.status() {
                             StatusCode::OK => {
                                 self.connected = true;
+                                self.report_ignored_sse_setting();
                                 if let Some(ref prefix) = self.config.prefix {
                                     self.current_prefix = prefix.trim_matches('/').to_string();
                                 }
@@ -8045,17 +8200,17 @@ impl StorageProvider for S3Provider {
         // the clear every time anyone opens it.
         self.validate_endpoint_confidentiality()?;
 
-        // Generate a presigned URL
-        use hmac::{Hmac, Mac};
-        use sha2::{Digest, Sha256};
-
-        type HmacSha256 = Hmac<Sha256>;
-
         // A presigned URL cannot outlive the session token, so refresh first
         // (issue #301, Fase 3).
         self.ensure_fresh_credentials().await?;
 
         let key = path.trim_start_matches('/');
+        // No object: the empty key signs the bucket's listing.
+        if key.is_empty() {
+            return Err(ProviderError::InvalidPath(
+                "a share link is made for a file, not the bucket".to_string(),
+            ));
+        }
         // SigV4 caps X-Amz-Expires at seven days for every S3 service (AWS
         // answers AuthorizationQueryParametersError above it; R2, B2, MinIO,
         // MEGA S4 and Tigris state the same limit). Asking for more used to
@@ -8084,97 +8239,30 @@ impl StorageProvider for S3Provider {
             .min(SIGV4_MAX_PRESIGN_SECS)
             .min(session_left.unwrap_or(u64::MAX));
 
-        let date_stamp = now.format("%Y%m%d").to_string();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-
         // Single consistent snapshot of the effective credentials (issue #301).
         let creds = self.effective_credentials();
-
-        let credential_scope = format!("{}/{}/s3/aws4_request", date_stamp, self.config.region);
-        let credential = format!("{}/{}", creds.access_key_id, credential_scope);
 
         let url = self.build_url(key);
         self.validate_request_url_confidentiality(&url)?;
         let parsed =
             url::Url::parse(&url).map_err(|e| ProviderError::InvalidConfig(e.to_string()))?;
         refuse_rewritten_path(&url, &parsed)?;
-
-        // The host a browser sends for the link: with the port when the
-        // endpoint names one that is not its scheme's default (Coritan's
-        // :7337), or the server signs another host and refuses the link.
-        let host = presigned_host(&parsed);
-        let raw_path = parsed.path();
-
-        // M-13: the canonical URI is the wire path encoded once. `raw_path` is
-        // already encoded by `build_url`; encoding it again signed `a%2520b`
-        // while the URL carried `a%20b` (SignatureDoesNotMatch on every key
-        // with a space, `+`, `%`, `&` or a non-ASCII character).
-        let canonical_path = sigv4_canonical_uri(raw_path);
-
-        // Build canonical query string. SigV4 requires the query parameters to
-        // appear in alphabetical order in the canonical request; the same string
-        // is reused verbatim for the final presigned URL. With temporary
-        // credentials the session token is carried as `X-Amz-Security-Token`,
-        // which sorts between `X-Amz-Expires` and `X-Amz-SignedHeaders`.
-        let signed_headers = "host";
-        let security_token_param = creds
-            .session_token
-            .as_ref()
-            .map(|t| {
-                format!(
-                    "X-Amz-Security-Token={}&",
-                    urlencoding::encode(t.expose_secret())
-                )
-            })
-            .unwrap_or_default();
-        let query_params = format!(
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={}&X-Amz-Expires={}&{}X-Amz-SignedHeaders={}",
-            urlencoding::encode(&credential),
-            amz_date,
+        let presigned = sigv4_presigned_get_url(
+            &url,
+            &parsed,
+            &self.config.region,
+            &creds.access_key_id,
+            creds.secret_access_key.expose_secret(),
+            creds.session_token.as_ref().map(|t| t.expose_secret()),
+            now,
             expires,
-            security_token_param,
-            signed_headers
         );
-
-        // Canonical request
-        let canonical_request = format!(
-            "GET\n{}\n{}\nhost:{}\n\n{}\nUNSIGNED-PAYLOAD",
-            canonical_path, query_params, host, signed_headers
-        );
-
-        let canonical_hash = {
-            let mut hasher = Sha256::new();
-            hasher.update(canonical_request.as_bytes());
-            hex::encode(hasher.finalize())
-        };
-
-        // String to sign
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date, credential_scope, canonical_hash
-        );
-
-        // Calculate signature
-        fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-            let mut mac = HmacSha256::new_from_slice(key).expect("HMAC can take key of any size");
-            mac.update(data);
-            mac.finalize().into_bytes().to_vec()
-        }
-
-        let k_date = hmac_sha256(
-            format!("AWS4{}", creds.secret_access_key.expose_secret()).as_bytes(),
-            date_stamp.as_bytes(),
-        );
-        let k_region = hmac_sha256(&k_date, self.config.region.as_bytes());
-        let k_service = hmac_sha256(&k_region, b"s3");
-        let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
         // The real expiry, so the caller shows when the link stops working.
         let expires_at = (now + chrono::Duration::seconds(expires as i64))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         Ok(ShareLinkResult {
-            url: format!("{}?{}&X-Amz-Signature={}", url, query_params, signature),
+            url: presigned,
             password: None,
             expires_at: Some(expires_at),
         })
@@ -11823,6 +11911,99 @@ mod tests {
         );
     }
 
+    /// The Quick Connect Fetch on a Cloudflare R2 form whose Account ID is
+    /// still empty: no endpoint and region `auto`. Discovery runs before any
+    /// connect, so it skipped the guard `connect` has and dialed
+    /// `s3.auto.amazonaws.com`, a DNS error naming AWS. It must refuse before
+    /// any I/O, with the config error that names the field.
+    #[tokio::test]
+    async fn bucket_discovery_refuses_auto_region_without_endpoint() {
+        let mut provider = cleartext_test_provider("http://unused.invalid", false, None);
+        provider.config.endpoint = None;
+        provider.config.region = "auto".to_string();
+        let err = provider
+            .discover_buckets()
+            .await
+            .expect_err("no endpoint and region auto has no host to ask");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ProviderError::InvalidConfig(_)),
+            "the refusal must be the config one, not a network error: {err:?}"
+        );
+        assert!(msg.contains("Account ID"), "names the R2 field: {msg}");
+        assert!(
+            !msg.contains("amazonaws"),
+            "an AWS host means the request was attempted: {msg}"
+        );
+    }
+
+    /// A loopback endpoint that answers every request with `status` and `body`.
+    async fn spawn_fixed_answer_server(status: u16, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An R2 "Object Read & Write" token limited to one bucket connects to it
+    /// but may not list the account: R2 answers ListBuckets with 403
+    /// AccessDenied, and the error read as wrong credentials. The message now
+    /// says the scope is the cause and what to do instead.
+    #[tokio::test]
+    async fn bucket_discovery_access_denied_names_the_bucket_scope() {
+        let endpoint = spawn_fixed_answer_server(
+            403,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>AccessDenied</Code>\
+             <Message>Access Denied</Message></Error>",
+        )
+        .await;
+        let provider = cleartext_test_provider(&endpoint, true, None);
+        let err = provider
+            .discover_buckets()
+            .await
+            .expect_err("403 is a refusal");
+        let msg = err.to_string();
+        assert!(
+            matches!(err, ProviderError::AuthenticationFailed(_)),
+            "{err:?}"
+        );
+        assert!(msg.contains("AccessDenied"), "keeps the server code: {msg}");
+        assert!(
+            msg.contains("type the bucket name"),
+            "says what to do: {msg}"
+        );
+    }
+
+    /// A wrong secret is a real credentials error: no scope hint on it.
+    #[tokio::test]
+    async fn bucket_discovery_bad_signature_gets_no_scope_hint() {
+        let endpoint = spawn_fixed_answer_server(
+            403,
+            "<Error><Code>SignatureDoesNotMatch</Code><Message>bad</Message></Error>",
+        )
+        .await;
+        let provider = cleartext_test_provider(&endpoint, true, None);
+        let msg = provider
+            .discover_buckets()
+            .await
+            .expect_err("403 is a refusal")
+            .to_string();
+        assert!(msg.contains("SignatureDoesNotMatch"), "{msg}");
+        assert!(!msg.contains("type the bucket name"), "{msg}");
+    }
+
     /// A role profile reaches the STS exchange before anything is signed for
     /// S3, so the choke point in `sign_request` is too late for it: the base
     /// key goes to `sts.<region>.amazonaws.com`, an AssumeRole is burnt on
@@ -12323,6 +12504,36 @@ mod tests {
         assert!(
             !sink_saw_token.load(Ordering::SeqCst),
             "the STS session token was replayed to the redirect target"
+        );
+    }
+
+    #[test]
+    fn a_nested_port_suffix_in_an_s3_server_field_reaches_the_gateway_split_once() {
+        // CR13 thread 4905319356: the S3 builder never reads the server field
+        // again, so the field is split once and the request path carries the
+        // gateway path as written before its last `:port`, never the whole
+        // field (`/dav:80:123` would be another path on the gateway).
+        let (host, port) = crate::cloud_provider_factory::parse_server_field_for(
+            crate::providers::ProviderType::S3,
+            "gateway.example.test/dav:80:123",
+        );
+        let config = crate::providers::ProviderConfig {
+            name: "s3".to_string(),
+            provider_type: crate::providers::ProviderType::S3,
+            host,
+            port,
+            username: Some("minioadmin".to_string()),
+            password: Some("minioadmin".to_string()),
+            initial_path: None,
+            extra: [("bucket".to_string(), "b".to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let provider =
+            S3Provider::new(S3Config::from_provider_config(&config).unwrap()).expect("S3 provider");
+        assert_eq!(
+            provider.build_url("k.txt"),
+            "https://gateway.example.test:123/dav:80/b/k.txt"
         );
     }
 
@@ -17027,6 +17238,55 @@ mod tests {
             .collect()
     }
 
+    /// A Tigris profile that carries an SSE setting is told at connect, once,
+    /// that Tigris does not apply it, on the probed connect and on the
+    /// `no_check_bucket` one. A Tigris profile with no SSE setting, and
+    /// another endpoint that asks for SSE-KMS, are told nothing.
+    #[tokio::test]
+    async fn a_tigris_connect_says_an_sse_setting_is_not_applied() {
+        async fn said_at_connect(provider: &mut S3Provider) -> Vec<String> {
+            let warnings = crate::providers::CallWarnings::default();
+            warnings
+                .scope(provider.connect())
+                .await
+                .expect("the double answers the connect probe");
+            warnings.take()
+        }
+
+        let (mut kms, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        kms.connected = false;
+        kms.config.sse_mode = Some("aws:kms".to_string());
+        kms.config.sse_kms_key_id = Some("alias/chosen".to_string());
+        let said = said_at_connect(&mut kms).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("SSE-KMS"), "{said:?}");
+        assert!(said[0].contains("not with the chosen KMS key"), "{said:?}");
+
+        let (mut aes, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        aes.connected = false;
+        aes.config.sse_mode = Some("AES256".to_string());
+        let said = said_at_connect(&mut aes).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("SSE-S3"), "{said:?}");
+
+        let (mut unchecked, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        unchecked.connected = false;
+        unchecked.set_no_check_bucket(true);
+        unchecked.config.sse_mode = Some("aws:kms".to_string());
+        let said = said_at_connect(&mut unchecked).await;
+        assert_eq!(said.len(), 1, "{said:?}");
+
+        let (mut plain, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        plain.connected = false;
+        assert!(said_at_connect(&mut plain).await.is_empty());
+
+        let (mut elsewhere, _, _) = tigris_double(&[], TigrisDoubleConfig::default()).await;
+        elsewhere.connected = false;
+        elsewhere.force_tigris = false;
+        elsewhere.config.sse_mode = Some("aws:kms".to_string());
+        assert!(said_at_connect(&mut elsewhere).await.is_empty());
+    }
+
     #[test]
     fn tigris_endpoint_detection_uses_a_domain_boundary() {
         for endpoint in [
@@ -20274,6 +20534,22 @@ mod tests {
             matches!(refused, Err(ProviderError::InvalidConfig(_))),
             "{refused:?}"
         );
+    }
+
+    /// An empty key is the bucket, and a link signed for it opens the
+    /// bucket's listing: no link is made for it.
+    #[tokio::test]
+    async fn a_share_link_for_the_bucket_is_refused() {
+        let mut provider = aws_doc_provider(false);
+        for path in ["", "/", "//"] {
+            let refused = provider
+                .create_share_link(path, ShareLinkOptions::default())
+                .await;
+            assert!(
+                matches!(refused, Err(ProviderError::InvalidPath(_))),
+                "{path:?}: {refused:?}"
+            );
+        }
     }
 
     #[tokio::test]

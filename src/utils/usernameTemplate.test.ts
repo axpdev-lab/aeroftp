@@ -4,13 +4,48 @@
 import { describe, expect, it } from 'vitest';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { connectStartFolder, expandUsernameInPath, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
+import { connectStartFolder, expandUsernameInPath, expandUsernameInUrl, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/username-template-cases.json';
 import { profileOverlayScope, resolveUsernameTemplate } from './cryptScope';
 import { aeroCloudBase, profileRoot } from '../components/CloudSetupWizard';
 import { resolveOverlayScope } from './overlayScope';
 import type { ServerProfile } from '../types';
+
+describe('expandUsernameInUrl', () => {
+    it('fills a server URL as the backend does, from the shared table', () => {
+        for (const c of cases.cases) {
+            expect(expandUsernameInUrl(cases.urlTemplate, c.user), JSON.stringify(c.user)).toBe(c.url);
+        }
+        for (const c of cases.hostCases) {
+            expect(expandUsernameInUrl(cases.hostTemplate, c.user), JSON.stringify(c.user)).toBe(c.url);
+        }
+        for (const c of cases.queryCases) {
+            expect(expandUsernameInUrl(cases.queryTemplate, c.user), JSON.stringify(c.user)).toBe(c.url);
+        }
+        expect(cases.queryCases.length).toBeGreaterThanOrEqual(10);
+    });
+
+    it('fills the userinfo, a query straight after the host and a fragment as the backend does', () => {
+        expect(expandUsernameInUrl('https://{username}@{username}.example.test:8443/u/{username}?q={username}', 'a-1'))
+            .toBe('https://a-1@a-1.example.test:8443/u/a-1?q=a-1');
+        expect(expandUsernameInUrl('https://{username}@dav.example.test/u/{username}', 'a b'))
+            .toBe('https://a%20b@dav.example.test/u/a%20b');
+        expect(expandUsernameInUrl('https://dav.example.test?account={username}', 'a&b')).toBe('https://dav.example.test?account=a%26b');
+        expect(expandUsernameInUrl('https://dav.example.test/x#f?{username}', 'a&b')).toBe('https://dav.example.test/x#f?a&b');
+        expect(expandUsernameInUrl('https://dav.example.test/dav/', 'x?y')).toBe('https://dav.example.test/dav/');
+    });
+});
+
+describe('the user name whitespace rule', () => {
+    it('judges blank and dot user names by the set Rust trims, from the shared table', () => {
+        expect(cases.whitespaceCases.length).toBeGreaterThanOrEqual(5);
+        for (const c of cases.whitespaceCases) {
+            expect(expandUsernameInUrl(cases.urlTemplate, c.user), `url ${JSON.stringify(c.user)}`).toBe(c.url);
+            expect(expandUsernameInPath(cases.pathTemplate, c.user), `path ${JSON.stringify(c.user)}`).toBe(c.path ?? cases.pathTemplate);
+        }
+    });
+});
 
 describe('expandUsernameInPath', () => {
     it('fills the template with the user name as written', () => {
@@ -196,11 +231,12 @@ describe('the start folder of a connect', () => {
 
     it('is resolved by every connect branch before its first state write or request', () => {
         // App.tsx fills `{username}` through resolveUsernameTemplate only where
-        // nothing connects: the storage scan root, the overlay hint, and the
-        // error text of a missing folder. A connect branch that fills it any
-        // other way fails here.
+        // nothing connects: the overlay hint (the profile's own start folder
+        // comes from profileStartAndScope) and the error text of a missing
+        // folder; the storage scan root fills it in utils/quotaOwner.ts. A
+        // connect branch that fills it any other way fails here.
         const readers = [...appSource.matchAll(/resolveUsernameTemplate\(/g)].map(m => appSource.slice(Math.max(0, m.index! - 60), m.index! + 40));
-        const allowed = [/const resolved = resolveUsernameTemplate\(prof\.initialPath/, /const profileInitialPath = resolveUsernameTemplate\(/, /: resolveUsernameTemplate\(landingPath/, /const badPath = resolveUsernameTemplate\(/];
+        const allowed = [/: resolveUsernameTemplate\(landingPath/, /const badPath = resolveUsernameTemplate\(/];
         expect(readers).toHaveLength(allowed.length);
         for (const reader of readers) expect(allowed.some(a => a.test(reader)), reader).toBe(true);
 

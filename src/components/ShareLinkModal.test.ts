@@ -28,8 +28,9 @@ const PLAIN_LINK_ONLY = {
 let root: Root;
 let host: HTMLDivElement;
 // App.tsx closes the modal by dropping `shareLinkDialog`, which unmounts it.
-const modal = () => createElement(ShareLinkModal, {
+const modal = (isDir = false) => createElement(ShareLinkModal, {
     path: '/docs/report.pdf',
+    isDir,
     fileName: 'report.pdf',
     providerName: 'Koofr',
     onClose: () => root.render(null),
@@ -51,7 +52,7 @@ const CAPPED_EXPIRY = {
 
 describe('Share Link modal on a provider with an expiry limit', () => {
     const s3Modal = () => createElement(ShareLinkModal, {
-        path: '/bucket/report.pdf', fileName: 'report.pdf', providerName: 'Amazon S3', onClose: () => root.render(null),
+        path: '/bucket/report.pdf', isDir: false, fileName: 'report.pdf', providerName: 'Amazon S3', onClose: () => root.render(null),
     });
     const buttons = () => [...host.querySelectorAll('button')].map(b => b.textContent ?? '');
 
@@ -134,6 +135,20 @@ describe('Share Link modal start-up', () => {
                 : undefined);
         await act(async () => root.render(createElement(StrictMode, null, modal())));
         expect(creates()).toHaveLength(1);
+        expect(creates()[0][1]).toEqual({ path: '/docs/report.pdf', isDir: false });
         expect(host.querySelector<HTMLInputElement>('input[readonly]')?.value).toBe('https://example.invalid/s/abc');
+    });
+
+    // The backend refuses a folder row where a link opens one file, so the
+    // modal tells it what the row is.
+    it('tells the backend the row is a folder', async () => {
+        invoke.mockImplementation(async (command: string) => command === 'provider_share_link_capabilities'
+            ? PLAIN_LINK_ONLY
+            : command === 'provider_create_share_link'
+                ? { url: 'https://example.invalid/s/abc', password: null, expires_at: null }
+                : undefined);
+        await act(async () => root.render(modal(true)));
+        expect(creates()).toHaveLength(1);
+        expect(creates()[0][1]).toEqual({ path: '/docs/report.pdf', isDir: true });
     });
 });

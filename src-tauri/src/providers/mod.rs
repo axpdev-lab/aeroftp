@@ -154,7 +154,7 @@ pub use internxt::InternxtProvider;
 pub use jottacloud::JottacloudProvider;
 pub use kdrive::KDriveProvider;
 pub use koofr::KoofrProvider;
-pub use mega::{MegaCmdProvider, MegaProvider};
+pub use mega::MegaCmdProvider;
 pub use mega_native::MegaNativeProvider;
 pub use mtp::{
     fingerprint_equal, list_mtp_devices, match_live_device_id, mtp_device_fingerprint, MtpProvider,
@@ -1256,7 +1256,7 @@ pub(crate) fn listed_as(row: &FileVersion, version_id: &str) -> bool {
 /// its outcome could not be confirmed: the operation may already be done,
 /// so nothing may send it again on its own (an auth-shaped text inside the
 /// error, from the read that checks it, is no proof the server refused it).
-pub(crate) const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
+pub const APPLIED_UNCONFIRMED: &str = "Applied, not confirmed:";
 
 /// An error of an operation the server may already have applied
 /// ([`APPLIED_UNCONFIRMED`]).
@@ -1318,7 +1318,7 @@ pub(crate) fn sent_change_unconfirmed(e: ProviderError, what: &str) -> ProviderE
 }
 
 /// Whether `error` is one of [`applied_unconfirmed`]: never retried.
-pub(crate) fn was_applied(error: &ProviderError) -> bool {
+pub fn was_applied(error: &ProviderError) -> bool {
     matches!(error, ProviderError::TransferFailed(m) if m.starts_with(APPLIED_UNCONFIRMED))
 }
 
@@ -2155,6 +2155,93 @@ pub(crate) fn reply_with_a_sent_value(bytes: usize) -> String {
     format!("a reply of {bytes} bytes, withheld: it contains a value this session sent")
 }
 
+/// A JSON reply as an error may show it, as `without_sent_values` does for
+/// text. A reply that parses is read as its values, so an echo spelled with
+/// JSON's optional escapes (`\/`, `a`) is the value again: a value sent
+/// is cut out of each string, and a string (or key) holding a short one,
+/// which cannot be cut out of the word it touches, is replaced whole, so
+/// the rest of the reply (a reason code) is still shown. A reply that does
+/// not parse is taken as text, with each value also looked for in the
+/// escaped spelling JSON requires (a `"` in a password echoes as `\"`),
+/// unless it holds a `\` once its entities are decoded, when it is not
+/// shown. Entities are decoded first (`&#47;`), as the sanitizer that
+/// follows would decode them; a string that still holds a `\` after that
+/// (`&#92;u002f`) is replaced whole.
+pub(crate) fn json_reply_without_sent_values(body: &str, sent: &[String]) -> Option<String> {
+    let (long, short): (Vec<String>, Vec<String>) = sent
+        .iter()
+        .filter(|value| !value.is_empty())
+        .cloned()
+        .partition(|value| value.len() >= 8);
+    if let Ok(mut reply) = serde_json::from_str::<serde_json::Value>(body) {
+        scrub_sent_values(&mut reply, &long, &short);
+        return serde_json::to_string(&reply).ok();
+    }
+    // Text that does not parse but holds an escape, once its entities are
+    // decoded, may spell a value in any of JSON's ways (a reply cut short):
+    // it is not shown.
+    let decoded = fully_unescaped(body)?;
+    if (!long.is_empty() || !short.is_empty()) && decoded.contains('\\') {
+        return None;
+    }
+    let mut spellings: Vec<String> = sent.to_vec();
+    spellings.extend(sent.iter().filter_map(|value| {
+        let quoted = serde_json::to_string(value).ok()?;
+        Some(quoted[1..quoted.len() - 1].to_string())
+    }));
+    // `sanitize_api_error` decodes entities after this: the scrub reads the
+    // text already decoded, so `&#47;` cannot bring a value back.
+    without_sent_values(&decoded, &spellings)
+}
+
+fn scrub_sent_values(value: &mut serde_json::Value, long: &[String], short: &[String]) {
+    // Each string is read decoded (`&#47;` is `/`), as `sanitize_api_error`
+    // will read it; one that does not settle goes whole.
+    let any_sent = !long.is_empty() || !short.is_empty();
+    let scrubbed = |text: &str| {
+        let Some(text) = fully_unescaped(text) else {
+            return "[REDACTED]".to_string();
+        };
+        // An escape left after the entities (`&#92;u002f` is `/`) can
+        // spell a value no matcher reads.
+        if (any_sent && text.contains('\\')) || contains_any_spelling(&text, short) {
+            "[REDACTED]".to_string()
+        } else {
+            redact_values(&text, long, "[REDACTED]")
+        }
+    };
+    match value {
+        serde_json::Value::String(text) => *text = scrubbed(text),
+        // A value sent can come back as a bare scalar (`true`, `42`). A
+        // number is read as a float, so its spelling here is not the one
+        // sent (`100000000000000000000` prints `1e20`): it is also compared
+        // by value with every sent value that reads as a number.
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
+            let text = value.to_string();
+            let equals_a_sent_number = value.as_f64().is_some_and(|number| {
+                long.iter()
+                    .chain(short)
+                    .filter_map(|sent| sent.parse::<f64>().ok())
+                    .any(|sent| sent == number)
+            });
+            if equals_a_sent_number || scrubbed(&text) != text {
+                *value = serde_json::Value::String("[REDACTED]".to_string());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_sent_values(item, long, short);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                scrub_sent_values(&mut item, long, short);
+                map.insert(scrubbed(&key), item);
+            }
+        }
+    }
+}
+
 /// `text` with each of `values` replaced by `placeholder`, in every spelling
 /// a reflection can take: as given, percent-encoded, and decoded the way the
 /// text was (`fully_unescaped`, so a value holding a literal `&amp;` matches
@@ -2840,8 +2927,33 @@ pub enum ProviderListExecutorKind {
     HttpClonePool,
 }
 
+/// Why a share link is refused for a folder row, or `None` when the provider
+/// can share one. An object store signs a link for one object: its folders
+/// are key prefixes, so a link made for the folder row `reports` would sign
+/// the object `reports`, a file the user did not choose, whenever one exists
+/// beside the folder. The file list hides the item for the same providers
+/// (`sharesFoldersByLink` in `src/types.ts`); this refusal does not depend on
+/// that.
+pub fn folder_share_link_refusal(
+    provider_type: ProviderType,
+    path: &str,
+    is_dir: bool,
+) -> Option<String> {
+    let signs_one_object = matches!(
+        provider_type,
+        ProviderType::S3 | ProviderType::Backblaze | ProviderType::Azure
+    );
+    (is_dir && signs_one_object).then(|| {
+        format!(
+            "{path}: a {provider_type} share link opens one file, and a folder there is a name prefix, so no link is made"
+        )
+    })
+}
+
 /// Options for creating a share link - provider-specific fields are optional.
-/// Providers that don't support a given option simply ignore it.
+/// An option the provider does not declare in `share_link_capabilities` is
+/// refused by [`ShareLinkOptions::checked`] before the provider sees it: a
+/// provider that ignored it made an open link of one asked to be restricted.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ShareLinkOptions {
     /// Link expiration in seconds from now (None = permanent/provider default)
@@ -2850,6 +2962,65 @@ pub struct ShareLinkOptions {
     pub password: Option<String>,
     /// Permission level: "view", "edit", "comment" (None = provider default)
     pub permissions: Option<String>,
+}
+
+impl ShareLinkOptions {
+    /// The options as asked for, or an error when the provider cannot honour
+    /// one: an expiry, a password or an access level `capabilities` does not
+    /// declare (Google Drive and MEGA made a permanent, open link of one asked
+    /// to expire), or an expiry that lands on no date (every provider turns
+    /// the duration into a date, and one past what a date holds overflows that
+    /// arithmetic or drops the expiry). Plain view access is no option: it is
+    /// what every link gives.
+    pub fn checked(self, capabilities: &ShareLinkCapabilities) -> Result<Self, ProviderError> {
+        let refused = |what: &str| {
+            Err(ProviderError::NotSupported(format!(
+                "This provider's share links cannot carry {what}, so no link is made"
+            )))
+        };
+        if self.expires_in_secs.is_some() && !capabilities.supports_expiration {
+            return refused("an expiry");
+        }
+        if self.password.is_some() && !capabilities.supports_password {
+            return refused("a password");
+        }
+        if let Some(access) = self
+            .permissions
+            .as_deref()
+            .filter(|access| *access != "view")
+        {
+            if !capabilities.supports_permissions
+                || !capabilities
+                    .available_permissions
+                    .iter()
+                    .any(|available| available == access)
+            {
+                return refused(&format!("{access} access"));
+            }
+        }
+        if let Some(secs) = self.expires_in_secs {
+            share_link_deadline(chrono::Utc::now(), secs)?;
+        }
+        Ok(self)
+    }
+}
+
+/// The instant, in whole seconds, a link asked to live `secs` seconds from
+/// `now` ends; an error when no date holds it (`secs` past `i64`, or a
+/// timestamp past chrono's range), never "no expiry".
+pub(crate) fn share_link_deadline(
+    now: chrono::DateTime<chrono::Utc>,
+    secs: u64,
+) -> Result<chrono::DateTime<chrono::Utc>, ProviderError> {
+    i64::try_from(secs)
+        .ok()
+        .and_then(|secs| now.timestamp().checked_add(secs))
+        .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .ok_or_else(|| {
+            ProviderError::InvalidConfig(format!(
+                "A share link cannot expire {secs} seconds from now: no date holds that"
+            ))
+        })
 }
 
 /// Result of creating a share link - contains the URL and optional metadata
@@ -2935,9 +3106,9 @@ pub(crate) const MULTIPART_RESTART_UPLOAD_HINT: &str = "start the upload again";
 /// kept for resume.
 pub(crate) fn is_unresumable_multipart_handle_error(err: &ProviderError) -> bool {
     match err {
-        ProviderError::Other(msg) | ProviderError::PermissionDenied(msg) => {
-            msg.contains(MULTIPART_RESTART_UPLOAD_HINT)
-        }
+        ProviderError::Other(msg)
+        | ProviderError::PermissionDenied(msg)
+        | ProviderError::TransferFailed(msg) => msg.contains(MULTIPART_RESTART_UPLOAD_HINT),
         _ => false,
     }
 }
@@ -3079,6 +3250,45 @@ pub fn declared_mtime_precision(provider: ProviderType) -> Option<std::time::Dur
 /// `rclone serve` bridges on this machine with a local cache in front of Filen.
 pub const FILEN_DESKTOP_BRIDGE_NOTE: &str = "Filen Desktop preset: these figures measure the local Filen Desktop bridge and its cache, not the Filen servers. The bridge answers an upload from its cache and sends it on to Filen afterwards; a write-back wait printed apart is that send.";
 
+/// An upload the provider started but never finished, still holding storage
+/// on the server until it is cancelled. Returned by
+/// [`StorageProvider::list_abandoned_uploads`]; `id` is the provider's own
+/// handle for [`StorageProvider::cancel_abandoned_upload`], `path` is the
+/// remote path with a leading `/` like every other API in this crate, and
+/// `started_at_millis` is when the upload began, when the provider knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbandonedUpload {
+    pub id: String,
+    pub path: String,
+    pub started_at_millis: Option<i64>,
+}
+
+/// Default minimum age of an abandoned upload before `cleanup` may cancel
+/// it. Separate from the `.aerotmp` threshold because a large-file upload
+/// can legitimately run for hours, and cancelling one destroys the transfer
+/// it belongs to.
+pub const ABANDONED_UPLOAD_DEFAULT_MIN_AGE_SECS: i64 = 24 * 60 * 60;
+
+/// Whether an abandoned upload is old enough to cancel: its start time is
+/// known, not in the future and not negative, and its age is at least
+/// `min_age_secs` (`>=`, so an upload exactly at the threshold counts).
+/// An unknown start time is never stale: it is reported but never cancelled,
+/// because it cannot be proven abandoned.
+pub fn abandoned_upload_is_stale(
+    started_at_millis: Option<i64>,
+    now_millis: i64,
+    min_age_secs: i64,
+) -> bool {
+    let Some(started) = started_at_millis else {
+        return false;
+    };
+    if started < 0 {
+        return false;
+    }
+    let age_ms = now_millis.saturating_sub(started);
+    age_ms >= min_age_secs.max(0).saturating_mul(1000)
+}
+
 /// Unified storage provider trait
 ///
 /// All storage backends must implement this trait to be used with AeroFTP.
@@ -3095,6 +3305,25 @@ pub trait StorageProvider: Send + Sync {
     /// token or unkeyed credential hash may cross IPC from this material.
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         Ok(None)
+    }
+
+    /// The one spelling of `path` among those this provider reads as the same
+    /// resource. A provider whose files live under a root found at connect
+    /// time (WebDAV on Nextcloud: `/remote.php/dav/files/<user>/`) reads
+    /// `/docs` and `<root>docs` as one folder, so a layer that compares paths
+    /// (the crypt overlay's folder) must compare this form. Relative paths
+    /// and providers with a single spelling are returned unchanged.
+    fn canonical_path(&self, path: &str) -> String {
+        path.to_string()
+    }
+
+    /// The folders, besides `canonical_path("/")`, whose paths this provider
+    /// reads as the same paths without them: a WebDAV URL that already ends
+    /// in the files root reads `<root>/docs` as `/docs`. A layer that must
+    /// recognize a path in every spelling (the raw-write guard) reads it with
+    /// each. Empty for providers with a single spelling.
+    fn root_aliases(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Downcast to concrete provider type for provider-specific operations
@@ -3443,6 +3672,29 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Whether a direct upload was interrupted while its session finish request
+    /// was already in flight, so callers can show reconciliation guidance
+    /// instead of claiming the file did not finish.
+    fn finish_was_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Whether aborting a multipart session after `complete_multipart_upload`
+    /// has been dispatched can undo a stored file (e.g. kDrive). Default
+    /// `false` so S3/B2/Azure keep ordinary `Cancelled` + abort semantics.
+    fn abort_after_finish_is_unsafe(&self) -> bool {
+        false
+    }
+
+    /// Install a flag that a provider with `abort_after_finish_is_unsafe() == true`
+    /// flips to `true` only at the exact moment its finish HTTP request is about
+    /// to be sent (after any request-limiter wait).
+    fn set_finish_dispatch_signal(
+        &mut self,
+        _signal: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) {
+    }
+
     /// Create a file without replacing an existing destination. No fallback
     /// to an ordinary upload is permitted when this operation is unsupported.
     async fn upload_if_absent(
@@ -3674,6 +3926,15 @@ pub trait StorageProvider: Send + Sync {
     ///
     /// [`replace`]: StorageProvider::replace
     fn replace_sets_aside(&self) -> bool {
+        false
+    }
+
+    /// Whether the address this provider connected to serves one file and
+    /// no folder (a WebDAV bridge of a single file). Known after `connect`;
+    /// false for every provider that has no such mode. The MCP sync preview
+    /// records it: `/item` serving a file and `/item/` serving a folder are
+    /// two trees.
+    fn serves_single_file(&self) -> bool {
         false
     }
 
@@ -4548,6 +4809,28 @@ pub trait StorageProvider: Send + Sync {
         _len: u64,
     ) -> Result<Vec<u8>, ProviderError> {
         Err(ProviderError::NotSupported("read_range".to_string()))
+    }
+
+    /// Upload sessions the provider started but never finished, still
+    /// billing their uploaded parts as storage until cancelled (Backblaze
+    /// B2 `b2_start_large_file` sessions; `rclone cleanup` removes the same
+    /// ones). `path` scopes the result to that folder and everything below
+    /// it. The default `Ok(None)` means this provider has no such concept;
+    /// callers must not report or cancel anything for it.
+    async fn list_abandoned_uploads(
+        &mut self,
+        _path: &str,
+    ) -> Result<Option<Vec<AbandonedUpload>>, ProviderError> {
+        Ok(None)
+    }
+
+    /// Cancel one abandoned upload by the `id`
+    /// [`Self::list_abandoned_uploads`] reported, releasing its parts. The
+    /// default refuses: only a provider that lists them can cancel them.
+    async fn cancel_abandoned_upload(&mut self, _id: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::NotSupported(
+            "abandoned upload cancel".to_string(),
+        ))
     }
 }
 
@@ -6657,6 +6940,43 @@ mod http_resume_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The abandoned-upload age gate `cleanup` shares: only a start time
+    /// that is known, not negative and not in the future, and at least
+    /// `min_age_secs` old (`>=`, an upload exactly at the threshold counts),
+    /// makes an upload eligible for cancel.
+    #[test]
+    fn abandoned_upload_is_stale_needs_a_known_age_past_the_threshold() {
+        use super::abandoned_upload_is_stale;
+        let now = 1_800_000_000_000i64; // millis
+        let hour_ms = 60 * 60 * 1000;
+        // Known and older than the threshold: stale.
+        assert!(abandoned_upload_is_stale(
+            Some(now - 25 * hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Known and recent: kept.
+        assert!(!abandoned_upload_is_stale(
+            Some(now - hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Exactly at the threshold counts as stale (>=).
+        assert!(abandoned_upload_is_stale(
+            Some(now - 24 * hour_ms),
+            now,
+            24 * 60 * 60
+        ));
+        // Unknown start time: reported, never cancelled.
+        assert!(!abandoned_upload_is_stale(None, now, 24 * 60 * 60));
+        // Negative and future timestamps never stale.
+        assert!(!abandoned_upload_is_stale(Some(-1), now, 0));
+        assert!(!abandoned_upload_is_stale(Some(now + hour_ms), now, 0));
+        // A zero threshold still needs a known, non-future start.
+        assert!(abandoned_upload_is_stale(Some(now), now, 0));
+        assert!(!abandoned_upload_is_stale(None, now, 0));
+    }
+
     /// A start folder the user name cannot fill is refused by the factory for
     /// every family, before a provider exists (so no request can be sent); a
     /// folder the user name fills, or one with no template, still builds.
@@ -6864,6 +7184,165 @@ mod tests {
         assert!(!out.contains("&apos;"));
     }
 
+    /// An expiry no date holds is an error, never "no expiry": a provider
+    /// that read it as none made a permanent link. A plain one is the whole
+    /// second it ends on.
+    #[test]
+    fn a_share_expiry_no_date_holds_is_refused() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        for secs in [u64::MAX, i64::MAX as u64, 300_000_000_000_000] {
+            assert!(
+                matches!(
+                    share_link_deadline(now, secs),
+                    Err(ProviderError::InvalidConfig(_))
+                ),
+                "{secs}"
+            );
+            assert!(ShareLinkOptions {
+                expires_in_secs: Some(secs),
+                ..Default::default()
+            }
+            .checked(&all_options())
+            .is_err());
+        }
+        assert_eq!(
+            share_link_deadline(now, 3600).unwrap().timestamp(),
+            1_800_003_600
+        );
+        assert!(ShareLinkOptions::default().checked(&all_options()).is_ok());
+    }
+
+    fn all_options() -> ShareLinkCapabilities {
+        ShareLinkCapabilities {
+            supports_expiration: true,
+            supports_password: true,
+            supports_permissions: true,
+            available_permissions: vec!["view".into(), "edit".into()],
+            ..Default::default()
+        }
+    }
+
+    /// A folder row of an object store gets no share link: the link would
+    /// sign the object of the same name. The refusal is the command's own,
+    /// whatever the file list offers, and the file list hides the item for
+    /// the same providers.
+    #[test]
+    fn a_folder_row_gets_no_link_where_a_link_opens_one_file() {
+        for provider in [
+            ProviderType::S3,
+            ProviderType::Backblaze,
+            ProviderType::Azure,
+        ] {
+            let refusal = folder_share_link_refusal(provider, "/reports", true)
+                .unwrap_or_else(|| panic!("{provider:?}: a folder row was not refused"));
+            assert!(refusal.starts_with("/reports: "), "{refusal}");
+            assert_eq!(folder_share_link_refusal(provider, "/reports", false), None);
+        }
+        for provider in [
+            ProviderType::Dropbox,
+            ProviderType::GoogleDrive,
+            ProviderType::OneDrive,
+            ProviderType::Box,
+            ProviderType::Mega,
+        ] {
+            assert_eq!(folder_share_link_refusal(provider, "/reports", true), None);
+        }
+        let command = include_str!("../provider_commands.rs");
+        let body = &command[command
+            .find("pub async fn provider_create_share_link(")
+            .expect("the share-link command")..];
+        let body = &body[..body.find("\n}\n").expect("the end of the command")];
+        // The refusal is a live call on the row's own type, made before the
+        // provider is asked for a link.
+        let call = "folder_share_link_refusal(provider.provider_type(), &path, is_dir)";
+        let refused_at = body
+            .lines()
+            .position(|line| {
+                line.trim_start()
+                    .starts_with(&format!("crate::providers::{call}"))
+            })
+            .expect("provider_create_share_link must refuse a folder row itself");
+        let created_at = body
+            .lines()
+            .position(|line| line.contains(".create_share_link(&path"))
+            .expect("the provider call");
+        assert!(body.contains("is_dir: bool,") && refused_at < created_at);
+        assert!(
+            include_str!("../../../src/types.ts")
+                .contains(r#"!["s3", "backblaze", "azure"].includes(type)"#),
+            "sharesFoldersByLink in src/types.ts must name the providers folder_share_link_refusal refuses"
+        );
+    }
+
+    /// An option the provider does not declare is refused before it is
+    /// sent, never dropped: dropped, it made an open, permanent link of one
+    /// asked to be restricted. Plain view access needs no declaration.
+    #[test]
+    fn a_share_option_the_provider_cannot_honour_is_refused() {
+        let none = ShareLinkCapabilities::default();
+        let asks = [
+            ShareLinkOptions {
+                expires_in_secs: Some(3600),
+                ..Default::default()
+            },
+            ShareLinkOptions {
+                password: Some("Chosen-pw42".into()),
+                ..Default::default()
+            },
+            ShareLinkOptions {
+                permissions: Some("edit".into()),
+                ..Default::default()
+            },
+        ];
+        for ask in asks {
+            assert!(
+                matches!(
+                    ask.clone().checked(&none),
+                    Err(ProviderError::NotSupported(_))
+                ),
+                "{ask:?}"
+            );
+            assert!(ask.clone().checked(&all_options()).is_ok(), "{ask:?}");
+        }
+        // An access level the provider lists none of is refused too.
+        let comment = ShareLinkOptions {
+            permissions: Some("comment".into()),
+            ..Default::default()
+        };
+        assert!(comment.checked(&all_options()).is_err());
+        for plain in [
+            ShareLinkOptions::default(),
+            ShareLinkOptions {
+                permissions: Some("view".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(plain.checked(&none).is_ok());
+        }
+    }
+
+    /// A password that reads as a number is withheld when the reply echoes
+    /// it as a bare JSON number, whose float form is spelled otherwise
+    /// (`1e20`), as well as quoted; the rest of the reply stays readable.
+    #[test]
+    fn a_numeric_password_echoed_as_a_number_is_withheld() {
+        let sent = vec!["100000000000000000000".to_string()];
+        for body in [
+            r#"{"code":"bad_password","password":100000000000000000000}"#,
+            r#"{"code":"bad_password","password":"100000000000000000000"}"#,
+            r#"{"code":"bad_password","password":1e20}"#,
+        ] {
+            let shown = json_reply_without_sent_values(body, &sent).unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&shown).unwrap();
+            // serde_json prints the float `1e+20`: no spelling of it is left.
+            assert_eq!(reply["password"], "[REDACTED]", "{body}: {shown}");
+            assert_eq!(reply["code"], "bad_password", "{shown}");
+        }
+        // A number not sent is still shown.
+        let shown = json_reply_without_sent_values(r#"{"retry":30}"#, &sent).unwrap();
+        assert!(shown.contains("30"), "{shown}");
+    }
+
     /// A sent value is found in every spelling of its reflection: percent
     /// escapes in either case, any mix of encoded and raw characters, and a
     /// value holding a literal entity against
@@ -6901,6 +7380,88 @@ mod tests {
         assert_eq!(
             without_sent_values("code accepted", &short).as_deref(),
             Some("code accepted")
+        );
+    }
+
+    /// A JSON reply echoing a sent value with an optional escape (`\/`,
+    /// `\u0061`) or with the escape JSON requires (`\"`) shows the value as
+    /// `[REDACTED]`; a string holding a short value is replaced whole, and
+    /// text that is not JSON holding one is not shown.
+    #[test]
+    fn a_sent_value_echoed_in_json_is_redacted_in_every_escape() {
+        let sent = vec!["a/b\"c-secret".to_string()];
+        for body in [
+            r#"{"message":"Invalid value 'a/b\"c-secret'."}"#,
+            r#"{"message":"Invalid value 'a\/b\"c-secret'."}"#,
+            r#"{"message":"Invalid value '\u0061\/b\u0022c-secret'."}"#,
+        ] {
+            let shown = json_reply_without_sent_values(body, &sent).expect("shown");
+            assert!(!shown.contains("secret"), "{body}: {shown}");
+            assert!(shown.contains("Invalid value '[REDACTED]'"), "{shown}");
+        }
+        // An entity the sanitizer decodes afterwards cannot bring it back.
+        let entity = json_reply_without_sent_values(
+            r#"{"message":"Invalid value 'a&#47;b&quot;c-secret'."}"#,
+            &sent,
+        )
+        .expect("shown");
+        assert!(!sanitize_api_error(&entity).contains("secret"), "{entity}");
+        // A backslash behind an entity is still an escape: in a string it
+        // goes whole, in text the reply is not shown.
+        let shown = json_reply_without_sent_values(
+            r#"{"reason":"bad","message":"refused a/b&#92;u0022c-secret"}"#,
+            &sent,
+        )
+        .expect("shown");
+        assert!(!sanitize_api_error(&shown).contains("secret"), "{shown}");
+        assert!(shown.contains("\"reason\":\"bad\""), "{shown}");
+        assert_eq!(
+            json_reply_without_sent_values("refused a/b&#92;u0022c-secret", &sent),
+            None
+        );
+        // A sent value echoed as a bare scalar, anywhere; others stay.
+        let scalars = vec!["true".to_string(), "null".to_string()];
+        let shown = json_reply_without_sent_values(
+            r#"{"password":true,"list":[null,1],"other":false}"#,
+            &scalars,
+        )
+        .map(|shown| serde_json::from_str::<serde_json::Value>(&shown).unwrap());
+        assert_eq!(
+            shown,
+            Some(
+                serde_json::json!({"password": "[REDACTED]", "list": ["[REDACTED]", 1], "other": false})
+            )
+        );
+        assert_eq!(
+            json_reply_without_sent_values("true", &scalars).as_deref(),
+            Some("\"[REDACTED]\"")
+        );
+        // JSON cut short with an escape: not shown.
+        assert_eq!(
+            json_reply_without_sent_values(r#"{"message":"Invalid value 'a\/b\"c-secret'"#, &sent),
+            None
+        );
+        // Not JSON: taken as text.
+        assert_eq!(
+            json_reply_without_sent_values("refused a/b\"c-secret", &sent).as_deref(),
+            Some("refused [REDACTED]")
+        );
+        // A short value is not cut out of its string: the string goes, the
+        // rest of the reply stays.
+        let short = vec!["p/w".to_string()];
+        assert_eq!(
+            json_reply_without_sent_values(
+                r#"{"reason":"invalid_parameter","message":"bad 'p\/w'","p\/w":1}"#,
+                &short
+            )
+            .map(|shown| serde_json::from_str::<serde_json::Value>(&shown).unwrap()),
+            Some(
+                serde_json::json!({"reason": "invalid_parameter", "message": "[REDACTED]", "[REDACTED]": 1})
+            )
+        );
+        assert_eq!(
+            json_reply_without_sent_values("not json: p/w", &short),
+            None
         );
     }
 

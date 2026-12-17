@@ -58,12 +58,6 @@ pub struct MockTransportConfig {
     /// A2.1: optional raw-stream behaviour. `None` means `open_raw_stream`
     /// returns `AerorsyncError::transport("raw stream not configured")`.
     pub raw_stream_behavior: Option<OpenRawStreamBehavior>,
-    /// Y-RSC.2: optional override for the detail text of the clean-EOF
-    /// error `MockRawStream` returns once its inbound buffer is
-    /// exhausted. `None` keeps the canonical message. Driver tests
-    /// reword this freely to prove that clean-EOF classification tracks
-    /// the structured error class, never the wording.
-    pub raw_exhausted_detail: Option<String>,
     /// Behaviours for successive `open_raw_stream` calls, consumed front
     /// first; once empty, every further open uses `raw_stream_behavior`.
     /// Lets a test script a session that fails and the reopen after it.
@@ -105,7 +99,6 @@ impl MockTransportConfig {
             },
             read_exhausted: ReadExhaustedBehavior::Error,
             raw_stream_behavior: None,
-            raw_exhausted_detail: None,
             raw_open_script: Vec::new(),
             endpoint: None,
         }
@@ -125,15 +118,6 @@ impl MockTransportConfig {
     /// byte buffer. Use for `open_raw_stream` happy-path tests.
     pub fn with_raw_inbound(mut self, inbound: Vec<u8>) -> Self {
         self.raw_stream_behavior = Some(OpenRawStreamBehavior::Success { inbound });
-        self
-    }
-
-    /// Y-RSC.2 helper: reword the clean-EOF detail the raw stream returns
-    /// on inbound exhaustion. The structured
-    /// [`crate::aerorsync::types::TransportErrorClass::CleanEof`] marker
-    /// is attached either way; only the human-readable text changes.
-    pub fn with_raw_exhausted_detail(mut self, detail: impl Into<String>) -> Self {
-        self.raw_exhausted_detail = Some(detail.into());
         self
     }
 
@@ -332,10 +316,6 @@ pub struct MockRawStream {
     /// Optional flag consulted on each read/write. When it flips to
     /// `true` the operation returns `AerorsyncError::Cancelled`.
     cancel_flag: Option<Arc<AtomicBool>>,
-    /// Y-RSC.2: optional override for the clean-EOF detail returned once
-    /// `inbound` is exhausted. See
-    /// [`MockTransportConfig::with_raw_exhausted_detail`].
-    exhausted_detail: Option<String>,
 }
 
 impl MockRawStream {
@@ -348,7 +328,6 @@ impl MockRawStream {
             outbound: outbound.clone(),
             shutdown_called: shutdown.clone(),
             cancel_flag: None,
-            exhausted_detail: None,
         };
         (stream, outbound, shutdown)
     }
@@ -377,14 +356,11 @@ impl RawByteStream for MockRawStream {
     async fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, AerorsyncError> {
         self.check_cancel("read_bytes")?;
         if self.inbound_cursor >= self.inbound.len() {
-            // Y-RSC.2: exhaustion simulates a clean remote close. The
-            // classification is the structured class; the detail text is
-            // reword-able so driver tests can pin wording invariance.
-            let detail = self
-                .exhausted_detail
-                .clone()
-                .unwrap_or_else(|| "mock raw inbound exhausted: simulated remote close".into());
-            return Err(AerorsyncError::transport_clean_eof(detail));
+            // Y-RSC.2: exhaustion simulates a clean remote close, stamped
+            // with the structured class.
+            return Err(AerorsyncError::transport_clean_eof(
+                "mock raw inbound exhausted: simulated remote close",
+            ));
         }
         let available = self.inbound.len() - self.inbound_cursor;
         let take = max.min(available);
@@ -449,8 +425,7 @@ impl RawRemoteShellTransport for MockRemoteShellTransport {
             .or(self.config.raw_stream_behavior.as_ref())
         {
             Some(OpenRawStreamBehavior::Success { inbound }) => {
-                let (mut stream, outbound, shutdown) = MockRawStream::new(inbound.clone());
-                stream.exhausted_detail = self.config.raw_exhausted_detail.clone();
+                let (stream, outbound, shutdown) = MockRawStream::new(inbound.clone());
                 *self.last_raw_outbound.lock().unwrap() = Some(outbound);
                 *self.last_raw_shutdown.lock().unwrap() = Some(shutdown);
                 Ok(stream)

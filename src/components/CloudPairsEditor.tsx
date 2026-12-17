@@ -10,8 +10,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-    X, Plus, Trash2, Folder, Globe, ToggleLeft, ToggleRight, Server, Edit2,
-    ArrowLeftRight, ArrowRight, ArrowLeft, Shield, Shrink
+    X, Plus, Trash2, Folder, Globe, ToggleLeft, ToggleRight, Server,
+    Shield, Shrink,
 } from 'lucide-react';
 import { CloudPathPair, CloudPairsConfig, CloudSyncDirection } from '../types';
 import { useTranslation } from '../i18n';
@@ -389,11 +389,6 @@ export const CloudPairsEditor: React.FC<CloudPairsEditorProps> = ({ isOpen, onCl
     };
 
     if (!isOpen) return null;
-
-    const dirLabel = (d: CloudSyncDirection) =>
-        d === 'bidirectional' ? t('cloud.directionBidirectional') || 'Bidirectional' :
-        d === 'local_to_remote' ? t('cloud.directionSendOnly') || 'Send only' :
-        t('cloud.directionReceiveOnly') || 'Receive only';
 
     return (
         <div className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center p-4" onClick={guarded.onBackdropClick} role="dialog" aria-modal="true" aria-label={t('cloud.pairsEditorLabel')}>
