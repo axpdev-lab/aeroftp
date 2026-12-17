@@ -49,7 +49,10 @@
 //!   `send_signature_phase_from_baseline` (single `read_block` pass for
 //!   rolling + wire strong). There is no bulk `tokio::fs::read` of the
 //!   baseline on the production download path. Peak RSS is
-//!   `O(block_size + writer_buffer)`, independent of baseline size.
+//!   `O(block_size + writer_buffer + n_blocks)`: the baseline bytes are
+//!   read one block at a time, but the signature table (one sum block per
+//!   baseline block, sent as one MSG_DATA payload and kept in
+//!   `sent_signatures`) grows with the baseline's block count.
 
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
