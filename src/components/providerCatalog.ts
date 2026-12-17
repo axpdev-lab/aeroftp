@@ -501,7 +501,7 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'tigris', icon: 'tigris.png', docsPath: 'providers/tigris' },
     { logoId: 'fastly', icon: 'fastly.png', docsPath: 'providers/fastly-object-storage' },
     { logoId: 'neon', icon: 'neon.png', docsPath: 'providers/neon' },
-    { logoId: 'coritan', icon: 'coritan.png', iconDark: 'coritan-dark.png', docsPath: 'providers/aws-s3' },
+    { logoId: 'coritan', icon: 'coritan.png', iconDark: 'coritan-dark.png', docsPath: 'providers/coritan' },
     { logoId: 'minio', icon: 'minio.png', docsPath: 'providers/minio' },
     { logoId: 'swift', icon: 'openstack-swift.svg', docsPath: 'protocols/swift', label: 'OpenStack Swift' },
     { logoId: 'yandex-storage', icon: 'yandexcloud.png', docsPath: 'providers/yandex-object-storage' },
@@ -511,9 +511,7 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     // WebDAV
     { logoId: 'nextcloud', icon: 'nextcloud.png', docsPath: 'providers/nextcloud' },
     { logoId: 'felicloud', icon: 'felicloud.png', docsPath: 'providers/felicloud' },
-    // Murena docs page pending a docs PR on the release tag: link the live
-    // Nextcloud page until it exists.
-    { logoId: 'murena', icon: 'murena.png', docsPath: 'providers/nextcloud' },
+    { logoId: 'murena', icon: 'murena.png', docsPath: 'providers/murena' },
     { logoId: 'tabdigital', icon: 'tabdigital.png', docsPath: 'providers/tabdigital' },
     { logoId: 'cloudme', icon: 'cloudme.png', iconLight: 'cloudme-light.png', docsPath: 'providers/cloudme' },
     { logoId: 'puter', icon: 'puter.png', docsPath: 'providers/puter' },
