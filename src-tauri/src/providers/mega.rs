@@ -2184,8 +2184,6 @@ impl MegaCmdProvider {
     // TODO: QUOTA-02: Pro status detection
 }
 
-pub type MegaProvider = MegaCmdProvider;
-
 /// Turn a `mega-ls` probe into an existence answer.
 ///
 /// Extracted so the decision can be exercised without MEGAcmd installed, the

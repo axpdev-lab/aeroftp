@@ -9,7 +9,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-    X, Undo2, Camera, Trash2, Clock, File, Plus
+    X, Undo2, Camera, Trash2, File, Plus,
 } from 'lucide-react';
 import { RestoreSnapshotResult, SyncSnapshot } from '../../types';
 import { useTranslation } from '../../i18n';

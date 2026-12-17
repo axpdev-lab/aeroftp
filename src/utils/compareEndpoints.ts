@@ -46,6 +46,7 @@ export interface CompareInputEntry {
 
 export interface CompareResultEntry {
     baselineKey?: string;
+    recoveryFenceTokens?: string[];
     leftRelativePath?: string;
     rightRelativePath?: string;
     nameMatchBlocked?: boolean;

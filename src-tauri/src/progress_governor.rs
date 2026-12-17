@@ -314,15 +314,6 @@ pub fn is_progress_event_type(event_type: &str) -> bool {
     event_type == "progress"
 }
 
-/// True when a `transfer_event.event_type` ends the logical transfer lane
-/// (flush pending, then emit terminal, then reject late progress).
-pub fn is_terminal_event_type(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "complete" | "error" | "cancelled" | "file_complete" | "file_error"
-    )
-}
-
 fn is_cross_profile(event: &TransferEvent) -> bool {
     event.direction == "cross-profile"
 }

@@ -58,6 +58,7 @@ fn every_server_stops_cleanly_on_sigterm() {
             .expect("the banner");
         assert!(ready, "{mode} did not start: {banner}");
 
+        // SAFETY: server.id() is the pid of the child this test spawned and still owns; SIGTERM is a valid signal and kill takes no pointers.
         unsafe {
             libc::kill(server.id() as libc::pid_t, libc::SIGTERM);
         }

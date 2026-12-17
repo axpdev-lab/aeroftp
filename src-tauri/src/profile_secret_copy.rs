@@ -13,29 +13,68 @@ pub fn read_vault_secret(
     store: &CredentialStore,
     key: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
-    match store.get_secret(key) {
+    // A private token under a live block record reads as absent here too:
+    // a blocked token is never copied onto the new profile id.
+    crate::user_partitions::vault_secret_blocked_read(key, &|k| match store.get_secret(k) {
         Ok(value) => Ok(Some(value)),
         Err(CredentialError::NotFound(_)) => Ok(None),
         Err(error) => Err(error.to_string()),
-    }
+    })
 }
 
-/// True for a secret no writer gives a partition home: the editor saves the
-/// Filen API key through `store_credential` and the OneDrive drive id and type
-/// are captured at connect, both into the shared vault, unless an import or a
-/// relocation gave the account a row. Connections and exports read them from
+/// The owner-aware read of a source secret for a duplicate made by `user`.
+/// A Filen API key that reads absent only because the account's pre-4.2.9
+/// keys still wait in the shared vault for their alignment
+/// ([`crate::user_partitions::filen_api_key_awaits_alignment`]) is an error,
+/// not an absent secret: the duplicate would be saved without the key, and no
+/// later pass gives one to its new id.
+///
+/// The check comes before the read: it opens the partitions, which may run the
+/// alignment, so a key that pass moves is read from the account's row rather
+/// than taken for absent.
+pub fn read_owner_aware_secret(
+    store: &CredentialStore,
+    user: i64,
+    key: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    let awaits = crate::user_partitions::filen_api_key_awaits_alignment(store, user, key)?;
+    #[cfg(test)]
+    if let Some(between) = BETWEEN_ALIGNMENT_CHECK_AND_READ.with(std::cell::Cell::get) {
+        between(store, user, key);
+    }
+    let value = crate::user_partitions::resolve_credential_for_user_owner_aware(store, user, key)?;
+    if value.is_none() && awaits {
+        return Err(FILEN_KEY_AWAITS_ALIGNMENT.to_string());
+    }
+    Ok(value)
+}
+
+/// A writer that runs between [`read_owner_aware_secret`]'s alignment check
+/// and its read (test only): an alignment that completes in between.
+#[cfg(test)]
+pub(crate) type BetweenCheckAndRead = fn(&CredentialStore, i64, &str);
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BETWEEN_ALIGNMENT_CHECK_AND_READ: std::cell::Cell<Option<BetweenCheckAndRead>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Why a duplicate whose source Filen API key still waits for its account's
+/// alignment was not made: the end of the copy's error, which names the key.
+pub const FILEN_KEY_AWAITS_ALIGNMENT: &str = "it is still in the shared vault, waiting to be moved to this account's own storage; unlock each account that has its own passphrase, then duplicate the profile again";
+
+/// True for a secret no writer gives a partition home: the OneDrive drive id
+/// and type are captured at connect into the shared vault unless an import or
+/// a relocation gave the account a row. Connections and exports read them from
 /// the account's row first, then the vault (`get_credential`,
 /// `resolve_active_credential` in the profile export), so a duplicate reads
 /// them the same way: the owner-aware reader would skip them for any account
 /// but the legacy owner and the copy would lose them.
 pub fn is_shared_vault_key(key: &str) -> bool {
-    [
-        "filen_api_key_",
-        "onedrive_drive_id_",
-        "onedrive_drive_type_",
-    ]
-    .iter()
-    .any(|prefix| key.starts_with(prefix))
+    ["onedrive_drive_id_", "onedrive_drive_type_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 /// The partition credential type a copied secret is written with, `None` for a
@@ -47,6 +86,8 @@ pub fn copied_secret_type(base: &str) -> Option<&'static str> {
         Some("oauth")
     } else if base == "aws_session_token" {
         Some("aws_session_token")
+    } else if base == "filen_api_key" {
+        Some("filen_api_key")
     } else if base == "proton_native_session" {
         Some("proton_native_session")
     } else if base == "jottacloud_refresh" {
@@ -86,6 +127,27 @@ pub fn remove_copied_secret(
     }
 }
 
+/// The base of `key`, a per-profile key of `profile_id` (`<base>_<profile_id>`),
+/// an OAuth token's included, whose key the OAuth runtime lowercases whole
+/// ([`crate::providers::oauth2::oauth_token_key`]).
+fn per_profile_key_base<'a>(key: &'a str, profile_id: &str) -> Option<&'a str> {
+    let suffix = format!("_{profile_id}");
+    key.strip_suffix(&suffix).or_else(|| {
+        key.starts_with("oauth_")
+            .then(|| key.strip_suffix(&suffix.to_lowercase()))
+            .flatten()
+    })
+}
+
+/// The per-profile key of `base` for `profile_id`, composed as its reader
+/// composes it: an OAuth token by [`crate::providers::oauth2::oauth_token_key`].
+fn per_profile_key(base: &str, profile_id: &str) -> String {
+    match base.strip_prefix("oauth_") {
+        Some(slug) => crate::providers::oauth2::oauth_token_key(slug, profile_id),
+        None => format!("{base}_{profile_id}"),
+    }
+}
+
 /// Copy the secrets named by `source_keys` (each `<base>_<source_id>`) onto
 /// `<base>_<target_id>`, all or nothing.
 ///
@@ -115,11 +177,10 @@ where
     Write: FnMut(&str, &str, &Zeroizing<String>) -> Result<(), String>,
     Remove: FnMut(&str, &str) -> Result<(), String>,
 {
-    let source_suffix = format!("_{source_id}");
     let mut copied = HashMap::new();
     let mut to_write = Vec::new();
     for source_key in source_keys {
-        let Some(base) = source_key.strip_suffix(&source_suffix) else {
+        let Some(base) = per_profile_key_base(&source_key, source_id) else {
             continue;
         };
         match read(&source_key) {
@@ -136,7 +197,7 @@ where
     }
     let mut written: Vec<(String, String)> = Vec::new();
     for (base, value) in to_write {
-        let target_key = format!("{base}_{target_id}");
+        let target_key = per_profile_key(&base, target_id);
         if let Err(error) = write(&base, &target_key, &value) {
             let mut left = Vec::new();
             if remove(&base, &target_key).is_err() {
@@ -172,6 +233,42 @@ mod tests {
 
     const SOURCE: &str = "srv_source";
     const TARGET: &str = "srv_copy";
+
+    /// A profile id with capitals: its OAuth token is read under the key the
+    /// OAuth runtime writes (lowercased whole) and copied under the key it
+    /// reads for the copy, while every other secret keeps the id as it is.
+    #[test]
+    fn a_mixed_case_profile_ids_oauth_token_is_copied_under_the_runtime_key() {
+        let entries = RefCell::new(BTreeMap::from([
+            ("oauth_dropbox_team".to_string(), "token".to_string()),
+            ("server_Team".to_string(), "password".to_string()),
+        ]));
+        let copied = copy_profile_secret_keys(
+            "Team",
+            "Crew",
+            crate::per_profile_vault_keys("Team", Some("dropbox")),
+            |key| Ok(entries.borrow().get(key).cloned().map(Zeroizing::new)),
+            |_, key, value| {
+                entries
+                    .borrow_mut()
+                    .insert(key.to_string(), value.to_string());
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(copied.get("oauth_dropbox"), Some(&true));
+        assert_eq!(copied.get("server"), Some(&true));
+        let entries = entries.borrow();
+        assert_eq!(
+            entries.get("oauth_dropbox_crew").map(String::as_str),
+            Some("token")
+        );
+        assert_eq!(
+            entries.get("server_Crew").map(String::as_str),
+            Some("password")
+        );
+    }
 
     fn keys(bases: &[&str]) -> Vec<String> {
         bases
@@ -360,7 +457,7 @@ mod tests {
         );
         assert_eq!(copied_secret_type("oauth__client_id"), None);
         assert_eq!(copied_secret_type("server"), None);
-        assert_eq!(copied_secret_type("filen_api_key"), None);
+        assert_eq!(copied_secret_type("filen_api_key"), Some("filen_api_key"));
     }
 
     #[test]
@@ -382,17 +479,14 @@ mod tests {
 
     #[test]
     fn only_keys_without_a_partition_home_are_read_from_the_shared_vault() {
-        for key in [
-            "filen_api_key_srv",
-            "onedrive_drive_id_srv",
-            "onedrive_drive_type_srv",
-        ] {
+        for key in ["onedrive_drive_id_srv", "onedrive_drive_type_srv"] {
             assert!(is_shared_vault_key(key), "{key}");
         }
         for key in [
             "server_srv",
             "server_modes_srv",
             "aws_session_token_srv",
+            "filen_api_key_srv",
             "oauth_google_srv",
             "jottacloud_refresh_srv",
             "aerocrypt_overlay_pw_srv",

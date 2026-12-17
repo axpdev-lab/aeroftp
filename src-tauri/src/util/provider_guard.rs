@@ -50,14 +50,6 @@ impl ProviderGuard {
             .as_mut()
     }
 
-    /// Borrow the provider immutably.
-    pub fn provider_ref(&self) -> &dyn StorageProvider {
-        self.provider
-            .as_ref()
-            .expect("ProviderGuard provider already taken")
-            .as_ref()
-    }
-
     /// Disconnect awaited-style. Prefer this when the caller explicitly
     /// wants to observe a disconnect failure or needs the socket released
     /// before the next operation.

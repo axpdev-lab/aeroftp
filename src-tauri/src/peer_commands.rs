@@ -727,20 +727,6 @@ pub async fn peer_send_knock(
         .await
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PeerSendActionParams {
-    /// The recipient's AeroFTP-ID.
-    pub recipient_afid: String,
-    /// A catalog action verb (the knock codes are the v1 verbs; the catalog is
-    /// extensible). Opaque to the backend, like a knock code.
-    pub verb: String,
-    /// Optional small structured payload (JSON) carrying the action's args.
-    pub payload: Option<serde_json::Value>,
-    /// When set, ties this action back to an earlier request (reply correlation).
-    pub correlation_id: Option<String>,
-}
-
 /// Start the standing receive loop (the Ricezione toggle = ON). Mints the
 /// identity if needed (the receive endpoint is seeded from it so friends can dial
 /// by AFID) and listens until [`peer_receiver_stop`]. Idempotent.

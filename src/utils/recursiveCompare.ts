@@ -157,6 +157,7 @@ export const adaptFileComparisons = (
 
         const row: CompareResultEntry = {
             baselineKey: fc.baseline_key ?? undefined,
+            ...(fc.recovery_fence_tokens?.length ? { recoveryFenceTokens: [...fc.recovery_fence_tokens] } : {}),
             name: basename(fc.relative_path),
             relativePath: fc.relative_path,
             leftRelativePath: (leftIsLocal ? fc.local_relative_path : fc.remote_relative_path) ?? undefined,

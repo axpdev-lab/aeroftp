@@ -21,8 +21,9 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { useDetectedBridgeConfigs, shortenConfigPath, orderBridgeSourcesByDetection } from '../hooks/useDetectedBridgeConfigs';
-import { announceStoredServerProfiles } from '../utils/serverProfileStore';
-import { accountChangeGeneration } from '../utils/userPartitions';
+import { announceStoredServerProfiles, announceServersImported } from '../utils/serverProfileStore';
+import { ImportSuccessOverlay, type ImportCounts } from './ImportSuccessOverlay';
+import { accountChangeGeneration, getUnlockStatus } from '../utils/userPartitions';
 import { ServerChecklistNoMatch, ServerChecklistSearch, ServerChecklistSummary, SelectShownButton, useServerChecklistFilter } from './ServerChecklistFilter';
 import { ImportSecurityReview, keptRelaxationId, type ImportedSecurity } from './ImportSecurityReview';
 
@@ -32,7 +33,9 @@ interface ExportImportDialogProps {
      * The account the `servers` list was read under, captured in that same
      * read. Sent with `serversJson` so the backend can refuse the export
      * (ACCOUNT_CHANGED, no file) when the active account changed since.
-     * Null/undefined for a pre-multi-user legacy list.
+     * Null/undefined for a pre-multi-user legacy list; an absent binding is
+     * refused before the write rather than falling back to the active
+     * account.
      */
     accountId?: number | null;
     /**
@@ -162,8 +165,12 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [success, setSuccess] = useState<string | null>(null);
-    // The close scheduled after a successful import; a new import or leaving
+    // The counts of a successful `.aeroftp` import, shown in the success
+    // overlay for a short pause before the dialog closes itself.
+    const [importSummary, setImportSummary] = useState<ImportCounts | null>(null);
+    // The close scheduled after a successful export; a new export or leaving
     // the dialog cancels it, so it never hides a later attempt's result.
+    // (An import closes through the success overlay instead.)
     const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     /** Cancel the close scheduled after a successful import, if any. */
     const cancelScheduledClose = () => {
@@ -251,6 +258,26 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
         }
         if (noneSelected) return;
 
+        // The export's secrets must come from the account that produced the
+        // profile list, not from whichever account is active when the write
+        // runs. `accountId` is that binding, captured by the caller when
+        // the list entered the dialog's state; the active account is read
+        // before the save picker opens and again after it closes, and any
+        // difference - including a switch another process already finished -
+        // refuses the export, like the import path's accountChangeGeneration
+        // check.
+        if (accountId === undefined) {
+            setError(t('settings.exportAccountUnbound'));
+            return;
+        }
+        const accountBefore = accountChangeGeneration();
+        const status = await getUnlockStatus().catch(() => null);
+        const activeId = status?.activeUserId ?? null;
+        if (accountChangeGeneration() !== accountBefore || activeId !== accountId) {
+            setError(t('settings.exportAccountChanged'));
+            return;
+        }
+
         // Open save dialog first
         const filePath = await pickSave({
             title: t('settings.exportServers'),
@@ -258,6 +285,14 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
             defaultPath: `aeroftp_backup_${new Date().toISOString().slice(0, 10)}.aeroftp`,
         });
         if (!filePath) return;
+        const statusAfter = await getUnlockStatus().catch(() => null);
+        if (
+            accountChangeGeneration() !== accountBefore ||
+            (statusAfter?.activeUserId ?? null) !== accountId
+        ) {
+            setError(t('settings.exportAccountChangedDuringSave'));
+            return;
+        }
 
         setLoading(true);
         setError(null);
@@ -288,8 +323,14 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
      */
     const handleChooseImportFile = async () => {
         // Before the picker opens: the user may stay in it longer than the
-        // close scheduled by a previous success.
+        // close scheduled by a previous success. The success overlay is
+        // cleared here too (before the await): cancelScheduledClose() does
+        // not cancel the overlay's own timer, and a picker left open past
+        // IMPORT_SUCCESS_CLOSE_DELAY_MS would let that timer close the dialog
+        // (CodeRabbit Minor on #1641). Clearing it unmounts the overlay, and
+        // its unmount cleanup clears the timer.
         cancelScheduledClose();
+        setImportSummary(null);
         const filePath = await pickFile({
             title: t('settings.importServers'),
             filters: [
@@ -366,7 +407,12 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
             announceStoredServerProfiles(result.stored, accountBefore);
             // A switch during the import brings its own re-read: this list is the
             // previous account's.
-            if (accountChangeGeneration() === accountBefore) onProfilesStored(result.stored);
+            if (accountChangeGeneration() === accountBefore) {
+                onProfilesStored(result.stored);
+                // Tell the My Servers list an import landed, so it drops any
+                // active filter and shows the new profiles at once.
+                announceServersImported();
+            }
             const count = (outcome: ImportedServer['importOutcome']) =>
                 result.servers.filter(s => s.importOutcome === outcome).length;
             const overwritten = count('overwritten');
@@ -396,7 +442,13 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
             if (warnings.length > 0) {
                 setImportWarning(warnings.join(' '));
             } else {
-                closeTimerRef.current = setTimeout(() => onClose(), 2500);
+                // No warning to read: show the real counts for a short pause
+                // (the overlay closes the dialog), instead of a bare message.
+                setImportSummary({
+                    imported: result.servers.length - overwritten,
+                    skipped: result.skipped.length,
+                    overwritten,
+                });
             }
         } catch (err) {
             const errStr = String(err);
@@ -423,6 +475,7 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
         setMode(null);
         setError(null);
         setSuccess(null);
+        setImportSummary(null);
         setPassword('');
         setConfirmPassword('');
         setImportFilePath(null);
@@ -1004,6 +1057,15 @@ export const ExportImportDialog: React.FC<ExportImportDialogProps> = ({ servers,
                     canAbort={guarded.canAbort}
                     onKeep={guarded.cancelConfirm}
                     onConfirm={guarded.confirmAndClose}
+                />
+            )}
+            {importSummary && (
+                <ImportSuccessOverlay
+                    counts={importSummary}
+                    onDone={() => {
+                        setImportSummary(null);
+                        onClose();
+                    }}
                 />
             )}
         </div>

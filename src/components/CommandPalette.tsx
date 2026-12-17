@@ -6,7 +6,7 @@ import { useTranslation } from '../i18n';
 import {
     Search, FolderPlus, Archive, FileText, Pencil, Settings, Bot,
     MessageSquare, History, Zap, FolderSync, Shield, Music,
-    Code, Terminal, FolderOpen, Globe, Plus, Layers, X
+    Code, Terminal, FolderOpen, Globe, Plus, Layers,
 } from 'lucide-react';
 
 export type CommandCategory = 'file' | 'ai' | 'navigation' | 'tools' | 'sync';

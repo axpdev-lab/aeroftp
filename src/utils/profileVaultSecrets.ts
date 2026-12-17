@@ -3,27 +3,6 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-// Base prefixes of the per-profile vault keys, kept for reference and for the
-// copy-result flag lookups below. The AUTHORITATIVE enumeration now lives in the
-// Rust `per_profile_vault_keys` (single source of truth shared by delete,
-// duplicate and export), reached through the `purge_profile_secrets` /
-// `copy_profile_secrets` commands so the GUI and CLI can never drift. Do not
-// delete/copy by iterating this list on the frontend: call the commands.
-export const PROFILE_VAULT_SECRET_PREFIXES = [
-  'server',
-  'server_modes',
-  'jottacloud_refresh',
-  'aerocrypt_overlay_pw',
-  'aerocrypt_overlay_salt',
-  'aerocrypt_overlay_keyfile_path',
-  'aerocrypt_overlay_config',
-  'filen_api_key',
-  'aws_session_token',
-  'onedrive_drive_id',
-  'onedrive_drive_type',
-  // OAuth token key is `oauth_<slug>_<id>`; the backend derives the slug.
-] as const;
-
 export type ProfileVaultSecretCopyResult = Record<string, boolean>;
 
 export const getCredentialWithRetry = async (account: string, maxRetries = 3): Promise<string> => {
@@ -69,17 +48,33 @@ export const copyProfileVaultSecrets = async (
   });
 
 /**
+ * What a profile purge did: the keys it removed, the keys it found but could
+ * not remove (they stay in the vault under the deleted profile's id), and the
+ * account whose next unlock closes the profile's native Proton Drive session,
+ * when that account was locked and could not read it (`null` otherwise, the
+ * usual case).
+ */
+export interface ProfileSecretsPurge {
+  removed: string[];
+  failed: string[];
+  protonSessionEndsAtUnlockOf: string | null;
+}
+
+/**
  * Remove EVERY vault secret scoped to a profile id so deleting a profile leaves
  * nothing behind. Delegates to the Rust `purge_profile_secrets` single source of
- * truth. `protocol` lets the backend derive the OAuth token key.
+ * truth. `protocol` lets the backend derive the OAuth token key. `expectedUserId`
+ * is the account whose list the profile left: its secrets are purged even when
+ * another account became active meanwhile (none given: the active account). A
+ * failure is the caller's to report: the profile itself is already removed by then.
  */
-export const deleteProfileVaultSecrets = async (
+export const deleteProfileVaultSecrets = (
   profileId: string,
   protocol?: string,
-): Promise<void> => {
-  try {
-    await invoke('purge_profile_secrets', { profileId, protocol: protocol ?? null });
-  } catch {
-    // Best-effort cleanup: a purge failure must not block the profile removal.
-  }
-};
+  expectedUserId?: number,
+): Promise<ProfileSecretsPurge> =>
+  invoke<ProfileSecretsPurge>('purge_profile_secrets', {
+    profileId,
+    protocol: protocol ?? null,
+    expectedUserId: expectedUserId ?? null,
+  });

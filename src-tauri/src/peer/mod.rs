@@ -204,34 +204,6 @@ fn resolve_discovery_mode() -> DiscoveryMode {
     }
 }
 
-/// Publish a local directory as a persistent, encrypted, versioned P2P drive on
-/// the dev/pairing-secret key path (the WI-1/WI-2 gate path: drive_key =
-/// HKDF(secret, namespace)). Prints the DocTicket and stays alive until the
-/// engine returns. `secret_b64` is a base64url (no pad) pairing secret.
-///
-/// WI-4d CLI seam: the `aeroftp peer publish` verb will call this.
-pub async fn publish_drive_dev(
-    dir: String,
-    secret_b64: &str,
-    store: Option<String>,
-    republish_after: u64,
-    republish_count: u64,
-    custom_relay_urls: Option<Vec<String>>,
-) -> anyhow::Result<()> {
-    let secret = aeroftp_peer_l0::decode_secret(secret_b64)?;
-    run_docs_publish(
-        "hello.txt".to_string(),
-        Some(dir),
-        republish_after,
-        republish_count,
-        store,
-        endpoint_config(custom_relay_urls),
-        PublishKey::DevSecret(secret),
-        None, // dev path does not custody a namespace back to a caller
-    )
-    .await
-}
-
 /// Publish a local directory as a CAPABILITY-path drive (WI-4d): the blobs are E2EE'd with a per-drive
 /// RANDOM `content_key` the caller minted (and will custody in the vault keyed by the returned
 /// namespace). No tokens are sealed here — granting is a separate `peer grant` verb. The drive's
@@ -295,31 +267,6 @@ pub async fn replicate_drive_cap(
         endpoint_config(custom_relay_urls),
         ReplicateKey::Content(content_key),
         on_status,
-    )
-    .await
-}
-
-/// Replicate a P2P drive from a DocTicket into `out` on the dev/pairing-secret
-/// key path. With `watch_secs > 0` it keeps converging on later versions.
-///
-/// WI-4d CLI seam: the `aeroftp peer replicate` verb will call this.
-pub async fn replicate_drive_dev(
-    ticket: String,
-    out: String,
-    secret_b64: &str,
-    watch_secs: u64,
-    store: Option<String>,
-    custom_relay_urls: Option<Vec<String>>,
-) -> anyhow::Result<()> {
-    let secret = aeroftp_peer_l0::decode_secret(secret_b64)?;
-    run_docs_replicate(
-        ticket,
-        Some(out),
-        watch_secs,
-        store,
-        endpoint_config(custom_relay_urls),
-        ReplicateKey::DevSecret(secret),
-        None,
     )
     .await
 }
@@ -429,18 +376,8 @@ where
 }
 
 /// Send a one-shot file over the shared identity endpoint (reuses the receiver's
-/// endpoint when one is running). See [`build_identity_endpoint`].
-pub async fn send_on_endpoint(
-    ep: &aeroftp_peer_l0::PeerEndpoint,
-    recipient_afid: &str,
-    my_secret: &[u8],
-    file_path: &str,
-) -> anyhow::Result<()> {
-    aeroftp_peer_l0::send::send_on_endpoint(ep, recipient_afid, my_secret, file_path).await
-}
-
-/// Like [`send_on_endpoint`] but reports byte progress via `progress`, for the GUI
-/// dialog's live bar when the send reuses the standing receiver endpoint.
+/// endpoint when one is running), reporting byte progress via `progress` for the
+/// GUI dialog's live bar. See [`build_identity_endpoint`].
 pub async fn send_on_endpoint_with_progress(
     ep: &aeroftp_peer_l0::PeerEndpoint,
     recipient_afid: &str,
@@ -459,7 +396,7 @@ pub async fn send_on_endpoint_with_progress(
 }
 
 /// Send a knock (predefined-code signal, no file) over the shared identity
-/// endpoint. Companion to [`send_on_endpoint`].
+/// endpoint. Companion to [`send_on_endpoint_with_progress`].
 pub async fn send_knock_on_endpoint(
     ep: &aeroftp_peer_l0::PeerEndpoint,
     recipient_afid: &str,

@@ -317,6 +317,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
         let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: c_path is a CString built from the tempdir fifo path, NUL-terminated and alive for the call; 0o600 is a plain mode value.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let err = PinnedSource::pin(&fifo.to_string_lossy(), "local_path", allow).unwrap_err();
         assert!(err.to_string().contains("not a regular file"), "{err}");
@@ -371,6 +372,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("pipe");
         let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: c_path is a CString built from the tempdir fifo path, NUL-terminated and alive for the call; 0o600 is a plain mode value.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let (sender, receiver) = std::sync::mpsc::channel();
         let path = fifo.to_string_lossy().to_string();

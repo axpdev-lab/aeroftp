@@ -841,6 +841,119 @@ impl OneDriveProvider {
         Ok(response)
     }
 
+    /// The ids of the item's permissions that are sharing links.
+    async fn link_permission_ids(&self, item_id: &str) -> Result<Vec<String>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Permission {
+            id: String,
+            #[serde(default)]
+            link: Option<serde_json::Value>,
+        }
+        #[derive(Deserialize)]
+        struct Permissions {
+            #[serde(default)]
+            value: Vec<Permission>,
+            #[serde(default, rename = "@odata.nextLink")]
+            next: Option<String>,
+        }
+        let response = self
+            .client
+            .get(format!("{}/permissions", self.api_item(item_id)))
+            .header(AUTHORIZATION, self.auth_header().await?)
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ProviderError::Other(format!(
+                "Failed to read the item's share links: {status}"
+            )));
+        }
+        let page: Permissions = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::Other(format!("Failed to parse response: {}", e)))?;
+        // Part of the links cannot say a link is new.
+        if page.next.is_some() {
+            return Err(ProviderError::Other(
+                "OneDrive listed the item's share links only in part, so no restricted link is made"
+                    .to_string(),
+            ));
+        }
+        Ok(page
+            .value
+            .into_iter()
+            .filter(|permission| permission.link.is_some())
+            .map(|permission| permission.id)
+            .collect())
+    }
+
+    /// Whether permission `permission_id` of the item has a password, and
+    /// its expiry, as Graph states them when the permission is read.
+    async fn link_permission_settings(
+        &self,
+        item_id: &str,
+        permission_id: &str,
+    ) -> Result<(Option<bool>, Option<String>), ProviderError> {
+        #[derive(Deserialize)]
+        struct Permission {
+            #[serde(default, rename = "hasPassword")]
+            has_password: Option<bool>,
+            #[serde(default, rename = "expirationDateTime")]
+            expiration: Option<String>,
+        }
+        // An id can be base64 (`+`, `/`, `=`): one path segment, encoded.
+        let response = self
+            .client
+            .get(format!(
+                "{}/permissions/{}",
+                self.api_item(item_id),
+                urlencoding::encode(permission_id)
+            ))
+            .header(AUTHORIZATION, self.auth_header().await?)
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::Other(format!(
+                "Failed to read the share link: {}",
+                response.status()
+            )));
+        }
+        let permission: Permission = response
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::Other(format!("Failed to parse response: {}", e)))?;
+        Ok((permission.has_password, permission.expiration))
+    }
+
+    /// Remove permission `permission_id` of the item.
+    async fn remove_link_permission(
+        &self,
+        item_id: &str,
+        permission_id: &str,
+    ) -> Result<(), ProviderError> {
+        // An id can be base64 (`+`, `/`, `=`): one path segment, encoded.
+        let response = self
+            .client
+            .delete(format!(
+                "{}/permissions/{}",
+                self.api_item(item_id),
+                urlencoding::encode(permission_id)
+            ))
+            .header(AUTHORIZATION, self.auth_header().await?)
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(ProviderError::Other(format!(
+                "Failed to remove the share link: {}",
+                response.status()
+            )));
+        }
+        Ok(())
+    }
+
     fn api_item(&self, item_id: &str) -> String {
         if item_id == "root" {
             format!("{}/me/drive/root", self.graph_api())
@@ -2454,14 +2567,26 @@ impl StorageProvider for OneDriveProvider {
             "type": link_type,
             "scope": self.effective_link_scope(),
         });
-        if let Some(secs) = options.expires_in_secs {
-            let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
+        let deadline = match options.expires_in_secs {
+            Some(secs) => Some(super::share_link_deadline(chrono::Utc::now(), secs)?),
+            None => None,
+        };
+        if let Some(deadline) = deadline {
             body["expirationDateTime"] =
-                serde_json::Value::String(expires_at.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                serde_json::Value::String(deadline.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         }
         if let Some(ref pw) = options.password {
             body["password"] = serde_json::json!(pw);
         }
+        // `createLink` hands back a link of the same type and scope the item
+        // has already: the links it has before are known, so one that comes
+        // back without what was asked is removed only if this call made it.
+        let restricted = options.password.is_some() || deadline.is_some();
+        let before = if restricted {
+            Some(self.link_permission_ids(&item_id).await?)
+        } else {
+            None
+        };
 
         let response = self
             .client
@@ -2477,10 +2602,15 @@ impl StorageProvider for OneDriveProvider {
 
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
+            // Graph can repeat the password it refused.
+            let sent: Vec<String> = options.password.iter().cloned().collect();
+            let shown = match super::json_reply_without_sent_values(&text, &sent) {
+                Some(shown) => sanitize_api_error(&shown),
+                None => super::reply_with_a_sent_value(text.len()),
+            };
             return Err(ProviderError::Other(format!(
                 "Failed to create share link: {} - {}",
-                status,
-                sanitize_api_error(&text)
+                status, shown
             )));
         }
 
@@ -2491,7 +2621,13 @@ impl StorageProvider for OneDriveProvider {
         }
         #[derive(Deserialize)]
         struct CreateLinkResponse {
+            #[serde(default)]
+            id: Option<String>,
             link: Link,
+            #[serde(default, rename = "hasPassword")]
+            has_password: Option<bool>,
+            #[serde(default, rename = "expirationDateTime")]
+            expiration: Option<String>,
         }
 
         let result: CreateLinkResponse = response
@@ -2504,11 +2640,79 @@ impl StorageProvider for OneDriveProvider {
             .web_url
             .ok_or_else(|| ProviderError::Other("No share URL in response".to_string()))?;
 
-        info!("Created share link for {}: {}", path, url);
+        // A permission the item had before is a link Graph gave back: its
+        // password, if it has one, is the old one, and Graph shows no
+        // password, so the one sent is not confirmed.
+        // Graph answers `201 Created` for a link it made and `200 OK` for one
+        // the item had: a link another client made after the item's links
+        // were read is not in `before`, and still answers 200.
+        let reused = status != reqwest::StatusCode::CREATED
+            || matches!((&result.id, &before), (Some(id), Some(before)) if before.contains(id));
+        // A link handed out is one whose restrictions Graph states. When the
+        // answer to a new link leaves one out, the permission is read back;
+        // a setting neither states is not taken as applied.
+        let (mut has_password, mut expiration) = (result.has_password, result.expiration);
+        let unstated = (options.password.is_some() && has_password.is_none())
+            || (deadline.is_some() && expiration.is_none());
+        if unstated && !reused {
+            if let Some(id) = &result.id {
+                // Both settings from the one permission read: a password the
+                // answer stated is not paired with an expiry only the
+                // permission states, and a permission that contradicts the
+                // answer is the one taken.
+                if let Ok(stated) = self.link_permission_settings(&item_id, id).await {
+                    (has_password, expiration) = stated;
+                }
+            }
+        }
+        // What Graph states against what was asked: no password, an expiry
+        // later than asked (with a minute of slack) or already past.
+        let expiry = expiration
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok());
+        let missing = if options.password.is_some() && has_password == Some(false) {
+            Some("the password")
+        } else if options.password.is_some() && reused {
+            Some("a password it is known to carry")
+        } else if deadline.is_some() && reused && expiration.is_none() {
+            // A link the item had keeps its own expiry, not the one sent:
+            // one Graph does not state may be none at all, a link that
+            // outlives the deadline asked for.
+            Some("an expiry it is known to carry")
+        } else if options.password.is_some() && has_password.is_none() {
+            Some("a password it states")
+        } else if deadline.is_some() && expiration.is_none() {
+            Some("an expiry it states")
+        } else if deadline.is_some_and(|deadline| {
+            expiration.is_some()
+                && !expiry.is_some_and(|at| {
+                    at <= deadline + chrono::Duration::seconds(60) && at > chrono::Utc::now()
+                })
+        }) {
+            Some("the expiry")
+        } else {
+            None
+        };
+        if let Some(missing) = missing {
+            let outcome = match (&result.id, reused) {
+                (Some(id), false) => match self.remove_link_permission(&item_id, id).await {
+                    Ok(()) => "it was removed again",
+                    Err(_) => "removing it failed too, so remove it in OneDrive",
+                },
+                (Some(_), true) => "it is a link the file had already, left in place for its recipients, so check its settings in OneDrive",
+                (None, _) => "OneDrive gives no id to tell whether the link is new, so it was left in place; check it in OneDrive",
+            };
+            return Err(ProviderError::Other(format!(
+                "OneDrive gave the share link without {missing}; {outcome}"
+            )));
+        }
+
+        info!("Created share link for {}", path);
         Ok(ShareLinkResult {
             url,
             password: None,
-            expires_at: None,
+            // Asked for, an expiry is handed out only as Graph states it.
+            expires_at: expiry.map(|at| at.to_rfc3339()),
         })
     }
 
@@ -3595,6 +3799,352 @@ mod tests {
         provider.api_origin_override = Some(format!("http://{addr}"));
         provider.test_access_token = Some("t".to_string());
         (provider, patches)
+    }
+
+    /// A share link is handed out only when what Graph states of it holds
+    /// what was asked: a link it states has no password, or an expiry later
+    /// than asked, is withheld, and removed only when this call made it (a
+    /// link the item had before is left to its recipients). A setting Graph
+    /// leaves out of a link this call made is read back from the permission,
+    /// and one the permission does not state either is not taken as applied;
+    /// on a link the item had, a password or an expiry Graph does not state is
+    /// not the one sent. A refusal does not repeat the password sent.
+    #[tokio::test]
+    async fn a_onedrive_link_is_handed_out_only_as_graph_states_it() {
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let deleted: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = Arc::clone(&deleted);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let method = req.method().clone();
+                    let path = req.uri().path().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 16).await.unwrap();
+                    let sent: serde_json::Value =
+                        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                    // Graph's 201 for a link it made, 200 for one the item has.
+                    let link = |id: &str, extra: serde_json::Value| {
+                        let mut answer = serde_json::json!({
+                            "id": id, "link": {"webUrl": format!("https://1drv.ms/u/{id}")}
+                        });
+                        for (key, value) in extra.as_object().unwrap() {
+                            answer[key] = value.clone();
+                        }
+                        let status = if id.starts_with("NEW") {
+                            axum::http::StatusCode::CREATED
+                        } else {
+                            axum::http::StatusCode::OK
+                        };
+                        (status, axum::Json(answer)).into_response()
+                    };
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/v1.0/me/drive/root:/a.txt") => axum::Json(serde_json::json!({
+                            "id": "A", "name": "a.txt", "size": 3, "file": {},
+                            "parentReference": { "path": "/drive/root:" },
+                        }))
+                        .into_response(),
+                        ("GET", "/v1.0/me/drive/items/A/permissions") => {
+                            axum::Json(serde_json::json!({"value": [
+                                {"id": "OLD", "link": {"webUrl": "https://1drv.ms/u/OLD"}},
+                                {"id": "owner", "roles": ["owner"]}
+                            ]}))
+                            .into_response()
+                        }
+                        // The permission read back: what Graph states of it.
+                        ("GET", reading)
+                            if reading.starts_with("/v1.0/me/drive/items/A/permissions/") =>
+                        {
+                            let id = reading.rsplit('/').next().unwrap_or_default();
+                            axum::Json(match id {
+                                "NEW2" => serde_json::json!({"id": id, "hasPassword": true}),
+                                // Contradicts the answer's password.
+                                "NEW8" => serde_json::json!({
+                                    "id": id,
+                                    "hasPassword": false,
+                                    "expirationDateTime": (chrono::Utc::now()
+                                        + chrono::Duration::minutes(59))
+                                    .to_rfc3339()
+                                }),
+                                "NEW5" => serde_json::json!({
+                                    "id": id,
+                                    "expirationDateTime": (chrono::Utc::now()
+                                        + chrono::Duration::hours(4)
+                                        - chrono::Duration::minutes(1))
+                                    .to_rfc3339()
+                                }),
+                                _ => serde_json::json!({"id": id}),
+                            })
+                            .into_response()
+                        }
+                        ("POST", "/v1.0/me/drive/items/A/createLink") => {
+                            match sent["password"].as_str() {
+                                Some("echo-long-secret") => (
+                                    axum::http::StatusCode::BAD_REQUEST,
+                                    r#"{"error":{"code":"invalidRequest","message":"Password echo-long-secret is too weak"}}"#,
+                                )
+                                    .into_response(),
+                                Some("new-without-pw") => {
+                                    link("NEW", serde_json::json!({"hasPassword": false}))
+                                }
+                                Some("old-without-pw") => {
+                                    link("OLD", serde_json::json!({"hasPassword": false}))
+                                }
+                                // Stated only when the permission is read.
+                                Some("unstated-pw") => link("NEW2", serde_json::json!({})),
+                                // The answer states the password, the
+                                // permission read back says none.
+                                Some("contra-pw") => link("NEW8", serde_json::json!({"hasPassword": true})),
+                                // Stated neither in the answer nor read back.
+                                Some("never-stated-pw") => link("NEW6", serde_json::json!({})),
+                                // A link another client made after the
+                                // item's links were read: not in them, 200.
+                                Some("raced-without-pw") => {
+                                    link("RACED", serde_json::json!({"hasPassword": false}))
+                                }
+                                // The link the item had, protected by its
+                                // old password.
+                                Some("old-with-pw") => {
+                                    link("OLD", serde_json::json!({"hasPassword": true}))
+                                }
+                                Some("no-id-without-pw") => axum::Json(serde_json::json!({
+                                    "link": {"webUrl": "https://1drv.ms/u/NOID"},
+                                    "hasPassword": false
+                                }))
+                                .into_response(),
+                                Some(_) => link("NEW3", serde_json::json!({"hasPassword": true})),
+                                // The hours asked for pick the answer.
+                                None => match sent["expirationDateTime"]
+                                    .as_str()
+                                    .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                                    .map(|at| {
+                                        ((at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                                            .num_minutes()
+                                            + 30)
+                                            / 60
+                                    }) {
+                                    // The link the item had, its expiry
+                                    // not stated.
+                                    Some(2) => link("OLD", serde_json::json!({})),
+                                    // Another client's link, answered 200,
+                                    // its expiry not stated.
+                                    Some(3) => link("RACED", serde_json::json!({})),
+                                    // A link this call made, its expiry
+                                    // stated when the permission is read.
+                                    Some(4) => link("NEW5", serde_json::json!({})),
+                                    // A link this call made whose expiry
+                                    // Graph states nowhere.
+                                    Some(6) => link("NEW7", serde_json::json!({})),
+                                    // A 201 naming a link the item had:
+                                    // its id says it is not new.
+                                    Some(5) => (
+                                        axum::http::StatusCode::CREATED,
+                                        axum::Json(serde_json::json!({
+                                            "id": "OLD",
+                                            "link": {"webUrl": "https://1drv.ms/u/OLD"}
+                                        })),
+                                    )
+                                        .into_response(),
+                                    _ => link(
+                                        "NEW4",
+                                        serde_json::json!({"expirationDateTime": "2099-01-01T00:00:00Z"}),
+                                    ),
+                                },
+                            }
+                        }
+                        ("DELETE", deleting) => {
+                            seen.lock().unwrap().push(deleting.to_string());
+                            axum::http::StatusCode::NO_CONTENT.into_response()
+                        }
+                        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = test_provider();
+        provider.connected = true;
+        provider.api_origin_override = Some(format!("http://{addr}"));
+        provider.test_access_token = Some("t".to_string());
+        let with = |password: &str| ShareLinkOptions {
+            password: Some(password.into()),
+            ..Default::default()
+        };
+
+        let err = provider
+            .create_share_link("/a.txt", with("echo-long-secret"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("echo-long-secret"), "{err}");
+        assert!(err.contains("400"), "{err}");
+
+        let err = provider
+            .create_share_link("/a.txt", with("new-without-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("without the password") && err.contains("removed again"),
+            "{err}"
+        );
+        assert_eq!(
+            deleted.lock().unwrap().clone(),
+            vec!["/v1.0/me/drive/items/A/permissions/NEW".to_string()]
+        );
+
+        let err = provider
+            .create_share_link("/a.txt", with("old-without-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(deleted.lock().unwrap().len(), 1, "the old link stays");
+
+        // A link the item had comes back protected: by its old password,
+        // not the one sent, so it is not handed out, and stays.
+        let err = provider
+            .create_share_link("/a.txt", with("old-with-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("known to carry") && err.contains("left in place"),
+            "{err}"
+        );
+        // A link Graph answers with 200 is not this call's, though the
+        // links read before do not hold it: it stays.
+        let err = provider
+            .create_share_link("/a.txt", with("raced-without-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("left in place"), "{err}");
+        assert_eq!(
+            deleted.lock().unwrap().len(),
+            1,
+            "another client's link stays"
+        );
+        // Without an id nothing says the link is new: it is not removed.
+        let err = provider
+            .create_share_link("/a.txt", with("no-id-without-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gives no id"), "{err}");
+        assert_eq!(deleted.lock().unwrap().len(), 1, "nothing more removed");
+
+        let expiring = ShareLinkOptions {
+            expires_in_secs: Some(3600),
+            ..Default::default()
+        };
+        let err = provider
+            .create_share_link("/a.txt", expiring)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("without the expiry"), "{err}");
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW4")
+        );
+        let expiring_in = |hours: u64| ShareLinkOptions {
+            expires_in_secs: Some(hours * 3600),
+            ..Default::default()
+        };
+        // A link the item had (answered 200, or 201 under an id it had), or
+        // another client's answered 200, with no expiry stated may be
+        // permanent: not handed out, and it stays.
+        for hours in [2, 3, 5] {
+            let err = provider
+                .create_share_link("/a.txt", expiring_in(hours))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("an expiry it is known to carry") && err.contains("left in place"),
+                "{hours}h: {err}"
+            );
+        }
+        assert_eq!(deleted.lock().unwrap().len(), 2, "those links stay");
+        // A link this call made whose answer leaves the expiry out is read
+        // back: handed out with the expiry the permission states.
+        let made = provider
+            .create_share_link("/a.txt", expiring_in(4))
+            .await
+            .unwrap();
+        assert!(made.url.ends_with("/NEW5"), "{}", made.url);
+        assert!(
+            made.expires_at.is_some(),
+            "the expiry read back is the link's"
+        );
+        // Stated nowhere, the expiry is not taken as applied: the link this
+        // call made is removed again.
+        let err = provider
+            .create_share_link("/a.txt", expiring_in(6))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("an expiry it states") && err.contains("removed again"),
+            "{err}"
+        );
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW7")
+        );
+        let err = provider
+            .create_share_link("/a.txt", with("never-stated-pw"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("a password it states") && err.contains("removed again"),
+            "{err}"
+        );
+        assert!(!err.contains("never-stated-pw"), "{err}");
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW6")
+        );
+
+        for password in ["unstated-pw", "kept-pw"] {
+            let made = provider
+                .create_share_link("/a.txt", with(password))
+                .await
+                .unwrap();
+            assert!(
+                made.url.starts_with("https://1drv.ms/u/NEW"),
+                "{}",
+                made.url
+            );
+        }
+        assert_eq!(deleted.lock().unwrap().len(), 4);
+
+        // The permission read back is one snapshot: its "no password"
+        // stands against the answer's password, and the new link goes.
+        let err = provider
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    password: Some("contra-pw".into()),
+                    expires_in_secs: Some(3600),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("without the password") && err.contains("removed again"),
+            "{err}"
+        );
+        assert_eq!(
+            deleted.lock().unwrap().last().map(String::as_str),
+            Some("/v1.0/me/drive/items/A/permissions/NEW8")
+        );
     }
 
     /// A cached shortcut read again and found pointing at another target, or

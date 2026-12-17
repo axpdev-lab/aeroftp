@@ -72,6 +72,7 @@ struct ComGuard {
 
 impl ComGuard {
     fn new() -> Result<Self, ProviderError> {
+        // SAFETY: None is a valid null outer IUnknown and COINIT_MULTITHREADED is a valid apartment model; the HRESULT is checked before use.
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         // S_OK (0) or S_FALSE (1) = success; RPC_E_CHANGED_MODE (0x80010106) means
         // already initialized with a different model: still usable for our calls.
@@ -91,6 +92,7 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.initialized {
+            // SAFETY: CoUninitialize runs only when this guard recorded a successful CoInitializeEx, so init is balanced on this thread.
             unsafe { CoUninitialize() };
         }
     }
@@ -127,6 +129,7 @@ fn propvar_to_string(pv: &PROPVARIANT) -> Option<String> {
 }
 
 fn create_values() -> Result<IPortableDeviceValues, ProviderError> {
+    // SAFETY: PortableDeviceValues is a static CLSID, None means no aggregation, and COM is initialized on the calling thread.
     unsafe {
         CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| map_com(e, "create IPortableDeviceValues"))
@@ -134,6 +137,7 @@ fn create_values() -> Result<IPortableDeviceValues, ProviderError> {
 }
 
 fn create_key_collection() -> Result<IPortableDeviceKeyCollection, ProviderError> {
+    // SAFETY: PortableDeviceKeyCollection is a static CLSID, None means no aggregation, and COM is initialized on the calling thread.
     unsafe {
         CoCreateInstance(&PortableDeviceKeyCollection, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| map_com(e, "create IPortableDeviceKeyCollection"))
@@ -141,6 +145,7 @@ fn create_key_collection() -> Result<IPortableDeviceKeyCollection, ProviderError
 }
 
 fn create_propvar_collection() -> Result<IPortableDevicePropVariantCollection, ProviderError> {
+    // SAFETY: PortableDevicePropVariantCollection is a static CLSID, None means no aggregation, and COM is initialized on the calling thread.
     unsafe {
         CoCreateInstance(
             &PortableDevicePropVariantCollection,
@@ -152,6 +157,7 @@ fn create_propvar_collection() -> Result<IPortableDevicePropVariantCollection, P
 }
 
 fn create_manager() -> Result<IPortableDeviceManager, ProviderError> {
+    // SAFETY: PortableDeviceManager is a static CLSID, None means no aggregation, and COM is initialized on the calling thread.
     unsafe {
         CoCreateInstance(&PortableDeviceManager, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| map_com(e, "create IPortableDeviceManager"))
@@ -160,6 +166,7 @@ fn create_manager() -> Result<IPortableDeviceManager, ProviderError> {
 
 fn create_device() -> Result<IPortableDevice, ProviderError> {
     // FTM (free-threaded marshaler) form is safer across spawn_blocking threads.
+    // SAFETY: PortableDeviceFTM is a static CLSID, None means no aggregation, and COM is initialized on the calling thread.
     unsafe {
         CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| map_com(e, "create IPortableDevice"))
@@ -168,6 +175,7 @@ fn create_device() -> Result<IPortableDevice, ProviderError> {
 
 fn client_info_values() -> Result<IPortableDeviceValues, ProviderError> {
     let values = create_values()?;
+    // SAFETY: values is a live object just returned by create_values; all keys are statics and all string values live for their calls.
     unsafe {
         values
             .SetStringValue(&WPD_CLIENT_NAME, w!("AeroFTP"))
@@ -199,6 +207,7 @@ fn device_string_prop(
         *mut u32,
     ) -> windows::core::Result<()>,
 ) -> Option<String> {
+    // SAFETY: pnp_id lives for the call; the sizing call passes a null buffer, then a vec sized to the reported length, with len as a live out-param.
     unsafe {
         let mut len = 0u32;
         let _ = getter(manager, PCWSTR(pnp_id.as_ptr()), PWSTR::null(), &mut len);
@@ -228,6 +237,7 @@ fn device_string_prop(
 
 fn list_pnp_devices_locked() -> Result<Vec<MtpDeviceInfo>, ProviderError> {
     let manager = create_manager()?;
+    // SAFETY: manager is live just after creation and COM is initialized on this thread; its PWSTR outputs are freed exactly once below.
     unsafe {
         let _ = manager.RefreshDeviceList();
         let mut count = 0u32;
@@ -314,6 +324,7 @@ fn open_device_locked(device_id: &str) -> Result<(IPortableDevice, String), Prov
     let device = create_device()?;
     let client = client_info_values()?;
     let h_id = HSTRING::from(device_id);
+    // SAFETY: device and client are live owned values and h_id is a live HSTRING naming the already-verified device.
     unsafe {
         device
             .Open(&h_id, &client)
@@ -323,6 +334,7 @@ fn open_device_locked(device_id: &str) -> Result<(IPortableDevice, String), Prov
 }
 
 fn content_of(device: &IPortableDevice) -> Result<IPortableDeviceContent, ProviderError> {
+    // SAFETY: device is a live owned COM interface and the caller holds it for the duration of the call.
     unsafe {
         device
             .Content()
@@ -333,6 +345,7 @@ fn content_of(device: &IPortableDevice) -> Result<IPortableDeviceContent, Provid
 fn properties_of(
     content: &IPortableDeviceContent,
 ) -> Result<IPortableDeviceProperties, ProviderError> {
+    // SAFETY: content is a live owned COM interface and the caller holds it for the duration of the call.
     unsafe {
         content
             .Properties()
@@ -346,6 +359,7 @@ fn get_string_prop(
     key: &PROPERTYKEY,
 ) -> Option<String> {
     let keys = create_key_collection().ok()?;
+    // SAFETY: keys was just created, key is a static, object_id is the caller's live HSTRING, and the returned PWSTR is freed once here.
     unsafe {
         keys.Add(key).ok()?;
         let values = props.GetValues(object_id, &keys).ok()?;
@@ -362,6 +376,7 @@ fn get_u64_prop(
     key: &PROPERTYKEY,
 ) -> Option<u64> {
     let keys = create_key_collection().ok()?;
+    // SAFETY: keys was just created, key is a static, and object_id is the caller's live HSTRING for GetValues.
     unsafe {
         keys.Add(key).ok()?;
         let values = props.GetValues(object_id, &keys).ok()?;
@@ -375,6 +390,7 @@ fn get_guid_prop(
     key: &PROPERTYKEY,
 ) -> Option<windows::core::GUID> {
     let keys = create_key_collection().ok()?;
+    // SAFETY: keys was just created, key is a static, and object_id is the caller's live HSTRING for GetValues.
     unsafe {
         keys.Add(key).ok()?;
         let values = props.GetValues(object_id, &keys).ok()?;
@@ -386,11 +402,13 @@ fn get_guid_prop(
 /// Collection/setup failures abort discovery; unreadable or malformed entries
 /// are skipped, and a missing display name gets a storage-ID-based fallback.
 fn list_storages_on(device: &IPortableDevice) -> Result<Vec<MtpStorage>, ProviderError> {
+    // SAFETY: device is the live owned interface passed in and COM is initialized on this thread.
     let caps = unsafe {
         device
             .Capabilities()
             .map_err(|e| map_com(e, "IPortableDevice::Capabilities"))?
     };
+    // SAFETY: caps is live just after creation and WPD_FUNCTIONAL_CATEGORY_STORAGE is a static key that lives for the call.
     let objects = unsafe {
         caps.GetFunctionalObjects(&WPD_FUNCTIONAL_CATEGORY_STORAGE)
             .map_err(|e| map_com(e, "GetFunctionalObjects STORAGE"))?
@@ -404,6 +422,7 @@ fn list_storages_on(device: &IPortableDevice) -> Result<Vec<MtpStorage>, Provide
     // are derived from `&raw mut`, which coerces to the same `*const` without
     // creating a shared reference to storage the callee will mutate.
     let mut count = 0u32;
+    // SAFETY: count is a live local u32 and &raw mut derives the out-pointer without a shared borrow of storage the callee writes.
     unsafe {
         objects
             .GetCount(&raw mut count)
@@ -413,6 +432,7 @@ fn list_storages_on(device: &IPortableDevice) -> Result<Vec<MtpStorage>, Provide
     let mut out = Vec::new();
     for i in 0..count {
         let mut pv = PROPVARIANT::new();
+        // SAFETY: i is below the count returned by GetCount and pv is a fresh live PROPVARIANT::new() out-param on the stack.
         if unsafe { objects.GetAt(i, &raw mut pv) }.is_err() {
             continue;
         }
@@ -470,6 +490,7 @@ fn list_objects_on(
     let props = properties_of(&content)?;
     let h_parent = HSTRING::from(parent_id.as_str());
 
+    // SAFETY: content is live, h_parent is a live HSTRING, flags 0 and the null optional filter are valid EnumObjects arguments.
     let enumerator: IEnumPortableDeviceObjectIDs = unsafe {
         content
             .EnumObjects(0, &h_parent, None)
@@ -480,6 +501,7 @@ fn list_objects_on(
     loop {
         let mut batch = [PWSTR::null(); 32];
         let mut fetched = 0u32;
+        // SAFETY: enumerator is live; batch is a live 32-slot array of null PWSTRs and fetched is a live out-param, both valid for one Next call.
         let hr = unsafe { enumerator.Next(&mut batch, &mut fetched) };
         let mut operation_error = hr.ok().err().map(|e| {
             ProviderError::ConnectionFailed(format!(
@@ -491,7 +513,9 @@ fn list_objects_on(
             return super::backend::checked_object_listing(out, operation_error);
         }
         for slot in batch.iter().take(fetched as usize) {
+            // SAFETY: slot is within the fetched count, so it holds a COM-allocated PWSTR from Next (or null, which the helper handles).
             let obj_id = unsafe { pwstr_to_string(*slot) };
+            // SAFETY: slot holds that same Next-allocated PWSTR, already read on the line above, and it is freed here exactly once.
             unsafe { free_pwstr(*slot) };
             let Some(obj_id) = obj_id else {
                 if operation_error.is_none() {
@@ -552,6 +576,7 @@ fn copy_stream_to_file(
     let mut transferred = 0u64;
     loop {
         let mut read = 0u32;
+        // SAFETY: buf is a live 64 KiB buffer passed with its true length, read is a live out-param, and stream is the caller's live interface.
         let hr = unsafe {
             stream.Read(
                 buf.as_mut_ptr() as *mut _,
@@ -596,6 +621,7 @@ fn copy_file_to_stream(
             break;
         }
         let mut written = 0u32;
+        // SAFETY: n bytes were just read into the live buf, so buf.as_ptr() with length n is valid; written is a live out-param and stream is live.
         let hr = unsafe { stream.Write(buf.as_ptr() as *const _, n as u32, Some(&mut written)) };
         if hr.is_err() || written as usize != n {
             return Err(ProviderError::TransferFailed(format!(
@@ -607,6 +633,7 @@ fn copy_file_to_stream(
             cb(transferred, total);
         }
     }
+    // SAFETY: stream is the caller's live IStream and STGC_DEFAULT is a valid commit flag for it.
     unsafe {
         stream
             .Commit(STGC_DEFAULT)
@@ -627,6 +654,7 @@ fn get_object_on(
         ));
     }
     let content = content_of(device)?;
+    // SAFETY: content is live just after creation and COM is initialized on this thread.
     let resources: IPortableDeviceResources = unsafe {
         content
             .Transfer()
@@ -638,6 +666,7 @@ fn get_object_on(
 
     let mut optimal = 0u32;
     let mut stream: Option<IStream> = None;
+    // SAFETY: resources is live, h_obj is a live HSTRING, the key is a static, and optimal/stream are live out-params.
     unsafe {
         resources
             .GetStream(
@@ -671,6 +700,7 @@ fn send_object_on(
     let filesize = meta.len();
 
     let values = create_values()?;
+    // SAFETY: values is a live local object; keys are statics and each inline HSTRING temporary lives until its setter call returns.
     unsafe {
         values
             .SetStringValue(&WPD_OBJECT_PARENT_ID, &HSTRING::from(parent_id.as_str()))
@@ -693,12 +723,14 @@ fn send_object_on(
     let mut stream: Option<IStream> = None;
     let mut optimal = 0u32;
     let mut cookie = PWSTR::null();
+    // SAFETY: content and values are live, and stream, optimal and cookie are live out-params initialized before the call.
     unsafe {
         content
             .CreateObjectWithPropertiesAndData(&values, &mut stream, &mut optimal, &mut cookie)
             .map_err(|e| transfer_err(e, "CreateObjectWithPropertiesAndData"))?;
     }
     // cookie is optional; free if present
+    // SAFETY: cookie starts null and the helper frees only a non-null CoTaskMem pointer, so an absent cookie is a no-op.
     unsafe { free_pwstr(cookie) };
 
     let stream = stream.ok_or_else(|| {
@@ -725,6 +757,7 @@ fn recover_created_object_id(
     name: &str,
 ) -> Result<String, ProviderError> {
     let h_parent = HSTRING::from(parent_id);
+    // SAFETY: content is live, h_parent is a live HSTRING, flags 0 and the null optional filter are valid EnumObjects arguments.
     let enumerator = unsafe {
         content
             .EnumObjects(0, &h_parent, None)
@@ -734,13 +767,16 @@ fn recover_created_object_id(
     loop {
         let mut batch = [PWSTR::null(); 32];
         let mut fetched = 0u32;
+        // SAFETY: enumerator is live; batch is a live 32-slot array of null PWSTRs and fetched is a live out-param, both valid for one Next call.
         let hr = unsafe { enumerator.Next(&mut batch, &mut fetched) };
         if fetched == 0 {
             break;
         }
         let _ = hr;
         for slot in batch.iter().take(fetched as usize) {
+            // SAFETY: slot is within the fetched count, so it holds a COM-allocated PWSTR from Next (or null, which the helper handles).
             let obj_id = unsafe { pwstr_to_string(*slot) };
+            // SAFETY: slot holds that same Next-allocated PWSTR, already read on the line above, and it is freed here exactly once.
             unsafe { free_pwstr(*slot) };
             let Some(obj_id) = obj_id else { continue };
             let h_obj = HSTRING::from(obj_id.as_str());
@@ -768,6 +804,7 @@ fn delete_object_on(device: &IPortableDevice, id: &MtpObjectId) -> Result<(), Pr
     let content = content_of(device)?;
     let coll = create_propvar_collection()?;
     let pv = PROPVARIANT::from(id.handle.as_str());
+    // SAFETY: coll was just created, pv is a live PROPVARIANT built from id.handle, and results is a live out-param.
     unsafe {
         coll.Add(&pv)
             .map_err(|e| map_com(e, "delete collection Add"))?;
@@ -795,6 +832,7 @@ fn create_folder_on(
         Some(p) => p.handle.clone(),
     };
     let values = create_values()?;
+    // SAFETY: values is a live local object; keys are statics and each inline HSTRING temporary lives until its setter call returns.
     unsafe {
         values
             .SetStringValue(&WPD_OBJECT_PARENT_ID, &HSTRING::from(parent_id.as_str()))
@@ -811,12 +849,15 @@ fn create_folder_on(
     }
     let content = content_of(device)?;
     let mut new_id = PWSTR::null();
+    // SAFETY: content and values are live and new_id is a live out-param initialized to null before the call.
     unsafe {
         content
             .CreateObjectWithPropertiesOnly(&values, &mut new_id)
             .map_err(|e| map_com(e, "CreateObjectWithPropertiesOnly"))?;
     }
+    // SAFETY: new_id is the PWSTR just written by CreateObjectWithPropertiesOnly (or null, which the helper handles) and is still owned here.
     let handle = unsafe { pwstr_to_string(new_id) }.unwrap_or_else(|| name.to_string());
+    // SAFETY: new_id holds that same owned PWSTR, already read on the line above, and is freed here exactly once via the null-checked helper.
     unsafe { free_pwstr(new_id) };
     Ok(MtpObjectId {
         storage_id: storage_id.to_string(),
@@ -896,6 +937,7 @@ impl MtpBackend for WindowsWpdBackend {
                 .lock()
                 .map_err(|_| ProviderError::TransferFailed("MTP session lock poisoned".into()))?;
             if let Some(dev) = guard.device.take() {
+                // SAFETY: dev was taken from guard.device so this thread solely owns it, and the blocking thread has COM initialized.
                 let _ = unsafe { dev.Close() };
             }
             let (device, display) = open_device_locked(&id)?;
@@ -916,6 +958,7 @@ impl MtpBackend for WindowsWpdBackend {
                 .lock()
                 .map_err(|_| ProviderError::TransferFailed("MTP session lock poisoned".into()))?;
             if let Some(dev) = guard.device.take() {
+                // SAFETY: dev was taken from guard.device so this thread solely owns it, and the blocking thread has COM initialized.
                 let _ = unsafe { dev.Close() };
             }
             guard.device_id = None;
@@ -1120,6 +1163,7 @@ pub fn start_mtp_device_watcher(app_handle: tauri::AppHandle) {
     std::thread::Builder::new()
         .name("mtp-device-watcher".to_string())
         .spawn(move || {
+            // SAFETY: GetModuleHandleW(None) has no pointer preconditions, returns the current module handle, and failure is handled below.
             let hinstance: HINSTANCE = match unsafe { GetModuleHandleW(None) } {
                 Ok(h) => h.into(),
                 Err(e) => {
@@ -1147,8 +1191,10 @@ pub fn start_mtp_device_watcher(app_handle: tauri::AppHandle) {
                 hIconSm: Default::default(),
             };
 
+            // SAFETY: wc is a live stack WNDCLASSEXW with cbSize set, a valid instance, a static class name and a valid wndproc pointer.
             let atom = unsafe { RegisterClassExW(&wc) };
             if atom == 0 {
+                // SAFETY: GetLastError has no preconditions and is read immediately after RegisterClassExW failed in the branch above.
                 let err = unsafe { GetLastError() };
                 if err.0 != ERROR_CLASS_ALREADY_EXISTS {
                     tracing::warn!(
@@ -1159,6 +1205,7 @@ pub fn start_mtp_device_watcher(app_handle: tauri::AppHandle) {
                 }
             }
 
+            // SAFETY: the class was just registered (or already existed), class_name and hinstance are live, and the size/position args are plain values.
             let hwnd = match unsafe {
                 CreateWindowExW(
                     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1190,6 +1237,7 @@ pub fn start_mtp_device_watcher(app_handle: tauri::AppHandle) {
 
             let mut msg = MSG::default();
             loop {
+                // SAFETY: msg is a live zero-initialized MSG out-param on the stack and a null hwnd is valid for thread messages.
                 let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
                 if ret.0 == 0 {
                     break;
@@ -1198,6 +1246,7 @@ pub fn start_mtp_device_watcher(app_handle: tauri::AppHandle) {
                     tracing::warn!("mtp-watcher: GetMessageW error; exiting");
                     break;
                 }
+                // SAFETY: msg was filled by the successful GetMessageW above (the zero and -1 cases break out first), so Translate/Dispatch can read it.
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);

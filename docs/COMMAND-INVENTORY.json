@@ -160,7 +160,7 @@
       }
     ]
   },
-  "app_version": "4.2.7",
+  "app_version": "4.2.8",
   "cli": {
     "count": 99,
     "subcommands": [
@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 818
+    "tauri_commands": 833
   },
   "mcp": {
     "count": 78,
@@ -890,7 +890,7 @@
         "namespace": "remote_"
       },
       {
-        "description": "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. Mirrors `aeroftp cleanup` from the CLI.",
+        "description": "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. On Backblaze B2 it also lists, and with dry_run false cancels, unfinished large-file uploads at least min_age_hours old. Mirrors `aeroftp cleanup` from the CLI.",
         "name": "aeroftp_cleanup",
         "namespace": "aeroftp_"
       },
@@ -972,10 +972,14 @@
     ]
   },
   "parity": {
-    "name_matched_count": 476,
+    "name_matched_count": 477,
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
+      "ack_native_quit_request",
+      "prepare_quit_app",
+      "cancel_prepared_quit",
+      "quit_app",
       "is_autostart_launch",
       "local_panel_watch",
       "local_panel_watch_stop",
@@ -1001,8 +1005,15 @@
       "file_associations_status",
       "file_associations_set_integration",
       "take_open_requests",
+      "open_launch_url",
+      "parse_launch_url",
       "file_associations_set_default",
       "file_associations_open_settings",
+      "url_handlers_status",
+      "url_handlers_apply",
+      "store_startup_task_state",
+      "store_startup_task_enable",
+      "store_startup_task_disable",
       "preview_remote_file",
       "detect_server_favicon",
       "detect_provider_favicon",
@@ -1040,6 +1051,7 @@
       "bootstrap_master_credential_store",
       "get_credential_store_status",
       "store_credential",
+      "save_launch_url_profile_atomic",
       "store_oauth_app",
       "store_overlay_metadata",
       "get_credential",
@@ -1055,6 +1067,7 @@
       "user_partitions_repair_rebuild",
       "restart_app",
       "user_partitions_relocate_server_profile",
+      "settle_saved_jianguoyun_dav_folder",
       "user_partitions_add_user",
       "user_partitions_unlock_user",
       "user_partitions_lock_session",
@@ -1158,6 +1171,7 @@
       "aerocrypt_verify_recovery_kit",
       "provider_login_folder",
       "provider_start_folder",
+      "provider_place_path",
       "provider_probe_alive",
       "provider_change_dir",
       "provider_detect_aero_remote",
@@ -1317,7 +1331,7 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "name_unmatched_count": 342,
+    "name_unmatched_count": 356,
     "note": "Name-based structural diff, not a semantic one. `name_matched` are Tauri commands whose token set matches a CLI/MCP/agent command (a LOWER bound on real coverage, since differently-named equivalents are missed). `name_unmatched` is the remainder: an UPPER bound for manual triage, dominated by GUI, OS-integration and internal commands with no command-line meaning, plus real capabilities named differently. Neither figure is a capability-gap count; curating genuine gaps stays manual (tracker #9)."
   },
   "schema_version": 1,
@@ -1331,6 +1345,10 @@
       "transfer_queue_scan_remote_tree",
       "app_ready",
       "set_close_to_tray",
+      "ack_native_quit_request",
+      "prepare_quit_app",
+      "cancel_prepared_quit",
+      "quit_app",
       "is_autostart_launch",
       "portable_info",
       "copy_to_clipboard",
@@ -1390,8 +1408,15 @@
       "file_associations_status",
       "file_associations_set_integration",
       "take_open_requests",
+      "open_launch_url",
+      "parse_launch_url",
       "file_associations_set_default",
       "file_associations_open_settings",
+      "url_handlers_status",
+      "url_handlers_apply",
+      "store_startup_task_state",
+      "store_startup_task_enable",
+      "store_startup_task_disable",
       "ftp_read_file_base64",
       "read_local_file",
       "read_local_file_base64",
@@ -1498,6 +1523,7 @@
       "flatpak_config_import_status",
       "flatpak_config_import_apply",
       "store_credential",
+      "save_launch_url_profile_atomic",
       "store_oauth_app",
       "store_overlay_metadata",
       "get_credential",
@@ -1521,7 +1547,9 @@
       "user_partitions_load_active_server_profiles_scoped",
       "user_partitions_save_active_server_profiles",
       "user_partitions_store_legacy_server_profiles",
+      "user_partitions_read_legacy_server_profiles",
       "user_partitions_relocate_server_profile",
+      "settle_saved_jianguoyun_dav_folder",
       "user_partitions_add_user",
       "user_partitions_copy_user",
       "user_partitions_unlock_user",
@@ -1538,7 +1566,6 @@
       "user_partitions_storage_stats",
       "user_partitions_get_active_setting",
       "user_partitions_set_active_setting",
-      "user_partitions_delete_active_setting",
       "mcp_client_list_servers",
       "mcp_client_upsert_server",
       "mcp_client_remove_server",
@@ -1598,6 +1625,7 @@
       "bridge_source_meta",
       "bridge_identify",
       "import_bridge_config",
+      "settle_bridge_import",
       "export_bridge_config",
       "preview_configuration_template",
       "import_configuration_template",
@@ -1789,6 +1817,7 @@
       "provider_crypt_cwd_in_view",
       "provider_login_folder",
       "provider_start_folder",
+      "provider_place_path",
       "provider_probe_alive",
       "provider_list_files",
       "provider_change_dir",
@@ -2142,6 +2171,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 818
+    "count": 833
   }
 }

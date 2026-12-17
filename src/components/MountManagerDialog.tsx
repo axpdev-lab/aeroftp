@@ -342,14 +342,15 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
         if (!confirm(t('mountManager.confirmDelete', { name }))) return;
         setBusy(id);
         try {
-            // Best-effort autostart cleanup; do not block deletion if the OS
-            // entry is missing or the helper command fails.
+            await invoke('mount_delete_config', { id });
+            // Best-effort autostart cleanup only after deletion succeeds so a
+            // refused teardown preserves login autostart (7AWzYE). The backend
+            // also checks ownership before uninstalling a colliding slot (7Aa1Qo).
             try {
                 await invoke('mount_uninstall_autostart', { id });
             } catch {
                 // ignore
             }
-            await invoke('mount_delete_config', { id });
             await refresh();
         } catch (e) {
             setError(String(e));
@@ -543,6 +544,7 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                     ) : (
                         rows.map(({ config, status }) => {
                             const running = status.state === 'running';
+                            const unmounting = status.state === 'unmounting';
                             return (
                                 <div
                                     key={config.id}
@@ -550,7 +552,11 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                                 >
                                     <div
                                         className={`w-2 h-2 rounded-full shrink-0 ${
-                                            running ? 'bg-emerald-500' : 'bg-gray-400 dark:bg-gray-600'
+                                            running
+                                                ? 'bg-emerald-500'
+                                                : unmounting
+                                                    ? 'bg-amber-500'
+                                                    : 'bg-gray-400 dark:bg-gray-600'
                                         }`}
                                     />
                                     <div className="flex-1 min-w-0">
@@ -565,6 +571,11 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                                                 </span>
                                             )}
                                         </div>
+                                        {status.error && (
+                                            <div className="text-[11px] text-amber-600 dark:text-amber-400 truncate">
+                                                {status.error}
+                                            </div>
+                                        )}
                                     </div>
                                     <div className="flex items-center gap-1">
                                         {running ? (
@@ -590,6 +601,19 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                                                     )}
                                                 </button>
                                             </>
+                                        ) : unmounting ? (
+                                            <button
+                                                onClick={() => handleStop(config.id)}
+                                                disabled={busy === config.id}
+                                                className="rounded-lg p-1.5 text-amber-600 transition hover:bg-amber-100 disabled:opacity-50 dark:text-amber-400 dark:hover:bg-amber-900/30"
+                                                title={t('mountManager.stop')}
+                                            >
+                                                {busy === config.id ? (
+                                                    <Loader2 size={14} className="animate-spin" />
+                                                ) : (
+                                                    <StopIcon size={14} />
+                                                )}
+                                            </button>
                                         ) : (
                                             <button
                                                 onClick={() => handleStart(config.id)}
@@ -606,7 +630,7 @@ export function MountManagerDialog({ onClose, initialProfileId, initialRemotePat
                                         )}
                                         <button
                                             onClick={() => startEditDraft(config)}
-                                            disabled={running || !!draft}
+                                            disabled={running || unmounting || !!draft}
                                             className="rounded-lg p-1.5 transition hover:bg-gray-200 disabled:opacity-30 dark:hover:bg-gray-700"
                                             title={t('common.edit')}
                                         >

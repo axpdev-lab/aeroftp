@@ -1487,6 +1487,7 @@ fn schedule_deletion_at_reboot(path: &Path) {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    // SAFETY: wide is a NUL-terminated Vec<u16> that outlives the call; a null destination with MOVEFILE_DELAY_UNTIL_REBOOT schedules deletion of the source path.
     let ok = unsafe {
         MoveFileExW(
             PCWSTR::from_raw(wide.as_ptr()),

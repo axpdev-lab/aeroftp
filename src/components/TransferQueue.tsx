@@ -15,8 +15,8 @@ import {
     addItems as addItemsHelper,
     applyItemProgress,
     clearRestoredFlags as clearRestoredFlagsHelper,
+    isInterruptibleTransfer,
     listRestoredPendingIds,
-    removeItem as removeItemHelper,
     removeRestoredPending as removeRestoredPendingHelper,
     reorder as reorderHelper,
     startAll as startAllHelper,
@@ -31,7 +31,7 @@ import {
     type NewQueueItem,
 } from './transferQueueActions';
 import { copyText } from '../utils/clipboard';
-import { withoutErrorTag } from '../utils/transferErrorClassifier';
+import { sanitizeTransferErrorText } from '../utils/transferErrorClassifier';
 
 // `staged` was added by TQ-3 (APPENDIX-TRANSFER-QUEUE). It represents an
 // entry that was added to the queue without launching: the user can prune,
@@ -946,7 +946,9 @@ export const useTransferQueue = () => {
     const setProgress = (id: string, progress: number, speedBps?: number) =>
         setItems(prev => applyItemProgress(prev, id, progress, speedBps));
     const completeTransfer = (id: string) => updateStatus(id, 'completed', 100);
-    const failTransfer = (id: string, error: string) => updateStatus(id, 'error', undefined, withoutErrorTag(error));
+    // Central redaction: every caller's error text (queue row, tooltip, copy)
+    // drops the classification tag and any credential query param here.
+    const failTransfer = (id: string, error: string) => updateStatus(id, 'error', undefined, sanitizeTransferErrorText(error));
     // A row the user stopped: marked `cancelled`, so no retry and no journal
     // reads the translated label to know it.
     const cancelTransfer = (id: string, label: string) =>
@@ -1002,7 +1004,7 @@ export const useTransferQueue = () => {
     const retryItem = (id: string) => {
         setItems(prev => prev.map(item =>
             item.id === id
-                ? { ...item, status: 'pending' as TransferStatus, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), endTime: undefined }
+                ? { ...item, status: 'pending' as TransferStatus, restored: false, error: undefined, cancelled: undefined, progress: undefined, startTime: Date.now(), endTime: undefined }
                 : item
         ));
     };
@@ -1053,10 +1055,13 @@ export const useTransferQueue = () => {
 
     // Check if there's any active transfer. STAGED entries are intentionally
     // excluded: they do not consume executor slots (UX spec section 1).
+    // Synchronous quit/completion checks also exclude idle journal-restored
+    // rows that the user has not retried or resumed yet.
     const hasActiveTransfers = items.some(i => i.status === 'transferring' || i.status === 'pending');
-    const hasActiveTransfersNow = useCallback(() => itemsRef.current.some(
-        item => item.status === 'transferring' || item.status === 'pending',
-    ), []);
+    const hasActiveTransfersNow = useCallback(
+        () => itemsRef.current.some(isInterruptibleTransfer),
+        [],
+    );
 
     // TQ-3: number of staged entries waiting on an explicit Start. Surfaced
     // separately so the panel header can show "{N} staged" without

@@ -950,6 +950,31 @@ impl BaselineSource for FileBaseline {
     }
 }
 
+/// `BaselineSource` over an in-memory byte slice, for callers that
+/// already hold the whole baseline (the bulk download path and tests).
+/// Read semantics are identical to [`MemoryBaseline`]; the difference is
+/// that no `Vec<u8>` copy is made.
+///
+/// Length is read through `<[u8]>::len` on purpose: a plain `self.len()`
+/// here resolves to THIS trait method (the impl target is `&[u8]`
+/// itself), which would recurse forever.
+#[async_trait]
+impl BaselineSource for &[u8] {
+    fn len(&self) -> u64 {
+        <[u8]>::len(self) as u64
+    }
+
+    async fn read_block(&mut self, block_idx: u32, block_size: u32) -> std::io::Result<Vec<u8>> {
+        let total_len = <[u8]>::len(*self) as u64;
+        let (offset, len) = baseline_block_bounds(block_idx, block_size, total_len)?;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let start = offset as usize;
+        Ok((*self)[start..start + len].to_vec())
+    }
+}
+
 /// `BaselineSource` backed by an in-memory byte buffer. Intended for unit
 /// tests that need to pin parity with `delta_engine::apply_delta` without
 /// touching the filesystem; can also serve as a small-file fast path if

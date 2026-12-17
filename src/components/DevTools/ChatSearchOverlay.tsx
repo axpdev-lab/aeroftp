@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import React, { useState, useEffect, useRef, useCallback, useMemo, type MutableRefObject, useLayoutEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo, useLayoutEffect } from 'react';
 import { Search, ChevronUp, ChevronDown, X } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 
@@ -22,7 +22,6 @@ interface ChatSearchOverlayProps {
     visible: boolean;
     onClose: () => void;
     onHighlightMessage: (messageId: string) => void;
-    onSearchResults: (matches: SearchMatch[], activeIndex: number) => void;
 }
 
 const ChatSearchOverlayImpl: React.FC<ChatSearchOverlayProps> = ({
@@ -30,15 +29,12 @@ const ChatSearchOverlayImpl: React.FC<ChatSearchOverlayProps> = ({
     visible,
     onClose,
     onHighlightMessage,
-    onSearchResults,
 }) => {
     const t = useTranslation();
     const [query, setQuery] = useState('');
     const [activeMatchIndex, setActiveMatchIndex] = useState(0);
     const [roleFilter, setRoleFilter] = useState<'all' | 'user' | 'assistant'>('all');
     const inputRef = useRef<HTMLInputElement>(null);
-    const onSearchResultsRef = useRef(onSearchResults);
-    useLayoutEffect(() => { onSearchResultsRef.current = onSearchResults; }, [onSearchResults]);
     const onHighlightMessageRef = useRef(onHighlightMessage);
     useLayoutEffect(() => { onHighlightMessageRef.current = onHighlightMessage; }, [onHighlightMessage]);
 
@@ -82,9 +78,8 @@ const ChatSearchOverlayImpl: React.FC<ChatSearchOverlayProps> = ({
         return results;
     }, [query, messages, roleFilter]);
 
-    // Notify parent of results
+    // Scroll the parent to the active match
     useEffect(() => {
-        onSearchResultsRef.current(matches, activeMatchIndex);
         if (matches.length > 0 && matches[activeMatchIndex]) {
             onHighlightMessageRef.current(matches[activeMatchIndex].messageId);
         }

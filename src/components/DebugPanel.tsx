@@ -297,6 +297,7 @@ interface SystemInfo {
     config_dir: string;
     vault_exists: boolean;
     known_hosts_exists: boolean;
+    install_format?: string;
 }
 
 // ─── Export helpers ───────────────────────────────────────────────────────
@@ -987,6 +988,11 @@ const DebugPanel: React.FC<DebugPanelProps> = ({
                             <InfoRow label={t('debug.system.os')} value={`${systemInfo?.os || '...'} (${systemInfo?.arch || '...'})`} mono />
                             <InfoRow label={t('debug.system.tauriVersion')} value={systemInfo?.tauri_version || '...'} mono />
                             <InfoRow label={t('debug.system.rustToolchain')} value={systemInfo?.rust_version || '...'} mono />
+                            <InfoRow label={t('debug.system.installFormat')} value={
+                                systemInfo?.install_format === 'msix'
+                                    ? t('debug.system.installStore')
+                                    : (systemInfo?.install_format || '...')
+                            } mono />
                             <InfoRow label={t('debug.system.keyringBackend')} value={systemInfo?.keyring_backend || '...'} />
                             <InfoRow label={t('debug.system.configDir')} value={systemInfo?.config_dir || '...'} mono />
                             <InfoRow label={t('debug.system.vault')} value={

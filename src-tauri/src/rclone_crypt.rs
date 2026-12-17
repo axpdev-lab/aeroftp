@@ -2068,6 +2068,7 @@ mod tests {
     /// variable states, or none; one from the vault keeps the binding's.
     #[test]
     fn env_secrets_take_the_form_their_variable_states() {
+        let _env = crate::test_env::lock();
         let var = "AEROFTP_TEST_955_SECRET_FORM";
         std::env::remove_var(var);
         assert_eq!(

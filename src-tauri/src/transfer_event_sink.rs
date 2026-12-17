@@ -147,15 +147,6 @@ impl<R: tauri::Runtime> AppHandleSink<R> {
         }
     }
 
-    /// Construct with an explicit governor (unit tests / isolated scopes).
-    pub fn with_governor(app: tauri::AppHandle<R>, governor: Arc<ProgressGovernor>) -> Self {
-        Self {
-            app,
-            governor,
-            last_batch_id: Mutex::new(None),
-        }
-    }
-
     fn remember_batch_id(&self, batch_id: &str) {
         if batch_id.is_empty() {
             return;

@@ -31,7 +31,6 @@ pub const ARCHIVE_PROGRESS_EVENT: &str = "archive_progress";
 
 /// Phase label keys, mapped to i18n `progress.*` on the frontend.
 pub mod phase {
-    pub const SCANNING: &str = "scanning";
     pub const COMPRESSING: &str = "compressing";
     pub const EXTRACTING: &str = "extracting";
     pub const DECRYPTING: &str = "decrypting";
@@ -141,12 +140,6 @@ impl ArchiveProgress {
             p.emit_frame(0);
         }
         p
-    }
-
-    /// Whether this operation is large enough to surface a bar. Callers can skip the
-    /// extra wrapping work entirely when this is false.
-    pub fn is_active(&self) -> bool {
-        self.enabled
     }
 
     /// Record `n` more bytes of real work and emit if the throttle allows. No-op for

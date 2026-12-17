@@ -130,9 +130,35 @@ fn marker_root_status_from_metadata<'a>(
 /// `Pending` distinct from confirmed `Installed` mode and bounding lock waits
 /// so GUI startup and `portable_info` never block indefinitely.
 pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
-    if let Some(cached) = PORTABLE_ROOT.get() {
+    portable_root_status_unless_packaged(
+        &PORTABLE_ROOT,
+        crate::windows_packaging::is_packaged,
+        probe_running_exe,
+    )
+}
+
+/// Answer from `cache`, else confirm `Installed` for a packaged process
+/// without calling `probe`, else run `probe`.
+///
+/// An MSIX install is never portable. Its install folder under WindowsApps is
+/// read-only, so the marker probe cannot take its batch lock there and would
+/// report `Pending` forever, leaving the app without data dirs.
+fn portable_root_status_unless_packaged<'a>(
+    cache: &'a OnceLock<Option<PathBuf>>,
+    packaged: impl FnOnce() -> bool,
+    probe: impl FnOnce(&'a OnceLock<Option<PathBuf>>) -> PortableRootStatus<'a>,
+) -> PortableRootStatus<'a> {
+    if let Some(cached) = cache.get() {
         return status_from_cached(cached);
     }
+    if packaged() {
+        return status_from_cached(cache.get_or_init(|| None));
+    }
+    probe(cache)
+}
+
+/// Probe the running executable's folder for portable mode.
+fn probe_running_exe(cache: &OnceLock<Option<PathBuf>>) -> PortableRootStatus<'_> {
     let exe_dir = || {
         std::env::current_exe()
             .ok()
@@ -141,7 +167,7 @@ pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
     #[cfg(any(windows, test))]
     {
         portable_root_status_from_exe(
-            &PORTABLE_ROOT,
+            cache,
             exe_dir,
             crate::portable_docs::running_exe_key,
             Some(PORTABLE_PROBE_LOCK_WAIT),
@@ -152,7 +178,7 @@ pub(crate) fn portable_root_status() -> PortableRootStatus<'static> {
         let Some(dir) = exe_dir() else {
             return PortableRootStatus::Pending;
         };
-        marker_root_status_from_metadata(&PORTABLE_ROOT, &dir, |p| std::fs::metadata(p))
+        marker_root_status_from_metadata(cache, &dir, |p| std::fs::metadata(p))
     }
 }
 
@@ -310,6 +336,18 @@ pub fn aeroftp_data_root() -> Option<PathBuf> {
     try_aeroftp_data_root().ok()
 }
 
+/// The XDG base a unit test may pin through `XDG_CONFIG_HOME`, honored on
+/// every OS: tests isolate their data root by setting that variable, and it
+/// only works on Linux if `dirs::config_dir()` reads it, which is not the
+/// case on Windows or macOS. Returns `Some` only for an absolute path, the
+/// same rule `dirs` applies on Linux; a relative or unset value defers to
+/// `dirs::config_dir()`. Test builds only: release keeps `dirs::config_dir()`.
+#[cfg(test)]
+fn test_config_base(xdg: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let base = PathBuf::from(xdg?);
+    base.is_absolute().then_some(base)
+}
+
 /// [`aeroftp_data_root`] that says why there is no directory: pending
 /// detection, which a retry can resolve, apart from a directory that cannot
 /// be created.
@@ -326,6 +364,13 @@ pub fn try_aeroftp_data_root() -> Result<PathBuf, DataRootError> {
         if let Some(base) = std::env::var_os("AEROFTP_TEST_INSTALLED_BASE") {
             return Some(PathBuf::from(base));
         }
+        // Under cfg(test) honor XDG_CONFIG_HOME on every OS so tests that set
+        // it get the isolation they assume on Windows and macOS too; Linux
+        // already resolves it through dirs::config_dir().
+        #[cfg(test)]
+        if let Some(base) = test_config_base(std::env::var_os("XDG_CONFIG_HOME")) {
+            return Some(base);
+        }
         dirs::config_dir().or_else(dirs::home_dir)
     })
 }
@@ -340,6 +385,13 @@ pub fn try_aeroftp_data_root() -> Result<PathBuf, DataRootError> {
 /// identifier, which since #814 is a directory the pre-migration releases never
 /// wrote, so asking Tauri turned the GUI migration into a silent no-op.
 fn legacy_app_config_dir() -> Option<PathBuf> {
+    // Under cfg(test) honor XDG_CONFIG_HOME on every OS (see
+    // test_config_base) so a test never migrates the runner's real legacy
+    // folder on Windows or macOS; release keeps dirs::config_dir().
+    #[cfg(test)]
+    if let Some(base) = test_config_base(std::env::var_os("XDG_CONFIG_HOME")) {
+        return Some(base.join(LEGACY_APP_IDENTIFIER));
+    }
     dirs::config_dir().map(|base| base.join(LEGACY_APP_IDENTIFIER))
 }
 
@@ -1619,6 +1671,9 @@ const REGISTRY_UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion
 /// Windows-only install-format detection. Order: marker → registry → path.
 #[cfg(windows)]
 pub fn detect_windows_install_format() -> String {
+    if crate::windows_packaging::is_packaged() {
+        return crate::windows_packaging::MSIX_INSTALL_FORMAT.to_string();
+    }
     match portable_root_status() {
         PortableRootStatus::Portable(_) => return "portable".to_string(),
         PortableRootStatus::Pending => {
@@ -1748,6 +1803,61 @@ fn normalize_windows_path(path: &std::path::Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The XDG base a test pins through `XDG_CONFIG_HOME` counts only when it
+    /// is an absolute path, the same rule `dirs` applies on Linux.
+    #[test]
+    fn test_config_base_accepts_only_absolute_paths() {
+        assert_eq!(test_config_base(None), None);
+        assert_eq!(
+            test_config_base(Some(std::ffi::OsString::from("relative/dir"))),
+            None
+        );
+        let absolute = std::env::temp_dir();
+        assert_eq!(
+            test_config_base(Some(absolute.as_os_str().to_os_string())),
+            Some(absolute)
+        );
+    }
+
+    /// The isolation the tests that `set_var("XDG_CONFIG_HOME", ...)`
+    /// assume must hold on every OS. It pins both the data root from
+    /// `try_aeroftp_data_root` and the legacy folder from
+    /// `legacy_app_config_dir`. Without the cfg(test) hooks in both
+    /// functions, Windows and macOS resolve the runner's real config dir
+    /// and ignore the tempdir. This test is red on Windows and macOS
+    /// without the hooks. On Linux it is green either way because
+    /// `dirs::config_dir()` already honors XDG_CONFIG_HOME there.
+    #[test]
+    fn xdg_config_home_pins_the_data_root_on_every_os() {
+        let _env = crate::test_env::lock();
+        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let previous_installed = std::env::var_os("AEROFTP_TEST_INSTALLED_BASE");
+        struct RestoreEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("AEROFTP_TEST_INSTALLED_BASE", v),
+                    None => std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE"),
+                }
+            }
+        }
+        let _restore = RestoreEnv(previous_xdg, previous_installed);
+        std::env::remove_var("AEROFTP_TEST_INSTALLED_BASE");
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", dir.path());
+        let root = try_aeroftp_data_root().expect("the data root resolves");
+        assert_eq!(root, dir.path().join(aeroftp_data_leaf()));
+        assert!(root.starts_with(dir.path()));
+        assert_eq!(
+            legacy_app_config_dir(),
+            Some(dir.path().join(LEGACY_APP_IDENTIFIER))
+        );
+    }
 
     /// Audit 4.2.5 W0-b: the portable banner called the shared
     /// `%LOCALAPPDATA%\com.aeroftp.AeroFTP` folder leftover data to remove,
@@ -3009,6 +3119,24 @@ mod identifier_scoped_state_tests {
 
     #[test]
     fn app_data_and_logs_stay_on_the_legacy_identifier() {
+        // The tests that pin XDG_CONFIG_HOME hold this lock; without it,
+        // `legacy_app_config_dir` could follow one of them while
+        // `dirs::config_dir` keeps the runner's own folder (Windows, macOS).
+        let _env = crate::test_env::lock();
+        // A runner that exports XDG_CONFIG_HOME would move the cfg(test)
+        // legacy_app_config_dir while dirs::config_dir stays put on Windows
+        // and macOS: run this test without it and restore it afterwards.
+        struct RestoreXdg(Option<std::ffi::OsString>);
+        impl Drop for RestoreXdg {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+                    None => std::env::remove_var("XDG_CONFIG_HOME"),
+                }
+            }
+        }
+        let _restore = RestoreXdg(std::env::var_os("XDG_CONFIG_HOME"));
+        std::env::remove_var("XDG_CONFIG_HOME");
         assert!(!is_portable(), "the test binary is not a portable install");
         assert_eq!(
             app_data_dir().unwrap(),
@@ -3566,6 +3694,45 @@ mod secval_b_tests {
             aeroftp_data_root_for(installed, "aeroftp", || Some(host_cfg.clone())),
             Some(host_cfg.join("aeroftp"))
         );
+    }
+
+    #[test]
+    fn packaged_process_is_installed_without_running_the_marker_probe() {
+        let cache = OnceLock::new();
+        let status = portable_root_status_unless_packaged(
+            &cache,
+            || true,
+            |_| panic!("a packaged (MSIX) process must never run the portable marker probe"),
+        );
+        assert_eq!(status, PortableRootStatus::Installed);
+        assert_eq!(cache.get(), Some(&None), "packaged result must be cached");
+
+        // Cached answer wins on later calls: neither identity nor probe runs.
+        assert_eq!(
+            portable_root_status_unless_packaged(
+                &cache,
+                || panic!("cached status must not re-query package identity"),
+                |_| panic!("cached status must not re-run the probe"),
+            ),
+            PortableRootStatus::Installed
+        );
+    }
+
+    #[test]
+    fn unpackaged_process_still_runs_the_marker_probe() {
+        let cache = OnceLock::new();
+        let mut probed = false;
+        let status = portable_root_status_unless_packaged(
+            &cache,
+            || false,
+            |_| {
+                probed = true;
+                PortableRootStatus::Pending
+            },
+        );
+        assert!(probed, "an unpackaged process must run the marker probe");
+        assert_eq!(status, PortableRootStatus::Pending);
+        assert!(cache.get().is_none(), "probe outcome alone decides caching");
     }
 
     #[test]

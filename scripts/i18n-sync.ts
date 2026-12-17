@@ -1,4 +1,4 @@
-#!/usr/bin/env npx tsx
+#!/usr/bin/env node
 /**
  * i18n Sync Script
  * Synchronizes new keys from English to all other language files

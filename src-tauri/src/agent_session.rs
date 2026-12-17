@@ -157,11 +157,11 @@ fn profile_summary_from(matched: &Value) -> ProfileSummary {
             .get("port")
             .and_then(|v| v.as_u64())
             .map(|p| p as u16),
-        initial_path: matched
-            .get("initialPath")
-            .and_then(|v| v.as_str())
-            .unwrap_or("/")
-            .to_string(),
+        // The folder the connection opens, read by the rule the CLI, the MCP
+        // pool and the GUI share (`profile_loader::profile_start_folder`):
+        // a hosted Nextcloud root saved by an older preset, or an old-preset
+        // Jianguoyun `/dav`, is the root, `{username}` is filled.
+        initial_path: crate::profile_loader::profile_start_folder(matched),
         has_stored_session_token: matched
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -640,6 +640,7 @@ pub fn default_transfer_optimization_hints_for_provider(
             supports_range_download: true,
             ..Default::default()
         },
+        ProviderType::KDrive => crate::providers::kdrive::kdrive_transfer_hints(),
         ProviderType::ImageKit => TransferOptimizationHints {
             supports_resume_download: true,
             supports_range_download: true,
@@ -649,7 +650,6 @@ pub fn default_transfer_optimization_hints_for_provider(
         | ProviderType::FileLu
         | ProviderType::FourShared
         | ProviderType::Internxt
-        | ProviderType::KDrive
         | ProviderType::Jottacloud
         | ProviderType::ZohoWorkdrive => TransferOptimizationHints {
             supports_resume_download: true,
@@ -1103,11 +1103,7 @@ async fn connect_provider(
 /// vault, locates the profile, attempts to connect, then collects
 /// per-block status. Always returns a payload: failures surface as
 /// `status: error` / `unavailable` on the offending block.
-pub async fn build_agent_connect_payload(query: &str) -> Value {
-    build_agent_connect_payload_with(query, false).await
-}
-
-/// [`build_agent_connect_payload`], with the CLI's `--no-scp-fallback`.
+/// `no_scp_fallback` carries the CLI's `--no-scp-fallback`.
 pub async fn build_agent_connect_payload_with(query: &str, no_scp_fallback: bool) -> Value {
     let store = match CredentialStore::from_cache() {
         Some(s) => s,
@@ -1746,6 +1742,41 @@ mod tests {
         assert!(!m.contains_key("ignored_null"));
     }
 
+    /// The agent opens the folder the CLI, the MCP pool and the GUI open: a
+    /// hosted Nextcloud root saved by an older preset and an old-preset
+    /// Jianguoyun `/dav` are the root, a bound Jianguoyun profile keeps its
+    /// folder, `{username}` is filled, and no start folder is the root.
+    #[test]
+    fn an_agent_profile_opens_the_start_folder_the_cli_opens() {
+        let start = |profile: serde_json::Value| profile_summary_from(&profile).initial_path;
+        let jianguoyun = serde_json::json!({
+            "id": "j", "name": "j", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/"
+        });
+        assert_eq!(start(jianguoyun.clone()), "/");
+        let mut bound = jianguoyun;
+        bound["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(start(bound), "/dav/");
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "m", "name": "m", "protocol": "webdav", "providerId": "murena",
+                "username": "alice", "initialPath": "/remote.php/dav/files/{username}/"
+            })),
+            "/"
+        );
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "s", "name": "s", "protocol": "sftp", "username": "alice",
+                "initialPath": "/home/{username}/docs"
+            })),
+            "/home/alice/docs"
+        );
+        assert_eq!(
+            start(serde_json::json!({ "id": "n", "name": "n", "protocol": "sftp" })),
+            "/"
+        );
+    }
+
     /// The agent path gives a saved FTP profile with no TLS mode the GUI's
     /// default too (#1506 Requested 198), and FTPS keeps its implicit one.
     #[test]
@@ -2144,19 +2175,35 @@ mod tests {
         let store = CredentialStore::from_cache().unwrap();
         crate::user_partitions::init_or_migrate_cli(&store).unwrap();
 
-        // The legacy blob holds one profile under the lookup name "lab".
+        // The legacy scope holds one profile under the lookup name "lab":
+        // the legacy owner's partition row, with the vault blob kept as its
+        // mirror carrying a decoy so a raw-blob read would answer wrongly.
         store
             .store(
                 "config_server_profiles",
-                &json!([{"id": "srv-legacy", "name": "lab", "protocol": "sftp",
-                    "host": "legacy.example", "port": 22, "username": "u"}])
+                &json!([{"id": "srv-stale", "name": "lab", "protocol": "sftp",
+                    "host": "stale.example", "port": 22, "username": "u"}])
                 .to_string(),
             )
             .unwrap();
-
-        // Capture with NO active account.
+        let owner;
         {
-            let conn = crate::user_partitions::open_or_init_cli().unwrap();
+            let mut conn = crate::user_partitions::open_or_init_cli().unwrap();
+            owner = crate::user_partitions::get_active_user(&conn)
+                .unwrap()
+                .expect("the default account")
+                .id;
+            let root_key = store.derive_user_partition_wrapping_key();
+            crate::user_partitions::replace_server_profiles_for(
+                &mut conn,
+                &root_key,
+                owner,
+                &[
+                    json!({"id": "srv-legacy", "name": "lab", "protocol": "sftp",
+                    "host": "legacy.example", "port": 22, "username": "u"}),
+                ],
+            )
+            .unwrap();
             conn.execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
                 .unwrap();
         }
@@ -2165,7 +2212,7 @@ mod tests {
             .map(|u| u.id);
         assert_eq!(captured, None, "precondition: no active account at capture");
 
-        // No-switch control: the captured None reads the legacy blob.
+        // No-switch control: the captured None reads the legacy owner's list.
         let found = lookup_profile_for_user(&store, captured, "lab").unwrap();
         assert_eq!(found.id, "srv-legacy");
         assert_eq!(found.host, "legacy.example");
@@ -2189,8 +2236,8 @@ mod tests {
         crate::user_partitions::set_active_user(&conn, second).unwrap();
         drop(conn);
 
-        // The SAME captured None must still answer from the legacy blob, never
-        // from the account activated after the capture.
+        // The SAME captured None must still answer from the legacy owner's
+        // list, never from the account activated after the capture.
         let found = lookup_profile_for_user(&store, captured, "lab").unwrap();
         assert_eq!(
             found.id, "srv-legacy",

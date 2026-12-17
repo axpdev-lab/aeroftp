@@ -1,9 +1,9 @@
 # AeroFTP Threat Model
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-17_
 >
-> Documentation reference: AeroFTP v4.2.5
-> Reviewed: 2026-10-26 (source inspection, not a new penetration test)
+> Documentation reference: AeroFTP v4.2.9
+> Reviewed: 2026-10-26 (source inspection, not a new penetration test); the v4.2.9 boundaries (OS links, Git repository configuration) added 2026-12-17
 > Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
 > Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
@@ -51,6 +51,8 @@
 | Backend <-> Shell Execution | Critical | Full system access within user context |
 | MCP Client <-> MCP Server | Low | stdin/stdout, client is external process |
 | Peer <-> Peer (AeroShare) | Low | Network. End-to-end-encrypted P2P transfer over iroh; the remote peer is untrusted |
+| OS link handler <-> App (v4.2.9) | Low | A link from a browser or another app is untrusted input; it connects only after a confirmation dialog and fails closed |
+| Git repository configuration <-> AeroAgent Git tools and GitHub Push First (v4.2.9) | Low | A repository's own and included config is untrusted; no code from it runs |
 
 > **AeroShare (v4.1.0 preview, Beta).** AeroShare introduces a peer-to-peer
 > user-to-user transfer path: it is end-to-end-encrypted and built on iroh.
@@ -77,6 +79,31 @@ Pause/Stop or account changes. It does not grant arbitrary renderer execution.
 Scoped worker delegation is read-only for bounded local roots or pinned S3
 profiles and shares the foreground run's budget and cancellation.
 
+**Links handed over by the operating system (v4.2.9).** AeroFTP can be the
+system handler for `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`,
+`dav`, `davs` and `s3` links. Such a link is untrusted input: only a scheme in
+the installer catalog that the user left enabled is taken, sign-in providers
+are refused, and the request never resolves an ambient secret (no environment
+variable, no AWS chain, and a password written in the link is discarded). The
+app shows a confirmation dialog with the destination, matched profile, start
+folder, endpoint and S3 region, and connects only after the user confirms. The
+connect fails closed if the matched profile changes, the app locks, or a newer
+connect supersedes it. Links sit in their own bounded queue, and a link
+delivered again within two seconds is dropped. Saving a launch URL never
+redirects an existing profile: a different target, start folder, branch or S3
+region creates a new one.
+
+**Git repository configuration (v4.2.9, #1719).** The AeroAgent Git tools and
+the GitHub Push First treat a repository's own and included configuration as
+untrusted. Hooks, filters, external diff and textconv helpers, fsmonitor, lazy
+promisor fetches and alias or protocol overrides are disabled, and staging
+refuses files with an active filter. Push First also refuses a repository whose
+configuration sets something that could run a command or redirect the push;
+its target is resolved as Git resolves it, checked against the connected
+repository and pinned for the push, and its failures report fixed categories
+with no raw transport output. Global identity, SSH and credential settings keep
+working.
+
 ---
 
 ## Assets
@@ -87,7 +114,7 @@ profiles and shares the foreground run's budget and cancellation.
 | OAuth access/refresh tokens | Critical | In-memory SecretString, vault.db |
 | SSH private keys | Critical | vault.db (encrypted PEM) |
 | Local files | High | User filesystem |
-| Remote files | High | 62 providers in `docs/PROVIDER-INVENTORY.json` on this revision |
+| Remote files | High | 64 providers in `docs/PROVIDER-INVENTORY.json` on this revision |
 | Agent memory | Medium | SQLite (agent_memory.db) |
 | Chat history | Medium | SQLite (chat_history.db) |
 | TOTP secrets | Critical | vault.db |

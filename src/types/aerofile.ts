@@ -234,23 +234,3 @@ export interface LabelCount {
   count: number;
 }
 
-/** Detailed file properties returned by Rust `get_file_properties` command */
-export interface DetailedFileProperties {
-  name: string;
-  path: string;
-  size: number;
-  is_dir: boolean;
-  created: string | null;
-  modified: string | null;
-  accessed: string | null;
-  permissions_mode: number | null;
-  permissions_text: string | null;
-  owner: string | null;
-  group: string | null;
-  is_symlink: boolean;
-  link_target: string | null;
-  inode: number | null;
-  hard_links: number | null;
-  is_readonly: boolean | null;
-  is_hidden: boolean | null;
-}

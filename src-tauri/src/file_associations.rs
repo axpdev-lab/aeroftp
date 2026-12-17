@@ -34,6 +34,36 @@ pub struct WindowsIntegrationStatus {
     pub can_change: bool,
 }
 
+/// `managed_by` value reported when the running build is an MSIX package: the
+/// package manifest registers every file type association, so the app reports
+/// them as present and not changeable instead of probing HKCU.
+#[cfg(any(windows, test))]
+pub(crate) const PACKAGED_MANAGED_BY: &str = "msix";
+
+/// The status an MSIX build reports: associations come from the manifest, both
+/// groups are registered and nothing is changeable from inside the app.
+/// Pure so it is unit-testable off Windows; the caller passes the live
+/// `is_packaged()` answer.
+#[cfg(any(windows, test))]
+pub(crate) fn packaged_windows_status(packaged: bool) -> Option<WindowsIntegrationStatus> {
+    packaged.then(|| WindowsIntegrationStatus {
+        owned_formats: true,
+        archive_formats: true,
+        managed_by: PACKAGED_MANAGED_BY.to_string(),
+        can_change: false,
+    })
+}
+
+/// The error an MSIX build returns from `apply` before touching HKCU: the
+/// manifest owns the associations, so in-app writes refuse with a clear
+/// message instead of failing on the read-only package install folder.
+#[cfg(any(windows, test))]
+pub(crate) fn packaged_apply_refusal(packaged: bool) -> Option<String> {
+    packaged.then(|| {
+        "File types are registered by the Microsoft Store package; change defaults in Windows Settings > Default apps".to_string()
+    })
+}
+
 #[tauri::command]
 pub async fn file_associations_set_integration(
     owned_formats: bool,
@@ -761,6 +791,18 @@ pub fn catalog_keys() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packaged_build_reports_manifest_managed_associations() {
+        let status = packaged_windows_status(true).expect("packaged status");
+        assert!(status.owned_formats && status.archive_formats);
+        assert_eq!(status.managed_by, PACKAGED_MANAGED_BY);
+        assert!(!status.can_change);
+        assert!(packaged_windows_status(false).is_none());
+        let refusal = packaged_apply_refusal(true).expect("packaged refusal");
+        assert!(refusal.contains("Microsoft Store package"));
+        assert!(packaged_apply_refusal(false).is_none());
+    }
 
     #[test]
     fn catalog_has_expected_keys_and_groups() {

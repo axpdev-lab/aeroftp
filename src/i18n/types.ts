@@ -54,7 +54,6 @@ export interface TranslationKeys {
         ok: string;
         back: string;
         next: string;
-        finish: string;
         browse: string;
         select: string;
         copy: string;
@@ -90,15 +89,12 @@ export interface TranslationKeys {
         ftp: string;
         ftps: string;
         sftp: string;
-        rememberPassword: string;
         connecting: string;
         connected: string;
         disconnected: string;
         connectionFailed: string;
         reconnecting: string;
         quickConnect: string;
-        saveServer: string;
-        serverName: string;
         initialPath: string;
         unstableTitle: string;
         unstableBody: string;
@@ -115,28 +111,15 @@ export interface TranslationKeys {
         permissions: string;
         path: string;
         files: string;
-        folders: string;
-        emptyFolder: string;
         parentFolder: string;
         newFolder: string;
-        newFolderName: string;
         deleteConfirm: string;
-        deleteConfirmMultiple: string;
-        renameTitle: string;
-        renamePlaceholder: string;
         uploadFiles: string;
-        uploadFolder: string;
         downloadFiles: string;
-        refreshList: string;
         showHiddenFiles: string;
-        listView: string;
-        gridView: string;
         sortBy: string;
-        ascending: string;
-        descending: string;
         selected: string;
         selectAll: string;
-        deselectAll: string;
     };
 
     // Context menu
@@ -150,14 +133,12 @@ export interface TranslationKeys {
         openInFileManager: string;
         properties: string;
         permissions: string;
-        compress: string;
         extract: string;
     };
 
     // Transfer
     transfer: {
         transferring: string;
-        paused: string;
         completed: string;
         failed: string;
         cancelled: string;
@@ -168,12 +149,9 @@ export interface TranslationKeys {
         modeBalanced: string;
         modeMax: string;
         modeUnavailable: string;
-        remaining: string;
-        elapsed: string;
         queue: string;
         clearCompleted: string;
         cancelAll: string;
-        pauseAll: string;
         resumeAll: string;
     };
 
@@ -190,7 +168,6 @@ export interface TranslationKeys {
         showStatusBar: string;
         compactMode: string;
         timeout: string;
-        seconds: string;
         minutes: string;
         maxConcurrentTransfers: string;
         retryCount: string;
@@ -198,9 +175,7 @@ export interface TranslationKeys {
         transferMode: string;
         ascii: string;
         binary: string;
-        selectLanguage: string;
         interfaceLanguage: string;
-        restartRequired: string;
     };
 
     // DevTools panel
@@ -210,15 +185,7 @@ export interface TranslationKeys {
         editor: string;
         terminal: string;
         agent: string;
-        saveChanges: string;
-        discardChanges: string;
-        filePreview: string;
         noFileSelected: string;
-        unsavedChanges: string;
-        syntaxHighlighting: string;
-        wordWrap: string;
-        lineNumbers: string;
-        minimap: string;
     };
 
     // AeroCloud
@@ -268,36 +235,17 @@ export interface TranslationKeys {
         devTools: string;
     };
 
-    // Dialogs
-    dialogs: {
-        confirmTitle: string;
-        inputTitle: string;
-        errorTitle: string;
-        successTitle: string;
-        warningTitle: string;
-    };
-
     // Toast messages
     toast: {
         connectionSuccess: string;
         connectionFailed: string;
-        disconnected: string;
-        uploadStarted: string;
-        uploadComplete: string;
         uploadFailed: string;
-        downloadStarted: string;
-        downloadComplete: string;
         downloadFailed: string;
         deleteSuccess: string;
-        deleteFailed: string;
-        renameSuccess: string;
         renameFailed: string;
         folderCreated: string;
         folderCreateFailed: string;
-        settingsSaved: string;
         clipboardCopied: string;
-        syncStarted: string;
-        syncComplete: string;
         syncFailed: string;
     };
 
@@ -319,17 +267,14 @@ export interface TranslationKeys {
         aiCredits: string;
         copyright: string;
         supportDev: string;
-        donateWith: string;
     };
 
     // Support dialog
     support: {
         title: string;
-        subtitle: string;
         fiatSection: string;
         cryptoSection: string;
         thanks: string;
-        footer: string;
     };
 }
 

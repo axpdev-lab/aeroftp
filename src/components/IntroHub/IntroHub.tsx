@@ -1,5 +1,4 @@
 import { ConnectScope, type ProfileConnectOutcome, type RegisterProfileConnector } from '../../gui/connectScope';
-import * as React from 'react';
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { ConnectionParams, ServerProfile } from '../../types';
 import type { BackendMark, ConnectReceipt } from '../../utils/backendMark';
@@ -66,6 +65,7 @@ export interface IntroHubProps {
     isAeroCloudConnected?: boolean;
     isAeroCloudPaused?: boolean;
     onOpenCloudPanel?: () => void;
+    onConnectToUrl?: () => void;
     onOpenCrossProfile?: (opts?: { sourceId?: string; sourcePath?: string; destId?: string; destPath?: string }) => void;
     onOpenMountManager?: () => void;
     hasExistingSessions?: boolean;
@@ -103,8 +103,6 @@ function generateTabId(): string {
 
 export function IntroHub(props: IntroHubProps) {
     const {
-        connectionParams,
-        quickConnectDirs,
         loading,
         onConnectionParamsChange,
         onQuickConnectDirsChange,
@@ -118,6 +116,7 @@ export function IntroHub(props: IntroHubProps) {
         isAeroCloudConnected,
         isAeroCloudPaused,
         onOpenCloudPanel,
+        onConnectToUrl,
         onOpenCrossProfile,
         onOpenMountManager,
         hasExistingSessions,
@@ -480,6 +479,7 @@ export function IntroHub(props: IntroHubProps) {
                             // List and account reload together (one scoped read).
                             void reloadPalette();
                         }}
+                        onConnectToUrl={onConnectToUrl}
                         onOpenCrossProfile={onOpenCrossProfile}
                         onOpenMountManager={onOpenMountManager}
                         activeProfileIds={activeProfileIds}

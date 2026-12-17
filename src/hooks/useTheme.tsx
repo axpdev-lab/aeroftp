@@ -16,7 +16,7 @@ import { applyThemeClasses, getEffectiveTheme, isDarkTheme, type Theme, type Eff
 export { getEffectiveTheme } from '../utils/appearance';
 export type { Theme, EffectiveTheme } from '../utils/appearance';
 import { useTranslation } from '../i18n';
-import { Sun, Moon, Monitor, MoonStar, Leaf, Snowflake, Flame } from 'lucide-react';
+import { Sun, Moon, Monitor, MoonStar, Leaf, Snowflake } from 'lucide-react';
 
 /** Tokyo Cherry Blossom icon (neon purple) */
 const CherryBlossomIcon: React.FC<{ size?: number; className?: string }> = ({ size = 18, className }) => (

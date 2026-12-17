@@ -1362,8 +1362,12 @@ impl SwitchTargets for DiskTargets<'_> {
                     crate::user_partitions::cli_update_server_profiles_for_user(store, user, apply)
                 };
                 let mut mirror = |profiles: &[Value]| {
-                    crate::user_partitions::mirror_active_profiles_to_legacy_blob(store, profiles)
-                        .map(|_| ())
+                    crate::user_partitions::mirror_active_profiles_to_legacy_blob(
+                        store,
+                        Some(user),
+                        profiles,
+                    )
+                    .map(|_| ())
                 };
                 let mirror: Option<&mut ProfileMirror<'_>> = if active == Some(user) {
                     Some(&mut mirror)
@@ -3391,6 +3395,7 @@ mod tests {
     #[cfg(unix)]
     fn a_history_not_written_releases_the_hold_and_changes_nothing() {
         use std::os::unix::fs::PermissionsExt;
+        // SAFETY: libc::geteuid() has no arguments or preconditions; as root chmod cannot block the write, so the test skips itself here.
         if unsafe { libc::geteuid() } == 0 {
             eprintln!("running as root: chmod cannot block the write, skipping");
             return;
@@ -3491,6 +3496,7 @@ mod tests {
         // A history file written before the AeroCloud write cannot be
         // removed again (not as root, which chmod does not stop).
         #[cfg(unix)]
+        // SAFETY: libc::geteuid() has no arguments or preconditions; non-root is exactly when the read-only directory below makes the removal fail as intended.
         if unsafe { libc::geteuid() } != 0 {
             let f = fixture();
             write_index(

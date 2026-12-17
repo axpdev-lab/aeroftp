@@ -115,14 +115,6 @@ export const executeCrossProfilePlan = async (
     };
 };
 
-export const cancelCrossProfileTransfer = async (planId: string): Promise<void> => {
-    try {
-        await invoke('cross_profile_cancel', { transferId: planId });
-    } catch {
-        // Cancellation is best-effort: backend events are authoritative.
-    }
-};
-
 export interface CrossProfileAggregateSummary {
     succeeded: number;
     failed: number;

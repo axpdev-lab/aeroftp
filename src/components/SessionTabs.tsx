@@ -6,11 +6,10 @@ import * as React from 'react';
 import { useState, useRef, useCallback } from 'react';
 import { X, Plus, Loader2, Wifi, WifiOff, Cloud, CloudOff, Server, Lock, ShieldCheck, Folder, Flame } from 'lucide-react';
 import { Bucket } from './connectionMethodIcons';
-import { FtpSession, SessionStatus, ProviderType, isOAuthProvider, isFourSharedProvider } from '../types';
+import { FtpSession, SessionStatus, ProviderType } from '../types';
 import type { LocalTab } from '../types/aerofile';
 import { MegaLogo, BoxLogo, PCloudLogo, AzureLogo, FilenLogo, FourSharedLogo, ZohoWorkDriveLogo, InternxtLogo, KDriveLogo, JottacloudLogo, DrimeCloudLogo, FileLuLogo, KoofrLogo, OpenDriveLogo, YandexDiskLogo, GitHubLogo, GitLabLogo, ImmichLogo, TwakeLogo, PROVIDER_LOGOS } from './ProviderLogos';
 import { useTranslation } from '../i18n';
-import { getGitHubConnectionBadge, getMegaConnectionBadge } from '../utils/providerConnectionMeta';
 import { middleClickClose } from '../utils/middleClick';
 
 interface CloudTabState {
@@ -359,16 +358,8 @@ export const SessionTabs: React.FC<SessionTabsProps> = ({
                 const isActive = session.id === activeSessionId;
                 const protocol = session.connectionParams?.protocol;
                 const isProvider = isProviderProtocol(protocol);
-                const isOAuth = protocol && (isOAuthProvider(protocol) || isFourSharedProvider(protocol));
                 const isConnected = session.status === 'connected';
                 const status = statusConfig[session.status];
-                // Badge computation kept for future colored-dot indicator
-                const _gitHubBadge = protocol === 'github'
-                    ? getGitHubConnectionBadge(session.connectionParams?.options)
-                    : null;
-                const _megaBadge = protocol === 'mega'
-                    ? getMegaConnectionBadge(session.connectionParams?.options)
-                    : null;
                 const isDragTarget = overIdx === idx && dragIdx !== null && dragIdx !== idx;
                 const isLocked = transferLocked && !isActive;
 

@@ -1,4 +1,3 @@
-import * as React from 'react';
 import { useState, useEffect, useRef } from 'react';
 import { X, ShieldCheck, Loader2, AlertTriangle } from 'lucide-react';
 import { PROVIDER_LOGOS } from './ProviderLogos';

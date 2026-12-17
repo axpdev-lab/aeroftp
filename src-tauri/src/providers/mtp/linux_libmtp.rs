@@ -135,7 +135,6 @@ extern "C" {
     ) -> u32;
     fn LIBMTP_new_file_t() -> *mut LibmtpFile;
     fn LIBMTP_destroy_file_t(file: *mut LibmtpFile);
-    fn LIBMTP_FreeMemory(ptr: *mut c_void);
     fn LIBMTP_Clear_Errorstack(device: *mut LibmtpMtpDevice);
     fn LIBMTP_Get_Errorstack(device: *mut LibmtpMtpDevice) -> *mut LibmtpError;
 }
@@ -154,6 +153,7 @@ static INIT: Once = Once::new();
 static LIBMTP_LOCK: Mutex<()> = Mutex::new(());
 
 fn ensure_init() {
+    // SAFETY: LIBMTP_Init takes no arguments and has no pointer preconditions; Once::call_once runs it exactly once before other libmtp calls made via ensure_init.
     INIT.call_once(|| unsafe {
         LIBMTP_Init();
     });
@@ -163,6 +163,7 @@ fn cstr_opt(p: *const c_char) -> Option<String> {
     if p.is_null() {
         return None;
     }
+    // SAFETY: p is checked non-null above and callers pass only libmtp-owned NUL-terminated C strings, which stay alive for the copy made from the returned &CStr below.
     unsafe { CStr::from_ptr(p) }
         .to_str()
         .ok()
@@ -170,9 +171,15 @@ fn cstr_opt(p: *const c_char) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Frees a string a `LIBMTP_Get_*` function returned. libmtp allocates it
+/// with malloc and documents that the caller frees it. `LIBMTP_FreeMemory`
+/// is only a wrapper around `free`, and it exists only from libmtp 1.1.21:
+/// calling it fails to link against 1.1.19 (Ubuntu 22.04) and 1.1.20
+/// (Debian 12).
 fn free_c_string(p: *mut c_char) {
     if !p.is_null() {
-        unsafe { LIBMTP_FreeMemory(p as *mut c_void) };
+        // SAFETY: p is checked non-null and, by this helper's callers, is a string a LIBMTP_Get_* function allocated with malloc and handed over to be freed once; on Linux libmtp and this process share the system C allocator, so free is the matching deallocator.
+        unsafe { libc::free(p as *mut c_void) };
     }
 }
 
@@ -222,6 +229,7 @@ fn device_error_message(device: *mut LibmtpMtpDevice) -> String {
     if device.is_null() {
         return "null device".into();
     }
+    // SAFETY: device was checked non-null just above and callers pass an open device under LIBMTP_LOCK; error list nodes are followed only while non-null, then cleared.
     unsafe {
         let mut cur = LIBMTP_Get_Errorstack(device);
         let mut parts = Vec::new();
@@ -378,6 +386,7 @@ fn unmount_gvfs_mtp_mounts() {
         run_gio_timed(&["mount", "-s", scheme]);
     }
 
+    // SAFETY: libc::getuid takes no arguments, has no pointer preconditions, and cannot fail.
     let uid = unsafe { libc::getuid() };
     let gvfs_dir = format!("/run/user/{uid}/gvfs");
     if let Ok(entries) = std::fs::read_dir(&gvfs_dir) {
@@ -478,6 +487,7 @@ fn signal_processes_matching(names: &[&str], sig: i32) {
         if !process_exe_basename_matches(pid, names) {
             continue;
         }
+        // SAFETY: pid was parsed from /proc, checked greater than 1 and not self, and its exe matched the caller-supplied names above; kill takes no pointers.
         unsafe {
             libc::kill(pid, sig);
         }
@@ -508,6 +518,7 @@ fn stop_gvfs_mtp_monitors() -> Vec<i32> {
         if !process_exe_basename_matches(pid, GVFS_MTP_MONITOR_NAMES) {
             continue;
         }
+        // SAFETY: pid was parsed from /proc, checked greater than 1 and not self, and its exe basename matched the gvfs monitor names above; kill takes no pointers.
         unsafe {
             libc::kill(pid, libc::SIGSTOP);
         }
@@ -531,6 +542,7 @@ fn resume_gvfs_mtp_monitors(pids: &[i32]) {
         if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
             continue;
         }
+        // SAFETY: pid was checked greater than 1 and its /proc entry exists above, and sig is the fixed SIGCONT constant; kill takes no pointers and an exited pid just returns ESRCH.
         unsafe {
             libc::kill(pid, libc::SIGCONT);
         }
@@ -569,6 +581,24 @@ fn process_exe_basename_matches(pid: i32, names: &[&str]) -> bool {
     names.contains(&base)
 }
 
+/// Request one SIGTERM through `send` per USB node holder `fuser` printed on
+/// stdout (space-separated pids). A token is skipped when it is not a pid, is
+/// ours (after a failed open libmtp may still hold a partial claim on the
+/// node), or does not name one single process.
+fn request_fuser_holder_sigterms(stdout: &str, self_pid: u32, mut send: impl FnMut(libc::pid_t)) {
+    for tok in stdout.split_whitespace() {
+        let Ok(pid) = tok.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        if let Some(raw_pid) = crate::util::pid::single_process_pid(pid) {
+            send(raw_pid);
+        }
+    }
+}
+
 /// Best-effort: SIGTERM other processes still holding the USB device node.
 ///
 /// Never kill our own PID: after a failed open, libmtp may still hold a partial
@@ -583,24 +613,18 @@ fn force_release_usb_node(bus: u32, devnum: u8) {
     };
     // fuser prints space-separated PIDs on stdout (and may write noise on stderr).
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let self_pid = std::process::id();
-    for tok in stdout.split_whitespace() {
-        let Ok(pid) = tok.parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
+    request_fuser_holder_sigterms(&stdout, std::process::id(), |raw_pid| {
+        // SAFETY: request_fuser_holder_sigterms passes only a non-self pid in 1..=pid_t::MAX parsed from fuser output and sig is the fixed SIGTERM constant; kill takes no pointers and a dead pid just returns ESRCH.
         unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+            libc::kill(raw_pid, libc::SIGTERM);
         }
         tracing::info!(
             target: "mtp",
-            pid,
+            pid = raw_pid,
             %node,
             "released system MTP claim: SIGTERM USB node holder"
         );
-    }
+    });
 }
 
 /// True if any process other than self holds `/dev/bus/usb/BBB/DDD`.
@@ -641,6 +665,7 @@ fn usbdevfs_reset_node(bus: u32, devnum: u8) {
     const USBDEVFS_RESET: libc::c_ulong = 0x5514;
     // SAFETY: fd is a valid usbfs descriptor; RESET takes no arg pointer.
     let rc = unsafe { libc::ioctl(fd, USBDEVFS_RESET) };
+    // SAFETY: fd is the descriptor opened above, still open, and closed exactly once here.
     unsafe {
         libc::close(fd);
     }
@@ -695,6 +720,7 @@ impl Drop for Inner {
         if !self.device.is_null() {
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             ensure_init();
+            // SAFETY: self.device is non-null in this branch, is our owned open handle, and is released under LIBMTP_LOCK then reset to null, so it is not released twice.
             unsafe {
                 LIBMTP_Release_Device(self.device);
             }
@@ -889,6 +915,7 @@ fn detect_raw_devices_locked(
 
     let mut raw_ptr: *mut LibmtpRawDevice = ptr::null_mut();
     let mut num: c_int = 0;
+    // SAFETY: raw_ptr and num are live stack locals whose addresses are the two out-parameters; libmtp writes them before the rc, num and null checks below.
     let rc = unsafe { LIBMTP_Detect_Raw_Devices(&mut raw_ptr, &mut num) };
     if rc == LIBMTP_ERROR_NO_DEVICE_ATTACHED || (rc == LIBMTP_ERROR_NONE && num == 0) {
         return Ok(Vec::new());
@@ -901,6 +928,7 @@ fn detect_raw_devices_locked(
     }
 
     let mut out = Vec::with_capacity(num as usize);
+    // SAFETY: rc is NONE and raw_ptr non-null was checked above, so add(i) for i in 0..num is in bounds; the array is freed once with libc::free after copying all entries.
     unsafe {
         for i in 0..num as usize {
             let raw = *raw_ptr.add(i);
@@ -964,6 +992,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
 
     let mut raw_ptr: *mut LibmtpRawDevice = ptr::null_mut();
     let mut num: c_int = 0;
+    // SAFETY: raw_ptr and num are live stack locals whose addresses are the two out-parameters; libmtp writes them before the rc, num and null checks below.
     let rc = unsafe { LIBMTP_Detect_Raw_Devices(&mut raw_ptr, &mut num) };
     if rc == LIBMTP_ERROR_NO_DEVICE_ATTACHED || (rc == LIBMTP_ERROR_NONE && num == 0) {
         return Err(ProviderError::NotFound(format!(
@@ -980,6 +1009,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
     }
 
     let mut match_idx: Option<usize> = None;
+    // SAFETY: raw_ptr was checked non-null with num at least 1 above, so add(i) for i in 0..num stays inside the Detect_Raw_Devices allocation; only borrowed reads are made.
     unsafe {
         for i in 0..num as usize {
             let raw = &*raw_ptr.add(i);
@@ -991,6 +1021,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
         }
     }
     let idx = match_idx.ok_or_else(|| {
+        // SAFETY: raw_ptr is the non-null Detect_Raw_Devices allocation checked above, freed exactly once on this not-found path.
         unsafe {
             libc::free(raw_ptr as *mut c_void);
         }
@@ -1000,6 +1031,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
     })?;
 
     // Capture identity fields before free: raw_ptr is released after Open_Raw.
+    // SAFETY: idx was matched within 0..num of the live raw_ptr array checked non-null above, and only POD fields are copied out before the array is freed.
     let (entry_vid, entry_pid, entry_bus, entry_devnum) = unsafe {
         let raw = &*raw_ptr.add(idx);
         (
@@ -1010,6 +1042,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
         )
     };
 
+    // SAFETY: raw_ptr is the live Detect_Raw_Devices array and idx is a matched index within the checked num entries; the array is freed only after Open_Raw consumed raw_ref.
     let device = unsafe {
         let raw_ref = raw_ptr.add(idx);
         // Uncached first, restoring the order of `6152086cf`: both live-green
@@ -1045,6 +1078,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
     // Prefer USB iProduct from sysfs (real model code, e.g. "Sony XQ-DQ54")
     // over libmtp Friendlyname/Modelname (stale DB: 0FCE:020D → "Xperia 5 II").
     let display = {
+        // SAFETY: device is the freshly opened non-null handle (null-checked above) used under LIBMTP_LOCK; the returned serial string is copied by cstr_opt then freed.
         let serial = usb_sysfs_serial(entry_bus, entry_devnum).or_else(|| unsafe {
             let serial_ptr = LIBMTP_Get_Serialnumber(device);
             let s = cstr_opt(serial_ptr);
@@ -1054,6 +1088,7 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
         if let Some(sys) = usb_iproduct_live(entry_vid, entry_pid, serial.as_deref()) {
             sys
         } else {
+            // SAFETY: device is the freshly opened non-null handle (null-checked above) used under LIBMTP_LOCK; returned strings are copied via cstr_opt before being freed below.
             unsafe {
                 let friendly = LIBMTP_Get_Friendlyname(device);
                 let model = LIBMTP_Get_Modelname(device);
@@ -1084,12 +1119,14 @@ fn open_raw_by_id_locked(device_id: &str) -> Result<(*mut LibmtpMtpDevice, Strin
 /// Caller must hold `LIBMTP_LOCK`.
 fn list_storages_on_locked(device: *mut LibmtpMtpDevice) -> Result<Vec<MtpStorage>, ProviderError> {
     ensure_init();
+    // SAFETY: device is the checked non-null open handle passed by callers under LIBMTP_LOCK, and sortby is the NOTSORTED constant defined above.
     let rc = unsafe { LIBMTP_Get_Storage(device, LIBMTP_STORAGE_SORTBY_NOTSORTED) };
     if rc != 0 {
         let msg = device_error_message(device);
         return Err(friendly_busy(&msg));
     }
     let mut out = Vec::new();
+    // SAFETY: LIBMTP_Get_Storage succeeded just above (rc checked), so device.storage is the libmtp-owned list for this open device; nodes are followed only while non-null under LIBMTP_LOCK.
     unsafe {
         let mut cur = (*device).storage;
         while !cur.is_null() {
@@ -1137,8 +1174,11 @@ fn list_objects_on_locked(
     };
 
     ensure_init();
+    // SAFETY: device is the checked non-null open handle passed by callers under LIBMTP_LOCK, so clearing its error stack touches only libmtp-owned device state.
     unsafe { LIBMTP_Clear_Errorstack(device) };
+    // SAFETY: device is the checked non-null open handle passed by callers under LIBMTP_LOCK, and storage/parent_handle are parsed u32 ids; the returned list is walked and destroyed below.
     let head = unsafe { LIBMTP_Get_Files_And_Folders(device, storage, parent_handle) };
+    // SAFETY: device is the checked non-null open handle passed by callers under LIBMTP_LOCK, so reading its error stack is valid; only the result nullness is used here.
     let mut operation_error = if unsafe { LIBMTP_Get_Errorstack(device) }.is_null() {
         None
     } else {
@@ -1150,6 +1190,7 @@ fn list_objects_on_locked(
     // NULL is empty only with a clear error stack. Also refuse partial
     // results accompanied by an error; they cannot prove absence.
     let mut out = Vec::new();
+    // SAFETY: head is the list just returned by LIBMTP_Get_Files_And_Folders for this open device under LIBMTP_LOCK; nodes are followed only while non-null and each is destroyed before advancing.
     unsafe {
         let mut cur = head;
         while !cur.is_null() {
@@ -1227,6 +1268,7 @@ impl MtpBackend for LinuxLibmtpBackend {
             if !guard.device.is_null() {
                 let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 ensure_init();
+                // SAFETY: guard.device is non-null in this branch, is the previously opened owned handle, and is released under LIBMTP_LOCK before being reset to null below.
                 unsafe {
                     LIBMTP_Release_Device(guard.device);
                 }
@@ -1293,6 +1335,7 @@ impl MtpBackend for LinuxLibmtpBackend {
             if !guard.device.is_null() {
                 let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 ensure_init();
+                // SAFETY: guard.device is non-null in this branch, is our owned open handle, and is released under LIBMTP_LOCK before being reset to null below.
                 unsafe {
                     LIBMTP_Release_Device(guard.device);
                 }
@@ -1379,6 +1422,7 @@ impl MtpBackend for LinuxLibmtpBackend {
             }
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: guard.device is checked non-null under LIBMTP_LOCK, dest_c is a live NUL-terminated CString for the call, and cb/data come from run_with_progress.
             let rc = run_with_progress(on_progress, |cb, data| unsafe {
                 LIBMTP_Get_File_To_File(guard.device, handle, dest_c.as_ptr(), cb, data)
             });
@@ -1425,30 +1469,16 @@ impl MtpBackend for LinuxLibmtpBackend {
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-            let file = unsafe { LIBMTP_new_file_t() };
-            if file.is_null() {
-                return Err(ProviderError::TransferFailed(
-                    "LIBMTP_new_file_t returned null".into(),
-                ));
-            }
-            unsafe {
-                (*file).filename = name_c.into_raw();
-                (*file).filesize = filesize;
-                (*file).filetype = LIBMTP_FILETYPE_UNKNOWN;
-                (*file).parent_id = parent_id;
-                (*file).storage_id = storage;
-                (*file).next = ptr::null_mut();
-            }
+            let file = new_upload_file(&name_c, filesize, parent_id, storage)?;
 
+            // SAFETY: guard.device is checked non-null under LIBMTP_LOCK, src_c is a live NUL-terminated CString, and file is the checked non-null initialized LIBMTP_new_file_t.
             let rc = run_with_progress(on_progress, |cb, data| unsafe {
                 LIBMTP_Send_File_From_File(guard.device, src_c.as_ptr(), file, cb, data)
             });
 
             let result = if rc != 0 {
                 let msg = device_error_message(guard.device);
-                if msg.to_ascii_lowercase().contains("full")
-                    || rc as i32 == LIBMTP_ERROR_STORAGE_FULL
-                {
+                if msg.to_ascii_lowercase().contains("full") || rc == LIBMTP_ERROR_STORAGE_FULL {
                     Err(ProviderError::TransferFailed(format!(
                         "MTP upload failed (storage full?): {msg}"
                     )))
@@ -1458,6 +1488,7 @@ impl MtpBackend for LinuxLibmtpBackend {
                     )))
                 }
             } else {
+                // SAFETY: file was checked non-null above and Send_File_From_File succeeded in this branch, so libmtp has written item_id; still under LIBMTP_LOCK.
                 let item_id = unsafe { (*file).item_id };
                 Ok(MtpObjectId {
                     storage_id: storage.to_string(),
@@ -1465,7 +1496,7 @@ impl MtpBackend for LinuxLibmtpBackend {
                 })
             };
 
-            // destroy_file_t frees filename we handed over via into_raw.
+            // SAFETY: file is the non-null LIBMTP_new_file_t pointer checked above, not yet destroyed, and its filename came from libc::strdup, which destroy_file_t releases with free().
             unsafe {
                 LIBMTP_destroy_file_t(file);
             }
@@ -1492,6 +1523,7 @@ impl MtpBackend for LinuxLibmtpBackend {
             }
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: guard.device is checked non-null under LIBMTP_LOCK, handle is parsed from the object id, and the device is still open for this call.
             let rc = unsafe { LIBMTP_Delete_Object(guard.device, handle) };
             if rc != 0 {
                 let msg = device_error_message(guard.device);
@@ -1529,18 +1561,10 @@ impl MtpBackend for LinuxLibmtpBackend {
             }
             ensure_init();
             let _g = LIBMTP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            // Create_Folder takes non-const char* name; keep CString alive.
-            let mut name_buf = name_c;
-            let id = unsafe {
-                LIBMTP_Create_Folder(
-                    guard.device,
-                    name_buf.as_ptr() as *mut c_char,
-                    parent_id,
-                    storage,
-                )
-            };
-            // silence unused mut if as_ptr is enough
-            let _ = &mut name_buf;
+            let id = with_mutable_c_name(name_c, |name| {
+                // SAFETY: guard.device is checked non-null under LIBMTP_LOCK; name is the live, NUL-terminated, exclusively owned buffer with_mutable_c_name lends for this call, so libmtp may rewrite it in place.
+                unsafe { LIBMTP_Create_Folder(guard.device, name, parent_id, storage) }
+            });
             if id == 0 {
                 let msg = device_error_message(guard.device);
                 return Err(ProviderError::TransferFailed(format!(
@@ -1557,14 +1581,147 @@ impl MtpBackend for LinuxLibmtpBackend {
     }
 }
 
-/// Whether this build linked libmtp.
-pub fn libmtp_linked() -> bool {
-    true
+/// A `LIBMTP_file_t` describing an upload of `name`. `LIBMTP_destroy_file_t`
+/// releases `filename` with C `free()`, so the name is copied onto the C heap
+/// with `strdup`, never handed over from Rust's allocator (`CString::into_raw`).
+/// The caller owns the result and releases it with `LIBMTP_destroy_file_t`.
+fn new_upload_file(
+    name: &CStr,
+    filesize: u64,
+    parent_id: u32,
+    storage: u32,
+) -> Result<*mut LibmtpFile, ProviderError> {
+    // SAFETY: LIBMTP_new_file_t takes no arguments and has no pointer preconditions; the result is null-checked immediately below before any use.
+    let file = unsafe { LIBMTP_new_file_t() };
+    if file.is_null() {
+        return Err(ProviderError::TransferFailed(
+            "LIBMTP_new_file_t returned null".into(),
+        ));
+    }
+    // SAFETY: name is a live NUL-terminated C string; strdup only reads it.
+    let filename = unsafe { libc::strdup(name.as_ptr()) };
+    if filename.is_null() {
+        // SAFETY: file is the non-null LIBMTP_new_file_t pointer checked above, not yet handed to libmtp, and its filename is still null, so destroy_file_t frees only the struct.
+        unsafe { LIBMTP_destroy_file_t(file) };
+        return Err(ProviderError::TransferFailed(
+            "out of memory copying the MTP file name".into(),
+        ));
+    }
+    // SAFETY: file was checked non-null above and is exclusively owned here; only its plain fields are written.
+    unsafe {
+        (*file).filename = filename;
+        (*file).filesize = filesize;
+        (*file).filetype = LIBMTP_FILETYPE_UNKNOWN;
+        (*file).parent_id = parent_id;
+        (*file).storage_id = storage;
+        (*file).next = ptr::null_mut();
+    }
+    Ok(file)
+}
+
+/// Lends `call` the name as an owned, mutable, NUL-terminated buffer:
+/// `LIBMTP_Create_Folder` takes a non-const `char *` and, on devices limited to
+/// 7-bit names, rewrites it in place, so it must never point into a `CString`.
+fn with_mutable_c_name<R>(name: CString, call: impl FnOnce(*mut c_char) -> R) -> R {
+    let mut buf = name.into_bytes_with_nul();
+    call(buf.as_mut_ptr().cast::<c_char>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pids `request_fuser_holder_sigterms` asks to signal for `stdout`,
+    /// recorded instead of sent.
+    fn fuser_sigterm_requests(stdout: &str, self_pid: u32) -> Vec<libc::pid_t> {
+        let mut sent = Vec::new();
+        request_fuser_holder_sigterms(stdout, self_pid, |raw_pid| sent.push(raw_pid));
+        sent
+    }
+
+    #[test]
+    fn fuser_holders_get_sigterm_except_self_zero_and_wrapping_pids() {
+        let self_pid = 4242;
+        assert_eq!(
+            fuser_sigterm_requests(" 1234  77\n", self_pid),
+            vec![1234, 77]
+        );
+        assert_eq!(
+            fuser_sigterm_requests(&libc::pid_t::MAX.to_string(), self_pid),
+            vec![libc::pid_t::MAX]
+        );
+        assert!(
+            fuser_sigterm_requests("4242", self_pid).is_empty(),
+            "never our own pid"
+        );
+        assert!(
+            fuser_sigterm_requests("0", self_pid).is_empty(),
+            "0 is our own group"
+        );
+        assert!(
+            fuser_sigterm_requests(&(libc::pid_t::MAX as u32 + 1).to_string(), self_pid).is_empty(),
+            "pid_t::MAX + 1 would wrap to a negative group id"
+        );
+        assert!(
+            fuser_sigterm_requests(&u32::MAX.to_string(), self_pid).is_empty(),
+            "u32::MAX would wrap to -1, every signalable process"
+        );
+        assert!(fuser_sigterm_requests("1234m abc", self_pid).is_empty());
+        assert_eq!(
+            fuser_sigterm_requests("0 4242 4294967295 1234 2147483648 77", self_pid),
+            vec![1234, 77],
+            "mixed output keeps only the single foreign processes, in order"
+        );
+    }
+
+    #[test]
+    fn an_upload_file_owns_a_c_heap_copy_of_its_name() {
+        let name = CString::new("photo.jpg").unwrap();
+        let file = new_upload_file(&name, 12, 7, 0x0001_0001).expect("file_t");
+        // SAFETY: file is the live LIBMTP_file_t new_upload_file returned; it is destroyed exactly once, at the end.
+        unsafe {
+            assert_ne!(
+                (*file).filename.cast_const(),
+                name.as_ptr(),
+                "a copy, not the CString"
+            );
+            assert_eq!(CStr::from_ptr((*file).filename), name.as_c_str());
+            assert_eq!((*file).filesize, 12);
+            assert_eq!((*file).parent_id, 7);
+            assert_eq!((*file).storage_id, 0x0001_0001);
+            // libmtp releases filename with free(): this is the call the
+            // strdup allocation has to satisfy.
+            LIBMTP_destroy_file_t(file);
+        }
+    }
+
+    #[test]
+    fn a_folder_name_buffer_can_be_rewritten_in_place() {
+        // Mimics libmtp's 7-bit rewrite: replace every non-ASCII byte through
+        // the lent pointer and shorten the name, all inside the buffer.
+        let rewritten = with_mutable_c_name(CString::new("caf\u{e9}").unwrap(), |name| {
+            // SAFETY: name is the live NUL-terminated buffer with_mutable_c_name lends; every write stays inside it, before its NUL.
+            unsafe {
+                let len = libc::strlen(name);
+                let mut out = 0;
+                for i in 0..len {
+                    let byte = *name.add(i) as u8;
+                    if byte.is_ascii() {
+                        *name.add(out) = byte as c_char;
+                        out += 1;
+                    }
+                }
+                *name.add(out) = 0;
+                CStr::from_ptr(name).to_owned()
+            }
+        });
+        assert_eq!(rewritten.as_bytes(), b"caf");
+        let unchanged = with_mutable_c_name(CString::new("Photos").unwrap(), |name| {
+            // SAFETY: as above, read only.
+            unsafe { CStr::from_ptr(name).to_owned() }
+        });
+        assert_eq!(unchanged.as_bytes(), b"Photos");
+    }
 
     #[test]
     fn parse_device_id_roundtrip() {

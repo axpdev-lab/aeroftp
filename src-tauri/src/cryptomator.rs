@@ -1314,20 +1314,39 @@ pub async fn cryptomator_unlock(
     Ok(info)
 }
 
+async fn lock_vault_with_unmount<F, Fut>(
+    state: &CryptomatorState,
+    vault_id: &str,
+    unmount: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    {
+        let vaults = state.vaults.lock().await;
+        if !vaults.contains_key(vault_id) {
+            return Err("Vault not found or already locked".to_string());
+        }
+    }
+    // Auto-unmount any read-only AeroMount of this vault BEFORE removing the
+    // in-memory vault entry: if teardown fails, propagate the error so the
+    // UI stays in a retryable state instead of reporting the vault locked
+    // while plaintext remains mounted.
+    unmount().await?;
+    let mut vaults = state.vaults.lock().await;
+    if vaults.remove(vault_id).is_none() {
+        return Err("Vault not found or already locked".to_string());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn cryptomator_lock(
     state: tauri::State<'_, CryptomatorState>,
     vault_id: String,
 ) -> Result<(), String> {
-    let mut vaults = state.vaults.lock().await;
-    if vaults.remove(&vault_id).is_none() {
-        return Err("Vault not found or already locked".to_string());
-    }
-    drop(vaults);
-    // Auto-unmount any read-only AeroMount of this vault: the mount cannot
-    // outlive the in-memory keys (#322 Deliverable B, ephemeral posture).
-    crate::vault_mount::stop(&vault_id).await.ok();
-    Ok(())
+    lock_vault_with_unmount(&state, &vault_id, || crate::vault_mount::stop(&vault_id)).await
 }
 
 #[tauri::command]
@@ -2094,5 +2113,43 @@ mod tests {
         fs::write(&over, vec![b'a'; MAX_VAULT_METADATA_BYTES as usize + 1]).unwrap();
         let err = read_vault_metadata_string(&over).unwrap_err();
         assert!(err.contains("exceeds"), "unexpected error: {err}");
+    }
+
+    /// CodeRabbit #1685 (7AOJgw + 7AOOu7): if unmounting an active vault mount
+    /// fails on lock, `cryptomator_lock` must propagate the error and keep the
+    /// vault state retryable instead of removing the vault and returning Ok.
+    #[tokio::test]
+    async fn lock_propagates_unmount_failure_and_keeps_vault_retryable() {
+        let state = CryptomatorState::new();
+        let vault_id = "vault-lock-test-id".to_string();
+        state.vaults.lock().await.insert(
+            vault_id.clone(),
+            UnlockedVault {
+                enc_key: [1u8; 32],
+                mac_key: [2u8; 32],
+                vault_path: PathBuf::from("/tmp/nonexistent-vault"),
+                shortening_threshold: 220,
+            },
+        );
+
+        let first = lock_vault_with_unmount(&state, &vault_id, || async {
+            Err("Vault mount process did not exit in time".to_string())
+        })
+        .await;
+        assert!(
+            first.is_err(),
+            "lock must propagate mount teardown failure instead of returning Ok"
+        );
+        assert!(
+            state.vaults.lock().await.contains_key(&vault_id),
+            "vault must remain retryable in state when unmount fails"
+        );
+
+        let retry = lock_vault_with_unmount(&state, &vault_id, || async { Ok(()) }).await;
+        assert!(
+            retry.is_ok(),
+            "retry lock should succeed once unmount succeeds"
+        );
+        assert!(!state.vaults.lock().await.contains_key(&vault_id));
     }
 }

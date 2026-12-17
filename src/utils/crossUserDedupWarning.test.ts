@@ -8,6 +8,9 @@
 
 import { beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 import connectionScreenSource from '../components/ConnectionScreen.tsx?raw';
+import myServersPanelSource from '../components/IntroHub/MyServersPanel.tsx?raw';
+import crossUserDedupWarningSource from './crossUserDedupWarning.ts?raw';
+import { getStorageDedupKey } from './storageDedup';
 import type { ServerProfile } from '../types';
 import type { OperationStatus, OperationType } from '../hooks/useActivityLog';
 
@@ -67,8 +70,29 @@ describe('warnIfSavedByOtherAccount', () => {
             'PROFILE_DUPLICATE',
             expect.stringContaining('Bob, Carol'),
             'success',
-            expect.stringMatching(/^dedupKey=/),
+            'profileId=srv_1',
         );
+    });
+
+    it('logs the profile id, never a storage key that holds text from the server field', async () => {
+        mockInvoke.mockResolvedValue([{ userId: 2, userName: 'Bob' }]);
+        // The port written after the path is read from the field into the key.
+        const saved = profile({ protocol: 'webdav', host: 'h.test/dav:4242', port: 443 });
+        expect(getStorageDedupKey(saved)).toContain('4242');
+
+        await warnIfSavedByOtherAccount(saved, undefined, t, logActivity);
+
+        const logged = JSON.stringify(logActivity.mock.calls);
+        expect(logged).not.toContain('4242');
+        expect(logActivity).toHaveBeenCalledWith('PROFILE_DUPLICATE', expect.any(String), 'success', 'profileId=srv_1');
+    });
+
+    it('no save path logs a storage key', () => {
+        // Every Activity Log entry of a profile save or duplicate names profile ids.
+        for (const source of [connectionScreenSource, myServersPanelSource, crossUserDedupWarningSource]) {
+            expect(source).not.toMatch(/dedupKey=/);
+            expect(source).toMatch(/profileId=\$\{/);
+        }
     });
 
     it('says nothing when no other account has the profile', async () => {

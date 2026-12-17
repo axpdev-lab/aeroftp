@@ -3,10 +3,11 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { countedOAuthLogin, oauthLoginKey } from '../../utils/oauthLogins';
+import { savedPasswordStaysInRust } from '../../utils/savedCredentialConnect';
 import { Plus, Server as ServerIcon, Play, Edit2, Copy, Trash2, Activity, Star, PencilLine, ArrowUpRight, ArrowDownLeft, Globe, Cloud, Camera, Code, Gauge, HardDrive, LogOut, Scissors, Folder, FolderPlus, Check, UserPlus, FileKey, Download } from 'lucide-react';
 import { Bucket } from '../connectionMethodIcons';
 import { AeroCryptRecoveryKitModal } from '../AeroCryptRecoveryKitModal';
-import { ServerProfile, ConnectionParams, ProviderType, getE2EBits, getProtocolClass, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, getServerCryptOverlay, NATIVE_PROVIDER_PROTOCOLS } from '../../types';
+import { ServerProfile, ConnectionParams, isOAuthProvider, isFourSharedProvider, isNativeApiProtocol, getServerCryptOverlay } from '../../types';
 import type { BackendMark, ConnectReceipt } from '../../utils/backendMark';
 import { MyServersViewMode, MyServersFilterBy, FILTER_CHIPS, CatalogCategoryId } from '../../types/catalog';
 import { MyServersToolbar } from './MyServersToolbar';
@@ -18,7 +19,7 @@ import { useTranslation } from '../../i18n';
 import { ContextMenu, useContextMenu } from '../ContextMenu';
 import type { ContextMenuItem } from '../ContextMenu';
 import { loadSavedServerProfiles, readSavedServerProfilesForWrite, storeSavedServerProfiles, savedProfilesGeneration, PROFILES_CHANGED_EVENT, type ProfilesChangedDetail } from '../../utils/serverProfileStore';
-import { getStorageDedupKey } from '../../utils/storageDedup';
+import { useServersImportedReset } from './serversImportedReset';
 import { useActivityLog } from '../../hooks/useActivityLog';
 import { getProviderById } from '../../providers';
 import { deriveProviderId, getServerSearchText, filterServersByQuery } from '../../utils/serverListFilter';
@@ -227,6 +228,8 @@ interface MyServersPanelProps {
      *  selected (context menu "Export..."), skipping the landing page. */
     onExportProfiles?: (serverIds: string[]) => void;
     onServersChange?: (count: number) => void;
+    /** Open the Connect to URL modal from the My Servers toolbar. */
+    onConnectToUrl?: () => void;
     /** Open the Cross-Profile Transfer modal. Pre-fills source/destination when provided. */
     onOpenCrossProfile?: (opts?: { sourceId?: string; sourcePath?: string; destId?: string; destPath?: string }) => void;
     /** Open Mount Manager from the My Servers toolbar. */
@@ -274,6 +277,7 @@ export function MyServersPanel({
     onOpenExportImport,
     onExportProfiles,
     onServersChange,
+    onConnectToUrl,
     onOpenCrossProfile,
     onOpenMountManager,
     activeProfileIds,
@@ -544,6 +548,10 @@ export function MyServersPanel({
         window.addEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
         return () => window.removeEventListener(PROFILES_CHANGED_EVENT, onProfilesChanged);
     }, [showServers]);
+
+    // An import (`.aeroftp` or bridge) just stored profiles: drop any filter,
+    // group or search so the new cards show immediately, without clicking "All".
+    useServersImportedReset(setActiveFilter, setSearchQuery, setActiveGroupId);
 
     useEffect(() => {
         // N4 (#270): gate the cross-user copy/move menu entries on at least
@@ -1303,12 +1311,6 @@ export function MyServersPanel({
                 lastConnected: connectedAt,
             }), true));
 
-            // Load password from credential vault with retry
-            let password = '';
-            try {
-                password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
-            } catch { connectScope.assert(); /* not found */ }
-
             // Build connection params - for provider protocols, use host only (no port append)
             // Legacy-profile migration: when the registry preset for
             // this providerId reports a protocol different from what the
@@ -1324,6 +1326,17 @@ export function MyServersPanel({
                     proto = presetProto;
                 }
             }
+
+            // Load password from credential vault with retry, unless the
+            // connect asks provider_connect for the profile's saved password
+            // (`use_saved_credential`): then the page holds none.
+            const passwordStaysInRust = savedPasswordStaysInRust(proto, server.providerId);
+            let password = '';
+            if (!passwordStaysInRust) {
+                try {
+                    password = await connectScope.step(() => getCredentialWithRetry(`server_${server.id}`, 3, connectScope));
+                } catch { connectScope.assert(); /* not found */ }
+            }
             const serverString = server.host;
 
             const outcome = await connectScope.step(() => onConnect({
@@ -1336,6 +1349,7 @@ export function MyServersPanel({
                 options: server.options,
                 providerId: server.providerId,
                 savedServerId: server.id,
+                useSavedCredential: passwordStaysInRust,
             }, server.initialPath, server.localInitialPath, undefined, connectScope));
 
             // Best-effort Filen auth-version badge enrichment, detached on purpose.
@@ -1404,7 +1418,7 @@ export function MyServersPanel({
     const handleDuplicate = useCallback(async (server: ServerProfile) => {
         try {
             const accountBefore = accountChangeGeneration();
-            const { profiles: currentServers, userId: profilesUserId, revision: profilesRevision } = await readSavedServerProfilesForWrite();
+            const { profiles: currentServers, userId: profilesUserId, activeUserId, ownerUnknown, revision: profilesRevision } = await readSavedServerProfilesForWrite();
             // From the list just read: the card clicked may be the previous account's.
             const source = currentServers.find(s => s.id === server.id);
             if (!source) return;
@@ -1420,7 +1434,15 @@ export function MyServersPanel({
                 hasStoredAeroCryptPassword: false,
                 hasStoredAeroCryptSalt: false,
             };
-            const copiedSecrets = await copyProfileVaultSecrets(source.id, newId, source.protocol, profilesUserId);
+            // The copy must land in the account the list was read under, not
+            // whichever account is active when the copy runs. With the owner
+            // unknown there is no account to bind it to, so the copy is
+            // refused like the purge of an unsaved copy below.
+            const copyAccount = profilesUserId ?? activeUserId;
+            if (ownerUnknown && copyAccount === undefined) {
+                throw new Error('account-unknown');
+            }
+            const copiedSecrets = await copyProfileVaultSecrets(source.id, newId, source.protocol, copyAccount);
             dup.hasStoredCredential = copiedSecrets.server;
             dup.hasStoredFilenApiKey = copiedSecrets.filen_api_key;
             dup.hasStoredSessionToken = copiedSecrets.aws_session_token;
@@ -1434,12 +1456,19 @@ export function MyServersPanel({
             try {
                 stored = await storeSavedServerProfiles(updated, false, profilesUserId, profilesRevision);
             } catch (err) {
-                // The copy was not listed, so its secrets have no profile. The delete
-                // acts on the active account: after a switch it could miss them or hit
-                // another's, so they stay, unused under an id nothing refers to.
-                if (accountChangeGeneration() === accountBefore) {
-                    await deleteProfileVaultSecrets(newId, source.protocol).catch(e => logger.warn('Secrets of the unsaved copy could not be removed', e));
-                }
+                // The copy was not listed, so its secrets have no profile: they are
+                // removed from the account they were copied in, even after a switch.
+                // With the owner unknown the active-account fallback could hit
+                // another account, so the cleanup is refused instead.
+                const cleanup = ownerUnknown && profilesUserId === undefined
+                    ? Promise.resolve({ failed: ['account-unknown'] as string[] }).then(({ failed }) => {
+                        if (failed.length > 0) logger.warn('Secrets of the unsaved copy could not be removed', failed);
+                    })
+                    : deleteProfileVaultSecrets(newId, source.protocol, profilesUserId ?? activeUserId)
+                        .then(({ failed }) => {
+                            if (failed.length > 0) logger.warn('Secrets of the unsaved copy could not be removed', failed);
+                        });
+                await cleanup.catch(e => logger.warn('Secrets of the unsaved copy could not be removed', e));
                 throw err;
             }
             // A switch meanwhile brings its own re-read: this list is the previous account's.
@@ -1450,18 +1479,19 @@ export function MyServersPanel({
             // Log the same two entries as an edit that overlaps an existing profile,
             // so the duplicate action is traceable: a "potential duplicate" warning
             // (the copy shares the source's endpoint+username) then a confirmation.
-            const dedupKey = getStorageDedupKey(copy);
+            // The profile ids, never the storage key: it can carry digits read
+            // from a query of the host, which may be a credential.
             logActivity(
                 'PROFILE_DUPLICATE',
                 `Duplicate profile detected: "${copy.name}" overlaps with "${source.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id} duplicateOf=${source.id}`,
             );
             logActivity(
                 'PROFILE_SAVE',
                 `Profile duplicated: "${source.name}" → "${copy.name}"`,
                 'success',
-                `dedupKey=${dedupKey}`,
+                `profileId=${copy.id}`,
             );
         } catch (err) {
             logger.warn('Saved profile operation failed', err);
@@ -1554,10 +1584,40 @@ export function MyServersPanel({
     const confirmDelete = useCallback(async () => {
         try {
             if (!deleteTarget) return;
-            const { profiles: currentServers, userId: profilesUserId, revision: profilesRevision } = await readSavedServerProfilesForWrite();
+            const { profiles: currentServers, userId: profilesUserId, activeUserId, ownerUnknown, revision: profilesRevision } = await readSavedServerProfilesForWrite();
             const updated = currentServers.filter(s => s.id !== deleteTarget.id);
             setServers(await storeSavedServerProfiles(updated, false, profilesUserId, profilesRevision));
-            deleteProfileVaultSecrets(deleteTarget.id, deleteTarget.protocol).catch(() => {});
+            // The profile is gone either way; secrets the purge could not
+            // remove stay in the vault under its id, and the user is told.
+            const secretsLeft = (detail: unknown) => {
+                logger.warn('Secrets of the deleted profile could not be removed', detail);
+                window.dispatchEvent(new CustomEvent('aeroftp-toast', {
+                    detail: {
+                        type: 'warning',
+                        title: t('introHub.profileSecretsNotRemoved'),
+                        important: true,
+                    },
+                }));
+            };
+            // With the owner unknown the active-account fallback could purge
+            // another account's secrets, so the purge is refused and the
+            // residue is reported like any other purge failure.
+            const purge = ownerUnknown && profilesUserId === undefined
+                ? Promise.reject(new Error('account-unknown'))
+                : deleteProfileVaultSecrets(deleteTarget.id, deleteTarget.protocol, profilesUserId ?? activeUserId);
+            purge
+                .then(({ failed, protonSessionEndsAtUnlockOf: account }) => {
+                    if (failed.length > 0) secretsLeft(failed);
+                    if (!account) return;
+                    window.dispatchEvent(new CustomEvent('aeroftp-toast', {
+                        detail: {
+                            type: 'info',
+                            title: t('introHub.protonSessionEndsAtUnlock'),
+                            important: true,
+                        },
+                    }));
+                })
+                .catch(secretsLeft);
             // Drop the deleted profile from any group it belonged to (#320).
             pruneServerFromGroups(deleteTarget.id).catch(() => {});
             setGroups(prev => prev.map(g => (
@@ -1776,6 +1836,7 @@ export function MyServersPanel({
                 onOpenExportImport={onOpenExportImport}
                 onHealthCheck={() => setHealthCheckTarget('all')}
                 onSpeedTest={() => setSpeedTestTarget(undefined)}
+                onConnectToUrl={onConnectToUrl}
                 onOpenCrossProfile={onOpenCrossProfile && servers.length > 1 ? handleOpenCrossProfile : undefined}
                 onOpenMountManager={onOpenMountManager}
                 crossProfileSelectionCount={crossProfileSelection.length}

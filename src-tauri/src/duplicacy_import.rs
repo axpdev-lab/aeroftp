@@ -563,17 +563,71 @@ fn duplicacy_storage_for(
             } else {
                 serde_json::json!({ "ssh_password": secret.unwrap_or("") })
             };
-            let authority = if server.port == 22 || server.port == 0 {
-                server.host.clone()
-            } else {
-                format!("{}:{}", server.host, server.port)
+            // Duplicacy reads `sftp://` with the regex
+            // `^([\w-]+)://([\w\-@\.\!]+@)?([^/]+)(/(.+))?` and splits the port
+            // at the first `:` of the server. A user outside that class makes
+            // the whole `user@host` the server, and a `:` in it then names a
+            // host and a port of its own; an IPv6 address has no form.
+            let host = match crate::bridge_shared::url_authority_host(&server.host)? {
+                crate::bridge_shared::UrlAuthorityHost::Name(name) => name,
+                crate::bridge_shared::UrlAuthorityHost::Ipv6(_) => {
+                    return Err("its host is an IPv6 address, which a Duplicacy sftp:// storage URL cannot name (Duplicacy splits the port at the first `:`); use a host name for it".to_string())
+                }
             };
+            if let Some(c) = server
+                .username
+                .chars()
+                .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '@' | '.' | '!')))
+            {
+                return Err(format!(
+                    "its user name holds {c:?}, which a Duplicacy sftp:// storage URL cannot carry (Duplicacy would read part of it as the server); export a profile whose user has only letters, digits and _ - @ . !"
+                ));
+            }
+            let authority = if server.port == 22 || server.port == 0 {
+                host
+            } else {
+                format!("{}:{}", host, server.port)
+            };
+            let userinfo = if server.username.is_empty() {
+                String::new()
+            } else {
+                format!("{}@", server.username)
+            };
+            // Duplicacy refuses an sftp storage with no directory ("The SFTP
+            // storage directory can't be empty"): a profile with no start
+            // folder has no Duplicacy form.
+            // AeroFTP reads `~` and `~/x` under the login folder (`~//x` is
+            // `<home>//x`); Duplicacy reads `host/x` from the home, `host/.`
+            // as the home itself, and `~` as a folder of that name, so the
+            // home is written as a folder relative to it, never as `/x`.
+            let path = match path.strip_prefix('~') {
+                Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                    match rest.trim_start_matches('/') {
+                        "" => ".",
+                        rest => rest,
+                    }
+                }
+                _ => path.as_str(),
+            };
+            if path.is_empty() {
+                return Err("it has no start folder, and Duplicacy refuses an sftp storage with no directory; set the folder that holds the storage and export again".to_string());
+            }
+            // Duplicacy's sftp backend trims the trailing slashes and then
+            // reads the first character: a folder of slashes only (`/`)
+            // leaves nothing, and it fails on it.
+            if path.trim_matches('/').is_empty() {
+                return Err("its start folder is the root (`/`), which a Duplicacy sftp storage cannot name; set the folder that holds the storage and export again".to_string());
+            }
+            // Duplicacy's storage regex (`(/(.+))?`, Go's `.` stopping only
+            // at `\n`) ends the folder at a line feed: the rest would be
+            // dropped, and another folder opened. Any other character, a tab
+            // too, reaches the SFTP connection as written.
+            if path.contains('\n') {
+                return Err("its start folder holds a line feed, which ends a Duplicacy storage URL (the rest of the folder would be dropped, and another folder would open); rename the folder and export again".to_string());
+            }
             // Duplicacy reads `host/rel` from the home and `host//abs` as
             // absolute: an absolute start folder keeps its leading slash.
-            Ok((
-                format!("sftp://{}@{}/{}", server.username, authority, path),
-                keys,
-            ))
+            Ok((format!("sftp://{userinfo}{authority}/{path}"), keys))
         }
         ("webdav", _) => {
             let ep = endpoint.ok_or_else(|| "WebDAV profile has no server URL".to_string())?;
@@ -1059,6 +1113,147 @@ mod tests {
                     "{base} {folder}"
                 );
             }
+        }
+    }
+
+    /// Duplicacy's `CreateStorage` reads an `sftp://` storage with this regex
+    /// (Go RE2, `\w` is ASCII) and splits the port at the first `:` of the
+    /// server: `(user, server, port, folder)`.
+    fn duplicacy_reads_sftp(storage: &str) -> Option<(String, String, u32, String)> {
+        let re = regex::Regex::new(r"^([\w-]+)://((?-u:[\w\-@\.\!])+@)?([^/]+)(/(.+))?").unwrap();
+        let m = re.captures(storage)?;
+        let user = m.get(2).map_or("", |u| u.as_str());
+        let user = user.strip_suffix('@').unwrap_or(user).to_string();
+        let server = m.get(3)?.as_str();
+        let (server, port) = match server.find(':') {
+            Some(i) => (&server[..i], server[i + 1..].parse().unwrap_or(0)),
+            None => (server, 22),
+        };
+        Some((
+            user,
+            server.to_string(),
+            port,
+            m.get(5)?.as_str().to_string(),
+        ))
+    }
+
+    /// A raw `good.example@evil.example` host made Duplicacy open
+    /// `evil.example`, and a user outside its regex class made the whole
+    /// `user@host` the server. Such profiles are refused; a host name with a
+    /// user that has an `@` (a hosting login) still goes out, and Duplicacy
+    /// reads back the server, port, user and folder the profile names.
+    #[test]
+    fn an_sftp_storage_names_the_server_the_profile_names() {
+        let storage = |host: &str, port: u32, user: &str| {
+            let server = DuplicacyExportServer {
+                id: "s".into(),
+                name: "s".into(),
+                host: host.into(),
+                port,
+                username: user.into(),
+                protocol: Some("sftp".into()),
+                options: None,
+                provider_id: None,
+                initial_path: Some("/srv/backup".into()),
+            };
+            duplicacy_storage_for(&server, Some("p")).map(|(url, _)| url)
+        };
+        for (host, port, user) in [
+            ("nas.example.com", 22, "deploy"),
+            ("nas.example.com", 2222, "web@example.com"),
+            ("10.0.0.5", 0, "a.b-c_d!"),
+            ("nas.example.com", 22, ""),
+        ] {
+            let url = storage(host, port, user).unwrap();
+            let read = duplicacy_reads_sftp(&url).unwrap_or_else(|| panic!("{url}"));
+            let port = if port == 0 { 22 } else { port };
+            assert_eq!(
+                read,
+                (user.into(), host.into(), port, "/srv/backup".into()),
+                "{url}"
+            );
+        }
+        // What Duplicacy would have opened with the host written raw.
+        assert_eq!(
+            duplicacy_reads_sftp("sftp://u@good.example@evil.example//srv").map(|r| r.1),
+            Some("evil.example".into())
+        );
+        for host in [
+            "good.example@evil.example",
+            "evil.example/x",
+            "h.example:2222",
+            "h.example?x",
+            "h.example#x",
+            "[evil]h",
+            "h%2eexample",
+        ] {
+            let reason = storage(host, 22, "u").unwrap_err();
+            assert!(reason.starts_with("its host holds"), "{host}: {reason}");
+        }
+        assert!(storage("", 22, "u")
+            .unwrap_err()
+            .starts_with("its host is empty"));
+        // No start folder: Duplicacy refuses an sftp storage with no
+        // directory, so the profile is not exported as one.
+        let at = |folder: Option<&str>| DuplicacyExportServer {
+            id: "s".into(),
+            name: "s".into(),
+            host: "nas.example.com".into(),
+            port: 22,
+            username: "deploy".into(),
+            protocol: Some("sftp".into()),
+            options: None,
+            provider_id: None,
+            initial_path: folder.map(str::to_string),
+        };
+        let reason = duplicacy_storage_for(&at(None), Some("p")).unwrap_err();
+        assert!(reason.starts_with("it has no start folder"), "{reason}");
+        for (folder, why) in [
+            ("/", "its start folder is the root"),
+            ("//", "its start folder is the root"),
+            ("/srv/backup\nother", "its start folder holds a line feed"),
+        ] {
+            let reason = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap_err();
+            assert!(reason.starts_with(why), "{folder:?}: {reason}");
+        }
+        for folder in ["/srv/backup", "srv/backup"] {
+            assert!(
+                duplicacy_storage_for(&at(Some(folder)), Some("p")).is_ok(),
+                "{folder}"
+            );
+        }
+        // AeroFTP's `~` and `~/x` are under the login folder (`~//x` is
+        // `<home>//x`): Duplicacy reads `host/x` from the home and `host/.`
+        // as the home, so the folder is written relative to it, never as an
+        // absolute `/x`.
+        for (folder, end) in [
+            ("~/repo", "nas.example.com/repo"),
+            ("~//repo", "nas.example.com/repo"),
+            ("~", "nas.example.com/."),
+            ("~/", "nas.example.com/."),
+            ("~bob/repo", "nas.example.com/~bob/repo"),
+        ] {
+            let (url, _) = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap();
+            assert!(url.ends_with(end), "{folder}: {url}");
+            // An absolute folder is written `host//x`.
+            assert!(!url.contains(".com//"), "{folder}: {url}");
+        }
+        // A tab, a carriage return: Duplicacy's `.` reads them, and the
+        // folder reaches SFTP whole.
+        for folder in ["srv\tx", "/srv/a\rb"] {
+            let (url, _) = duplicacy_storage_for(&at(Some(folder)), Some("p")).unwrap();
+            assert!(url.ends_with(folder), "{folder:?}: {url:?}");
+        }
+        for host in ["::1", "[2001:db8::1]", "fe80::1%eth0"] {
+            let reason = storage(host, 22, "u").unwrap_err();
+            assert!(reason.contains("IPv6"), "{host}: {reason}");
+        }
+        for user in ["a:b", "a b", "a/b", "b\u{fc}ro", "a%40b", "a+b"] {
+            let reason = storage("nas.example.com", 22, user).unwrap_err();
+            assert!(
+                reason.starts_with("its user name holds"),
+                "{user:?}: {reason}"
+            );
         }
     }
 }

@@ -33,6 +33,15 @@ vi.mock('../i18n', () => ({
 vi.mock('../hooks/useDraggableModal', () => ({
     useDraggableModal: () => ({ panelProps: {}, dragHandleProps: {} }),
 }));
+const imageViewerState = vi.hoisted(() => ({
+    props: null as null | { onDirtyChange?: (dirty: boolean) => void },
+}));
+vi.mock('./Preview/viewers/ImageViewer', () => ({
+    ImageViewer: (props: { onDirtyChange?: (dirty: boolean) => void }) => {
+        imageViewerState.props = props;
+        return null;
+    },
+}));
 vi.mock('../hooks/useTauriListener', () => ({ useTauriListener: () => undefined }));
 vi.mock('../hooks/useHumanizedLog', () => {
     const log = { logRaw: () => 'log-1', updateEntry: () => undefined };
@@ -532,7 +541,10 @@ describe('MultiFilePropertiesDialog (Discussion #1527)', () => {
 describe('ExportImportDialog (Discussion #1527)', () => {
     const servers = [{ id: 'a', name: 'lab-a', host: 'a.example.com', port: 21, username: 'tester', protocol: 'ftp' }] as unknown as ServerProfile[];
     const open = async (onClose: () => void, initialMode?: 'export') => {
-        await render(<ExportImportDialog servers={servers} onImport={() => undefined} onProfilesStored={() => undefined} onClose={onClose} initialMode={initialMode} />);
+        // `accountId={null}` binds the list to the unbound account the
+        // mocked unlock status reports (`activeUserId` absent), so the
+        // export's account guard lets the write through.
+        await render(<ExportImportDialog servers={servers} accountId={null} onImport={() => undefined} onProfilesStored={() => undefined} onClose={onClose} initialMode={initialMode} />);
     };
     const typePasswords = async () => {
         await typeInto(input('input[placeholder="settings.encryptionPassword"]'), 'sentinel-pass-1');
@@ -1028,5 +1040,21 @@ describe('GitHubWriteModeIndicator PR prompt (Discussion #1527)', () => {
         await escape(titleInput());
         expect(prompt()).toBeNull();
         expect(confirmOpen()).toBe(false);
+    });
+});
+
+// ─── UniversalPreview dirty forwarding (CodeRabbit on #1685) ─────────────
+
+describe('UniversalPreview forwards image-edit dirtiness to onDirtyChange', () => {
+    it('an image edit reports true and save/discard reports false', async () => {
+        const onDirtyChange = vi.fn();
+        const file = { name: 'sentinel.png', path: '/sentinel/sentinel.png', size: 1, isRemote: false };
+        await render(<UniversalPreview isOpen file={file} onClose={vi.fn()} onDirtyChange={onDirtyChange} />);
+        const viewerProps = imageViewerState.props;
+        expect(viewerProps?.onDirtyChange, 'the image viewer must receive a dirty callback').toBeDefined();
+        await act(async () => viewerProps!.onDirtyChange!(true));
+        expect(onDirtyChange).toHaveBeenLastCalledWith(true);
+        await act(async () => viewerProps!.onDirtyChange!(false));
+        expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     });
 });

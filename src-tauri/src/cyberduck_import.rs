@@ -792,9 +792,15 @@ pub fn export_cyberduck(
             xml_escape(&hostname)
         ));
         body.push_str(&format!("\t<key>Port</key>\n\t<string>{}</string>\n", port));
+        // Same wire user as the rclone export: for Puter the account is in
+        // the Hostname/Path above and the bookmark's Username is `-token`.
+        let wire_user = crate::providers::types::puter_export_wire_user(
+            server.provider_id.as_deref(),
+            &server.username,
+        );
         body.push_str(&format!(
             "\t<key>Username</key>\n\t<string>{}</string>\n",
-            xml_escape(&server.username)
+            xml_escape(&wire_user)
         ));
         if let Some(p) = &path_value {
             body.push_str(&format!(

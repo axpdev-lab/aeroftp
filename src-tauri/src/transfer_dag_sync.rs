@@ -3337,6 +3337,7 @@ mod tests {
         for (rel, action) in paths {
             journal.entries.push(SyncJournalEntry {
                 intent_token: None,
+                recovery_fence_tokens: Vec::new(),
                 overwrites_existing: None,
                 archive_state: None,
                 archive_receipt: None,

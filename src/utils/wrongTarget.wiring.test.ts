@@ -5,6 +5,7 @@ import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import { isDeletionCancelled } from './localTrash';
 import { splitForFileBatch } from './fileBatchRouting';
+import { redactCredentialParams } from './transferErrorClassifier';
 import { createUnifiedTransferPlan } from './unifiedTransferPlanner';
 import { createLocalEndpoint } from './panelEndpoints';
 import { asLocalFileEntry, localRowNameClashes, selectedLocalTrees } from './localSelection';
@@ -20,6 +21,7 @@ import DRAG from '../hooks/useDragAndDrop.ts?raw';
 import { INBOX, LOCAL, REMOTE, SUB, fixture, local, remote } from '../components/appTransfers.testkit';
 import { QueuedTargetChangedError } from './queuedTarget';
 import { oauthLoginKey } from './oauthLogins';
+import { noteSavedAccountStamp, savedAccountStamp } from './savedAccountStamps';
 import { isTargetChangedRefusal } from './targetChanged';
 import { connectionNumberOf, isSameConnection, savedProfileIdOf } from './liveConnection';
 import { isFourSharedProvider, isOAuthProvider } from '../types';
@@ -136,7 +138,7 @@ describe('a queued transfer', () => {
             isFourSharedProvider,
             connectionNumberOf,
             ACCOUNT_KEY_OPTIONS,
-            oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey,
+            oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp,
             transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() },
             t: (key: string) => key,
         };
@@ -165,7 +167,7 @@ describe('a queued transfer', () => {
         const ctx = {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true, remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
         };
         const { code } = await transformWithOxc(source, 'bound.ts');
         const fns = new Function(...Object.keys(ctx), `${code}; return { snapshotQueuedTarget, queuedTargetProblem };`)(...Object.values(ctx));
@@ -187,7 +189,7 @@ describe('a queued transfer', () => {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true,
             remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
             BACKEND_TEARDOWN_BOUND_MS: 30000, clearCryptOverlayState: vi.fn(),
             lockAndDropBackendConnection: (extra.lockAndDrop as (() => Promise<boolean>) | undefined) ?? vi.fn(() => new Promise<boolean>(() => {})),
         };
@@ -275,6 +277,43 @@ describe('a queued transfer', () => {
         const { fns } = await targetChecks(queued);
         const target = fns.snapshotQueuedTarget();
         loginOn(oauthLoginKey('googledrive', null));
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+    });
+
+    // A saved profile whose password stays in Rust holds none in the page, so
+    // both sides of the password comparison are empty: the account stamp
+    // `provider_connect` answered is what tells a re-login under a changed
+    // saved password (another account) from the same one.
+    it('a saved-credential target refuses a Retry after the profile logged in with another password', async () => {
+        const saved = { ...queued, password: '', useSavedCredential: true };
+        const { fns } = await targetChecks(saved);
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-a' });
+        const target = fns.snapshotQueuedTarget();
+        expect(target.accountStamp).toBe('stamp-a');
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // The saved password changed and the profile logged in again: same
+        // profile id, another account.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-b' });
+        expect(fns.queuedTargetProblem(target)).toBe('transfer.queuedForAnotherServer');
+        // A target taken after that login is the account chosen there.
+        expect(fns.queuedTargetProblem(fns.snapshotQueuedTarget())).toBeNull();
+    });
+
+    // A typed-password connection of a saved profile holds its password in
+    // the page, so a saved login of that profile in between records a stamp
+    // the typed connection never had: the transfer queued on the typed
+    // login still runs on the same typed login after it.
+    it('a typed-password target is not refused by a saved login of the same profile in between', async () => {
+        const { fns } = await targetChecks(queued);
+        const target = fns.snapshotQueuedTarget();
+        expect(target.accountStamp).toBe('');
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Saved login of the same profile (same password A in the vault):
+        // it records a stamp the typed connection does not carry.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-a' });
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Another saved login, another stamp: still not this target's account.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-b' });
         expect(fns.queuedTargetProblem(target)).toBeNull();
     });
 
@@ -657,6 +696,7 @@ describe('a planned local-local copy or move whose panels moved before Execute',
         const { code: stageCode } = await transformWithOxc(stageSource, 'stage-local.ts');
         const staging = {
             useLatestCallback: <T,>(fn: T) => fn, useCallback: <T,>(fn: T) => fn,
+            withTransferGeneration: <T,>(fn: T) => fn,
             snapshotQueuedTarget: () => ({}), queuedTargetGuard: () => () => undefined, prepareGuiTarget: () => Promise.resolve({ epoch: 1 }),
             setPendingUnifiedTransferPlan: (value: Record<string, unknown>) => { pending = value; },
             activeLocalPanelId: 'local',
@@ -681,6 +721,7 @@ describe('a planned local-local copy or move whose panels moved before Execute',
         const { code: runCode } = await transformWithOxc(runSource, 'run-local.ts');
         const running = {
             useLatestCallback: <T,>(fn: T) => fn, useCallback: <T,>(fn: T) => fn,
+            withTransferGeneration: <T,>(fn: T) => fn,
             stopCountRef, queuedTargetGuard: () => () => undefined, queuedTargetProblem: () => null,
             pendingUnifiedTransferPlan: pending, setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             activeLocalPanelId: 'local', currentLocalPath: '/c', currentLocalPath2: '/d',
@@ -734,7 +775,7 @@ describe('a transfer plan whose server changes after it was made', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: route === 'batch' ? splitForFileBatch : (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -766,7 +807,7 @@ describe('a transfer plan whose server changes after it was made', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -902,7 +943,12 @@ describe('a local file uploaded into another folder of a vault overlay', () => {
         other.clipboardCopy([{ name: 'up.txt', path: `${LOCAL}/up.txt`, is_dir: false }], false, LOCAL);
         await other.clipboardPaste(true, INBOX);
         expect(other.invoke.mock.calls.filter(([command]) => command === 'aerovault_overlay_add_file')).toEqual([]);
-        expect(other.notify.error).toHaveBeenCalled();
+        // uploadFile's catch already wrote the single failure line (the
+        // listing refused before any write), so the paste catch toasts only:
+        // a notify.error here would add a second Activity Log entry.
+        expect(other.errorLogEntries()).toHaveLength(1);
+        expect(other.notify.error).not.toHaveBeenCalled();
+        expect(other.notify.errorToastOnly).toHaveBeenCalled();
     });
 });
 
@@ -930,7 +976,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             // The per-entry path, where each entry asks its own overwrite question.
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -968,7 +1014,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             splitForFileBatch: (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile, remoteFiles: [],
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles, loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(),
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles, loadLocalFiles: vi.fn(), loadLocalFiles2: vi.fn(),
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         // The frontend target is the plan's own throughout: only the backend refuses.
@@ -977,7 +1023,12 @@ describe('a transfer plan whose server changes during its first entry', () => {
         await execute();
         expect(queuedTargetProblem(staged.queuedTarget)).toBeNull();
         expect(f.invoke.mock.calls.filter(([command]) => command === single)).toHaveLength(1);
-        expect(f.notify.error).toHaveBeenCalledTimes(1);
+        // The backend refused the first entry's epoch: uploadFile/downloadFile
+        // already wrote that entry's single failure line before rethrowing, so
+        // the plan's per-entry catch toasts only, never a second log line.
+        expect(f.errorLogEntries()).toHaveLength(1);
+        expect(f.notify.error).not.toHaveBeenCalled();
+        expect(f.notify.errorToastOnly).toHaveBeenCalledTimes(1);
     });
 
     // CodeRabbit CLI on the round: the plan's uploads went to the folder the
@@ -1001,7 +1052,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             splitForFileBatch: route === 'batch' ? splitForFileBatch : (items: unknown[]) => ({ batch: [], sequential: [...items] }),
             // The panel stands in REMOTE; the plan was made for its Inbox.
             currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -1035,7 +1086,7 @@ describe('a transfer plan whose server changes during its first entry', () => {
             setUnifiedTransferExecuting: vi.fn(), setPendingUnifiedTransferPlan: vi.fn(),
             // The batch path: two plain files go out as one batch.
             splitForFileBatch, currentRemotePath: REMOTE, uploadFile: f.uploadFile, downloadFile: f.downloadFile,
-            notify: f.notify, t: (key: string) => key, loadRemoteFiles: f.loadRemoteFiles,
+            notify: f.notify, t: (key: string) => key, redactCredentialParams, loadRemoteFiles: f.loadRemoteFiles,
         };
         const execute = new Function(...Object.keys(context), `${code}; return executeUnifiedTransferPlan;`)(...Object.values(context)) as () => Promise<void>;
         await execute();
@@ -1372,7 +1423,7 @@ describe('a direct remote action', () => {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true,
             remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
             QueuedTargetChangedError: class extends Error {},
         };
         const { code } = await transformWithOxc(source, 'action-guard.ts');
@@ -1622,6 +1673,36 @@ describe('a Stop during a paste ends the paste, not only the command in flight',
         const transfers = f.invoke.mock.calls.filter(([c]) => /upload|download|delete/.test(c));
         expect(transfers).toEqual([]);
         expect(f.fileClipboardRef.current).toMatchObject({ operation: 'cut', files: names.map(n => ({ name: n })) });
+    });
+
+    it('starts no vault copy when a Stop came while the busy hold was acquired', async () => {
+        // CodeRabbit on #1698: the Stop check ran before the hold was awaited,
+        // so a Stop landing during the acquire still sent the copy.
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)) }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        // A copy inside the vault: the server-side branch, one call per file.
+        await f.clipboardPaste(true, REMOTE);
+        expect(sent(f, 'aerovault_overlay_copy_entry')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
+    });
+
+    it('extracts no vault file when a Stop came while the busy hold was acquired', async () => {
+        const f = fixture({ folders: { [REMOTE]: names.map(n => remote(n)), [SUB]: [] }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${REMOTE}/${n}`, is_dir: false })), true, REMOTE);
+        await f.clipboardPaste(false, SUB);
+        expect(sent(f, 'aerovault_overlay_extract_entry')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
+    });
+
+    it('adds no vault file when a Stop came while the busy hold was acquired', async () => {
+        const f = fixture({ folders: { [LOCAL]: names.map(n => local(n)), [REMOTE]: [] }, vaultOverlay: true });
+        stopOnFirst(f, 'aerovault_overlay_busy_acquire', () => 1);
+        f.clipboardCopy(names.map(n => ({ name: n, path: `${LOCAL}/${n}`, is_dir: false })), false, LOCAL);
+        await f.clipboardPaste(true, REMOTE);
+        expect(sent(f, 'aerovault_overlay_add_file')).toEqual([]);
+        expect(sent(f, 'aerovault_overlay_busy_release')).toHaveLength(1);
     });
 
     it('deletes no vault source of a cut after a Stop during its download (H5)', async () => {

@@ -24,9 +24,6 @@ pub(super) const API_BASE: &str = "https://api.github.com";
 /// Base URL for the GitHub GraphQL API.
 const GRAPHQL_URL: &str = "https://api.github.com/graphql";
 
-/// Upload host for release assets.
-const UPLOADS_BASE: &str = "https://uploads.github.com";
-
 /// User-Agent sent with every request (auto-derived from Cargo.toml version).
 const USER_AGENT: &str = concat!("AeroFTP/", env!("CARGO_PKG_VERSION"));
 
@@ -503,43 +500,6 @@ impl GitHubHttpClient {
         Ok(())
     }
 
-    /// `POST` to the GraphQL endpoint. Returns the full JSON response.
-    pub async fn graphql(
-        &mut self,
-        query: &str,
-        variables: &serde_json::Value,
-    ) -> Result<serde_json::Value, GitHubError> {
-        let body = serde_json::json!({
-            "query": query,
-            "variables": variables,
-        });
-        let builder = self.request(Method::POST, GRAPHQL_URL).json(&body);
-        let resp = self.execute_with_retry(builder, None).await?;
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| timed_out_or(e, |e| GitHubError::ParseError(format!("graphql: {e}"))))?;
-
-        // Check for GraphQL-level errors.
-        if let Some(errors) = json.get("errors") {
-            if let Some(arr) = errors.as_array() {
-                if let Some(first) = arr.first() {
-                    let msg = first
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("unknown GraphQL error");
-                    return Err(GitHubError::ApiError {
-                        status: 200,
-                        message: format!("GraphQL error: {}", msg),
-                    });
-                }
-            }
-        }
-
-        self.confirm_tree_write();
-        Ok(json)
-    }
-
     /// `POST` raw GraphQL body (pre-built JSON). Returns the full JSON response
     /// without checking for GraphQL errors (caller handles them).
     pub async fn graphql_raw(
@@ -639,11 +599,6 @@ impl GitHubHttpClient {
     /// The API base URL.
     pub fn api_base(&self) -> &'static str {
         API_BASE
-    }
-
-    /// The uploads base URL (for release assets).
-    pub fn uploads_base(&self) -> &'static str {
-        UPLOADS_BASE
     }
 
     /// Resolve a URL: if it starts with `/`, prepend the API base.

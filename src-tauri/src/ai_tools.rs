@@ -1983,41 +1983,45 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
             }
         };
 
-    let servers: Vec<SavedServerInfo> = profiles
-        .iter()
-        .filter_map(|p| {
-            Some(SavedServerInfo {
-                id: p.get("id")?.as_str()?.to_string(),
-                name: p.get("name")?.as_str()?.to_string(),
-                host: p
-                    .get("host")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
-                username: p
-                    .get("username")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                protocol: p
-                    .get("protocol")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ftp")
-                    .to_string(),
-                initial_path: p
-                    .get("initialPath")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-                provider_id: p
-                    .get("providerId")
-                    .and_then(|v| v.as_str())
-                    .map(String::from),
-            })
-        })
-        .collect();
+    let servers: Vec<SavedServerInfo> = profiles.iter().filter_map(saved_server_info).collect();
 
     Ok(servers)
+}
+
+/// One saved profile as the AI tools see it, without credentials.
+fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
+    Some(SavedServerInfo {
+        id: p.get("id")?.as_str()?.to_string(),
+        name: p.get("name")?.as_str()?.to_string(),
+        host: p
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
+        username: p
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        protocol: p
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ftp")
+            .to_string(),
+        // The folder the connection opens, read by the rule the CLI,
+        // the MCP pool and the GUI share: a hosted Nextcloud root
+        // saved by an older preset, or an old-preset Jianguoyun
+        // `/dav`, is the root, `{username}` is filled.
+        initial_path: p
+            .get("initialPath")
+            .and_then(|v| v.as_str())
+            .map(|_| crate::profile_loader::profile_start_folder(p)),
+        provider_id: p
+            .get("providerId")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    })
 }
 
 /// Find a saved server by name (case-insensitive, fuzzy) or exact ID.
@@ -2095,6 +2099,38 @@ pub(crate) async fn create_temp_provider(
     server: &SavedServerInfo,
 ) -> Result<Box<dyn crate::providers::StorageProvider>, String> {
     create_temp_provider_expecting(server, None).await
+}
+
+/// The provider AeroAgent opens a saved profile of `protocol` with
+/// ([`create_temp_provider_expecting`]), `None` for a protocol it refuses.
+/// Every type here gets its server field split by
+/// [`crate::cloud_provider_factory::server_address`] and its port handed
+/// over apart, so none may be one that reads its port from the host alone
+/// (`host_carries_port`), pinned by
+/// `no_reader_that_splits_the_server_field_opens_a_host_only_provider`.
+pub(crate) fn agent_provider_type(protocol: &str) -> Option<crate::providers::ProviderType> {
+    use crate::providers::ProviderType;
+    Some(match protocol {
+        "ftp" => ProviderType::Ftp,
+        "ftps" => ProviderType::Ftps,
+        "sftp" => ProviderType::Sftp,
+        "scp" => ProviderType::Scp,
+        "webdav" => ProviderType::WebDav,
+        "s3" => ProviderType::S3,
+        "mega" => ProviderType::Mega,
+        "proton" | "protondrive" => ProviderType::Proton,
+        "azure" => ProviderType::Azure,
+        "filen" => ProviderType::Filen,
+        "internxt" => ProviderType::Internxt,
+        "kdrive" => ProviderType::KDrive,
+        "jottacloud" => ProviderType::Jottacloud,
+        "filelu" => ProviderType::FileLu,
+        "koofr" => ProviderType::Koofr,
+        "opendrive" => ProviderType::OpenDrive,
+        "yandexdisk" => ProviderType::YandexDisk,
+        "twake" => ProviderType::Twake,
+        _ => return None,
+    })
 }
 
 /// [`create_temp_provider`] for a call approved for `server` while it
@@ -2193,31 +2229,18 @@ pub(crate) async fn create_temp_provider_expecting(
         password,
     };
 
-    use crate::providers::ProviderType;
-    let provider_type = match server.protocol.as_str() {
-        "ftp" => ProviderType::Ftp,
-        "ftps" => ProviderType::Ftps,
-        "sftp" => ProviderType::Sftp,
-        "scp" => ProviderType::Scp,
-        "webdav" => ProviderType::WebDav,
-        "s3" => ProviderType::S3,
-        "mega" => ProviderType::Mega,
-        "proton" | "protondrive" => ProviderType::Proton,
-        "azure" => ProviderType::Azure,
-        "filen" => ProviderType::Filen,
-        "internxt" => ProviderType::Internxt,
-        "kdrive" => ProviderType::KDrive,
-        "jottacloud" => ProviderType::Jottacloud,
-        "filelu" => ProviderType::FileLu,
-        "koofr" => ProviderType::Koofr,
-        "opendrive" => ProviderType::OpenDrive,
-        "yandexdisk" => ProviderType::YandexDisk,
-        "twake" => ProviderType::Twake,
-        other => return Err(format!("Unsupported protocol: {}", other)),
-    };
+    let provider_type = agent_provider_type(&server.protocol)
+        .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?;
 
-    let (parsed_host, embedded_port) =
-        crate::cloud_provider_factory::parse_server_field(&creds.server);
+    let (parsed_host, port) = crate::cloud_provider_factory::server_address(
+        provider_type,
+        &creds.server,
+        if server.port > 0 {
+            Some(server.port)
+        } else {
+            None
+        },
+    );
 
     let mut extra = std::collections::HashMap::new();
     crate::profile_loader::apply_profile_options(&mut extra, profile);
@@ -2230,12 +2253,6 @@ pub(crate) async fn create_temp_provider_expecting(
     } else {
         parsed_host
     };
-    let port = embedded_port.or(if server.port > 0 {
-        Some(server.port)
-    } else {
-        None
-    });
-
     let mut provider_config = crate::providers::ProviderConfig {
         name: server.name.clone(),
         provider_type,
@@ -2638,13 +2655,57 @@ async fn execute_ai_tool_of_turn(
         // The cancel point inside the tool ends a loop between two items; a
         // tool waiting on one request (a large remote read) ends here, the
         // way a cancelled `ai_chat` ends: the request is dropped, and what
-        // the tool had done stays done. A blocking step that has started
-        // runs to its end on the blocking pool, and its result is discarded.
+        // the tool had done stays done. A queued blocking step that has not
+        // started checks the token at closure entry and does not start; one
+        // that has already started runs to its end on the blocking pool, and
+        // its result is discarded.
         Some(token) => tokio::select! {
             _ = token.cancelled() => Err(crate::ai_core::tools::CANCELLED.to_string()),
             res = dispatch => res.map_err(|e| e.to_string()),
         },
         None => dispatch.await.map_err(|e| e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod saved_server_info_tests {
+    use super::saved_server_info;
+
+    /// The AI tools open the folder the CLI, the MCP pool and the GUI open: a
+    /// hosted Nextcloud root saved by an older preset and an old-preset
+    /// Jianguoyun `/dav` are the root, a bound Jianguoyun profile keeps its
+    /// folder, `{username}` is filled, and no start folder stays none.
+    #[test]
+    fn a_saved_server_opens_the_start_folder_the_cli_opens() {
+        let start = |profile: serde_json::Value| saved_server_info(&profile).unwrap().initial_path;
+        let jianguoyun = serde_json::json!({
+            "id": "j", "name": "j", "protocol": "webdav", "providerId": "jianguoyun",
+            "host": "https://dav.jianguoyun.com/dav", "initialPath": "/dav/"
+        });
+        assert_eq!(start(jianguoyun.clone()).as_deref(), Some("/"));
+        let mut bound = jianguoyun;
+        bound["aeroCryptOverlay"] = serde_json::json!({ "enabled": true });
+        assert_eq!(start(bound).as_deref(), Some("/dav/"));
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "m", "name": "m", "protocol": "webdav", "providerId": "murena",
+                "username": "alice", "initialPath": "/remote.php/dav/files/{username}/"
+            }))
+            .as_deref(),
+            Some("/")
+        );
+        assert_eq!(
+            start(serde_json::json!({
+                "id": "s", "name": "s", "protocol": "sftp", "username": "alice",
+                "initialPath": "/home/{username}/docs"
+            }))
+            .as_deref(),
+            Some("/home/alice/docs")
+        );
+        assert_eq!(
+            start(serde_json::json!({ "id": "n", "name": "n", "protocol": "sftp" })),
+            None
+        );
     }
 }
 

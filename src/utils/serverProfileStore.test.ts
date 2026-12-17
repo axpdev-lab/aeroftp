@@ -83,6 +83,16 @@ describe('storeSavedServerProfiles', () => {
         );
     });
 
+    it('sends a duplicated Jianguoyun profile to the backend with its dav answer under the new id (review on #1712, N1)', async () => {
+        const copy = sampleProfile({ id: 'srv_copy', name: 'dav (copy)', protocol: 'webdav', providerId: 'jianguoyun', jianguoyunDavFolder: 'present' } as Partial<ServerProfile>);
+        // The backend answers with the list it stored.
+        mockInvoke.mockImplementationOnce(async (_cmd: string, args: { profiles: ServerProfile[] }) => args.profiles);
+        const stored = await storeSavedServerProfiles([sampleProfile(), copy], false, 7, 'rev-1');
+        const sent = (mockInvoke.mock.calls[0][1] as { profiles: ServerProfile[] }).profiles;
+        expect(sent.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+        expect(stored.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+    });
+
     it('dispatches PROFILES_CHANGED_EVENT after a successful write', async () => {
         mockInvoke.mockResolvedValueOnce(undefined);
         const handler = vi.fn();
@@ -115,7 +125,7 @@ describe('storeSavedServerProfiles', () => {
 
         expect(stored).toEqual([held]);
         expect(mockInvoke.mock.calls[0][0]).toBe('user_partitions_save_active_server_profiles');
-        expect(mockInvoke.mock.calls[1]).toEqual(['user_partitions_store_legacy_server_profiles', { profiles: [sampleProfile()], expectedList: undefined }]);
+        expect(mockInvoke.mock.calls[1]).toEqual(['user_partitions_store_legacy_server_profiles', { profiles: [sampleProfile()], expectedRevision: undefined }]);
         expect(handler).toHaveBeenCalledTimes(1);
         expect(localStoreMap.has('aeroftp-saved-servers')).toBe(false);
     });
@@ -311,6 +321,31 @@ describe('loadSavedServerProfilesStrict', () => {
 
         await expect(loadSavedServerProfilesStrict()).rejects.toBe(boom);
     });
+
+    it('keeps the Jianguoyun folder as written when the store cannot answer a settle', async () => {
+        // The settle callers in App read through this reader: an unreachable
+        // partition with an empty legacy store must reach the resolver as an
+        // unreadable list (folder kept), never as a list the profile is
+        // missing from, which would strip /dav on an uncertain answer.
+        const { resolveSavedKeepWritten } = await import('./legacyStartFolder');
+        const deps = (loadProfiles: () => Promise<ServerProfile[]>) => ({
+            settle: async () => false,
+            loadProfiles,
+            endpoint: { host: 'dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'alice', anonymous: false },
+            account: { before: 0, now: () => 0 },
+        });
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfilesStrict))).resolves.toBe(true);
+        // Control: the plain reader answers [] to the same sequence, and the
+        // resolver then follows the probe answer as for a removed profile.
+        mockInvoke.mockReset();
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfiles))).resolves.toBe(false);
+    });
 });
 
 describe('addMigratedServerProfiles', () => {
@@ -342,6 +377,9 @@ describe('addMigratedServerProfiles', () => {
         mockInvoke.mockImplementation(async (command: string) => {
             if (command === 'get_credential') return null;
             if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('STORE_NOT_READY');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return { profiles: [], activeUserId: null, ownerUserId: null, accountsUnknown: false };
+            }
             return undefined;
         });
         await expect(addMigratedServerProfiles([sampleProfile()])).rejects.toThrow('STORE_NOT_READY');
@@ -376,30 +414,127 @@ describe('reloadRestoredServerProfiles', () => {
 });
 
 describe('a list read from the legacy store', () => {
+    const legacyRead = (overrides: Record<string, unknown> = {}) => ({
+        profiles: [sampleProfile({ name: 'from the legacy store' })],
+        activeUserId: null,
+        ownerUserId: null,
+        accountsUnknown: false,
+        revision: 'legacy-store:test-revision',
+        ...overrides,
+    });
+
     it('goes only to the guarded legacy write, with the list it read, and a refusal stays one', async () => {
         const legacy = [sampleProfile({ name: 'from the legacy store' })];
         mockInvoke.mockImplementation(async (command: string) => {
             // NO_ACTIVE_USER is a CONFIRMED legacy store: the backend says no
-            // account exists, so the legacy blob is the real answer.
+            // account exists, so the locked legacy read is the real answer.
             if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
-            if (command === 'get_credential') return JSON.stringify(legacy);
+            if (command === 'user_partitions_read_legacy_server_profiles') return legacyRead({ profiles: legacy });
             return undefined;
         });
         const read = await readSavedServerProfilesForWrite();
         expect(read.profiles).toEqual(legacy);
         expect(read.userId).toBeUndefined();
+        expect(read.ownerUnknown).toBe(false);
 
         const edited = [sampleProfile({ name: 'edited' })];
         mockInvoke.mockReset();
         mockInvoke.mockResolvedValueOnce(edited);
         await storeSavedServerProfiles(edited, false, read.userId, read.revision);
-        expect(mockInvoke.mock.calls).toEqual([['user_partitions_store_legacy_server_profiles', { profiles: edited, expectedList: legacy }]]);
+        expect(mockInvoke.mock.calls).toEqual([['user_partitions_store_legacy_server_profiles', { profiles: edited, expectedRevision: 'legacy-store:test-revision' }]]);
 
         // The partition is reachable by now, or the store holds another list.
         mockInvoke.mockReset();
         mockInvoke.mockRejectedValueOnce(new Error('PROFILES_CHANGED: nothing was saved'));
         await expect(storeSavedServerProfiles(edited, false, read.userId, read.revision)).rejects.toThrow('PROFILES_CHANGED');
         expect(mockInvoke).toHaveBeenCalledTimes(1);
+        mockInvoke.mockReset();
+    });
+
+    it('binds the list to the account the locked read proves as its owner', async () => {
+        const legacy = [sampleProfile({ name: 'from the legacy store' })];
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return legacyRead({ profiles: legacy, activeUserId: 7, ownerUserId: 7 });
+            }
+            return undefined;
+        });
+        const read = await readSavedServerProfilesForWrite();
+        expect(read.userId).toBe(7);
+        expect(read.activeUserId).toBe(7);
+        expect(read.ownerUnknown).toBe(false);
+
+        // The write carries the captured account, so the backend refuses it
+        // once another account is active instead of stamping the list with it.
+        const edited = [sampleProfile({ name: 'edited' })];
+        mockInvoke.mockReset();
+        mockInvoke.mockResolvedValueOnce(edited);
+        await storeSavedServerProfiles(edited, false, read.userId, read.revision);
+        expect(mockInvoke.mock.calls).toEqual([
+            ['user_partitions_store_legacy_server_profiles', { profiles: edited, expectedRevision: 'legacy-store:test-revision', expectedUserId: 7 }],
+        ]);
+        mockInvoke.mockReset();
+    });
+
+    it('refuses with ACCOUNT_CHANGED when the blob owner is not the active account', async () => {
+        // The A, B, A switch the two status calls missed: the locked read
+        // sees owner B under active A and binds nothing.
+        const legacy = [sampleProfile({ name: 'from the legacy store' })];
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return legacyRead({ profiles: legacy, activeUserId: 7, ownerUserId: 9 });
+            }
+            return undefined;
+        });
+        await expect(readSavedServerProfilesForWrite()).rejects.toThrow('ACCOUNT_CHANGED');
+        mockInvoke.mockReset();
+    });
+
+    it('refuses with ACCOUNT_CHANGED when an active account has no proven owner', async () => {
+        const legacy = [sampleProfile({ name: 'from the legacy store' })];
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return legacyRead({ profiles: legacy, activeUserId: 7, ownerUserId: null });
+            }
+            return undefined;
+        });
+        await expect(readSavedServerProfilesForWrite()).rejects.toThrow('ACCOUNT_CHANGED');
+        mockInvoke.mockReset();
+    });
+
+    it('refuses a null locked list instead of re-reading the blob outside the lock', async () => {
+        // profiles null is the locked read's answer "no list": the blob is
+        // not read again unlocked, so nothing binds account 7.
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return { profiles: null, activeUserId: 7, ownerUserId: 7, accountsUnknown: false };
+            }
+            if (command === 'get_credential') return JSON.stringify([sampleProfile()]);
+            return undefined;
+        });
+        await expect(readSavedServerProfilesForWrite()).rejects.toThrow();
+        expect(mockInvoke.mock.calls.some(call => call[0] === 'get_credential')).toBe(false);
+        mockInvoke.mockReset();
+    });
+
+    it('leaves the list unbound and the owner unknown when the account cannot be read', async () => {
+        const legacy = [sampleProfile({ name: 'from the legacy store' })];
+        mockInvoke.mockImplementation(async (command: string) => {
+            if (command === 'user_partitions_load_active_server_profiles_scoped') throw new Error('NO_ACTIVE_USER');
+            if (command === 'user_partitions_read_legacy_server_profiles') {
+                return legacyRead({ profiles: legacy, accountsUnknown: true });
+            }
+            return undefined;
+        });
+        const read = await readSavedServerProfilesForWrite();
+        expect(read.profiles).toEqual(legacy);
+        expect(read.userId).toBeUndefined();
+        expect(read.activeUserId).toBeUndefined();
+        expect(read.ownerUnknown).toBe(true);
         mockInvoke.mockReset();
     });
 

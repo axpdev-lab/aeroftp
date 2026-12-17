@@ -662,11 +662,54 @@ pub async fn register_sync_root(path: PathBuf) {
         tracker.add_sync_root(path.clone());
     }
 
-    // On Windows, also register with Cloud Filter API for native Explorer badges
+    // On Windows, also register with Cloud Filter API for native Explorer badges.
+    // The Store (MSIX) package never registers a root (tracker #237): a package
+    // has no uninstall hook, so a registered root could outlive the app. Sync,
+    // the in-memory tracker and the tray badge keep working in every build.
     #[cfg(windows)]
     {
-        if let Err(e) = crate::cloud_filter_badge::register_cloud_sync_root(&path, "AeroCloud") {
-            warn!("Cloud Filter registration failed for {:?}: {}", path, e);
+        if !crate::windows_packaging::is_packaged() {
+            // The candidate is persisted inside the registration call, in the
+            // same serialized boundary as the API mutation: if the sidecar
+            // write fails, the root is not registered.
+            if let Err(e) = crate::cloud_filter_badge::register_cloud_sync_root(
+                &path,
+                crate::cloud_filter_policy::PROVIDER_NAME,
+            ) {
+                warn!("Cloud Filter registration failed for {:?}: {}", path, e);
+            }
+        }
+    }
+}
+
+/// Heal Cloud Filter sync roots owned by AeroFTP at startup (tracker #237).
+///
+/// Removes only roots whose stored identity (or legacy provider name+version)
+/// marks them as ours and whose path is the root itself; foreign or ambiguous
+/// roots are never touched. Runs in every build, including the Store package,
+/// so a root left behind by an unpackaged 4.2.x install is cleaned up.
+pub async fn heal_cloud_roots_on_startup() {
+    #[cfg(windows)]
+    {
+        let config = crate::cloud_config::load_cloud_config();
+        let packaged = crate::windows_packaging::is_packaged();
+        let extra = vec![config.local_folder.clone()];
+        // When AeroCloud is enabled on an unpackaged build the live root is
+        // re-registered by start_background_sync: exclude it from the heal
+        // candidates and keep it in the sidecar, all inside the heal call's
+        // serialized boundary (sidecar read + rewrite under the ops lock).
+        let (keep, exclude): (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) =
+            if config.enabled && !packaged {
+                (
+                    vec![config.local_folder.clone()],
+                    vec![config.local_folder.clone()],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+        match crate::cloud_filter_badge::heal_orphan_roots(&extra, &keep, &exclude) {
+            Ok(_failed) => {}
+            Err(e) => warn!("Cloud Filter heal on startup: {}", e),
         }
     }
 }
@@ -690,6 +733,7 @@ fn get_socket_path() -> Result<PathBuf, String> {
         Ok(socket_dir.join("socket"))
     } else {
         // Fallback: use real UID (audit fix GB-004: was using PID)
+        // SAFETY: libc::getuid() takes no arguments and has no preconditions; it only returns the real user id used in the fallback socket path.
         let uid = unsafe { libc::getuid() };
         let socket_dir = PathBuf::from(format!("/tmp/aerocloud-{}", uid));
         Ok(socket_dir.join("socket"))
@@ -716,7 +760,12 @@ async fn notify_update(path: &Path) {
 
 #[cfg(windows)]
 async fn notify_update(path: &Path) {
-    // Update Windows Cloud Filter sync state for Explorer badges
+    // Update Windows Cloud Filter sync state for Explorer badges. The Store
+    // (MSIX) package registers no root, so there is nothing to update there
+    // (tracker #237); the in-memory tracker above still feeds the tray badge.
+    if crate::windows_packaging::is_packaged() {
+        return;
+    }
     if let Some(state) = {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
         tracker.get_state(path)
@@ -1030,6 +1079,7 @@ pub async fn restart_file_manager_cmd() -> Result<String, String> {
     use windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED;
     use windows::Win32::UI::Shell::SHCNF_IDLIST;
 
+    // SAFETY: SHCNE_ASSOCCHANGED accepts null item pointers with SHCNF_IDLIST; None/None refreshes associations without reading any item.
     unsafe {
         SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
     }

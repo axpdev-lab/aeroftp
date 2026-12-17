@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
-use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -283,24 +282,6 @@ impl McpServerConfig {
         Ok(ResolvedMcpEnvironment {
             effective_revision: hasher.finalize().to_hex().to_string(),
             vars,
-        })
-    }
-
-    /// Resolve only the active user's partition. There is deliberately no
-    /// fallback to the machine-global legacy vault for MCP environment secrets.
-    pub fn resolve_from_active_user(
-        &self,
-        conn: &Connection,
-        root_key: &[u8; 32],
-        revision_key: &[u8; 32],
-    ) -> Result<ResolvedMcpEnvironment, &'static str> {
-        let user_id = crate::user_partitions::active_user_id(conn)
-            .map_err(|_| "MCP_USER_UNAVAILABLE")?
-            .ok_or("MCP_USER_UNAVAILABLE")?;
-        self.resolve_with(revision_key, user_id, |account| {
-            crate::user_partitions::get_user_credential_for(conn, root_key, user_id, account)
-                .map_err(|_| ())?
-                .ok_or(())
         })
     }
 }

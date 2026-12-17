@@ -1,6 +1,6 @@
 # AeroFTP Documentation
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-17_
 
 Welcome to the AeroFTP documentation folder. This contains all technical documentation, compatibility audits, and guides.
 
@@ -29,6 +29,21 @@ Welcome to the AeroFTP documentation folder. This contains all technical documen
 | **[CLI-GUIDE.md](./CLI-GUIDE.md)** | AeroFTP CLI - command guide, profiles, batch scripting, aliases, completions, agent integration |
 | **[COMMUNITY-BENCHMARK.md](./COMMUNITY-BENCHMARK.md)** | Privacy-preserving community benchmark guide and report submission flow |
 | **[PROVIDER-INTEGRATION-GUIDE.md](./PROVIDER-INTEGRATION-GUIDE.md)** | Provider integration reference - StorageProvider trait, auth patterns, upload/pagination/XML parsing, adding new providers |
+| **[PROVIDERS.md](./PROVIDERS.md)** | Generated provider catalog: every storage company AeroFTP connects to, with HQ country, free tier and connection methods |
+| **[BRIDGE-COMPATIBILITY.md](./BRIDGE-COMPATIBILITY.md)** | Profile bridge compatibility matrix: what each import/export bridge to an external tool carries, per protocol and provider |
+| **[GITHUB-INTEGRATION.md](./GITHUB-INTEGRATION.md)** | GitHub integration - repositories as filesystems, Device Flow / PAT / GitHub App auth, permissions, local Push First |
+| **[HOSTING-INTEGRATION.md](./HOSTING-INTEGRATION.md)** | Hosting provider guide for generating `.aeroftp` connection profiles from a control panel |
+| **[HTTP-RETRY-SAFETY.md](./HTTP-RETRY-SAFETY.md)** | Which HTTP requests are retried and which ambiguous writes are never repeated, per provider |
+| **[PROTOCOL-RSYNC-COMPARE.md](./PROTOCOL-RSYNC-COMPARE.md)** | AeroRsync compared with rsync, mapped to the current code |
+| **[CREDENTIAL-ISOLATION.md](./CREDENTIAL-ISOLATION.md)** | How AI agents operate on remote servers through AeroFTP without seeing credentials |
+| **[LLM-INTEGRATION-GUIDE.md](./LLM-INTEGRATION-GUIDE.md)** | Integration guide for LLM and AI agent developers using the AeroFTP CLI or MCP server |
+| **[MCP-RECURSIVE-PATH-POLICY.md](./MCP-RECURSIVE-PATH-POLICY.md)** | Local path scope and denylist enforced by the recursive MCP tools (`aeroftp_sync_tree`, `aeroftp_check_tree`) |
+| **[THREAT-MODEL.md](./THREAT-MODEL.md)** | STRIDE threat model: trust boundaries, assets, AI-specific scenarios and residual risks |
+| **[security/security-report-latest.md](./security/security-report-latest.md)** | Latest self-hosted vulnerability report (cargo audit, npm audit, osv-scanner) |
+| **[TESTING.md](./TESTING.md)** | How AeroFTP is tested, protocol by protocol and provider by provider, including known gaps |
+| **[architecture/wrapper-stack.md](./architecture/wrapper-stack.md)** | The at-rest transformation pipeline shared by AeroVault and AeroSync |
+| **[UI-TOKENS.md](./UI-TOKENS.md)** | Public CSS tokens users can override through `ui-tokens.json` |
+| **[UNRAR-LICENSE.md](./UNRAR-LICENSE.md)** | License of the UnRAR code used for RAR extraction |
 | **[security-evidence/README.md](./security-evidence/README.md)** | Public security evidence index and release packs |
 
 ---
@@ -111,8 +126,8 @@ Since v4.0.0, the vault can be split into per-user encrypted partitions with a b
 
 ---
 
-- **Documentation Version**: 4.2.5
-- **Last Update**: 26 October 2026
+- **Documentation Version**: 4.2.9
+- **Last Update**: 17 December 2026
 
 ---
 

@@ -52,6 +52,49 @@ rm -f \
 ln -sfn aeroftp "$BIN_DIR/aftp"
 ln -sfn aeroftp "$BIN_DIR/aeroftp-cli"
 
+# Bake the URL handlers into the payload desktop file as well, so they stay
+# registered when a repack (Flatpak or AUR) never runs the deb postinst script.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+URL_SCHEMES="$SCRIPT_DIR/../installer/url-schemes.json"
+
+add_url_mime_types() {
+    node - "$1" "$URL_SCHEMES" <<'NODE'
+const fs = require("fs");
+const [desktop, schemesPath] = process.argv.slice(2);
+const schemes = JSON.parse(fs.readFileSync(schemesPath, "utf8"))
+    .map((scheme) => "x-scheme-handler/" + scheme);
+const lines = fs.readFileSync(desktop, "utf8").split("\n");
+let inEntry = false;
+let sawEntry = false;
+let mimeIndex = -1;
+let insertIndex = -1;
+lines.forEach((line, index) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("[")) {
+        if (inEntry && insertIndex < 0) insertIndex = index;
+        inEntry = trimmed === "[Desktop Entry]";
+        if (inEntry) sawEntry = true;
+    } else if (inEntry && mimeIndex < 0 && /^MimeType\s*=/.test(trimmed)) {
+        mimeIndex = index;
+    }
+});
+if (sawEntry) {
+    if (mimeIndex >= 0) {
+        const line = lines[mimeIndex];
+        const entries = line.slice(line.indexOf("=") + 1).split(";").map((entry) => entry.trim()).filter(Boolean);
+        for (const scheme of schemes) {
+            if (!entries.includes(scheme)) entries.push(scheme);
+        }
+        lines[mimeIndex] = "MimeType=" + entries.join(";") + ";";
+    } else {
+        if (insertIndex < 0) insertIndex = lines[lines.length - 1] === "" ? lines.length - 1 : lines.length;
+        lines.splice(insertIndex, 0, "MimeType=" + schemes.join(";") + ";");
+    }
+    fs.writeFileSync(desktop, lines.join("\n"));
+}
+NODE
+}
+
 for desktop in \
     "$WORK/pkg/usr/share/applications/AeroFTP.desktop" \
     "$WORK/pkg/usr/share/applications/app.aeroftp.AeroFTP.desktop" \
@@ -59,10 +102,11 @@ for desktop in \
 do
     [ -f "$desktop" ] || continue
     if grep -q '^Exec=' "$desktop"; then
-        sed -i 's|^Exec=.*|Exec=/usr/bin/aeroftp %U|' "$desktop"
+        sed -i 's|^Exec=.*|Exec=/usr/bin/aeroftp --desktop-open %U|' "$desktop"
     else
-        echo 'Exec=/usr/bin/aeroftp %U' >> "$desktop"
+        echo 'Exec=/usr/bin/aeroftp --desktop-open %U' >> "$desktop"
     fi
+    add_url_mime_types "$desktop"
 done
 
 (

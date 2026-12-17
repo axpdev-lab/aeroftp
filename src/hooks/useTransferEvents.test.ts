@@ -41,7 +41,7 @@ const mount = async (transferQueue: ReturnType<typeof queueWith>) => {
         activityLog: { updateEntry: vi.fn() },
         humanLog: { logStart: () => 'log', logRaw: () => 'log' },
         transferQueue,
-        notify: { success: () => null, error: () => null, info: () => null, warning: () => null },
+        notify: { success: () => null, error: () => null, errorToastOnly: () => null, info: () => null, warning: () => null },
         setActiveTransfer: () => undefined,
         loadRemoteFiles: () => undefined,
         loadLocalFiles: () => undefined,

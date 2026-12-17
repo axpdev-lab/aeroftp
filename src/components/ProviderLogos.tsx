@@ -7,6 +7,7 @@
  */
 
 import React, { useId } from 'react';
+import { Bucket } from './connectionMethodIcons';
 
 interface LogoProps {
     size?: number;
@@ -21,10 +22,20 @@ interface LogoProps {
     color?: string;
 }
 
-// Generic S3 "bucket" glyph (issue #270, Ehud). A stroke-based bucket that
-// inherits `currentColor`, used in the Add Service list badges to tell an
-// S3 object-storage endpoint apart from a generic REST API at a glance.
-export const S3BucketLogo: React.FC<LogoProps> = ({ size = 16 }) => (
+// Generic S3: the shared `Bucket` glyph from connectionMethodIcons (the same
+// one the sidebar S3 filter and the connection-method map wear), so a generic
+// S3 profile shows exactly the same mark on every surface, handle included
+// (issue #270, Ehud). A lookalike bucket without the handle would leave My
+// Servers and its sidebar disagreeing again.
+export const S3CategoryLogo: React.FC<LogoProps> = ({ size = 16, color }) => (
+    <Bucket size={size} color={color} />
+);
+
+// Generic WebDAV: the shared `Globe` glyph (connectionMethodIcons WebDAV), so a
+// generic WebDAV profile in My Servers wears the same shape as the sidebar
+// WebDAV category and the list badge. Stroke-based like S3BucketLogo, so it
+// inherits `currentColor` on every surface.
+export const WebDavLogo: React.FC<LogoProps> = ({ size = 16 }) => (
     <svg
         width={size}
         height={size}
@@ -36,8 +47,30 @@ export const S3BucketLogo: React.FC<LogoProps> = ({ size = 16 }) => (
         strokeLinejoin="round"
         aria-hidden="true"
     >
-        <path d="M5 7l1.2 11.1a2 2 0 0 0 2 1.8h7.6a2 2 0 0 0 2-1.8L19 7" />
-        <ellipse cx="12" cy="6.5" rx="7" ry="2.5" />
+        <circle cx="12" cy="12" r="10" />
+        <path d="M2 12h20" />
+        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+    </svg>
+);
+
+// Generic OpenStack Swift: three stacked containers in OpenStack red, echoing
+// the shared `Boxes` glyph Swift uses in Quick Connect badges (#347). The red
+// tells it apart from Blomp's purple preset logo; Blomp keeps its own entry.
+export const OpenStackSwiftLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#DA4E31"
+        strokeWidth={2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+    >
+        <rect x="3" y="3" width="7.5" height="7.5" rx="1.5" />
+        <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.5" />
+        <rect x="8.25" y="13.5" width="7.5" height="7.5" rx="1.5" />
     </svg>
 );
 
@@ -155,13 +188,14 @@ export const TigrisLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     />
 );
 
-// Coritan: PNG brand mark, rendered as img like Fastly
+// Coritan: dark-navy PNG brand mark; rendered white on dark themes for contrast
 export const CoritanLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
         src="/icons/providers/coritan.png"
         alt="Coritan"
         width={size}
         height={size}
+        className="dark:brightness-0 dark:invert"
         style={{ objectFit: 'contain' }}
     />
 );
@@ -474,13 +508,25 @@ export const FeliCloudLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     />
 );
 
-// TAB.DIGITAL: blue arrow + "tab" wordmark (Nextcloud-based, EU/Italy, 8 GB free)
+// Murena Workspace: official favicon (Nextcloud-based, EU)
+export const MurenaLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/murena.png"
+        alt="Murena"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
+// TAB.DIGITAL: teal + charcoal arrows; rendered white on dark themes for contrast
 export const TabDigitalLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
         src="/icons/providers/tabdigital.png"
         alt="TAB.DIGITAL"
         width={size}
         height={size}
+        className="dark:brightness-0 dark:invert"
         style={{ objectFit: 'contain' }}
     />
 );
@@ -590,15 +636,26 @@ const SourceForgeLogo: React.FC<LogoProps> = ({ size = 20 }) => (
     </svg>
 );
 
-// Quotaless: PNG cloud logo
+// Quotaless: brand blue (#0848B2) on light themes, white on dark/cyber themes.
 export const QuotalessLogo: React.FC<LogoProps> = ({ size = 24 }) => (
-    <img
-        src="/icons/providers/quotaless.png"
-        alt="Quotaless"
-        width={size}
-        height={size}
-        style={{ objectFit: 'contain' }}
-    />
+    <>
+        <img
+            src="/icons/providers/quotaless.png"
+            alt="Quotaless"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/quotaless-light.png"
+            alt="Quotaless"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
 );
 
 // Hetzner: PNG logo
@@ -640,6 +697,13 @@ export const LifetimeCloudLogo: React.FC<LogoProps> = ({ size = 24 }) => (
 
 /** Map of provider ID → logo component */
 export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
+    // Generic (non-preset) protocols get a category glyph here, so a saved
+    // profile without a preset providerId wears the same mark as its sidebar
+    // category and list badge. Presets keep their brand logos via their own
+    // providerId keys below.
+    's3': S3CategoryLogo,
+    'webdav': WebDavLogo,
+    'swift': OpenStackSwiftLogo,
     'amazon-s3': AwsLogo,
     'mega': MegaLogo,
     'mega-s4': MegaLogo,
@@ -707,6 +771,7 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     'yandexdisk-webdav': YandexDiskLogo,
     'yandex-storage': YandexCloudLogo,
     'felicloud': FeliCloudLogo,
+    'murena': MurenaLogo,
     'tabdigital': TabDigitalLogo,
     'tab-digital': TabDigitalLogo,
     'blomp': BlompLogo,

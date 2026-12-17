@@ -66,6 +66,13 @@ describe('Windows association choices', () => {
     await act(async () => root.render(createElement(FileAssociationsPanel)));
     expect(host.textContent).toContain('settings.fileAssociationIntegrationAdmin');
   });
+  it('reports the Microsoft Store package as the manager and keeps the controls disabled', async () => {
+    state.windowsIntegration = { ownedFormats: true, archiveFormats: true, canChange: false, managedBy: 'msix' };
+    await act(async () => root.render(createElement(FileAssociationsPanel)));
+    expect(host.querySelector('fieldset')?.disabled).toBe(true);
+    expect(host.textContent).toContain('settings.fileAssociationIntegrationStore');
+    expect(host.textContent).not.toContain('settings.fileAssociationIntegrationPortable');
+  });
   it('keeps format rows and Default apps available when integration status fails', async () => {
     state.windowsIntegration = null;
     state.windowsIntegrationError = 'This MSI does not expose selectable file associations (state -1).';

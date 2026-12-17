@@ -171,12 +171,6 @@ pub fn compute_phash_from_bytes(bytes: &[u8]) -> Result<u64, String> {
     Ok(val)
 }
 
-/// Compute perceptual hash from a local path (convenience).
-pub fn compute_phash(path: &Path) -> Result<u64, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    compute_phash_from_bytes(&bytes)
-}
-
 /// Simple 64-bit FNV-1a for token hashing (fast, good distribution for simhash).
 fn fnv1a_64(data: &[u8]) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
@@ -266,15 +260,6 @@ pub fn compute_tlsh(bytes: &[u8]) -> Option<tlsh2::TlshDefault> {
 /// Solid TLSH distance (the diff feature bool is "include length" or similar per crate).
 pub fn tlsh_diff(a: &tlsh2::TlshDefault, b: &tlsh2::TlshDefault) -> u32 {
     a.diff(b, true).max(0) as u32
-}
-
-/// Jaccard estimate from two MinHash signatures (0.0..1.0).
-pub fn jaccard_from_minhash(a: &[u64], b: &[u64]) -> f64 {
-    if a.len() != b.len() || a.is_empty() {
-        return 0.0;
-    }
-    let matches = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
-    matches as f64 / a.len() as f64
 }
 
 /// One tick of a similarity scan, so a caller can show what the engine is

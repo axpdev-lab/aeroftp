@@ -24,7 +24,7 @@
 # facade is designed, every legitimate change would redden the lane and the file
 # would be updated without anyone reading the diff, which is worse than no gate.
 #
-# Items: 2727. Emitted from module state at 327159e8.
+# Items: 2763. Emitted from the module state of the commit that last changed this file.
 #
 pub mod aerorsync
 pub mod aerorsync::aerorsync
@@ -440,6 +440,10 @@ pub trait aerorsync::aerorsync::engine_adapter::BaselineSource: core::marker::Se
 pub fn aerorsync::aerorsync::engine_adapter::BaselineSource::is_empty(&self) -> bool
 pub fn aerorsync::aerorsync::engine_adapter::BaselineSource::len(&self) -> u64
 pub fn aerorsync::aerorsync::engine_adapter::BaselineSource::read_block<'life0, 'async_trait>(&'life0 mut self, u32, u32) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::io::error::Result<alloc::vec::Vec<u8>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
+impl aerorsync::aerorsync::engine_adapter::BaselineSource for &[u8]
+pub fn &[u8]::is_empty(&self) -> bool
+pub fn &[u8]::len(&self) -> u64
+pub fn &[u8]::read_block<'life0, 'async_trait>(&'life0 mut self, u32, u32) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::io::error::Result<alloc::vec::Vec<u8>>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
 impl aerorsync::aerorsync::engine_adapter::BaselineSource for aerorsync::aerorsync::engine_adapter::FileBaseline
 pub fn aerorsync::aerorsync::engine_adapter::FileBaseline::is_empty(&self) -> bool
 pub fn aerorsync::aerorsync::engine_adapter::FileBaseline::len(&self) -> u64
@@ -958,7 +962,6 @@ pub struct aerorsync::aerorsync::mock::MockTransportConfig
 pub aerorsync::aerorsync::mock::MockTransportConfig::endpoint: core::option::Option<(alloc::string::String, u16, alloc::string::String)>
 pub aerorsync::aerorsync::mock::MockTransportConfig::exec_output: aerorsync::aerorsync::transport::RemoteCommandOutput
 pub aerorsync::aerorsync::mock::MockTransportConfig::probe: aerorsync::aerorsync::transport::TransportProbe
-pub aerorsync::aerorsync::mock::MockTransportConfig::raw_exhausted_detail: core::option::Option<alloc::string::String>
 pub aerorsync::aerorsync::mock::MockTransportConfig::raw_open_script: alloc::vec::Vec<aerorsync::aerorsync::mock::OpenRawStreamBehavior>
 pub aerorsync::aerorsync::mock::MockTransportConfig::raw_stream_behavior: core::option::Option<aerorsync::aerorsync::mock::OpenRawStreamBehavior>
 pub aerorsync::aerorsync::mock::MockTransportConfig::read_exhausted: aerorsync::aerorsync::mock::ReadExhaustedBehavior
@@ -968,7 +971,6 @@ pub fn aerorsync::aerorsync::mock::MockTransportConfig::healthy_download() -> Se
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::healthy_upload() -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::stream_open_fails() -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_endpoint(self, &str, u16, &str) -> Self
-pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_exhausted_detail(self, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_inbound(self, alloc::vec::Vec<u8>) -> Self
 pub fn aerorsync::aerorsync::mock::MockTransportConfig::with_raw_open_script(self, alloc::vec::Vec<aerorsync::aerorsync::mock::OpenRawStreamBehavior>) -> Self
 impl core::clone::Clone for aerorsync::aerorsync::mock::MockTransportConfig
@@ -1137,7 +1139,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::real_wire
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::AclWireEntry
 pub enum aerorsync::aerorsync::real_wire::DeltaOp
 pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun
-pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::run_length: u16
+pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::run_length: u32
 pub aerorsync::aerorsync::real_wire::DeltaOp::CopyRun::start_token_index: i32
 pub aerorsync::aerorsync::real_wire::DeltaOp::Literal
 pub aerorsync::aerorsync::real_wire::DeltaOp::Literal::compressed_payload: alloc::vec::Vec<u8>
@@ -1273,6 +1275,8 @@ impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::real_wire::P
 pub enum aerorsync::aerorsync::real_wire::RealWireError
 pub aerorsync::aerorsync::real_wire::RealWireError::DeflateDecompressionFailed
 pub aerorsync::aerorsync::real_wire::RealWireError::DeflateDecompressionFailed::reason: alloc::string::String
+pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenMalformed
+pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenMalformed::at: &'static str
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenOutOfRange
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenOutOfRange::block_count: i32
 pub aerorsync::aerorsync::real_wire::RealWireError::DeltaTokenOutOfRange::token_index: i32
@@ -1851,6 +1855,8 @@ pub const aerorsync::aerorsync::real_wire::NDX_FLIST_OFFSET: i32
 pub const aerorsync::aerorsync::real_wire::PROTOCOL_SUMMARY_ADDS_FLIST_TIMES: u32
 pub const aerorsync::aerorsync::real_wire::PROTOCOL_SUMMARY_SWITCHES_TO_VARLONG: u32
 pub const aerorsync::aerorsync::real_wire::PROTOCOL_VERSION_LEN: usize
+pub const aerorsync::aerorsync::real_wire::RSYNC_MAX_PROTOCOL_VERSION: u32
+pub const aerorsync::aerorsync::real_wire::RSYNC_MIN_PROTOCOL_VERSION: u32
 pub const aerorsync::aerorsync::real_wire::SUMMARY_VARLONG_MIN_BYTES: u8
 pub const aerorsync::aerorsync::real_wire::SUM_HEAD_MAX_BLOCK_LEN_PROTO30PLUS: i32
 pub const aerorsync::aerorsync::real_wire::SUM_HEAD_MAX_DIGEST_LEN: i32
@@ -2103,6 +2109,25 @@ impl core::marker::Unpin for aerorsync::aerorsync::ssh_transport::SshHostKeyPoli
 impl core::marker::UnsafeUnpin for aerorsync::aerorsync::ssh_transport::SshHostKeyPolicy
 impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::ssh_transport::SshHostKeyPolicy
 impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::ssh_transport::SshHostKeyPolicy
+pub struct aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::fingerprint_of(&ssh_key::private::PrivateKey) -> alloc::string::String
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::key(&self) -> &alloc::sync::Arc<ssh_key::private::PrivateKey>
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::login_fingerprint(&self) -> &str
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::new(alloc::sync::Arc<ssh_key::private::PrivateKey>, alloc::string::String) -> Self
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::public_fingerprint(&self) -> alloc::string::String
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::verified_key(&self) -> core::result::Result<alloc::sync::Arc<ssh_key::private::PrivateKey>, aerorsync::aerorsync::types::AerorsyncError>
+impl core::clone::Clone for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::clone(&self) -> aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::fmt::Debug for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+pub fn aerorsync::aerorsync::ssh_transport::PinnedPrivateKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::marker::Send for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::marker::Sync for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::marker::Unpin for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::marker::UnsafeUnpin for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::panic::unwind_safe::RefUnwindSafe for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
+impl core::panic::unwind_safe::UnwindSafe for aerorsync::aerorsync::ssh_transport::PinnedPrivateKey
 pub struct aerorsync::aerorsync::ssh_transport::SshProtoStream
 impl aerorsync::aerorsync::transport::BidirectionalByteStream for aerorsync::aerorsync::ssh_transport::SshProtoStream
 pub fn aerorsync::aerorsync::ssh_transport::SshProtoStream::read_frame<'life0, 'async_trait>(&'life0 mut self) -> core::pin::Pin<alloc::boxed::Box<(dyn core::future::future::Future<Output = core::result::Result<alloc::vec::Vec<u8>, aerorsync::aerorsync::types::AerorsyncError>> + core::marker::Send + 'async_trait)>> where Self: 'async_trait, 'life0: 'async_trait
@@ -2156,6 +2181,8 @@ pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::host: alloc::string
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::host_key_policy: aerorsync::aerorsync::ssh_transport::SshHostKeyPolicy
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::io_timeout_ms: u64
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::max_frame_size: usize
+pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::pinned_password: bool
+pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::pinned_private_key: core::option::Option<aerorsync::aerorsync::ssh_transport::PinnedPrivateKey>
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::port: u16
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::private_key_path: std::path::PathBuf
 pub aerorsync::aerorsync::ssh_transport::SshTransportConfig::probe_request: aerorsync::aerorsync::transport::RemoteExecRequest
@@ -2373,11 +2400,16 @@ pub aerorsync::aerorsync::types::AerorsyncErrorKind::IllegalStateTransition
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::Internal
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::InvalidFrame
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::NegotiationFailed
+pub aerorsync::aerorsync::types::AerorsyncErrorKind::PinnedKeyMismatch
+pub aerorsync::aerorsync::types::AerorsyncErrorKind::PinnedLoginRefused
+pub aerorsync::aerorsync::types::AerorsyncErrorKind::PinnedPasswordMismatch
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::PlannerRejected
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::RemoteError
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::TransportFailure
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::UnexpectedMessage
 pub aerorsync::aerorsync::types::AerorsyncErrorKind::UnsupportedVersion
+impl aerorsync::aerorsync::types::AerorsyncErrorKind
+pub fn aerorsync::aerorsync::types::AerorsyncErrorKind::refuses_the_login(self) -> bool
 impl core::clone::Clone for aerorsync::aerorsync::types::AerorsyncErrorKind
 pub fn aerorsync::aerorsync::types::AerorsyncErrorKind::clone(&self) -> aerorsync::aerorsync::types::AerorsyncErrorKind
 impl core::cmp::Eq for aerorsync::aerorsync::types::AerorsyncErrorKind
@@ -2559,6 +2591,9 @@ pub fn aerorsync::aerorsync::types::AerorsyncError::illegal_transition(impl core
 pub fn aerorsync::aerorsync::types::AerorsyncError::invalid_frame(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::types::AerorsyncError::is_clean_transport_eof(&self) -> bool
 pub fn aerorsync::aerorsync::types::AerorsyncError::new(aerorsync::aerorsync::types::AerorsyncErrorKind, impl core::convert::Into<alloc::string::String>) -> Self
+pub fn aerorsync::aerorsync::types::AerorsyncError::pinned_key_mismatch(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn aerorsync::aerorsync::types::AerorsyncError::pinned_login_refused(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn aerorsync::aerorsync::types::AerorsyncError::pinned_password_mismatch(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::types::AerorsyncError::remote(u16, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::types::AerorsyncError::transport(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn aerorsync::aerorsync::types::AerorsyncError::transport_clean_eof(impl core::convert::Into<alloc::string::String>) -> Self
@@ -2753,3 +2788,4 @@ pub fn aerorsync::aerorsync::xattr_fs::fs_supports_xattrs(&std::path::Path) -> b
 pub fn aerorsync::aerorsync::xattr_fs::read_user_xattrs(&std::path::Path) -> core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>
 pub fn aerorsync::aerorsync::xattr_fs::sanitize_xattrs_for_apply(&[aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, alloc::vec::Vec<u8>)>, aerorsync::aerorsync::xattr_fs::XattrSanitizeError>
 pub const aerorsync::aerorsync::CURRENT_PROTOCOL_VERSION: u32
+pub mod aerorsync::ssh_client_config

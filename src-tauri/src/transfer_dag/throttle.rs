@@ -39,8 +39,8 @@ fn governor_is_unlimited(g: &GlobalTransferGovernor, direction: TransferDirectio
 }
 
 /// How long each range read of a file read in ranges may be, and whether it is
-/// charged before it is made. `uncapped` is the length the caller reads when no
-/// cap is set.
+/// charged before it is made, against the governor `g`. `uncapped` is the length
+/// the caller reads when no cap is set.
 ///
 /// `StorageProvider::read_range` goes around the byte loops this module paces,
 /// so whoever reads a file in ranges pays for the ranges. Under a cap each read
@@ -49,11 +49,6 @@ fn governor_is_unlimited(g: &GlobalTransferGovernor, direction: TransferDirectio
 /// of workers then moves what the bucket grants and no more, where a charge
 /// made after the read lets the first read of every worker through unpaced.
 /// Uncapped: `uncapped`, and no charge.
-pub fn range_read_pacing(direction: TransferDirection, uncapped: u64) -> (u64, bool) {
-    range_read_pacing_with(&governor::global(), direction, uncapped)
-}
-
-/// [`range_read_pacing`] against an explicit governor.
 pub fn range_read_pacing_with(
     g: &GlobalTransferGovernor,
     direction: TransferDirection,

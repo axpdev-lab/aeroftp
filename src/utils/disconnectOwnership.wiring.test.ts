@@ -12,7 +12,7 @@ async function fixture(busy: boolean, vaultFailure = false) {
     if (vaultFailure && name === 'aerovault_overlay_lock') throw new Error('vault cleanup failed');
     if (busy && name === 'provider_disconnect') throw new Error('Transfer still in progress; connection or overlay was not changed');
   });
-  const ctx = { invoke, quotaVersionRef: { current: 7 }, quotaConnectionRef: { current: 9 },
+  const ctx = { invoke, quotaVersionRef: { current: 7 }, quotaConnectionRef: { current: 9 }, dropQuotaRefresh: vi.fn(),
     useLatestCallback: (fn: unknown) => fn, switchSession: vi.fn(),
     liveConnectionParams: { server: 'fixture' }, sessions: [{ id: 's' }], activeSessionId: 's',
     aeroVaultOverlaySession: { sessionId: 'vault' }, forgetSiteSession: vi.fn(), closeAeroSyncForTornDownSession: vi.fn(),
@@ -41,6 +41,7 @@ it('preserves the entire UI and vault session if provider teardown refuses busy'
   expect(ctx.overlayReloadedVaultRef.current).toBe('original');
   expect(ctx.overlayUnlockInFlightRef.current).toBe(true);
   expect(ctx.quotaVersionRef.current).toBe(7);
+  expect(ctx.dropQuotaRefresh).not.toHaveBeenCalled();
   expect(ctx.humanLog.logSuccess).not.toHaveBeenCalled();
   expect(ctx.toast.info).not.toHaveBeenCalled();
   expect(ctx.notify.error).toHaveBeenCalledTimes(1);
@@ -55,6 +56,8 @@ it('resets sessions and vault flags only after authoritative successful teardown
   expect(ctx.setIsConnected).toHaveBeenCalledWith(false);
   expect(ctx.humanLog.logSuccess).toHaveBeenCalledTimes(1);
   expect(ctx.notify.error).not.toHaveBeenCalled();
+  // The refresh an upload scheduled goes with the connection.
+  expect(ctx.dropQuotaRefresh).toHaveBeenCalledOnce();
 });
 
 it.each(['last-tab', 'close-all'] as const)('does not let %s clear tabs or lock vaults after busy refusal', async action => {

@@ -19,7 +19,6 @@ import {
     SyncScriptMeta,
     AerosyncExportScriptResult,
     AerosyncImportScriptResult,
-    AerosyncScriptProfile,
     SyncProfile,
 } from '../../types';
 import { useTranslation } from '../../i18n';

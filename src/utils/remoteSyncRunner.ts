@@ -189,6 +189,8 @@ export function readEmptyDirAnswer(answer: unknown): { outcome: 'removed' } | { 
 export interface SyncRunFile {
     /** Exact index entry this operation supersedes; retained across resume. */
     baselineKey?: string;
+    /** Observed active recovery fence token(s) matched by Compare (7Aa1RE). */
+    recoveryFenceTokens?: string[];
     relativePath: string;
     action: SyncRunAction;
     /** Source-side size in bytes (best-effort; 0 when unknown). */
@@ -430,6 +432,7 @@ export const filesFromJournal = (journal: SyncJournal): SyncRunFile[] =>
             relativePath: e.relative_path,
             ...(e.source_path ? { sourcePath: e.source_path } : {}),
             ...(e.baseline_key ? { baselineKey: e.baseline_key } : {}),
+            ...(e.recovery_fence_tokens?.length ? { recoveryFenceTokens: [...e.recovery_fence_tokens] } : {}),
             action: (e.action === 'upload' ? 'upload' : 'download') as SyncRunAction,
             size: e.action === 'upload' && (e.status === 'completed' || e.status === 'transferred')
                 ? (e.local_size ?? e.source_size ?? e.bytes_transferred ?? 0)
@@ -679,8 +682,20 @@ const runSync = async (
     const localRoot = normalizedSyncRoot(config.localRoot);
     const remoteRoot = normalizedSyncRoot(config.remoteRoot);
     const resumeEntries = new Map(deps.resumeJournal?.entries.map(entry => [entry.relative_path, entry] as const));
+    // Pass exact spellings to sync_intent_begin_cmd so independent Unicode
+    // twins never collide onto one intent row (7AaEWq), while keeping NFC
+    // fallback for legacy resume journals.
+    const intentExactKey = (entry: { baseline_key?: string | null; relative_path: string }) =>
+        entry.baseline_key ?? entry.relative_path;
     const intentKey = (entry: { baseline_key?: string | null; relative_path: string }) =>
-        (entry.baseline_key ?? entry.relative_path).normalize('NFC');
+        intentExactKey(entry).normalize('NFC');
+    // Own-property string lookup so root-level filenames like `constructor` or
+    // `toString` never read inherited `Object.prototype` functions (7Abf1l).
+    const ownIntentToken = (map: Record<string, string>, key: string): string | null => {
+        if (!Object.prototype.hasOwnProperty.call(map, key)) return null;
+        const value = map[key];
+        return typeof value === 'string' && value.length > 0 ? value : null;
+    };
     const observedIntents = await deps.invoke<Record<string,string> | undefined>('sync_intent_snapshot_cmd', {
         localPath: localRoot, remotePath: remoteRoot,
     }) ?? {};
@@ -709,7 +724,7 @@ const runSync = async (
             // vouches for, with or without EC: replaying it could overwrite an
             // edit made since. Only a new compare decides.
             || (entry.status === 'verify_failed' && entry.action === 'download')
-            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (observedIntents[intentKey(entry)] ?? null))
+            || (entry.status !== 'completed' && (entry.intent_token ?? null) !== (ownIntentToken(observedIntents, intentExactKey(entry)) ?? ownIntentToken(observedIntents, intentKey(entry))))
             || (entry.archive_state === 'archived' && (!entry.archive_receipt || !deps.resumeJournal?.backup_stamp))
             || (entry.status !== 'completed' && entry.action !== 'upload' && entry.action !== 'download')
             || (!!deps.resumeJournal?.backup_dir && entry.overwrites_existing == null))
@@ -1103,7 +1118,11 @@ const runSync = async (
         verify_policy: config.verifyPolicy,
         entries: files.map<SyncJournalEntry>((f) => ({
             relative_path: f.relativePath,
-            intent_token: observedIntents[(f.baselineKey ?? f.relativePath).normalize('NFC')] ?? null,
+            // Match exact own-property key only on a fresh run so an unrelated
+            // NFC twin's token or inherited Object.prototype property is never
+            // adopted (7Aa1Qx, 7Abf1l).
+            intent_token: ownIntentToken(observedIntents, f.baselineKey ?? f.relativePath),
+            ...(f.recoveryFenceTokens?.length ? { recovery_fence_tokens: [...f.recoveryFenceTokens] } : {}),
             overwrites_existing: f.overwritesExisting ?? false,
             source_size: f.size,
             source_mtime: f.mtime,
@@ -1158,12 +1177,26 @@ const runSync = async (
     const beginIntents = async (entries: SyncJournalEntry[]): Promise<void> => {
         try {
             const tokens = await invoke<string[]>('sync_intent_begin_cmd', {
-                localPath: localRoot, remotePath: remoteRoot, paths: entries.map(intentKey),
+                localPath: localRoot, remotePath: remoteRoot, paths: entries.map(intentExactKey),
             });
             if (!Array.isArray(tokens) || tokens.length !== entries.length || tokens.some(token => typeof token !== 'string' || !token)) {
                 throw new Error('Invalid durable sync intent response');
             }
-            entries.forEach((entry,index) => { entry.intent_token=tokens[index]; });
+            entries.forEach((entry, index) => {
+                // Preserve any previously owned legacy/recovery intent token
+                // (e.g. a resumed NFD retry that matched a legacy NFC fence)
+                // so publication conditionally retires that generation too
+                // without touching any independent NFC intent (7Aa1Qx, 7Abf1l).
+                const priorToken = entry.intent_token;
+                const nextToken = tokens[index];
+                if (typeof priorToken === 'string' && priorToken.length > 0 && priorToken !== nextToken) {
+                    const existing = entry.recovery_fence_tokens ?? [];
+                    if (!existing.includes(priorToken)) {
+                        entry.recovery_fence_tokens = [...existing, priorToken];
+                    }
+                }
+                entry.intent_token = nextToken;
+            });
         } catch (error) {
             checkpointError = new Error(`SYNC_RESUME_NEEDS_COMPARE: intent failed: ${errorText(error)}`);
             journal.resume_safe = false;
@@ -2156,7 +2189,18 @@ const runSync = async (
                 // another publisher removed after the read.
                 ...(existing?.read_seq != null ? { read_seq: existing.read_seq } : {}),
             };
-            await invoke('save_sync_index_cmd', { index, intentTokens: journal.entries.filter(entry => entry.status === 'completed' && entry.intent_token).map(entry => entry.intent_token!) });
+            // Forward observed recovery fence tokens ONLY for completed
+            // transfers (never for deletes; 7Abf1h).
+            const retireFenceTokens = Array.from(new Set(
+                journal.entries
+                    .filter(entry => entry.status === 'completed' && (entry.action === 'upload' || entry.action === 'download'))
+                    .flatMap(entry => entry.recovery_fence_tokens ?? []),
+            ));
+            await invoke('save_sync_index_cmd', {
+                index,
+                intentTokens: journal.entries.filter(entry => entry.status === 'completed' && entry.intent_token).map(entry => entry.intent_token!),
+                ...(retireFenceTokens.length > 0 ? { retireFenceTokens } : {}),
+            });
         } catch {
             // Index is an optimisation; never let it break the run. A target
             // change here left the baseline unpublished, so the report says so.
