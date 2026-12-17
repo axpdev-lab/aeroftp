@@ -7750,6 +7750,11 @@ fn render_pending_warnings(format: OutputFormat) {
     use std::io::Write;
     let mut stderr = std::io::stderr();
     for warning in ftp_client_gui_lib::providers::take_warnings() {
+        let warning = if REDACT_ERRORS.load(Ordering::Relaxed) {
+            community_benchmark::benchmark_redact_text(&warning)
+        } else {
+            warning
+        };
         let _ = writeln!(stderr, "{}", warning_line(format, &warning));
     }
 }
@@ -7765,7 +7770,20 @@ fn cli_error_json(msg: &str, code: i32) -> String {
     .unwrap()
 }
 
+/// Set by the benchmark commands: their errors, the connect failure printed
+/// before any report included, go out with provider URLs and ids redacted,
+/// like the report itself (#368). Other commands print errors whole, so a
+/// user debugging a server still sees the URL that failed.
+static REDACT_ERRORS: AtomicBool = AtomicBool::new(false);
+
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
+    let redacted;
+    let msg = if REDACT_ERRORS.load(Ordering::Relaxed) {
+        redacted = community_benchmark::benchmark_redact_text(msg);
+        redacted.as_str()
+    } else {
+        msg
+    };
     match format {
         OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
         OutputFormat::Json => {
@@ -54136,7 +54154,7 @@ impl BenchmarkObserver for CliBenchmarkObserver {
                         "{} warning: could not create the benchmark base folder '{}': {}",
                         benchmark_elapsed_stamp(self.started),
                         path,
-                        error
+                        community_benchmark::benchmark_redact_text(error)
                     );
                 }
             }
@@ -54303,6 +54321,7 @@ async fn cmd_benchmark(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
+    REDACT_ERRORS.store(true, Ordering::Relaxed);
     let started = benchmark_clock();
     // Warnings a previous profile left unclaimed (it stopped before its
     // report) are shown now, next to it, so they never land in this
@@ -54649,7 +54668,7 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         ))
     );
     for note in &report.notes {
-        println!("Note: {}", note);
+        println!("Note: {}", community_benchmark::benchmark_redact_text(note));
     }
     if let Some(signal) = &report.signal {
         println!("{}", benchmark_signal_line(signal));
@@ -54747,7 +54766,7 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         println!();
         println!("Errors / warnings ({}):", report.summary.errors.len());
         for e in &report.summary.errors {
-            println!("  - {}", e);
+            println!("  - {}", community_benchmark::benchmark_redact_text(e));
         }
     }
 }
@@ -55120,6 +55139,7 @@ async fn cmd_benchmark_compare(
     format: OutputFormat,
 ) -> i32 {
     let sweep_started = benchmark_clock();
+    REDACT_ERRORS.store(true, Ordering::Relaxed);
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {

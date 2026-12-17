@@ -2106,3 +2106,50 @@ fn each_client_gets_its_own_protocol_label_and_signal_kind() {
         );
     }
 }
+
+/// The five provider values Ehud masked by hand in his #368 report, with
+/// synthetic stand-ins: the text a benchmark prints must not carry them.
+#[test]
+fn benchmark_redact_text_masks_the_values_of_the_368_report() {
+    let cases = [
+        (
+            "upload of 10.0 MB failed: Transfer failed: error sending request for url (https://dev.opendrive.com/api/v1/upload/upload_file_chunk2.json/SYNTHFILEID42?temp_location=SYNTHTEMP77&chunk_offset=0)",
+            &["SYNTHFILEID42", "SYNTHTEMP77", "dev.opendrive.com"][..],
+        ),
+        (
+            "upload of 10.0 MB failed: Network error: error sending request for url (https://webdav.opendrive.com/SYNTHDIR/aeroftp-bench/payload.bin): connection error",
+            &["SYNTHDIR", "webdav.opendrive.com"][..],
+        ),
+        (
+            "upload of 10.0 MB failed: Transfer failed: error sending request for url (https://uploader793synth.disk.yandex.net/upload-target/20261031T132456.789.utd.SYNTHSIGNATURE)",
+            &["SYNTHSIGNATURE", "uploader793synth"][..],
+        ),
+        (
+            "trash purge of aeroftp-bench failed: Error in call to API function \"files/permanently_delete\": Your app (ID: 9876543) is not permitted to access this endpoint",
+            &["9876543"][..],
+        ),
+    ];
+    for (text, secrets) in cases {
+        let out = benchmark_redact_text(text);
+        for secret in secrets {
+            assert!(!out.contains(secret), "{secret} survived in {out}");
+        }
+        // What failed and why stays readable.
+        assert!(out.contains("failed"), "{out}");
+    }
+    assert!(benchmark_redact_text(cases[0].0).contains("<redacted-url>"));
+    assert!(benchmark_redact_text(cases[3].0).contains("app (ID: <redacted>)"));
+}
+
+#[test]
+fn benchmark_redact_text_keeps_user_paths_and_plain_text() {
+    // A note names the folder the user configured: it is the remedy, and stays.
+    let note = "EncryptedRemotePath/aeroftp-bench/04169503-dcb2-43fd-9b65-cbe8d924a41a was deleted and stays in the provider's trash: empty it from Koofr";
+    assert_eq!(benchmark_redact_text(note), note);
+    // Quotes, backslashes and non-ASCII come back as they went in.
+    let plain = "could not create 'a\\b \"c\"' (Ünïcode): Path not found";
+    assert_eq!(benchmark_redact_text(plain), plain);
+    // A Windows user folder is redacted in plain text too, not only in JSON.
+    let win = r"cannot read C:\Users\Synth Person\AppData\x.bin";
+    assert!(!benchmark_redact_text(win).contains("Synth Person"));
+}

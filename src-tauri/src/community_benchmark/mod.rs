@@ -922,6 +922,14 @@ fn benchmark_pii_patterns() -> &'static [(&'static str, &'static str, &'static s
             "<redacted-url>",
             "URL",
         ),
+        // The id of the Dropbox app a profile signs in with, which Dropbox
+        // quotes in an endpoint refusal ("Your app (ID: 1234567) is not
+        // permitted ...", #368).
+        (
+            r"\bapp \(ID: [0-9]+\)",
+            "app (ID: <redacted>)",
+            "Dropbox app id",
+        ),
         // IPv6 has its own pass, see `redact_ipv6`: a pattern cannot tell
         // every compressed form from a clock time or a Rust path.
         // OS user folders. The name runs to the next separator, so a name
@@ -1057,6 +1065,19 @@ pub fn benchmark_sanitize(serialized: String) -> String {
         }
     }
     out
+}
+
+/// `text` with the same substitutions a published report gets, for the
+/// provider messages a benchmark prints as text (notes, errors, warnings):
+/// URLs, ids, addresses and OS user folders, so a shared console output does
+/// not carry them (#368). The text goes through its JSON-escaped form, the
+/// form the patterns are written for (a Windows path has doubled
+/// backslashes there). Paths the user configured stay: they are the user's
+/// own labels and name where a leftover folder is.
+pub fn benchmark_redact_text(text: &str) -> String {
+    let escaped = serde_json::to_string(text).unwrap_or_default();
+    let redacted = benchmark_sanitize(escaped);
+    serde_json::from_str::<String>(&redacted).unwrap_or(redacted)
 }
 
 /// Final assertion: after [`benchmark_sanitize`] has run, no PII pattern
