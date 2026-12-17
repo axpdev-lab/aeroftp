@@ -54106,11 +54106,28 @@ fn format_benchmark_duration(duration: std::time::Duration) -> String {
     }
 }
 
-/// When this benchmark command started: the first call fixes it, so a
-/// comparison and each profile it runs share one clock.
+static BENCHMARK_STARTED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// When this benchmark started measuring: fixed by [`benchmark_clock_start`],
+/// else by the first call, so a comparison and each profile it runs share one
+/// clock.
 fn benchmark_clock() -> std::time::Instant {
-    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *STARTED.get_or_init(std::time::Instant::now)
+    *BENCHMARK_STARTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::time::Instant::now)
+}
+
+/// Start the benchmark clock now. A comparison calls it once its first
+/// profile is about to run, after the vault unlock, the profile picker, the
+/// first public IP check and the mode resolution, so neither the stamps nor
+/// `Total time` carry the time spent there (#368: the first stamp read
+/// `[5m 33s]`).
+fn benchmark_clock_start() -> std::time::Instant {
+    let now = std::time::Instant::now();
+    *BENCHMARK_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    now
 }
 
 /// The stopwatch at the head of each progress line (#368, Ehud): the time
@@ -54322,6 +54339,12 @@ async fn cmd_benchmark(
     format: OutputFormat,
 ) -> i32 {
     REDACT_ERRORS.store(true, Ordering::Relaxed);
+    // A single run unlocks the vault before its clock starts, so the master
+    // password prompt is not timed; in a comparison the vault is already open
+    // and the clock already runs.
+    if compare_label.is_none() && cli.profile.is_some() {
+        let _ = open_vault(cli);
+    }
     let started = benchmark_clock();
     // Warnings a previous profile left unclaimed (it stopped before its
     // report) are shown now, next to it, so they never land in this
@@ -55138,7 +55161,6 @@ async fn cmd_benchmark_compare(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let sweep_started = benchmark_clock();
     REDACT_ERRORS.store(true, Ordering::Relaxed);
     let store = match open_vault(cli) {
         Ok(s) => s,
@@ -55348,6 +55370,7 @@ async fn cmd_benchmark_compare(
         .collect();
     let total_profiles = resolved.iter().filter(|result| result.is_ok()).count();
     let mut run_number = 0;
+    let sweep_started = benchmark_clock_start();
     for (entry, resolved_profile) in plan.iter().zip(resolved) {
         // Ctrl+C stops the sweep too, not only the profile it lands on.
         if cancelled.load(Ordering::Relaxed) {
