@@ -685,6 +685,9 @@ mod engine_runs {
         kind: Option<ProviderType>,
         /// Every folder asked for, in order.
         mkdirs: Vec<String>,
+        /// A folder whose parent does not exist is refused, as Koofr and
+        /// most WebDAV servers do (#368).
+        require_parent: bool,
     }
 
     struct MemRemote(Arc<Mutex<Remote>>);
@@ -798,6 +801,19 @@ mod engine_runs {
             }
             if self.0.lock().unwrap().refuse_deep_mkdir && p.matches('/').count() >= 3 {
                 return Err(ProviderError::ServerError("Folder not found".into()));
+            }
+            if self.0.lock().unwrap().require_parent {
+                let parent = p
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent);
+                if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
+                    if !self.0.lock().unwrap().dirs.contains(parent) {
+                        return Err(ProviderError::NotFound(
+                            "Parent directory does not exist".into(),
+                        ));
+                    }
+                }
             }
             if !self.0.lock().unwrap().dirs.insert(p.into()) {
                 return Err(ProviderError::AlreadyExists(p.into()));
@@ -1098,6 +1114,59 @@ mod engine_runs {
             let r = state.lock().unwrap();
             assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{kind:?}");
         }
+    }
+
+    /// #368, Koofr: a start folder missing on the server (Koofr then opens at
+    /// its root) made the plain mkdir of the base fail with a warning, and the
+    /// run folder's mkdir -p created the start folder, which then stayed on
+    /// the drive. The run now creates it knowingly, says so, and removes it.
+    #[tokio::test]
+    async fn a_missing_start_folder_is_created_for_the_run_and_removed() {
+        let (state, provider) = remote();
+        state.lock().unwrap().require_parent = true;
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.summary.errors.is_empty(),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        assert!(
+            outcome
+                .report
+                .notes
+                .iter()
+                .any(|n| n.contains("start folder Enc did not exist")),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert_eq!(r.mkdirs[0], "Enc/aeroftp-bench");
+        assert!(r.files.is_empty(), "{:?}", r.files.keys());
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "left behind");
+    }
+
+    /// A start folder that exists is the user's: it is never removed.
+    #[tokio::test]
+    async fn an_existing_start_folder_stays_after_the_run() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.dirs.insert("Enc".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(outcome.report.summary.errors.is_empty());
+        assert!(!outcome
+            .report
+            .notes
+            .iter()
+            .any(|n| n.contains("start folder")));
+        assert_eq!(
+            state.lock().unwrap().dirs,
+            BTreeSet::from(["/data".to_string(), "Enc".to_string()])
+        );
     }
 
     #[tokio::test]

@@ -433,6 +433,7 @@ pub async fn run(
     // was absent and that this run created is removed at the end once empty;
     // one that existed is never touched.
     let mut created_by_run: Vec<String> = Vec::new();
+    let mut start_folder_note: Option<String> = None;
     if opts.test_root_prefix.is_some() {
         let mut last_error: Option<ProviderError> = None;
         for dir in benchmark_mkdir_ladder(&bench_base) {
@@ -458,10 +459,37 @@ pub async fn run(
     } else {
         match until_stopped(&stop, provider.mkdir(&bench_base)).await {
             None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {}
-            Some(Err(e)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
-                path: &bench_base,
-                error: &e.to_string(),
-            }),
+            Some(Err(first)) => {
+                // The folder the base sits in may be missing: a start folder
+                // that does not exist on the server, which Koofr answers by
+                // opening at its root (#368). The run creates the folders it
+                // needs, each checked first, so the ones it made are removed
+                // at the end instead of staying behind on the user's drive.
+                let ladder = benchmark_mkdir_ladder(&bench_base);
+                for dir in &ladder[..ladder.len().saturating_sub(1)] {
+                    let existed = until_stopped(&stop, provider.exists(dir)).await;
+                    if let Some(Ok(())) = until_stopped(&stop, provider.mkdir(dir)).await {
+                        if matches!(existed, Some(Ok(false))) {
+                            created_by_run.push(dir.clone());
+                        }
+                    }
+                }
+                match until_stopped(&stop, provider.mkdir(&bench_base)).await {
+                    None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_)))
+                        if !created_by_run.is_empty() =>
+                    {
+                        start_folder_note = Some(format!(
+                            "the start folder {} did not exist on the server, so the run created it and removes it afterwards when empty",
+                            created_by_run[0]
+                        ));
+                    }
+                    None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {}
+                    Some(Err(_)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                        path: &bench_base,
+                        error: &first.to_string(),
+                    }),
+                }
+            }
         }
     }
     // Create `test_root` with parents (mkdir -p). Some WebDAV servers (pCloud,
@@ -999,7 +1027,7 @@ pub async fn run(
         // Drive/kDrive/MEGA before. Emptiness-guarded so a folder that
         // unexpectedly still holds data (soft-delete lag) is left in place
         // and reported, never force-deleted.
-        remove_if_empty(
+        let base_gone = remove_if_empty(
             &mut provider,
             &bench_base,
             &mut errors,
@@ -1007,6 +1035,17 @@ pub async fn run(
             observer,
         )
         .await;
+        // The missing start folders this run created to hold the base,
+        // deepest first, each only when empty.
+        if base_gone {
+            for dir in created_by_run.iter().rev() {
+                if !remove_if_empty(&mut provider, dir, &mut errors, &mut trash_notes, observer)
+                    .await
+                {
+                    break;
+                }
+            }
+        }
     } else {
         // The prefix folders this run created, deepest first, each only when
         // empty: a folder the user already had is not in the list, and the
@@ -1023,6 +1062,7 @@ pub async fn run(
         .unwrap_or_default();
     // A measurement note marks a local bridge; the trash notes after it do not.
     let bridge_note = !notes.is_empty();
+    notes.extend(start_folder_note);
     notes.extend(trash_notes);
     let _ = bounded(provider.disconnect()).await;
 
