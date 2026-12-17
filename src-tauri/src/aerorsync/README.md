@@ -11,7 +11,7 @@ byte-level delta sync on platforms where the stock `rsync` binary is not
 readily available (Windows first-class) and as an opt-in accelerator on
 Unix. Full rsync parity is the north-star of the roadmap, not a shipped
 claim: the current scope is single-file transfers over SSH with the subset
-documented in *Limiti noti* below.
+documented in *Known limits* below.
 
 `aerorsync` does **not** bundle or replace the `rsync` binary. Users with
 `rsync` installed keep the classic `RsyncBinaryTransport` path (Unix only)
@@ -83,42 +83,44 @@ shipped as default on OpenBSD).
 > [`2026-04-26_Aerorsync_B2_Step5_Closure.md`](../../../docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/aerorsync-saga-2026-04/2026-04-26_Aerorsync_B2_Step5_Closure.md).
 >
 > The binary-rsync classic fallback stays available on Unix through
-> `RsyncBinaryTransport` inside the same `DeltaTransport` trait surface.
+> `RsyncBinaryTransport` inside the same `DeltaTransport` trait surface,
+> except for sessions whose password or private key is pinned in memory,
+> which use full SFTP instead (see the Gating table).
 > `SftpProvider::delta_transport()` dispatches cross-platform when the
 > feature is compiled and the runtime toggle is enabled.
 
-## Scope del modulo
+## Module scope
 
-- **Protocol 31/32 wire format**: varint/varlong, preamble (client + server), file-list entries, signature phase (sum_head + sum_block), delta ops (literal + match + literali compressi nel compressore negoziato: zstd, oppure `zlibx` = raw deflate con `Z_SYNC_FLUSH` per record), summary frame, whole-file checksum trailer nel winner negoziato
-- **Advertisement dei compressori = promessa, non wish list**: annunciamo `zstd zlibx none`, non la lista di stock rsync `zstd lz4 zlibx zlib none`. Il vincitore e' il primo nome della **nostra** lista che il peer ha anche lui (`compat.c::parse_negotiate_str`), quindi annunciare un codec che non sappiamo guidare significa perdere contro noi stessi: con la lista di stock, un peer compilato con lz4 ma senza zstd ci faceva scegliere `lz4`, per cui non esiste nessun codec nel modulo, mentre `zlibx` stava una posizione sotto, implementato e misurato. `none` in coda garantisce che le due liste si intersechino sempre, cosi' un peer che offre solo codec che rifiutiamo ottiene literal non compressi (delta funzionante) invece di un'intersezione vuota. `zlib` semplice e' rifiutato per motivi strutturali: accoppia i matched block nella history del compressore (`token.c::see_deflate_token`) e per decodificarlo serve `inflateIncomp`, funzione che rsync patcha nella zlib che si porta dentro e che non esiste ne' nella zlib di sistema ne' in alcun crate Rust. E' esattamente il motivo per cui upstream ha creato `zlibx`
-- **Checksum negoziati first-class (Y-RSC.3)**: xxh128, xxh3, xxh64, md5, md4 e sha1 sono implementati in entrambi i ruoli e in entrambe le direzioni (block-strong signatures seeded + whole-file trailer/flist digest unseeded, semantica derivata da rsync 3.2.7 `checksum.c`). L'advertisement di default resta `xxh128 xxh3 xxh64 md5 md4` (byte-pinned, md4 last-resort); sha1 non è pubblicizzato di default e diventa negoziabile via `AEROFTP_RSYNC_CSUM_ALGOS=sha1`. Un winner `none`, `sha256`, `sha512`, `xxhash` o un nome sconosciuto (override compreso) e' `NegotiationFailed` dopo il preamble e prima della file-list: nel prodotto integrato non disabilita la verify. `none` come modo di trasferimento non verificato resta una decisione di design esplicita per un eventuale crate standalone, non per AeroFTP.
-- **Multiplex framing** bidirezionale attivato dopo il preamble (`MPLEX_BASE = 7`)
-- **Remote-shell mode** via SSH (`SshRemoteShellTransport`: libssh2 con autenticazione a chiave, la leg russh con ssh-agent o password, vedi `prefers_russh_leg`), host key pinning obbligatorio
-- **Single-file transfer** (batch / session reuse chiuso con `AerorsyncBatch`, P3-T01 W3)
-- **Explicit sender/receiver role split** nel driver state machine
-- **Profilo metadata di prodotto**: il comando integrato invia il literal `--server -ltprIze.iLsfxCIvu` (oppure la variante con `A` su Linux e `X` su Unix quando quei metadata sono attivi). `-I` forza il trasferimento esplicitamente richiesto senza il pre-pass di `-c`; il checksum del delta trailer continua a verificare il file trasferito. Non richiede e non emette owner/group/devices (`-o -g -D`). I literal storici `-logDtp...` restano solo per gli oracle di capture.
+- **Protocol 31/32 wire format**: varint/varlong, preamble (client + server), file-list entries, signature phase (sum_head + sum_block), delta ops (literal + match + literals compressed with the negotiated compressor: zstd, or `zlibx` = raw deflate with `Z_SYNC_FLUSH` per record), summary frame, whole-file checksum trailer in the negotiated winner
+- **Compressor advertisement = promise, not wish list**: we announce `zstd zlibx none`, not the stock rsync list `zstd lz4 zlibx zlib none`. The winner is the first name in **our** list that the peer also has (`compat.c::parse_negotiate_str`), so announcing a codec we cannot drive means losing against ourselves: with the stock list, a peer built with lz4 but without zstd made us pick `lz4`, for which no codec exists in the module, while `zlibx` sat one position below, implemented and measured. `none` at the tail guarantees that the two lists always intersect, so a peer offering only codecs we reject gets uncompressed literals (working delta) instead of an empty intersection. Plain `zlib` is refused for structural reasons: it couples the matched block into the compressor history (`token.c::see_deflate_token`) and decoding it needs `inflateIncomp`, a function rsync patches into the zlib it carries inside and that exists neither in the system zlib nor in any Rust crate. This is exactly why upstream created `zlibx`
+- **First-class negotiated checksums (Y-RSC.3)**: xxh128, xxh3, xxh64, md5, md4 and sha1 are implemented in both roles and in both directions (block-strong signatures seeded + whole-file trailer/flist digest unseeded, semantics derived from rsync 3.2.7 `checksum.c`). The default advertisement stays `xxh128 xxh3 xxh64 md5 md4` (byte-pinned, md4 last-resort); sha1 is not advertised by default and becomes negotiable via `AEROFTP_RSYNC_CSUM_ALGOS=sha1`. A `none`, `sha256`, `sha512`, `xxhash` winner or an unknown name (override included) is `NegotiationFailed` after the preamble and before the file-list: in the integrated product it does not disable the verify. `none` as an unverified transfer mode remains an explicit design decision for a possible standalone crate, not for AeroFTP.
+- **Multiplex framing** bidirectional, enabled after the preamble (`MPLEX_BASE = 7`)
+- **Remote-shell mode** via SSH (`SshRemoteShellTransport`: libssh2 with key authentication, the russh leg with ssh-agent or password, see `prefers_russh_leg`), mandatory host key pinning
+- **Single-file transfer** (batch / session reuse closed with `AerorsyncBatch`, P3-T01 W3)
+- **Explicit sender/receiver role split** in the driver state machine
+- **Product metadata profile**: the integrated command sends the literal `--server -ltprIze.iLsfxCIvu` (or the variant with `A` on Linux and `X` on Unix when those metadata are active). `-I` forces the explicitly requested transfer without the `-c` pre-pass; the delta trailer checksum still verifies the transferred file. It does not require and does not emit owner/group/devices (`-o -g -D`). The historical literals `-logDtp...` remain only for capture oracles.
 
 ## Gating
 
-| Gate | Default | Effetto |
+| Gate | Default | Effect |
 |---|---|---|
-| Cargo feature `aerorsync` | on | Compila il backend nativo e i test del modulo; si puo disattivare con `--no-default-features` per build/debug lean |
-| `settings::load_native_rsync_mode()` (runtime TOML) | `auto` (installazioni nuove da Z.1.5) | In `auto`/`native`, con feature attiva e fingerprint dell'host key catturata dalla sessione SFTP, `SftpProvider::delta_transport()` ritorna `AerorsyncDeltaTransport`; se manca la fingerprint o il transport non si costruisce, `auto` ripiega sul fallback classic mentre `native` non usa il binario e ritorna `None` (SFTP pieno); in `classic` forza `RsyncBinaryTransport` su Unix o SFTP pieno su Windows |
-| `#[cfg(ci_lane3)]` su `driver_upload_live_lane_3_real_rsync_byte_identical` (+ twin streaming) | spento | Attivato con `RUSTFLAGS='--cfg ci_lane3'` dal job `lane3` di `.github/workflows/aerorsync-protocol.yml`, su push e PR verso `main` che toccano il modulo |
+| Cargo feature `aerorsync` | on | Compiles the native backend and the module tests; it can be disabled with `--no-default-features` for lean builds/debug |
+| `settings::load_native_rsync_mode()` (runtime TOML) | `auto` (fresh installs since Z.1.5) | In `auto`/`native`, with the feature on and the host key fingerprint captured by the SFTP session, `SftpProvider::delta_transport()` returns `AerorsyncDeltaTransport`; if the fingerprint is missing or the transport cannot be built, `auto` falls back to classic while `native` does not use the binary and returns `None` (full SFTP); in `classic` it forces `RsyncBinaryTransport` on Unix or full SFTP on Windows. Exception on Unix, in `classic` and in the `auto` fallback alike: a session that logged in with a password (`pinned_password`) or whose private key is pinned in memory (`pinned_private_key`) never gets the binary, because `ssh -i` cannot use an in-memory key and OpenSSH always sends `none` first, so `classic_binary_fallback` (`providers/sftp.rs`) returns `None` and the transfer is full SFTP |
+| `#[cfg(ci_lane3)]` on `driver_upload_live_lane_3_real_rsync_byte_identical` (+ streaming twin) | off | Enabled with `RUSTFLAGS='--cfg ci_lane3'` by the `lane3` job of `.github/workflows/aerorsync-protocol.yml`, on pushes and PRs to `main` that touch the module |
 
-## Come esercitare
+## How to exercise it
 
 ```bash
-# Compile check con feature on
+# Compile check with the feature on
 cargo check  --features aerorsync
 
 # Clippy (D warnings)
 cargo clippy --features aerorsync --all-targets -- -D warnings
 
-# Unit tests (contro frozen transcripts catturati da rsync 3.2.7 reale)
+# Unit tests (against frozen transcripts captured from real rsync 3.2.7)
 cargo test --features aerorsync --lib aerorsync
 
-# Live greeting test contro rsync reale (richiede env vars al fixture Docker)
+# Live greeting test against real rsync (requires env vars for the Docker fixture)
 RSNP_TEST_REAL_SSH_KEY=.../ssh_key \
 RSNP_TEST_REAL_HOST_FINGERPRINT=<sha256-hex> \
 RSNP_TEST_REAL_REMOTE_UPLOAD_TARGET=/workdir/probe.bin \
@@ -126,104 +128,104 @@ cargo test --features aerorsync \
   aerorsync::live_tests::live_real_rsync_lane \
   -- --ignored --nocapture
 
-# CI lane 3 full-upload byte-identical contro rsync 3.2.7 in Docker
+# CI lane 3 full-upload byte-identical against rsync 3.2.7 in Docker
 RUSTFLAGS='--cfg ci_lane3' \
 cargo test --features aerorsync \
   driver_upload_live_lane_3_real_rsync_byte_identical
 ```
 
-## Variabili d'ambiente
+## Environment variables
 
-Tutte opzionali; senza, il comportamento e' quello byte-pinned di default.
+All optional; without them, the behavior is the byte-pinned default.
 
-| Variabile | Dove | Effetto |
+| Variable | Where | Effect |
 |---|---|---|
-| `AEROFTP_RSYNC_CSUM_ALGOS` | `native_driver.rs` | Sostituisce la lista dei checksum annunciati (per esempio `sha1`) |
-| `AEROFTP_RSYNC_COMPRESS_ALGOS` | `native_driver.rs` | Sostituisce la lista dei compressori annunciati |
-| `AEROFTP_RSYNC_SERVER_FLAGS` | `remote_command.rs` | Sostituisce la stringa compatta dei flag di `rsync --server`, per sondare wrapper remoti non stock |
-| `AEROFTP_WIRE_DUMP_DIR` | `native_driver.rs`, `ssh_transport.rs`, `russh_session_transport.rs` | Diagnostica: scrive i byte del canale e la command line remota in quella cartella |
-| `AEROFTP_DEFLATE_CAPTURE` | `tests.rs` | Test: cartella della cattura rsync 3.1.3 per l'oracolo `zlibx` |
-| `AEROFTP_ISSUE_658_SOURCE_PATH` | `native_driver.rs` | Test manuale #658: sorgente incomprimibile grande |
-| `RSNP_TEST_REAL_*`, `RSNP_TEST_ONLY_CSUM_ALGO` | `live_tests.rs` | Test live: chiave, host, porta, fingerprint, target remoti, obbligo della lane, checksum singolo |
+| `AEROFTP_RSYNC_CSUM_ALGOS` | `native_driver.rs` | Replaces the list of announced checksums (for example `sha1`) |
+| `AEROFTP_RSYNC_COMPRESS_ALGOS` | `native_driver.rs` | Replaces the list of announced compressors |
+| `AEROFTP_RSYNC_SERVER_FLAGS` | `remote_command.rs` | Replaces the compact flag string of `rsync --server`, to probe non-stock remote wrappers |
+| `AEROFTP_WIRE_DUMP_DIR` | `native_driver.rs`, `ssh_transport.rs`, `russh_session_transport.rs` | Diagnostics: writes the channel bytes and the remote command line into that folder |
+| `AEROFTP_DEFLATE_CAPTURE` | `tests.rs` | Test: rsync 3.1.3 capture folder for the `zlibx` oracle |
+| `AEROFTP_ISSUE_658_SOURCE_PATH` | `native_driver.rs` | Manual test #658: large incompressible source |
+| `RSNP_TEST_REAL_*`, `RSNP_TEST_ONLY_CSUM_ALGO` | `live_tests.rs` | Live tests: key, host, port, fingerprint, remote targets, lane requirement, single checksum |
 
-## Stato test
+## Test status
 
-- **777 funzioni di test** nel modulo (conteggio statico di `#[test]` e `#[tokio::test]` al 2026-11-26, comprese 17 `#[ignore]` e 16 sotto `ci_lane3`), contro byte reali di rsync 3.2.7 frozen e contro l'oracolo di byte catturati da rsync 3.1.3: wire, protocol, compression zstd e deflate, file-list, delta ops, summary frame, xattr, ACL e pin delle policy provider/probe
-- **8 live test** `#[ignore]` sulla matrice dei checksum negoziati (xxh128, xxh3, xxh64, md5, md4, sha1) che pilotano i transport di upload e download di produzione, piu' i live test per fixture Docker + **3 benchmark live** `#[ignore]` (`aerorsync_bench_*`, confronto diretto con rsync nativo sullo stesso harness)
-- **15 CI test** `ci_lane3` contro stock rsync 3.2.7 reale in Docker: upload byte-identical (sha256 match), upload streaming, symlink in entrambe le direzioni, checksum e compressor fallback, `user.*` xattr inline / out-of-band / binario con NUL / vuoto, path batch, symlink senza xattr ereditato, e POSIX access ACL con named user + mask in entrambe le direzioni. Il sedicesimo test sotto `ci_lane3`, `driver_upload_streaming_live_issue_658_incompressible`, e' `#[ignore]` e si lancia a mano con `AEROFTP_ISSUE_658_SOURCE_PATH`
-- **1 lane deflate dedicata** in `.github/workflows/aerorsync-protocol.yml`: fixture Docker con client e server entrambi pinnati a rsync 3.1.3 protocollo 31, che e' il vintage senza zstd, piu' l'oracolo di byte catturati che pinna il framing dei token `zlibx`
+- **777 test functions** in the module (static count of `#[test]` and `#[tokio::test]` as of 2026-11-26, including 17 `#[ignore]` and 16 under `ci_lane3`), against real bytes of frozen rsync 3.2.7 and against the byte oracle captured from rsync 3.1.3: wire, protocol, zstd and deflate compression, file-list, delta ops, summary frame, xattr, ACL and provider/probe policy pins
+- **8 live tests** `#[ignore]` on the negotiated checksum matrix (xxh128, xxh3, xxh64, md5, md4, sha1) that drive the production upload and download transports, plus the live tests for Docker fixtures + **3 live benchmarks** `#[ignore]` (`aerorsync_bench_*`, direct comparison with native rsync on the same harness)
+- **15 CI tests** `ci_lane3` against real stock rsync 3.2.7 in Docker: byte-identical upload (sha256 match), streaming upload, symlinks in both directions, checksum and compressor fallback, `user.*` xattr inline / out-of-band / binary with NUL / empty, batch paths, symlink without inherited xattr, and POSIX access ACL with named user + mask in both directions. The sixteenth test under `ci_lane3`, `driver_upload_streaming_live_issue_658_incompressible`, is `#[ignore]` and is run by hand with `AEROFTP_ISSUE_658_SOURCE_PATH`
+- **1 dedicated deflate lane** in `.github/workflows/aerorsync-protocol.yml`: Docker fixture with client and server both pinned to rsync 3.1.3 protocol 31, which is the vintage without zstd, plus the captured byte oracle that pins the framing of the `zlibx` tokens
 
-## Limiti noti (da chiudere)
+## Known limits (to close)
 
-1. ~~**Stock rsync interop**: production dispatch still uses `aerorsync_serve`~~ Done: Blocco B chiuso il 2026-04-26. Production dispatch usa stock `rsync --server` (WrapperParity); pin test in `remote_command::tests`. Live gate verde con sha256 match contro rsync 3.4.1.
-1a. ~~**Multi-chunk DEFLATED_DATA splitting (S8j)**: cap 16 KiB per literal~~ Done (2026-04-26): `send_delta_phase_single_file` splitta i blob zstd oltre `MAX_DELTA_LITERAL_LEN` in N DEFLATED_DATA consecutivi (mirror di `token.c::send_zstd_token`). Live upload 1 MiB contro rsync 3.4.1 passa con sha256 match in ~330 ms.
-2a. ~~**Cap in-memory 256 MiB upload-side** (`AERORSYNC_MAX_IN_MEMORY_BYTES`)~~ Done (P3-T01 W1.3 + #658): `upload_inner` apre la sorgente come `tokio::fs::File` e la fa scorrere via `drive_upload_through_delta_streaming`. #658 completa lo streaming fino al wire: ogni slab viene pianificato, compresso, codificato in token e scritto in un frame mux prima della lettura successiva. Il picco RSS è quindi `O(read_slab + codec_state + mux_payload)` anche per un target assente (`block_size == 0`) e per baseline senza match; nessuna generazione raw/compressa resta proporzionale a `source_len`.
-2b. ~~**Cap in-memory 256 MiB download-side**~~ Done (P3-T01 W2.5): `download_inner` apre il baseline locale come `FileBaseline` per il `CopyBlock` dispatch e i bytes ricostruiti scorrono attraverso `StreamingAtomicWriter` (`<target>.aerotmp` → `finalize` con rename atomico). Il cap `AERORSYNC_MAX_IN_MEMORY_BYTES` è eliminato. RSS scala con `O(baseline + writer_buffer)` invece di `O(baseline + reconstructed)`. Y-RSC.5: signature phase streams via `send_signature_phase_from_baseline` (no bulk `tokio::fs::read`); peak RSS `O(block_size + writer_buffer)`. **W2.1** (additivo): `BaselineSource` trait + `FileBaseline` + `MemoryBaseline`. **W2.2** (additivo): `apply_delta_streaming(baseline, ops, block_size, writer) -> io::Result<u64>` con pin parity bit-for-bit contro `delta_engine::apply_delta`. **W2.3** (additivo): `StreamingAtomicWriter` in `streaming_writer.rs`, kill-9 invariant: drop senza finalize lascia il temp orfano e il `target` originale intatto. **W2.4+W2.5** (refactor): `drive_download_through_delta_streaming(spec, baseline, writer, adapter, bridge)` accetta il writer come `&mut (dyn AsyncWrite + Send + Unpin)` parametro. Il caller mantiene full ownership del `StreamingAtomicWriter` per chiamare `finalize(mode, mtime)` dopo che il driver ritorna. I 3 test mock download esistenti (`driver_download_delta_*`) restano la non-regression del path bulk.
-3. ~~**Session reuse**: ogni file apre una nuova sessione SSH~~ Done (P3-T01 W3, `AerorsyncBatch` in `delta_transport_impl.rs`): una sessione SSH racchiude N file, usata da sync-tree core, DAG serial lane e CLI sync. Validata live (Z.1.1, smoke KPI).
-4. **Scope funzionale**: single-file delta accelerator, non sostituto completo di rsync. Le categorie qui sotto non vanno accorpate in un unico backlog (vedi `docs/PROTOCOL-RSYNC-COMPARE.md`, tassonomia operativa). **(a) Fuori scope per design del prodotto integrato**, perche' l'autorita' vive a un altro layer, richiede privilegi incompatibili con il desktop product o e' un altro transport: recursive tree sync, `--delete*`, `--backup`, `--link-dest` (cancellazione e retention sono di AeroSync/AeroCloud, con i gate v4.1.6 AUDIT-03), `--inplace` / `--append` / `--partial-dir` (la strategia di scrittura e' di `StreamingAtomicWriter`), filtri wire `--exclude` / `--include` / `--files-from`, daemon mode `rsync://`, owner/group (`-o`/`-g`) e device/special files (`-D`). **(b) Gate della futura sessione multi-entry e della valutazione standalone**, non promesse del path integrato single-file: hardlink (`-H`, richiede una mappa device/inode tree-scope) e directory default ACL. **Supportati**: symlink end-to-end su Unix; **`user.*` xattr (`-X`) su Unix** con opt-in produzione e ENOTSUP soft di default; **POSIX access ACL (`-A`) su Linux** con read/apply sullo stesso fd, named user + mask live in entrambe le direzioni e opt-in produzione Linux-only. Un errore di lettura ACL sorgente e' hard; ENOTSUP in apply resta soft di default; symlink e non-Linux non entrano nel path ACL. E' supportato anche un analogo `--sparse` opt-in sul local delta path. **`--mkpath` NON e' implementato**.
+1. ~~**Stock rsync interop**: production dispatch still uses `aerorsync_serve`~~ Done: Blocco B closed on 2026-04-26. Production dispatch uses stock `rsync --server` (WrapperParity); pin tests in `remote_command::tests`. Live gate green with sha256 match against rsync 3.4.1.
+1a. ~~**Multi-chunk DEFLATED_DATA splitting (S8j)**: cap 16 KiB per literal~~ Done (2026-04-26): `send_delta_phase_single_file` splits the zstd blobs beyond `MAX_DELTA_LITERAL_LEN` into N consecutive DEFLATED_DATA (mirror of `token.c::send_zstd_token`). Live 1 MiB upload against rsync 3.4.1 passes with sha256 match in ~330 ms.
+2a. ~~**256 MiB in-memory cap upload-side** (`AERORSYNC_MAX_IN_MEMORY_BYTES`)~~ Done (P3-T01 W1.3 + #658): `upload_inner` opens the source as `tokio::fs::File` and streams it through `drive_upload_through_delta_streaming`. #658 completes the streaming up to the wire: each slab is planned, compressed, encoded into tokens and written into a mux frame before the next read. The RSS peak is therefore `O(read_slab + codec_state + mux_payload)` even for an absent target (`block_size == 0`) and for a baseline without matches; no raw/compressed generation remains proportional to `source_len`.
+2b. ~~**256 MiB in-memory cap download-side**~~ Done (P3-T01 W2.5): `download_inner` opens the local baseline as `FileBaseline` for the `CopyBlock` dispatch and the reconstructed bytes flow through `StreamingAtomicWriter` (`<target>.aerotmp` → `finalize` with atomic rename). The `AERORSYNC_MAX_IN_MEMORY_BYTES` cap is removed. RSS scales with `O(baseline + writer_buffer)` instead of `O(baseline + reconstructed)`. Y-RSC.5: signature phase streams via `send_signature_phase_from_baseline` (no bulk `tokio::fs::read`); peak RSS `O(block_size + writer_buffer)`. **W2.1** (additive): `BaselineSource` trait + `FileBaseline` + `MemoryBaseline`. **W2.2** (additive): `apply_delta_streaming(baseline, ops, block_size, writer) -> io::Result<u64>` with bit-for-bit parity pins against `delta_engine::apply_delta`. **W2.3** (additive): `StreamingAtomicWriter` in `streaming_writer.rs`, kill-9 invariant: a drop without finalize leaves the temp orphaned and the original `target` intact. **W2.4+W2.5** (refactor): `drive_download_through_delta_streaming(spec, baseline, writer, adapter, bridge)` accepts the writer as a `&mut (dyn AsyncWrite + Send + Unpin)` parameter. The caller keeps full ownership of the `StreamingAtomicWriter` to call `finalize(mode, mtime)` after the driver returns. The 3 existing mock download tests (`driver_download_delta_*`) remain the non-regression of the bulk path.
+3. ~~**Session reuse**: each file opens a new SSH session~~ Done (P3-T01 W3, `AerorsyncBatch` in `delta_transport_impl.rs`): one SSH session wraps N files, used by sync-tree core, DAG serial lane and CLI sync. Validated live (Z.1.1, smoke KPI).
+4. **Functional scope**: single-file delta accelerator, not a full replacement for rsync. The categories below must not be lumped into a single backlog (see `docs/PROTOCOL-RSYNC-COMPARE.md`, operational taxonomy). **(a) Out of scope by design of the integrated product**, because the authority lives at another layer, requires privileges incompatible with the desktop product or is another transport: recursive tree sync, `--delete*`, `--backup`, `--link-dest` (deletion and retention belong to AeroSync/AeroCloud, with the v4.1.6 AUDIT-03 gates), `--inplace` / `--append` / `--partial-dir` (the write strategy belongs to `StreamingAtomicWriter`), wire filters `--exclude` / `--include` / `--files-from`, daemon mode `rsync://`, owner/group (`-o`/`-g`) and device/special files (`-D`). **(b) Gates of the future multi-entry session and of the standalone evaluation**, not promises of the integrated single-file path: hardlink (`-H`, requires a tree-scope device/inode map) and directory default ACL. **Supported**: symlinks end-to-end on Unix; **`user.*` xattr (`-X`) on Unix** with production opt-in and soft ENOTSUP by default; **POSIX access ACL (`-A`) on Linux** with read/apply on the same fd, named user + mask live in both directions and Linux-only production opt-in. A source ACL read error is hard; ENOTSUP in apply stays soft by default; symlinks and non-Linux do not enter the ACL path. An analogous opt-in `--sparse` on the local delta path is also supported. **`--mkpath` is NOT implemented**.
 
 ## Boundary
 
-Il modulo non importa nulla dall'applicazione: nessuna riga
-`crate::<modulo applicativo>` esiste qui, e il test che lo misura e'
-`tests::aerorsync_module_imports_nothing_from_the_app`, che scandisce la
-cartella piatta e rifiuta anche le forme che una scansione cieca non
-vedrebbe (import raggruppati, `super::super::`, attributo `path`, macro
-di inclusione, sottocartelle).
+The module imports nothing from the application: no line
+`crate::<application module>` exists here, and the test that measures it is
+`tests::aerorsync_module_imports_nothing_from_the_app`, which scans the
+flat folder and also rejects the forms that a blind scan would not
+see (grouped imports, `super::super::`, `path` attribute, inclusion
+macros, subfolders).
 
 The only other shared source is `src-tauri/src/ssh_client_config.rs`, a
 neutral SSH policy that does not read application state. The emitter copies it
 to the standalone crate root, so `crate::ssh_client_config` resolves to the same
 source in both builds without depending on the rest of the application.
 
-Tutto cio' che l'applicazione deve vedere passa da
-`src-tauri/src/aerorsync_adapter/`: li' vivono gli `impl` di
-`DeltaTransport` e `DeltaBatch` per il transport remoto e per quello
-locale, la costruzione di un transport da un profilo (`config.rs`) e le
-mappe verso `RsyncError`, `RsyncStats` e `RsyncCapability` (`errors.rs`).
-L'adapter dichiara a sua volta il proprio perimetro con
-`aerorsync_adapter::tests::aerorsync_adapter_declares_its_imports`: da un
-lato gli import applicativi, dall'altro i sottomoduli del modulo che
-tocca, che sono la superficie pubblica minima che il crate dovra'
-esporre quando verra' estratto.
+Everything the application must see goes through
+`src-tauri/src/aerorsync_adapter/`: there live the `impl` of
+`DeltaTransport` and `DeltaBatch` for the remote transport and for the local
+one, the construction of a transport from a profile (`config.rs`) and the
+maps toward `RsyncError`, `RsyncStats` and `RsyncCapability` (`errors.rs`).
+The adapter in turn declares its own perimeter with
+`aerorsync_adapter::tests::aerorsync_adapter_declares_its_imports`: on one
+side the application imports, on the other the submodules of the module it
+touches, which are the minimal public surface the crate will have to
+expose when it is extracted.
 
-## File del modulo
+## Module files
 
-Elenco allineato a `mod.rs` (una riga per file, dal doc di testa del file).
+List aligned with `mod.rs` (one line per file, from the file's head doc).
 
-- `acl_fs.rs`: I/O delle ACL POSIX.1e locali (B2)
-- `delta_engine.rs`: motore delta rolling checksum + block matching, entrato nel modulo con la tranche A1
-- `delta_transport_impl.rs`: `AerorsyncDeltaTransport`, i suoi entry point crate-owned e `AerorsyncBatch` per il riuso di sessione; l'`impl DeltaTransport` vive nell'adapter (vedi Boundary)
-- `engine_adapter.rs`: ponte fra il layer di protocollo nativo e il motore delta
-- `engine_protocol_types.rs`: tipi di forma protocollare rimasti dopo Y-RSC.8
-- `events.rs`: eventi mux out-of-band, `EventSink`, `AerorsyncEvent::notice()` e `WarningCollector`
-- `fallback_policy.rs`: matrice della policy di fallback (A5)
-- `fixtures.rs`: golden fixtures derivate dalla capture reale del wrapper
-- `frame_io.rs`: framing stdio length-prefixed del transport prototipale
-- `live_tests.rs`: test live opt-in contro un server reale, guidati da variabili d'ambiente
-- `local_transport.rs`: delta transport local-to-local (Z.2.1)
-- `mock.rs`: transport mock in-process
-- `mod.rs`: dichiarazione del modulo + gating `aerorsync`
-- `native_driver.rs`: state machine upload/download sul wire reale
-- `progress.rs`: contratto di progress del driver (`ProgressSink`)
-- `real_wire.rs`: wire format rsync 31/32, encode/decode
-- `remote_command.rs`: command line remota in remote-shell mode
-- `russh_session_transport.rs`: transport di sessione SSH su russh per il path batch
-- `shell_escape.rs`: escaping POSIX per le command line di `exec` SSH
-- `ssh_transport.rs`: transport SSH live
-- `streaming_writer.rs`: `StreamingAtomicWriter` e gli helper di scrittura atomica
-- `tests.rs`: unit test del modulo contro i transcript congelati
-- `transport.rs`: astrazione di transport
-- `types.rs`: tipi core
-- `xattr_fs.rs`: I/O degli extended attribute locali (B3)
+- `acl_fs.rs`: local POSIX.1e ACL I/O (B2)
+- `delta_engine.rs`: delta engine with rolling checksum + block matching, entered the module with tranche A1
+- `delta_transport_impl.rs`: `AerorsyncDeltaTransport`, its crate-owned entry points and `AerorsyncBatch` for session reuse; the `impl DeltaTransport` lives in the adapter (see Boundary)
+- `engine_adapter.rs`: bridge between the native protocol layer and the delta engine
+- `engine_protocol_types.rs`: protocol-shape types left after Y-RSC.8
+- `events.rs`: out-of-band mux events, `EventSink`, `AerorsyncEvent::notice()` and `WarningCollector`
+- `fallback_policy.rs`: fallback policy matrix (A5)
+- `fixtures.rs`: golden fixtures derived from the real wrapper capture
+- `frame_io.rs`: length-prefixed stdio framing of the prototype transport
+- `live_tests.rs`: opt-in live tests against a real server, driven by environment variables
+- `local_transport.rs`: local-to-local delta transport (Z.2.1)
+- `mock.rs`: in-process mock transport
+- `mod.rs`: module declaration + `aerorsync` gating
+- `native_driver.rs`: upload/download state machine on the real wire
+- `progress.rs`: driver progress contract (`ProgressSink`)
+- `real_wire.rs`: rsync 31/32 wire format, encode/decode
+- `remote_command.rs`: remote command line in remote-shell mode
+- `russh_session_transport.rs`: russh SSH session transport for the batch path
+- `shell_escape.rs`: POSIX escaping for SSH `exec` command lines
+- `ssh_transport.rs`: live SSH transport
+- `streaming_writer.rs`: `StreamingAtomicWriter` and the atomic write helpers
+- `tests.rs`: module unit tests against the frozen transcripts
+- `transport.rs`: transport abstraction
+- `types.rs`: core types
+- `xattr_fs.rs`: local extended attribute I/O (B3)
 
-Totale: 25 file `.rs` + harness `capture/`.
+Total: 25 `.rs` files + `capture/` harness.
 
 ## Cross-reference
 
-- **Assessment 22 apr 2026**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_Native_Rsync_Assessment.md`
-- **Piano Windows promozione**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/tasks/PR-T11_Native_Rsync_Cross_OS.md`
-- **Roadmap Y produzione**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_P1-T03_ROADMAP_Produzione_Evoluzione.md`
-- **Trait pubblico `DeltaTransport`**: `src-tauri/src/delta_transport.rs`
-- **Adapter classico fallback**: `src-tauri/src/delta_transport.rs` (`RsyncBinaryTransport`), sul plumbing di `src-tauri/src/rsync_over_ssh.rs`
-- **Dispatcher produzione**: `src-tauri/src/providers/sftp.rs::delta_transport()` (linea ~2022)
+- **Assessment 22 Apr 2026**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_Native_Rsync_Assessment.md`
+- **Windows promotion plan**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/tasks/PR-T11_Native_Rsync_Cross_OS.md`
+- **Y production roadmap**: `docs/dev/roadmap/BACKUP-APPENDIX/2026-07-25_aerorsync-consolidation/APPENDIX-Y/archive/strada-c-replan-2026-04-21/strategic/2026-04-22_P1-T03_ROADMAP_Produzione_Evoluzione.md`
+- **Public trait `DeltaTransport`**: `src-tauri/src/delta_transport.rs`
+- **Classic fallback adapter**: `src-tauri/src/delta_transport.rs` (`RsyncBinaryTransport`), on the plumbing of `src-tauri/src/rsync_over_ssh.rs`
+- **Production dispatcher**: `src-tauri/src/providers/sftp.rs::delta_transport()`
