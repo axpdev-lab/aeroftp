@@ -887,6 +887,10 @@ fn trash_kept_note(path: &str, reason: &str) -> String {
 
 // ── Sanitization ──────────────────────────────────────────────────────
 
+/// A URL with its scheme, up to the first space, quote, angle bracket or
+/// backslash: the host, the path, the query and an IPv6 host in brackets.
+const BENCHMARK_URL_PATTERN: &str = r#"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"'<>\\]+"#;
+
 /// Pattern table reused by both [`benchmark_sanitize`] (replacement pass) and
 /// [`benchmark_sanitization_sweep`] (assertion pass).
 fn benchmark_pii_patterns() -> &'static [(&'static str, &'static str, &'static str)] {
@@ -917,11 +921,7 @@ fn benchmark_pii_patterns() -> &'static [(&'static str, &'static str, &'static s
         // Any URL: a provider error quotes the request it failed on
         // (`for url (https://host/path)`), which names the host of a
         // self-hosted server and the remote path.
-        (
-            r#"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"'<>\\]+"#,
-            "<redacted-url>",
-            "URL",
-        ),
+        (BENCHMARK_URL_PATTERN, "<redacted-url>", "URL"),
         // The id of the Dropbox app a profile signs in with, which Dropbox
         // quotes in an endpoint refusal ("Your app (ID: 1234567) is not
         // permitted ...", #368).
@@ -1047,9 +1047,16 @@ pub(crate) fn redact_ipv6(text: &str) -> String {
 /// this pass, those reports were silently rejected by the sweep on otherwise
 /// good runs (FeliCloud, Filen S3 in the 2026-05-07 community sweep).
 pub fn benchmark_sanitize(serialized: String) -> String {
-    // IPv6 first, so an address with an IPv4 tail (`::ffff:192.0.2.1`) goes
+    // Whole URLs first: a placeholder another pattern put inside a URL (an
+    // IPv4 host, a token in the path) ends the URL match at its `<`, and the
+    // rest of the URL (path, file id, signed query) stayed in clear (#368).
+    let mut out = match regex::Regex::new(BENCHMARK_URL_PATTERN) {
+        Ok(re) => re.replace_all(&serialized, "<redacted-url>").into_owned(),
+        Err(_) => serialized,
+    };
+    // IPv6 next, so an address with an IPv4 tail (`::ffff:192.0.2.1`) goes
     // whole rather than losing only its tail to the IPv4 pattern.
-    let mut out = redact_ipv6(&serialized);
+    out = redact_ipv6(&out);
     for (pat, replacement, _label) in benchmark_pii_patterns() {
         match regex::Regex::new(pat) {
             Ok(re) => {

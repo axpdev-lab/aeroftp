@@ -2153,3 +2153,49 @@ fn benchmark_redact_text_keeps_user_paths_and_plain_text() {
     let win = r"cannot read C:\Users\Synth Person\AppData\x.bin";
     assert!(!benchmark_redact_text(win).contains("Synth Person"));
 }
+
+/// A URL whose host is an address, or whose path carries a token, went
+/// partly in clear: the address or token placeholder stopped the URL match at
+/// its `<` and the path, id and signed query stayed (#368, Onda review).
+#[test]
+fn benchmark_redaction_takes_urls_whole_whatever_they_carry() {
+    let urls = [
+        "https://192.0.2.1/FILE42?sig=SYNTH77",
+        "https://example.test/192.0.2.1/FILE42?sig=SYNTH77",
+        "https://[2001:db8::1]:8443/FILE42?sig=SYNTH77",
+        "https://example.test/ghp_abcdefghijklmnopqrstuvwxyz0123456789/FILE42?sig=SYNTH77",
+        "https://example.test/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SYNTHSIG/FILE42?sig=SYNTH77",
+        "webdavs://user@example.test/FILE42?sig=SYNTH77",
+    ];
+    for url in urls {
+        let text = format!("upload failed: error sending request for url ({url}): closed");
+        // Plain text, as the console gets it.
+        let out = benchmark_redact_text(&text);
+        for fragment in [
+            "FILE42",
+            "SYNTH77",
+            "192.0.2.1",
+            "2001:db8",
+            "ghp_",
+            "SYNTHSIG",
+        ] {
+            assert!(!out.contains(fragment), "{fragment} survived in {out}");
+        }
+        assert!(out.contains("<redacted-url>"), "{out}");
+        // A JSON report, serialized, redacted, swept and parsed back.
+        let json = sanitized_report_json(&serde_json::json!({ "errors": [text] }))
+            .expect("the redacted report passes the sweep");
+        let back: serde_json::Value = serde_json::from_str(&json).expect("still JSON");
+        let error = back["errors"][0].as_str().unwrap();
+        for fragment in [
+            "FILE42",
+            "SYNTH77",
+            "192.0.2.1",
+            "2001:db8",
+            "ghp_",
+            "SYNTHSIG",
+        ] {
+            assert!(!error.contains(fragment), "{fragment} survived in {error}");
+        }
+    }
+}
