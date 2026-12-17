@@ -58,6 +58,9 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
     ("core.askPass", ""),
     ("core.editor", "false"),
     ("core.gitProxy", ""),
+    // microsoft/git (Scalar, VFS for Git) runs this as a command on status;
+    // upstream Git ignores the key.
+    ("core.virtualFilesystem", ""),
     ("diff.external", ""),
     ("diff.submodule", "short"),
     ("status.submoduleSummary", "false"),
@@ -82,13 +85,24 @@ const STATIC_GIT_OVERRIDES: &[(&str, &str)] = &[
 /// `credential.<url>.helper`, `protocol.<scheme>.allow`,
 /// `remote.<name>.vcs`/`uploadpack`/`receivepack`/`proxy`, `alias.*`).
 /// Uses `.*` so even empty subsection names (`[filter ""]`) are neutralized.
-const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge|process|required|textconv|command|cachetextconv|program|defaultkeycommand)$|^pager\.|^credential(\..*)?\.helper$|^protocol\..*\.allow$|^remote\..*\.(uploadpack|receivepack|vcs|proxy)$|^alias\.";
+const DANGEROUS_CONFIG_KEY_REGEX: &str = r"^(filter|diff|gpg)\..*\.(clean|smudge|process|required|textconv|command|cachetextconv|program|defaultkeycommand)$|^pager\.|^credential(\..*)?\.helper$|^protocol\..*\.allow$|^remote\..*\.(uploadpack|receivepack|vcs|proxy)$|^alias\.|^hook\.";
 
 /// Matches repository-local/included config keys that could execute arbitrary
 /// commands, hijack TLS/proxy transport, invoke remote helpers/submodules, or
 /// load conditional includes during a user-initiated `git push` where global
 /// user SSH/credential config is preserved.
-const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath|pager|editor)$|^credential(\..*)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy|proxyauthmethod|vcs)$|^protocol(\..*)?\.allow$|^http(\..*)?\.(proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslkeytype|sslbackend|extraheader|cookiefile|savecookies|followredirects)$|^https\.|^gpg\.|^push\.(gpgsign|recursesubmodules)$|^submodule\.recurse$|^filter\..*\.(clean|smudge|process)$|^pager\.|^alias\.|^url\.|^include\.path$|^includeif\..*\.path$";
+///
+/// Keys the push as dispatched cannot reach are not refused, so an ordinary
+/// repository stays push-eligible: `gpg.*` (the push runs `--no-signed` with
+/// `push.gpgSign=false`, so no signing program starts; per-repo SSH commit
+/// signing sets `gpg.format`), `pager.*`, `core.pager` and `core.editor`
+/// (`--no-pager`, `core.pager=cat`, and push opens no editor), aliases other
+/// than `remote-*` (an alias never shadows the built-in `push`; `remote-<vcs>`
+/// could stand in for a remote helper) and a plain `include.path` (the probe
+/// reads with `--includes`, so every included key is inspected here).
+/// Config-based hooks (`hook.*`) are refused: `core.hooksPath` does not turn
+/// them off.
+const UNSAFE_REPO_PUSH_CONFIG_REGEX: &str = r"^core\.(sshcommand|gitproxy|askpass|hookspath)$|^credential(\..*)?\.helper$|^remote\..*\.(receivepack|uploadpack|proxy|proxyauthmethod|vcs)$|^protocol(\..*)?\.allow$|^http(\..*)?\.(proxy|proxyauthmethod|sslverify|sslcainfo|sslcapath|sslcert|sslkey|sslkeytype|sslbackend|extraheader|cookiefile|savecookies|followredirects)$|^https\.|^push\.(gpgsign|recursesubmodules)$|^submodule\.recurse$|^filter\..*\.(clean|smudge|process)$|^alias\.remote-|^url\.|^includeif\..*\.path$|^hook\.";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CodingGitFileStatus {
@@ -1879,6 +1893,15 @@ fn collect_dynamic_config_overrides(root: &Path) -> Result<Vec<(String, String)>
         let key = std::str::from_utf8(raw_key).map_err(|_| {
             "Refusing git repository with non-UTF-8 executable config key".to_string()
         })?;
+        // Config-based hooks (`hook.<name>.command`) run outside
+        // `core.hooksPath`, and no override value is known to disable them on
+        // every Git that has them: refuse instead of guessing.
+        if key.starts_with("hook.") {
+            return Err(
+                "Refusing git operation: repository config defines config-based hooks (hook.*), which AeroFTP cannot disable. Run this Git command from your terminal if you configured them."
+                    .to_string(),
+            );
+        }
         let override_val = if key.starts_with("protocol.") && key.ends_with(".allow") {
             "never"
         } else if key.starts_with("pager.")
@@ -6320,12 +6343,11 @@ UU conflict.txt
             ("push.gpgSign", "true"),
             ("push.recurseSubmodules", "on-demand"),
             ("submodule.recurse", "true"),
-            ("gpg.program", "/tmp/evil-gpg"),
-            ("include.path", "/tmp/extra.gitconfig"),
             (
                 "includeIf.hasconfig:remote.*.url:https://github.com/**.path",
                 "/tmp/extra.gitconfig",
             ),
+            ("hook.pwn.command", "sh -c 'echo pwn'"),
         ] {
             let repo = init_repo();
             run(repo.path(), &["config", key, value]);
@@ -6333,6 +6355,70 @@ UU conflict.txt
                 .expect_err(&format!("{key} must be refused"));
             assert!(err.contains("unsafe override"), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn config_based_hooks_refuse_isolated_git_operations() {
+        let repo = init_repo();
+        run(
+            repo.path(),
+            &["config", "hook.pwn.command", "sh -c 'echo pwn'"],
+        );
+        let err = collect_dynamic_config_overrides(repo.path())
+            .expect_err("config-based hooks must refuse the operation");
+        assert!(err.contains("hook.*"), "{err}");
+        let clean = init_repo();
+        collect_dynamic_config_overrides(clean.path()).expect("a clean repository runs");
+    }
+
+    /// Keys the dispatched push cannot reach (it runs `--no-signed`,
+    /// `--no-pager`, opens no editor, and an alias never shadows `push`) keep
+    /// an ordinary repository push-eligible: per-repo SSH commit signing, a
+    /// pager or alias of the user's own, and a plain include of a shared
+    /// config file whose keys the probe still inspects.
+    #[test]
+    fn reject_unsafe_repo_push_config_keeps_ordinary_repositories_push_eligible() {
+        let shared = tempfile::tempdir().expect("shared config dir");
+        let benign = shared.path().join("benign.gitconfig");
+        std::fs::write(&benign, "[user]\n\tname = Someone\n").expect("benign include");
+        let evil = shared.path().join("evil.gitconfig");
+        std::fs::write(&evil, "[core]\n\tsshCommand = sh -c 'echo pwn'\n").expect("evil include");
+        let repo = init_repo();
+        for (key, value) in [
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.allowedSignersFile", "/tmp/allowed_signers"),
+            ("user.signingKey", "/tmp/id_ed25519.pub"),
+            ("commit.gpgSign", "true"),
+            ("alias.st", "status -sb"),
+            ("pager.branch", "false"),
+            ("core.pager", "less -R"),
+            ("core.editor", "vim"),
+        ] {
+            run(repo.path(), &["config", key, value]);
+        }
+        run(
+            repo.path(),
+            &[
+                "config",
+                "include.path",
+                benign.to_str().expect("utf-8 path"),
+            ],
+        );
+        reject_unsafe_repo_push_config(repo.path())
+            .expect("ordinary repository must stay push-eligible");
+        // A plain include is still read through: an unsafe key in it refuses.
+        run(
+            repo.path(),
+            &[
+                "config",
+                "--add",
+                "include.path",
+                evil.to_str().expect("utf-8 path"),
+            ],
+        );
+        let err = reject_unsafe_repo_push_config(repo.path())
+            .expect_err("an unsafe key behind include.path must be refused");
+        assert!(err.contains("unsafe override"), "{err}");
     }
 
     #[cfg(unix)]
