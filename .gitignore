@@ -114,6 +114,10 @@ run-clean.sh
 # parent directory is excluded outright.
 /scripts/*
 !/scripts/generate-windows-associations.mjs
+# Exception: URL scheme catalog parity gate (checks.yml)
+!/scripts/check-url-schemes.mjs
+# Exception: real-browser layout proofs (npm run proof:*)
+!/scripts/layout-proof/
 # Exception: Store packaging check (Invoke-Magick exit-code behavior)
 !/scripts/check-msix-packaging.mjs
 # Exception: CI-required scripts

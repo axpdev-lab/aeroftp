@@ -2564,6 +2564,15 @@ const regionFromS3Endpoint = (providerId: string | undefined, endpoint: string):
 };
 
 /**
+ * Region an S3 endpoint host spells through the `{region}` template of the
+ * preset that owns the host in the shared table (`s3.eu-central-2.wasabisys.com`
+ * gives `eu-central-2`). Undefined for a host no preset template spells a
+ * region in (the global `s3.wasabisys.com`, AWS, a custom endpoint).
+ */
+export const s3RegionFromPresetHost = (endpoint: string): string | undefined =>
+    regionFromS3Endpoint(s3ProviderForEndpoint(endpoint), endpoint);
+
+/**
  * Endpoint and region a saved S3 profile connects with: the stored endpoint
  * option, then an explicit host, then the preset (static endpoint, or template
  * expanded with the stored or default region). With an explicit endpoint and no

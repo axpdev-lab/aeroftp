@@ -60,3 +60,33 @@
             </uap:SupportedFileTypes>
           </uap:FileTypeAssociation>
         </uap:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="ftp" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="ftps" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="ftpes" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="sftp" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="scp" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="webdav" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="webdavs" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="dav" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="davs" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>
+        <uap3:Extension xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3" Category="windows.protocol">
+          <uap3:Protocol Name="s3" Parameters="--url-handler &quot;%1&quot;" />
+        </uap3:Extension>

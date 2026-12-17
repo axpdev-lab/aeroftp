@@ -249,6 +249,42 @@ pub struct ServerProfileExport {
     /// `profile.persistModeCredentials` before loading `server_modes_<id>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_mode_credentials: Option<bool>,
+    /// The derived answer of whether the Jianguoyun account has a real
+    /// top-level `dav` folder (`jianguoyun_dav_folder::FIELD`). It is a fact
+    /// about the server account, so it travels with the profile unchanged.
+    /// Read leniently (review on #1712, M01): only `present` and `absent`
+    /// are kept, and any other value (a number, an object) reads as no
+    /// answer instead of failing the import with an error that would echo it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "answer_or_none"
+    )]
+    pub jianguoyun_dav_folder: Option<String>,
+}
+
+/// A `jianguoyunDavFolder` value from a backup: `present` or `absent`, any
+/// other value none. It never fails on the value, so no error can carry it.
+/// The value is taken as raw JSON text, which the parser skips without
+/// decoding it: no number is converted (`1e400` is past `f64` and would fail
+/// the whole import with `NumberOutOfRange`) and no structure is built (a
+/// deeply nested array would hit the recursion limit). Only a string is
+/// decoded; any other value reads as no answer.
+fn answer_or_none<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let raw = <Box<serde_json::value::RawValue> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(answer_of_raw(raw.get()))
+}
+
+/// [`answer_or_none`] on the raw JSON text of the value.
+fn answer_of_raw(raw: &str) -> Option<String> {
+    let raw = raw.trim_start();
+    if !raw.starts_with('"') {
+        return None;
+    }
+    let text: String = serde_json::from_str(raw).ok()?;
+    crate::jianguoyun_dav_folder::answer_value(&text).map(str::to_string)
 }
 
 /// Whether an endpoint would need the profile's explicit cleartext consent to
@@ -537,6 +573,163 @@ mod tests {
             has_stored_aero_crypt_salt: None,
             has_stored_aero_crypt_keyfile_path: None,
             persist_mode_credentials: None,
+            jianguoyun_dav_folder: None,
+        }
+    }
+
+    /// The Jianguoyun `dav` probe answer is stored under
+    /// `jianguoyunDavFolder` on the profile; the export file keeps it under
+    /// the same key so a moved vault does not lose the answer.
+    #[test]
+    fn export_keeps_the_jianguoyun_dav_folder_answer() {
+        let mut server = sample_server("srv_dav", "webdav");
+        server.jianguoyun_dav_folder = Some("present".to_string());
+        let file = serde_json::to_value(std::slice::from_ref(&server)).unwrap();
+        assert_eq!(file[0]["jianguoyunDavFolder"], "present");
+
+        let parsed: ServerProfileExport =
+            serde_json::from_value(file[0].clone()).expect("export field round-trips");
+        assert_eq!(parsed.jianguoyun_dav_folder.as_deref(), Some("present"));
+    }
+
+    /// M01 (review on #1712): an encrypted backup whose
+    /// `jianguoyunDavFolder` holds a number or an object imports with no
+    /// answer for that profile, and nothing about the value reaches the
+    /// result (no error, no echo); `present` and `absent` stay the only
+    /// answers read.
+    #[test]
+    fn an_import_never_echoes_a_malformed_dav_answer() {
+        let password = "fixture backup password";
+        let file_with = |answer: serde_json::Value| {
+            let mut server = serde_json::to_value(sample_server("srv_dav", "webdav")).unwrap();
+            server["jianguoyunDavFolder"] = answer;
+            let payload = serde_json::to_vec(&serde_json::json!({ "servers": [server] })).unwrap();
+            let salt = crate::crypto::random_bytes(32);
+            let key = crate::crypto::derive_key_strong(password, &salt).unwrap();
+            let nonce = crate::crypto::random_bytes(12);
+            let encrypted_payload = crate::crypto::encrypt_aes_gcm(&key, &nonce, &payload).unwrap();
+            serde_json::to_vec(&ExportFile {
+                version: FILE_VERSION,
+                salt,
+                nonce,
+                encrypted_payload,
+                metadata: ExportMetadata {
+                    export_date: "2026-12-12T00:00:00Z".into(),
+                    aeroftp_version: "test".into(),
+                    server_count: 1,
+                    has_credentials: false,
+                },
+            })
+            .unwrap()
+        };
+        for (answer, expected) in [
+            (serde_json::json!(123456789), None),
+            (serde_json::json!({ "secret": "123456789" }), None),
+            (serde_json::json!("123456789"), None),
+            (serde_json::json!("present"), Some("present")),
+            (serde_json::json!("absent"), Some("absent")),
+        ] {
+            let imported = import_profiles_from_bytes(&file_with(answer.clone()), password);
+            let (servers, _, _) = match imported {
+                Ok(imported) => imported,
+                Err(error) => {
+                    let text = error.to_string();
+                    assert!(!text.contains("123456789"), "the value was echoed: {text}");
+                    panic!("the import failed on {answer}: {text}");
+                }
+            };
+            assert_eq!(
+                servers[0].jianguoyun_dav_folder.as_deref(),
+                expected,
+                "{answer}"
+            );
+        }
+    }
+
+    /// A `jianguoyunDavFolder` nested deeper than the JSON parser's recursion
+    /// limit, or a number past `f64` (`1e400`), must not fail the whole
+    /// import (preview and import both read through
+    /// `import_profiles_from_bytes`): the field is classified from its raw
+    /// text without decoding it, so any value but a string reads as no
+    /// answer, while `present` and `absent` still read (round 7 review on
+    /// #1712).
+    #[test]
+    fn a_deeply_nested_dav_answer_does_not_fail_the_import() {
+        let password = "fixture backup password";
+        let file_with_raw_answer = |raw_answer: &str| {
+            // Splice the raw answer into the payload unquoted, so it can be
+            // an array instead of a string.
+            let mut server = serde_json::to_value(sample_server("srv_dav", "webdav")).unwrap();
+            server
+                .as_object_mut()
+                .unwrap()
+                .remove("jianguoyunDavFolder");
+            let body = server.to_string();
+            let body = body.trim_end_matches('}');
+            let payload_text =
+                format!(r#"{{"servers":[{body},"jianguoyunDavFolder":{raw_answer}}}]}}"#);
+            let salt = crate::crypto::random_bytes(32);
+            let key = crate::crypto::derive_key_strong(password, &salt).unwrap();
+            let nonce = crate::crypto::random_bytes(12);
+            let encrypted_payload =
+                crate::crypto::encrypt_aes_gcm(&key, &nonce, payload_text.as_bytes()).unwrap();
+            serde_json::to_vec(&ExportFile {
+                version: FILE_VERSION,
+                salt,
+                nonce,
+                encrypted_payload,
+                metadata: ExportMetadata {
+                    export_date: "2026-12-12T00:00:00Z".into(),
+                    aeroftp_version: "test".into(),
+                    server_count: 1,
+                    has_credentials: false,
+                },
+            })
+            .unwrap()
+        };
+        // 1000 nested arrays: far past serde_json's recursion limit of 128,
+        // which materializing the value as `serde_json::Value` would hit.
+        let deep = format!("{} {}", "[".repeat(1000), "]".repeat(1000));
+        let deep_object = format!("{}1{}", r#"{"a":["#.repeat(200), "]}".repeat(200));
+        // Numbers past `f64` in both directions, and every other kind of
+        // JSON value, including a string that is not an answer.
+        for unsupported in [
+            deep.as_str(),
+            deep_object.as_str(),
+            "1e400",
+            "-1e400",
+            "1e-400",
+            "123456789012345678901234567890",
+            "0.5",
+            "true",
+            "null",
+            r#"{"answer":"present"}"#,
+            r#"["present"]"#,
+            r#""elsewhere""#,
+        ] {
+            let (servers, _, _) =
+                import_profiles_from_bytes(&file_with_raw_answer(unsupported), password)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "an unsupported dav answer must not fail the import: {}: {e}",
+                            &unsupported[..unsupported.len().min(20)]
+                        )
+                    });
+            assert_eq!(servers.len(), 1);
+            assert_eq!(servers[0].id, "srv_dav", "the profile is processed");
+            assert!(
+                servers[0].jianguoyun_dav_folder.is_none(),
+                "an unsupported value is no answer: {:?}",
+                servers[0].jianguoyun_dav_folder
+            );
+        }
+        // The two real answers still read from the same encrypted format.
+        for answer in ["present", "absent"] {
+            let quoted = format!("\"{answer}\"");
+            let (servers, _, _) =
+                import_profiles_from_bytes(&file_with_raw_answer(&quoted), password)
+                    .expect("the import must not fail on a real answer");
+            assert_eq!(servers[0].jianguoyun_dav_folder.as_deref(), Some(answer));
         }
     }
 

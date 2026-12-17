@@ -228,7 +228,7 @@ export const PINNED_FALLBACK_ATTRIBUTIONS: Record<string, FallbackAttribution> =
     year: '2017-2023',
     source: 'https://github.com/r-efi/r-efi/blob/master/AUTHORS (AUTHORS file COPYRIGHT section: Copyright (C) 2017-2023 Red Hat, Inc., 2019-2023 Microsoft Corporation, 2022-2023 David Rheinsberg)',
   },
-  'r-efi@6.0.0': {
+  'r-efi@7.2.0': {
     author: 'David Rheinsberg, Red Hat, Inc., Microsoft Corporation',
     copyrightHolder: 'Red Hat, Inc., Microsoft Corporation, David Rheinsberg',
     year: '2017-2023',

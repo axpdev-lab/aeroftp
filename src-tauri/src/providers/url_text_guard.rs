@@ -93,6 +93,9 @@ type Reviewed = (
 const BUILDS_A_REQUEST: &str = "builds a request URL or body, not text";
 /// Prints the origin only (scheme, host, port), never a path, query or userinfo.
 const ORIGIN_ONLY: &str = "prints the origin only";
+/// The discovery size limit text: a fixed sentence that names "the server URL"
+/// in words and interpolates no URL, path or server text.
+const DISCOVERY_LIMIT: &str = "a fixed text that names no URL";
 /// The S3 endpoint: no query, fragment or userinfo (refused by
 /// `S3Provider::new`), and S3 authenticates by signed headers, so its path is
 /// a gateway prefix and not a credential.
@@ -124,7 +127,10 @@ const REVIEWED: &[Reviewed] = &[
     ("providers/webdav.rs", "info", "[WEBDAV] Filen bridge reconciled to {}", ", crate::local_bridge::url_origin(live)", ORIGIN_ONLY),
     ("providers/webdav.rs", "info", "[MEGAcmd] bridge serves the account below its root at {}; connecting to the served path", ", crate::local_bridge::url_origin(&url)", ORIGIN_ONLY),
     ("providers/webdav.rs", "warn", "[WEBDAV] Connection uses unencrypted HTTP ({}). Credentials and data will be sent in plaintext.", ", crate::local_bridge::url_origin(&self.config.url)", ORIGIN_ONLY),
-    ("providers/webdav.rs", "info", "[WebDAV] Detected single-file resource at {} ({}, {} bytes); enabling single-file mode", ", crate::local_bridge::url_origin(&self.config.url), entry.name, entry.size", ORIGIN_ONLY),
+    ("providers/webdav.rs", "info", "[WebDAV] Detected single-file resource at {} ({} bytes); enabling single-file mode", ", crate::local_bridge::url_origin(&self.config.url), entry.size", ORIGIN_ONLY),
+    ("providers/webdav.rs", "ProviderError::ServerError", "", "DISCOVERY_BODY_TOO_LARGE.to_string(),", DISCOVERY_LIMIT),
+    ("providers/webdav.rs", "format", "{DISCOVERY_BODY_TOO_LARGE}: the server URL could not be identified as a file or a folder", "", DISCOVERY_LIMIT),
+    ("providers/webdav.rs", "format", "{DISCOVERY_BODY_TOO_LARGE}: the server URL is a file whose size the server does not report", "", DISCOVERY_LIMIT),
     ("providers/s3.rs", "info", "[S3] Filen bridge endpoint reconciled to {}", ", crate::local_bridge::url_origin(&fixed)", ORIGIN_ONLY),
     ("providers/s3.rs", "format", "{}.{}", ", config.bucket, endpoint_host", BUILDS_A_REQUEST),
     ("providers/s3.rs", "debug", "[S3] new(): endpoint={:?} bucket={} region={} path_style={} verify_cert={}", ", config.endpoint, config.bucket, config.region, config.path_style, config.verify_cert,", S3_ENDPOINT),

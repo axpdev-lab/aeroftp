@@ -12,6 +12,7 @@ import {
 import { PasswordStrengthBar } from '../vault/PasswordStrengthBar';
 import { useTranslation } from '../../i18n';
 import { useTakeFocus } from '../../hooks/useTakeFocus';
+import { useEscapeClose } from '../../hooks/useEscapeClose';
 import type { TranslationFunction } from '../../i18n';
 
 interface DestructiveResetDialogProps {
@@ -55,6 +56,9 @@ export const DestructiveResetDialog: React.FC<DestructiveResetDialogProps> = ({
     const [error, setError] = React.useState('');
     const formRef = React.useRef<HTMLFormElement>(null);
     useTakeFocus(formRef);
+    // The dialog claims Escape while it is open, like its X button (disabled
+    // while submitting): Escape closes it and never the account manager under it.
+    const onDialogKeyDown = useEscapeClose(formRef, () => { if (!submitting) onClose(); });
 
     React.useEffect(() => {
         let cancelled = false;
@@ -122,6 +126,7 @@ export const DestructiveResetDialog: React.FC<DestructiveResetDialogProps> = ({
                 aria-modal="true"
                 aria-labelledby="destructive-reset-title"
                 onSubmit={handleSubmit}
+                onKeyDown={onDialogKeyDown}
                 className="relative w-full max-w-lg overflow-hidden rounded-lg border border-red-200 bg-white shadow-2xl focus:outline-none dark:border-red-900/60 dark:bg-gray-800"
             >
                 <div className="flex items-center justify-between border-b border-red-200 bg-red-50 px-4 py-3 text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-100">

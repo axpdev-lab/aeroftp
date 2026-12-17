@@ -69,7 +69,6 @@ import { createProfileCredentialJournal, type ProfileCredentialJournal, type Pro
 import { loadSavedServerProfiles, readSavedServerProfilesForWrite, revertConvertedProfile, storeSavedServerProfiles, type SavedProfilesRead } from '../utils/serverProfileStore';
 import { carryFavoriteServer } from '../utils/favoriteServers';
 import { carryServerGroups } from '../utils/serverGroups';
-import { getStorageDedupKey } from '../utils/storageDedup';
 import { legacyPuterProfileForEdit } from '../utils/puterProfile';
 import { warnIfSavedByOtherAccount } from '../utils/crossUserDedupWarning';
 import { useActivityLog } from '../hooks/useActivityLog';
@@ -1563,20 +1562,13 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 // The duplicate is recorded in the Activity Log only. A blocking/
                 // flashing alert on save was pure friction (it appeared for a flash
                 // during a legitimate save, e.g. duplicating + re-pathing a profile).
-                const dedupKey = getStorageDedupKey({
-                    id: editingProfileId,
-                    name: editedName,
-                    host: normalizedParams.server,
-                    port: normalizedParams.port || getDefaultPort(protocol),
-                    username: normalizedParams.username,
-                    protocol: protocol as ProviderType,
-                    providerId: selectedProviderId,
-                } as ServerProfile);
+                // The profile ids, never the storage key: it can carry digits
+                // read from a query of the host, which may be a credential.
                 logActivity(
                     'PROFILE_DUPLICATE',
                     `Duplicate profile detected: "${editedName}" overlaps with "${duplicate.name}"`,
                     'success',
-                    `dedupKey=${dedupKey}`,
+                    `profileId=${editingProfileId} duplicateOf=${duplicate.id}`,
                 );
             }
             // The caller keeps the editor open: a retry updates this same profile.
@@ -1588,7 +1580,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                     'PROFILE_SAVE',
                     `Profile updated: "${savedServer.name}"`,
                     'success',
-                    `dedupKey=${getStorageDedupKey(savedServer)}`,
+                    `profileId=${savedServer.id}`,
                 );
                 // MU-7: not awaited, the warning never holds up the save.
                 void warnIfSavedByOtherAccount(savedServer, prevProfile, t, logActivity);
@@ -1636,20 +1628,13 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             if (!storedServers) return;
             if (duplicate) {
                 // Activity-Log only (no flashing alert on save); see the edit path.
-                const dedupKey = getStorageDedupKey({
-                    id: newId,
-                    name: newName,
-                    host: normalizedParams.server,
-                    port: normalizedParams.port || getDefaultPort(protocol),
-                    username: normalizedParams.username,
-                    protocol: protocol as ProviderType,
-                    providerId: selectedProviderId,
-                } as ServerProfile);
+                // The profile ids, never the storage key: it can carry digits
+                // read from a query of the host, which may be a credential.
                 logActivity(
                     'PROFILE_DUPLICATE',
                     `Duplicate profile detected: "${newName}" overlaps with "${duplicate.name}"`,
                     'success',
-                    `dedupKey=${dedupKey}`,
+                    `profileId=${newId} duplicateOf=${duplicate.id}`,
                 );
             }
             await syncPersistedModeCredentials(newId);
@@ -1659,7 +1644,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 'PROFILE_SAVE',
                 `Profile saved: "${savedServer.name}"`,
                 'success',
-                `dedupKey=${getStorageDedupKey(savedServer)}`,
+                `profileId=${savedServer.id}`,
             );
             void warnIfSavedByOtherAccount(savedServer, undefined, t, logActivity);
         }
@@ -1878,7 +1863,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                 'PROFILE_SAVE',
                 `Profile updated: "${savedServer.name}"`,
                 'success',
-                `dedupKey=${getStorageDedupKey(savedServer)}`,
+                `profileId=${savedServer.id}`,
             );
         }
         // Close the IntroHub form tab after saving (the renamed profile shows in My
@@ -3793,7 +3778,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         setSavedServersUpdate(Date.now());
         const saved = stored.find((s) => s.id === id);
         if (saved) {
-            logActivity('PROFILE_SAVE', `Profile updated: "${saved.name}"`, 'success', `dedupKey=${getStorageDedupKey(saved)}`);
+            logActivity('PROFILE_SAVE', `Profile updated: "${saved.name}"`, 'success', `profileId=${saved.id}`);
         }
     };
 

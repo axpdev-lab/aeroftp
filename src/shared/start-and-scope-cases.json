@@ -2,7 +2,7 @@
   "_doc": [
     "One case table for the start folder a saved profile opens and the folder its crypt overlay is bound to, run by the Rust tests (src-tauri/src/profile_loader.rs: start_and_scope, profile_start_and_scope) and the TS tests (src/utils/legacyStartFolder.test.ts: startAndScope, profileStartAndScope), so the two sides cannot drift.",
     "Both folders come from one rule: the hosted Nextcloud WebDAV root (/remote.php/dav/files/<user>, for the presets in NEXTCLOUD_ROOT_PRESETS) is read as the root, whichever field names it; so is a Jianguoyun /dav start folder under a server URL that already ends in /dav (the old preset asked for /dav/dav/), unless an encrypted folder is bound, which keeps writing where it wrote. The scope is remoteScope when the binding names one, else the start folder read the same way, so the start folder and the scope never name one folder in two spellings.",
-    "providerIds: the case runs once for each id. host: the profile's server URL ('' when absent). initialPath and remoteScope: absent means not set; a remoteScope comes with an enabled binding, and bound: true adds an enabled binding with no folder of its own. user: the user name as stored, never trimmed; blankness is decided on the trimmed value.",
+    "providerIds: the case runs once for each id. host: the profile's server URL ('' when absent). initialPath and remoteScope: absent means not set; a remoteScope comes with an enabled binding, and bound: true adds an enabled binding with no folder of its own. davFolder: the saved answer of the Jianguoyun `dav` probe (present / absent), which keeps the written start folder like an enabled binding does; absent means the key is not stored (unknown). user: the user name as stored, never trimmed; blankness is decided on the trimmed value.",
     "start: the folder the connection opens ('' when unset: each caller keeps its own default, and the TS twin returns an unset start as it came). scope: the overlay folder ('' when the profile names neither). startIsRoot: the start folder is a legacy root read as the root; the TS twin then returns null, so the WebDAV connect finds the files root itself, as for a freshly saved profile.",
     "template: the case holds the {username} placeholder, so only the profile readers run it (they fill the placeholder first)."
   ],
@@ -12,6 +12,16 @@
       "providerIds": ["murena", "nextcloud", "felicloud", "felicloud-webdav", "tabdigital", "tabdigital-webdav"],
       "user": "alice",
       "initialPath": "/remote.php/dav/files/alice/",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "a Jianguoyun dav answer on another provider's profile (an imported backup) does not keep the hosted Nextcloud root",
+      "providerIds": ["murena", "nextcloud", "felicloud", "felicloud-webdav", "tabdigital", "tabdigital-webdav"],
+      "user": "alice",
+      "initialPath": "/remote.php/dav/files/alice/",
+      "davFolder": "present",
       "start": "/",
       "scope": "/",
       "startIsRoot": true
@@ -152,6 +162,47 @@
       "remoteScope": "/dav/projects",
       "start": "/dav",
       "scope": "/dav/projects"
+    },
+    {
+      "case": "an old-preset Jianguoyun profile whose account has a real dav folder keeps /dav/ as written",
+      "providerIds": ["jianguoyun"],
+      "user": "a@b.c",
+      "host": "https://dav.jianguoyun.com/dav",
+      "initialPath": "/dav/",
+      "davFolder": "present",
+      "start": "/dav/",
+      "scope": "/dav/"
+    },
+    {
+      "case": "the same with the folder spelled the other way",
+      "providerIds": ["jianguoyun"],
+      "user": "a@b.c",
+      "host": "https://dav.jianguoyun.com/dav/",
+      "initialPath": "/dav",
+      "davFolder": "present",
+      "start": "/dav",
+      "scope": "/dav"
+    },
+    {
+      "case": "an old-preset Jianguoyun profile the server answered has no dav folder reads the root",
+      "providerIds": ["jianguoyun"],
+      "user": "a@b.c",
+      "host": "https://dav.jianguoyun.com/dav",
+      "initialPath": "/dav/",
+      "davFolder": "absent",
+      "start": "/",
+      "scope": "/",
+      "startIsRoot": true
+    },
+    {
+      "case": "a present answer on a provider that is not Jianguoyun changes nothing",
+      "providerIds": ["webdav", "infinicloud"],
+      "user": "a@b.c",
+      "host": "https://dav.example.test/dav",
+      "initialPath": "/dav/",
+      "davFolder": "present",
+      "start": "/dav/",
+      "scope": "/dav/"
     },
     {
       "case": "a Jianguoyun /dav folder under a server URL without that path is a folder of its own",

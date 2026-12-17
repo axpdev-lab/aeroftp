@@ -6782,6 +6782,16 @@
             "signInNeedsProfileTitle": "{provider} þarf vistaða innskráningu sína",
             "signInNeedsProfile": "{provider} skráir sig inn með eigin vafraheimild, sem tengill getur ekki borið. Bættu reikningnum við og heimilaðu hann í „Þjónarnir mínir“ og opnaðu síðan {scheme}://<heiti sniðs>/mappa/.",
             "signInNameTheProfile": "Nokkrir {provider} reikningar eru vistaðir. Nefndu þann sem á að opna: {scheme}://<heiti sniðs>/mappa/."
+        },
+        "urlHandlers": {
+            "title": "Prótókollenkar",
+            "confirm": "Annað forrit vill opna þennan tengil",
+            "insecure": "Þessi tenging gæti verið ekki dulkóðuð",
+            "enabled": "Samþykkja tengla",
+            "saved": "Nota vistaðar innskráningarupplýsingar",
+            "makeDefault": "Gera að sjálfgefinu",
+            "enableFirst": "Kveiktu fyrst á „Samþykkja tengla“ til að gera AeroFTP að sjálfgefnu forriti",
+            "regionConflict": "Hýsillinn er á svæðinu {hostRegion}, en tengillinn biður um svæðið {region}"
         }
     }
 }

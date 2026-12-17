@@ -1,4 +1,4 @@
-import { LayoutGrid, List, Eye, EyeOff, Activity, ArrowRightLeft, Gauge, AtSign, Rows3, Rows2, HardDrive, UserPlus } from 'lucide-react';
+import { LayoutGrid, List, Eye, EyeOff, Activity, ArrowRightLeft, Gauge, AtSign, Rows3, Rows2, HardDrive, UserPlus, Link2 } from 'lucide-react';
 import { ImportExportIcon } from '../icons/ImportExportIcon';
 import { useTranslation } from '../../i18n';
 import { MyServersViewMode } from '../../types/catalog';
@@ -16,6 +16,8 @@ interface MyServersToolbarProps {
     onOpenExportImport?: () => void;
     onHealthCheck?: () => void;
     onSpeedTest?: () => void;
+    /** Open Connect to URL modal. */
+    onConnectToUrl?: () => void;
     /** Open Cross-Profile Transfer modal (always available: pre-selection optional). */
     onOpenCrossProfile?: () => void;
     /** Open Mount Manager modal. */
@@ -46,6 +48,7 @@ export function MyServersToolbar({
     onOpenExportImport,
     onHealthCheck,
     onSpeedTest,
+    onConnectToUrl,
     onOpenCrossProfile,
     onOpenMountManager,
     crossProfileSelectionCount = 0,
@@ -130,6 +133,18 @@ export function MyServersToolbar({
             >
                 <AtSign size={15} />
             </button>
+
+            {/* Connect to URL - blue like the modal header badge */}
+            {onConnectToUrl && (
+                <button
+                    onClick={onConnectToUrl}
+                    className="p-2 rounded-lg bg-blue-50 dark:bg-blue-900/30 hover:bg-blue-100 dark:hover:bg-blue-800/40 text-blue-600 dark:text-blue-400 transition-colors"
+                    title={t('connectUrl.title')}
+                    aria-label={t('connectUrl.title')}
+                >
+                    <Link2 size={15} />
+                </button>
+            )}
 
             {/* Cross-Profile Transfer - always visible, brightness scales with selection */}
             {onOpenCrossProfile && (

@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} memerlukan login tersimpannya",
             "signInNeedsProfile": "{provider} masuk melalui otorisasi browser miliknya sendiri, yang tidak dapat dibawa oleh tautan. Tambahkan dan otorisasi akun di Server Saya, lalu buka {scheme}://<nama profil>/folder/.",
             "signInNameTheProfile": "Beberapa akun {provider} tersimpan. Sebutkan yang akan dibuka: {scheme}://<nama profil>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Tautan protokol",
+            "confirm": "Aplikasi lain ingin membuka tautan ini",
+            "insecure": "Koneksi ini mungkin tidak terenkripsi",
+            "enabled": "Terima tautan",
+            "saved": "Gunakan kredensial tersimpan",
+            "makeDefault": "Jadikan default",
+            "enableFirst": "Aktifkan \"Terima tautan\" terlebih dahulu untuk menjadikan AeroFTP sebagai default",
+            "regionConflict": "Host berada di wilayah {hostRegion}, tetapi tautan meminta wilayah {region}"
         }
     }
 }

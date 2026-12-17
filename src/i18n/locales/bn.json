@@ -2213,9 +2213,9 @@
             "discoverImageKit": "নেটিভ ফোল্ডার সহ মিডিয়া CDN এবং স্টোরেজ (20 GB ফ্রি)",
             "discoverUploadcare": "CDN এবং ফাইল API সহ EU মিডিয়া ম্যানেজমেন্ট (3 GB ফ্রি)",
             "discoverCloudinary": "REST API সহ মিডিয়া ব্যবস্থাপনার CDN (প্রতি মাসে 25 ক্রেডিট ফ্রি)",
-            "tabdigitalDesc": "TAB.DIGITAL (8 GB ফ্রি, Nextcloud-ভিত্তিক, EU/GDPR)",
+            "tabdigitalDesc": "TAB.DIGITAL (8 GB বিনামূল্যে, Nextcloud-ভিত্তিক, EU/GDPR)",
             "tabdigitalTooltip": "TAB.DIGITAL: ২০১৮ সাল থেকে স্বাধীন EU ক্লাউড টিম, ৮GB ফ্রি সহ Nextcloud-as-a-service, GDPR-সম্মত, আঞ্চলিক সাবডোমেইন (fie.nl, fie.de, ...)",
-            "discoverTabDigital": "TAB.DIGITAL (8 GB ফ্রি, Nextcloud-ভিত্তিক, EU/GDPR, আঞ্চলিক সাবডোমেইন)",
+            "discoverTabDigital": "TAB.DIGITAL (8 GB বিনামূল্যে, Nextcloud-ভিত্তিক, EU/GDPR, আঞ্চলিক সাবডোমেইন)",
             "webdavLocalSchemeAuto": "ডিফল্ট পোর্ট 1900-এ AeroFTP সংযোগের সময় Filen ব্রিজের প্রোটোকল (HTTP বা HTTPS) স্বয়ংক্রিয়ভাবে শনাক্ত করে, তাই এখানে সেট করার কিছু নেই।",
             "s3SessionToken": "সেশন টোকেন",
             "s3SessionTokenPlaceholder": "AWS STS সেশন টোকেন",
@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider}-এর জন্য সংরক্ষিত সাইন-ইন দরকার",
             "signInNeedsProfile": "{provider} তার নিজস্ব ব্রাউজার অনুমোদনের মাধ্যমে সাইন ইন করে, যা লিংকে বহন করা যায় না। আমার সার্ভার-এ অ্যাকাউন্টটি যোগ করে অনুমোদন করুন, তারপর {scheme}://<প্রোফাইলের নাম>/ফোল্ডার/ খুলুন।",
             "signInNameTheProfile": "{provider}-এর একাধিক অ্যাকাউন্ট সংরক্ষিত আছে। কোনটি খুলবেন তার নাম দিন: {scheme}://<প্রোফাইলের নাম>/ফোল্ডার/।"
+        },
+        "urlHandlers": {
+            "title": "প্রোটোকল লিঙ্ক",
+            "confirm": "অন্য একটি অ্যাপ্লিকেশন এই লিঙ্কটি খুলতে চায়",
+            "insecure": "এই সংযোগটি এনক্রিপ্ট করা নাও থাকতে পারে",
+            "enabled": "লিঙ্ক গ্রহণ করুন",
+            "saved": "সংরক্ষিত শংসাপত্র ব্যবহার করুন",
+            "makeDefault": "ডিফল্ট করুন",
+            "enableFirst": "AeroFTP-কে ডিফল্ট করতে আগে \"লিঙ্ক গ্রহণ করুন\" চালু করুন",
+            "regionConflict": "হোস্টটি {hostRegion} অঞ্চলে রয়েছে, কিন্তু লিংকটি {region} অঞ্চল চাইছে"
         }
     }
 }

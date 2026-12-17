@@ -972,6 +972,17 @@ impl CloudService {
         {
             return Err("AeroCloud connected to another profile or endpoint than the watcher plan was prepared for; discard plan and run a full scan".into());
         }
+        // The baseline was read before any connection, so before the
+        // Jianguoyun `dav` answer was known: a history made in another `dav`
+        // folder than the one this connection opened would be read against
+        // this folder's files and saved again as its history. The full scan
+        // reads it as recovery only (`bind_index_to_dav_folder`).
+        if !crate::sync::history_serves_dav_folder(
+            plan.index.dav_folder.as_deref(),
+            self.dav_folder.as_ref(),
+        ) {
+            return Err("AeroCloud opened another dav folder than the baseline of the watcher plan was made in; discard plan and run a full scan".into());
+        }
         // A watcher plan can outlive the mounted/renamed local root. Refuse
         // before any remote rename or write, rather than interpreting its
         // disappearance as a batch of user deletes.
@@ -1303,6 +1314,7 @@ impl CloudService {
             pending_recovery_keys: Default::default(),
             pending_recovery_tokens: Default::default(),
             target_identity: None,
+            dav_folder: self.dav_folder.as_ref().map(|target| target.opened.clone()),
             history_only_keys: Default::default(),
             read_seq: index.read_seq,
         };
@@ -1406,6 +1418,10 @@ pub async fn run_pair_incremental_cycle(
     svc.connection_identity = Some(opened.identity);
     svc.connection_endpoint = opened.endpoint;
     svc.connection_account = opened.account;
+    // The Jianguoyun `dav` folder this connection opened: the baseline check
+    // in `execute_incremental`, the history the pass saves and the full scan
+    // a too-large pass falls back to all read it.
+    svc.dav_folder = opened.dav_folder;
     if let Some(handle) = app {
         svc.set_app_handle(handle);
     }

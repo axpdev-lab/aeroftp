@@ -1,6 +1,6 @@
 [package]
 name = "aeroftp"
-version = "4.2.8"
+version = "4.2.9"
 description = "AeroFTP - Fast, Beautiful, Reliable FTP Client"
 authors = ["axpdev"]
 license = "GPL-3.0-or-later"
@@ -313,7 +313,7 @@ rpassword = "7"                                                        # Secure 
 ctrlc = "3"                                                            # Graceful Ctrl+C with cleanup
 globset = "0.4"                                                        # Glob patterns for batch transfers
 tempfile = "3.27"                                                     # Temporary files for stdin upload/resume workflows
-libunftp = "0.25"                                                      # FTP server framework (serve ftp)
+libunftp = "0.27"                                                      # FTP server framework (serve ftp)
 unftp-core = "0.1"                                                     # FTP server storage/auth traits
 
 # Interactive TUI (ncdu disk explorer)
@@ -341,10 +341,10 @@ zstd = "0.14"
 # - Exact-pinned (like russh/tauri) because it is crypto-adjacent: blocks unreviewed
 #   minor bumps. Already the resolved version in Cargo.lock; revisit on audit review.
 reed-solomon-erasure = "=6.0.0"
-# aerorsync: XXH3-128 file-level checksum trailer (S8j). Provides
-# `xxhash_rust::xxh3::xxh3_128` used by the driver to compute the file
-# checksum rsync verifies at the end of a delta stream.
-xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"], optional = true }
+# XXH3: aerorsync's XXH3-128 file-level checksum trailer (S8j), which rsync
+# verifies at the end of a delta stream, and kDrive's XXH3-64 chunk hashes,
+# which the chunked upload session compares with the server's.
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 
 # Local speech-to-text: excluded on macOS (WKWebView has native Web Speech API)
 # and gated behind the `local-stt` feature on Linux/Windows. The feature is
@@ -487,7 +487,7 @@ page-load-selftest = ["tauri/test"]
 # file retain the legacy name for backward compatibility.
 # Disable with `--no-default-features` for leaner builds or when
 # debugging the classic binary-rsync path on Unix.
-aerorsync = ["dep:xxhash-rust", "dep:posix-acl", "dep:acl-sys"]
+aerorsync = ["dep:posix-acl", "dep:acl-sys"]
 
 # local-stt: local speech-to-text via whisper.cpp. Pulls in `whisper-rs`
 # (whisper.cpp Rust bindings) and `hound` (WAV decode). Default-on so
@@ -522,11 +522,12 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 
 # Every `unsafe` block states, in a `// SAFETY:` comment directly above it, why
 # the callee's preconditions hold at that site. CI runs Clippy with
-# `-D warnings` on this crate with default features on Linux, and with default
-# and no default features on Windows, so a new undocumented block in those
-# builds fails CI. Code compiled only on macOS, only on Linux without the
-# default features, or only when build.rs finds the system libmtp (cfg
-# `mtp_libmtp`, absent on the CI runners) is not linted by CI.
+# `-D warnings` on this crate with default features on Linux, where the
+# linux-validate job installs libmtp-dev so build.rs sets cfg `mtp_libmtp` and
+# the libmtp backend is linted too, and with default and no default features
+# on Windows, so a new undocumented block in those builds fails CI. Code
+# compiled only on macOS or only on Linux without the default features is not
+# linted by CI.
 [lints.clippy]
 undocumented_unsafe_blocks = "warn"
 
@@ -679,3 +680,13 @@ n0-mainline = { git = "https://github.com/axpdev-lab/n0-mainline", rev = "25ee35
 # condition is missing; it becomes permanent because the exit condition is
 # written in a form nobody can verify.
 suppaftp = { git = "https://github.com/axpdev-lab/suppaftp", rev = "9aaa000273cac54762855424d1274e17e02f8fa6" }
+
+# Argon2id at the audited cost (128 MiB, t=4) takes seconds per derivation in
+# an unoptimized build, and the CLI tests that init and bind encrypted folders
+# derive dozens of keys: compile the KDF crates optimized in dev and test
+# builds. Release builds are unchanged.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

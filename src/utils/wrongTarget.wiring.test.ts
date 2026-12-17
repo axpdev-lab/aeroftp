@@ -21,6 +21,7 @@ import DRAG from '../hooks/useDragAndDrop.ts?raw';
 import { INBOX, LOCAL, REMOTE, SUB, fixture, local, remote } from '../components/appTransfers.testkit';
 import { QueuedTargetChangedError } from './queuedTarget';
 import { oauthLoginKey } from './oauthLogins';
+import { noteSavedAccountStamp, savedAccountStamp } from './savedAccountStamps';
 import { isTargetChangedRefusal } from './targetChanged';
 import { connectionNumberOf, isSameConnection, savedProfileIdOf } from './liveConnection';
 import { isFourSharedProvider, isOAuthProvider } from '../types';
@@ -137,7 +138,7 @@ describe('a queued transfer', () => {
             isFourSharedProvider,
             connectionNumberOf,
             ACCOUNT_KEY_OPTIONS,
-            oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey,
+            oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp,
             transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() },
             t: (key: string) => key,
         };
@@ -166,7 +167,7 @@ describe('a queued transfer', () => {
         const ctx = {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true, remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
         };
         const { code } = await transformWithOxc(source, 'bound.ts');
         const fns = new Function(...Object.keys(ctx), `${code}; return { snapshotQueuedTarget, queuedTargetProblem };`)(...Object.values(ctx));
@@ -188,7 +189,7 @@ describe('a queued transfer', () => {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true,
             remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
             BACKEND_TEARDOWN_BOUND_MS: 30000, clearCryptOverlayState: vi.fn(),
             lockAndDropBackendConnection: (extra.lockAndDrop as (() => Promise<boolean>) | undefined) ?? vi.fn(() => new Promise<boolean>(() => {})),
         };
@@ -276,6 +277,43 @@ describe('a queued transfer', () => {
         const { fns } = await targetChecks(queued);
         const target = fns.snapshotQueuedTarget();
         loginOn(oauthLoginKey('googledrive', null));
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+    });
+
+    // A saved profile whose password stays in Rust holds none in the page, so
+    // both sides of the password comparison are empty: the account stamp
+    // `provider_connect` answered is what tells a re-login under a changed
+    // saved password (another account) from the same one.
+    it('a saved-credential target refuses a Retry after the profile logged in with another password', async () => {
+        const saved = { ...queued, password: '', useSavedCredential: true };
+        const { fns } = await targetChecks(saved);
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-a' });
+        const target = fns.snapshotQueuedTarget();
+        expect(target.accountStamp).toBe('stamp-a');
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // The saved password changed and the profile logged in again: same
+        // profile id, another account.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-b' });
+        expect(fns.queuedTargetProblem(target)).toBe('transfer.queuedForAnotherServer');
+        // A target taken after that login is the account chosen there.
+        expect(fns.queuedTargetProblem(fns.snapshotQueuedTarget())).toBeNull();
+    });
+
+    // A typed-password connection of a saved profile holds its password in
+    // the page, so a saved login of that profile in between records a stamp
+    // the typed connection never had: the transfer queued on the typed
+    // login still runs on the same typed login after it.
+    it('a typed-password target is not refused by a saved login of the same profile in between', async () => {
+        const { fns } = await targetChecks(queued);
+        const target = fns.snapshotQueuedTarget();
+        expect(target.accountStamp).toBe('');
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Saved login of the same profile (same password A in the vault):
+        // it records a stamp the typed connection does not carry.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-a' });
+        expect(fns.queuedTargetProblem(target)).toBeNull();
+        // Another saved login, another stamp: still not this target's account.
+        noteSavedAccountStamp({ use_saved_credential: true, profile_id: 'profile-1' }, { account_stamp: 'stamp-b' });
         expect(fns.queuedTargetProblem(target)).toBeNull();
     });
 
@@ -1385,7 +1423,7 @@ describe('a direct remote action', () => {
             useLatestCallback: (fn: unknown) => fn, syncCancelPendingRef: { current: null }, syncRunnerPendingRef: { current: null }, stopCountRef: { current: 0 }, isConnected: true,
             remoteConnectPhaseRef: { current: false as false | 'switch' }, backendTeardownsRef: { current: 0 }, backendUncertainRef: { current: false }, backendConfirmationsRef: { current: 0 },
             sessions: [session], activeSessionId: 'A', aeroVaultOverlaySession: null, aeroVaultSessionRef: { current: null }, liveConnectionParams: session.connectionParams,
-            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
+            isSameConnection, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount: (key: string) => oauthLogins.get(key) ?? 0, oauthLoginKey, savedAccountStamp, transferQueue: { getItemNow: () => ({ status: 'pending' }), failTransfer: vi.fn() }, t: (key: string) => key,
             QueuedTargetChangedError: class extends Error {},
         };
         const { code } = await transformWithOxc(source, 'action-guard.ts');

@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} potrebuje svoje uložené prihlásenie",
             "signInNeedsProfile": "{provider} sa prihlasuje vlastnou autorizáciou v prehliadači, ktorú odkaz nedokáže preniesť. Pridajte a autorizujte účet v Moje servery a potom otvorte {scheme}://<názov profilu>/priečinok/.",
             "signInNameTheProfile": "Je uložených viac účtov {provider}. Uveďte, ktorý otvoriť: {scheme}://<názov profilu>/priečinok/."
+        },
+        "urlHandlers": {
+            "title": "Odkazy protokolu",
+            "confirm": "Iná aplikácia chce otvoriť tento odkaz",
+            "insecure": "Toto pripojenie nemusí byť šifrované",
+            "enabled": "Prijímať odkazy",
+            "saved": "Používať uložené prihlasovacie údaje",
+            "makeDefault": "Nastaviť ako predvolené",
+            "enableFirst": "Najprv zapnite „Prijímať odkazy“, aby ste mohli nastaviť AeroFTP ako predvolené",
+            "regionConflict": "Hostiteľ je v regióne {hostRegion}, ale odkaz žiada región {region}"
         }
     }
 }

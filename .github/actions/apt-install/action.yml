@@ -19,6 +19,34 @@ inputs:
       Cache key prefix. Lanes that install overlapping sets should share one,
       so a lane that is green warms the cache for a lane whose apt is not.
     default: apt-tauri-dev
+  only-upgrade:
+    description: >-
+      Request upgrades for the listed installed packages to newer candidates
+      selected by the caller, and refuse dependency resolution that would
+      remove packages. APT may install or otherwise change required
+      dependencies of those packages, so packages beyond the listed ones can
+      change.
+    required: false
+    default: 'false'
+  skip-update:
+    description: >-
+      Reuse the apt indexes refreshed by an earlier invocation instead of
+      running apt-get update again before installation.
+    required: false
+    default: 'false'
+  official-sources-only:
+    description: >-
+      Restrict the real apt-get install (and its cleanup) to official
+      Jammy sources only, through a dedicated Dir::Etc::sourcelist with
+      Dir::Etc::sourceparts disabled: Release, Updates and Security all
+      from the runner mirror list, with a separate archive directory and
+      cache namespace. A package=version pin alone cannot tell an
+      official build from a same-version third-party (PPA) one, and a
+      cached .deb is not rechecked against the official sources, so the
+      AppImage dependency upgrade opts in; every other caller keeps the
+      default sources.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -30,6 +58,7 @@ runs:
       # script body: an expression is substituted before bash parses the line.
       env:
         CACHE_PREFIX: ${{ inputs.cache-prefix }}
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: '"$GITHUB_ACTION_PATH/apt-install.sh" start "$CACHE_PREFIX"'
 
     # Keys are `<prefix>complete-<fp>` or `<prefix>partial-<fp>` (see finish),
@@ -47,8 +76,8 @@ runs:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}restore
         restore-keys: ${{ steps.start.outputs.prefix }}complete-
 
@@ -59,8 +88,8 @@ runs:
         SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}restore
         restore-keys: ${{ steps.start.outputs.prefix }}partial-
 
@@ -69,9 +98,16 @@ runs:
       env:
         APT_BUDGET_SECONDS: ${{ inputs.budget-seconds }}
         APT_PACKAGES: ${{ inputs.packages }}
+        APT_ONLY_UPGRADE: ${{ inputs.only-upgrade }}
+        APT_SKIP_UPDATE: ${{ inputs.skip-update }}
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: |
         read -r -d '' -a pkgs <<< "$APT_PACKAGES" || true
-        "$GITHUB_ACTION_PATH/apt-install.sh" install "${pkgs[@]}"
+        if [ "$APT_ONLY_UPGRADE" = 'true' ]; then
+          "$GITHUB_ACTION_PATH/apt-install.sh" install --no-remove --only-upgrade "${pkgs[@]}"
+        else
+          "$GITHUB_ACTION_PATH/apt-install.sh" install "${pkgs[@]}"
+        fi
 
     # Runs after a failed install too: that is the point. The old combined
     # actions/cache saved from a `post-if: success()` post step, so any red
@@ -81,6 +117,8 @@ runs:
       id: finish
       if: ${{ !cancelled() }}
       shell: bash
+      env:
+        APT_OFFICIAL_SOURCES_ONLY: ${{ inputs.official-sources-only }}
       run: '"$GITHUB_ACTION_PATH/apt-install.sh" finish'
 
     # Best effort: a parallel lane may have saved the same content-addressed
@@ -92,6 +130,6 @@ runs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
-          ~/apt-archives/*.deb
-          ~/apt-archives/partial/*.deb
+          ${{ steps.start.outputs.archives }}/*.deb
+          ${{ steps.start.outputs.archives }}/partial/*.deb
         key: ${{ steps.start.outputs.prefix }}${{ steps.finish.outputs.kind }}-${{ steps.finish.outputs.fingerprint }}

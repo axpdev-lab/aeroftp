@@ -27,6 +27,7 @@ import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
 import { mapUserPartitionError } from '../utils/userPartitionErrors';
 import { MODAL_Z } from '../utils/modalLayers';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
+import { useLockScreenEscape } from '../hooks/useLockScreenEscape';
 
 const LOCK_PATTERN_KEY = 'aeroftp_lock_pattern';
 const DEFAULT_PATTERN = 'isometric';
@@ -231,15 +232,6 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
         return t('accountLock.lastUsedDaysAgo').replace('{days}', String(days));
     };
 
-    React.useEffect(() => {
-        const handleKey = (event: KeyboardEvent) => {
-            if (event.key === 'Escape' && pendingUser) handleBackToList();
-        };
-        window.addEventListener('keydown', handleKey);
-        return () => window.removeEventListener('keydown', handleKey);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [pendingUser, isLoading]);
-
     // The screen is a modal over the whole app: focus moves into it and Tab
     // stays in it (in the account manager while that is open). The account
     // list loads after mount, so the first account takes focus once it is
@@ -248,6 +240,11 @@ export const AccountLockScreen: React.FC<AccountLockScreenProps> = ({ onContinue
     const rootRef = React.useRef<HTMLDivElement>(null);
     const firstAccountRef = React.useRef<HTMLButtonElement>(null);
     useModalFocusTrap(rootRef, rootRef);
+    // Escape goes back from the password form to the account list, and never
+    // reaches a dialog the screen covers.
+    useLockScreenEscape(rootRef, () => {
+        if (pendingUser) handleBackToList();
+    });
     const firstAccountId = sortedUsers[0]?.id;
     React.useEffect(() => {
         if (pendingUser || firstAccountId === undefined) return;

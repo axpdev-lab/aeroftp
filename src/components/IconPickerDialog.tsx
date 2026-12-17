@@ -4,6 +4,7 @@ import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { pickFile } from '../utils/pickPath';
 import { useTakeFocus } from '../hooks/useTakeFocus';
+import { useEscapeClose } from '../hooks/useEscapeClose';
 import { readFile } from '@tauri-apps/plugin-fs';
 import { Image as ImageIcon, Upload, Trash2, X, Search, PencilLine } from 'lucide-react';
 import { PROVIDER_LOGOS } from './ProviderLogos';
@@ -482,17 +483,14 @@ export function IconPickerDialog({ onSelect, onClose, currentIcon, detectedFavic
     const dialogRef = useRef<HTMLDivElement>(null);
     useTakeFocus(dialogRef);
 
-    // Esc closes
-    useEffect(() => {
-        const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [onClose]);
+    // Esc closes the picker, not the dialog it opened over (see useEscapeClose).
+    const onDialogKeyDown = useEscapeClose(dialogRef, onClose);
 
     return (
         <div
             ref={dialogRef}
             tabIndex={-1}
+            onKeyDown={onDialogKeyDown}
             className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 focus:outline-none"
             role="dialog"
             aria-modal="true"
