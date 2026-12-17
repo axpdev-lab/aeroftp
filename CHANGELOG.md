@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [4.2.9] - 2026-12-17
 
-### Open Links from Your System, Large kDrive Uploads and Stronger Account Isolation
+### Open Links from Your System, New Coritan and Murena Services, Large kDrive Uploads and Stronger Account Isolation
 
-AeroFTP 4.2.9 lets your operating system hand `ftp`, `sftp`, `scp`, WebDAV and `s3` links straight to AeroFTP, adds File > Connect to URL, uploads large files to kDrive in verified chunks, and copies whole folders on S3, pCloud and every other provider. Under the hood each account on a shared computer now keeps its own tokens and keys, the AeroAgent Git tools no longer let a repository's own configuration run commands, SSH negotiates post-quantum key exchange with more servers, and eleven translations were reviewed entry by entry.
+AeroFTP 4.2.9 lets your operating system hand `ftp`, `sftp`, `scp`, WebDAV and `s3` links straight to AeroFTP, adds File > Connect to URL, connects to two new cloud services (Coritan Object Storage and Murena Workspace) and gives OpenStack Swift its own card in Add Service, uploads large files to kDrive in verified chunks, and copies whole folders on S3, pCloud and every other provider. Under the hood each account on a shared computer now keeps its own tokens and keys, the AeroAgent Git tools no longer let a repository's own configuration run commands, SSH negotiates post-quantum key exchange with more servers, and eleven translations were reviewed entry by entry.
 
 The complete change record, one row per change with its pull request, is in the [4.2.9 release tracker](https://github.com/axpdev-lab/aeroftp/discussions/1626).
 
@@ -19,9 +19,11 @@ The complete change record, one row per change with its pull request, is in the 
 
 - **Links open in AeroFTP.** Settings > File associations lists `ftp`, `ftps`, `sftp`, `scp`, `webdav`, `dav` and `s3` with their current handler and a Make default action. A link clicked in a browser or another app shows where it will connect and which saved profile it matches, and connects only after you confirm (@Cruaier, #1738).
 - **File > Connect to URL (`Ctrl+L`)** opens any supported URL with scheme suggestions, and can save it to My Servers. A new link button in My Servers does the same. An AWS S3 URL is matched to the saved profile it belongs to (@kazucata, @Cruaier, #1629).
+- **Two new services in Add Service.** **Coritan Object Storage** is S3-compatible storage with 10 GB free and no payment card, in six regions (Frankfurt, London, Virginia, Oregon, Singapore and Mumbai): pick the region and the endpoint is filled in for you (#1627). **Murena Workspace** is a Nextcloud-based cloud hosted in the EU with 1 GB free, connected over WebDAV (#1628).
+- **OpenStack Swift is listed in Add Service** with its own card and icon (#1649).
 - **Folders copy where they used to fail.** S3 copies a folder server-side instead of answering "Path not found", pCloud copies by folder id and publishes the copy only when complete, and providers with no native folder copy copy file by file (@Cruaier, #1633).
 - **kDrive uploads files over 64 MiB in chunks,** each checked against kDrive's own hash, and kDrive profiles move to and from rclone 1.76.0 or newer.
-- **New and improved services:** a Coritan S3 preset, a Murena WebDAV preset, OpenStack Swift listed in Add Service with its own icon, Puter sign-in with an account name and an API token, and Jianguoyun opening its real top-level `dav` folder. Cloudflare R2 Fetch buckets tells you when the Account ID is missing or the token is limited to one bucket, and Tigris warns when its encryption setting is not applied.
+- **Improved services:** Puter sign-in with an account name and an API token, and Jianguoyun opening its real top-level `dav` folder. Cloudflare R2 Fetch buckets tells you when the Account ID is missing or the token is limited to one bucket, and Tigris warns when its encryption setting is not applied.
 - **WebDAV connects to the port you typed** (`https://host:8443` no longer goes to 443), and an upload that hits a plan limit stops at once with a clear message instead of retrying.
 - **Share links carry the password and expiry you asked for,** or no link is issued. Nextcloud now sends the chosen password.
 - **The lock screen keeps the keyboard.** Escape and Tab stay inside it, and wrong master passwords share one throttle across the app, the CLI and the MCP server, with a countdown (@ChronoNova5678, #1683).
@@ -45,8 +47,8 @@ The complete change record, one row per change with its pull request, is in the 
 
 - **System link handler for `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3`** on Linux (desktop entry, AppImage, deb, rpm, snap, Flatpak), Windows (NSIS, MSI, portable) and macOS. Links from the system go through a confirmation dialog that shows the destination, matched profile, start folder, endpoint and S3 region, and the connect fails closed if the profile changes, the app locks or a newer connect supersedes it (@Cruaier, #1738, #1739).
 - **File > Connect to URL** with scheme autocomplete, Save to My Servers, a draggable dialog and a My Servers shortcut; provider logos stay legible in light and dark themes (@kazucata, @Cruaier, #1629, #1735).
+- **Coritan Object Storage and Murena Workspace presets.** Coritan on S3 with six regions, path-style addressing on port 7337 and the endpoint derived from the region; Murena on WebDAV as a Nextcloud-based EU service. Both have their own logos in Add Service and in the README provider tables (#1627, #1628).
 - **kDrive chunked upload sessions** for files over 64 MiB, with each chunk and the finished file verified against kDrive's XXH3 (#1717), and **kDrive import and export with rclone 1.76.0+** (#1716).
-- **Coritan S3 and Murena WebDAV presets** (#1627, #1628).
 - **`cleanup --force` cancels unfinished Backblaze B2 large-file uploads**, never one with no start time (#1699).
 - **Encrypted folders report entries that do not decrypt:** a notice in the app, one warning per profile per run in the CLI, and `crypt_notice` in MCP (#1628).
 - **Connection forms can reset an edited endpoint** and show a wrong value while you type; a blank S3 endpoint shows the host a connect will use (#1639).
