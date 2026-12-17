@@ -54848,6 +54848,39 @@ fn display_width(s: &str) -> usize {
     ratatui::text::Span::raw(s).width()
 }
 
+/// `text` cut into pieces of at most `width` terminal columns, at the last
+/// space that fits when there is one, else between two characters (never
+/// inside one, so a CJK character is not split). A zero width is taken as one.
+fn split_to_width(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut pieces = Vec::new();
+    let mut rest = text.trim_end();
+    while display_width(rest) > width {
+        let mut cut = 0;
+        let mut used = 0;
+        let mut last_space = None;
+        for (at, ch) in rest.char_indices() {
+            let w = display_width(ch.encode_utf8(&mut [0u8; 4]));
+            if used + w > width {
+                break;
+            }
+            used += w;
+            cut = at + ch.len_utf8();
+            if ch == ' ' {
+                last_space = Some(at);
+            }
+        }
+        let cut = match last_space {
+            Some(space) if space > 0 => space,
+            _ => cut.max(rest.chars().next().map_or(1, char::len_utf8)),
+        };
+        pieces.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    pieces.push(rest.to_string());
+    pieces
+}
+
 /// `cell` padded with spaces to `width` terminal columns, on the right when
 /// `left` aligned, else on the left.
 fn pad_to_width(cell: &str, width: usize, left: bool) -> String {
@@ -54935,13 +54968,14 @@ fn render_benchmark_table(
         let limit = limit.unwrap_or(usize::MAX);
         let inner = "    ";
         for row in rows {
-            lines.push(format!("{indent}{}", row[0]));
+            for piece in split_to_width(&row[0], limit.saturating_sub(indent.len())) {
+                lines.push(format!("{indent}{piece}"));
+            }
+            let room = limit.saturating_sub(inner.len());
             let mut line = String::new();
             for (header, cell) in header_cells.iter().zip(row).skip(1) {
                 let pair = format!("{header}: {cell}");
-                if !line.is_empty()
-                    && inner.len() + display_width(&line) + 3 + display_width(&pair) > limit
-                {
+                if !line.is_empty() && display_width(&line) + 3 + display_width(&pair) > room {
                     lines.push(format!("{inner}{line}"));
                     line.clear();
                 }
@@ -54949,6 +54983,15 @@ fn render_benchmark_table(
                     line.push_str("   ");
                 }
                 line.push_str(&pair);
+                // A pair longer than the room by itself is cut by width, so no
+                // line spills past the terminal.
+                if display_width(&line) > room {
+                    let mut pieces = split_to_width(&line, room);
+                    line = pieces.pop().unwrap_or_default();
+                    for piece in pieces {
+                        lines.push(format!("{inner}{piece}"));
+                    }
+                }
             }
             if !line.is_empty() {
                 lines.push(format!("{inner}{line}"));
@@ -88197,6 +88240,40 @@ mod tests {
             false,
             limit,
         )
+    }
+
+    #[test]
+    fn benchmark_table_cuts_a_cell_longer_than_the_terminal_368() {
+        let long_name = "N".repeat(70);
+        let long_cjk = "\u{7f51}".repeat(40);
+        let rows = vec![
+            vec![long_name.clone(), "S".repeat(80), "1.00".to_string()],
+            vec![long_cjk.clone(), "Koofr".to_string(), "2.00".to_string()],
+        ];
+        for limit in [20, 40, 60] {
+            let lines = render_benchmark_table(
+                "t",
+                &["profile", "server", "upload Mbps"],
+                &[true, true, false],
+                &rows,
+                true,
+                Some(limit),
+            );
+            for line in &lines[1..] {
+                assert!(display_width(line) <= limit, "{limit}: {line:?}");
+            }
+            // Nothing is lost: the pieces add up to the cells.
+            let joined: String = lines.iter().map(|l| l.trim()).collect();
+            assert!(joined.contains(&"N".repeat(10)) && joined.matches('N').count() == 70);
+            assert_eq!(joined.matches('\u{7f51}').count(), 40);
+            assert!(
+                lines.iter().any(|l| l.contains("Upload Mbps")),
+                "{lines:#?}"
+            );
+            assert!(joined.contains("1.00"), "{lines:#?}");
+        }
+        assert_eq!(split_to_width("ab cd", 0), vec!["a", "b", "c", "d"]);
+        assert_eq!(split_to_width("ab cd", 3), vec!["ab", "cd"]);
     }
 
     #[test]
