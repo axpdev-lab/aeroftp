@@ -224,7 +224,9 @@ fn start_benchmark_live(enabled: bool, started: Instant) -> BenchmarkLiveGuard {
 }
 
 /// `bar` drawn above the live line when a benchmark shows one, as is
-/// otherwise.
+/// otherwise. Call it on a new bar before its style or message is set: both
+/// draw, and a bar drawn on its own before it joins the live line's
+/// [`MultiProgress`] leaves lines that the live line then never clears.
 fn attach_to_benchmark_live(bar: ProgressBar) -> ProgressBar {
     let live = LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match live {
@@ -9920,7 +9922,7 @@ fn many_files_progress_bar(label: &str, total: u64, show: bool) -> ProgressBar {
     if !show || !use_color() {
         return ProgressBar::hidden();
     }
-    let pb = ProgressBar::new(total);
+    let pb = attach_to_benchmark_live(ProgressBar::new(total));
     pb.set_style(
         ProgressStyle::default_bar()
             .template("{msg}  [{wide_bar:.cyan/blue}] {pos}/{len}  {percent}%  ETA {eta}")
@@ -9928,7 +9930,7 @@ fn many_files_progress_bar(label: &str, total: u64, show: bool) -> ProgressBar {
             .progress_chars("━╸─"),
     );
     pb.set_message(label.to_string());
-    attach_to_benchmark_live(pb)
+    pb
 }
 
 /// Minimum single-file payload that gets a byte progress bar in the benchmark
@@ -9947,7 +9949,7 @@ fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> Pr
     if !show || !use_color() {
         return ProgressBar::hidden();
     }
-    let pb = ProgressBar::new(total_bytes);
+    let pb = attach_to_benchmark_live(ProgressBar::new(total_bytes));
     pb.set_style(
         ProgressStyle::default_bar()
             .template(
@@ -9957,7 +9959,7 @@ fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> Pr
             .progress_chars("━╸─"),
     );
     pb.set_message(label.to_string());
-    attach_to_benchmark_live(pb)
+    pb
 }
 
 fn create_spinner(msg: &str) -> ProgressBar {
@@ -55624,7 +55626,7 @@ async fn cmd_benchmark_compare(
     // vault unlock, the picker, the first public IP check and the mode
     // resolution (#368: the first stamp read `[5m 33s]`).
     let sweep_started = std::time::Instant::now();
-    let _live = start_benchmark_live(
+    let live = start_benchmark_live(
         !cli.quiet && matches!(format, OutputFormat::Text),
         sweep_started,
     );
@@ -55749,6 +55751,10 @@ async fn cmd_benchmark_compare(
             }
         }
     }
+
+    // The live line ends with the last profile: the reports below print
+    // after it, and `Total time` gives the final figure.
+    drop(live);
 
     // Close the sweep-wide IP fairness check (issue #368 #1 + #277 #16): flag if
     // the end IP differs OR any per-profile snapshot drifted from the start.
