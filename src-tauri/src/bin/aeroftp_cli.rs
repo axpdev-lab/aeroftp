@@ -9788,7 +9788,7 @@ fn many_files_progress_bar(label: &str, total: u64, show: bool) -> ProgressBar {
     let pb = ProgressBar::new(total);
     pb.set_style(
         ProgressStyle::default_bar()
-            .template("{msg}  [{bar:40.cyan/blue}] {pos}/{len}  {percent}%  ETA {eta}")
+            .template("{msg}  [{wide_bar:.cyan/blue}] {pos}/{len}  {percent}%  ETA {eta}")
             .unwrap()
             .progress_chars("━╸─"),
     );
@@ -9805,7 +9805,9 @@ const BENCHMARK_PROGRESS_MIN_BYTES: u64 = 10 * 1024 * 1024;
 /// #277): shows transferred/total bytes, percent and throughput, driven by the
 /// real per-byte progress callback the transfer engine already exposes. Hidden
 /// (a no-op) when progress should not be shown, matching
-/// [`many_files_progress_bar`].
+/// [`many_files_progress_bar`]. Both bars take the width the terminal has
+/// left (`wide_bar`): a fixed 40-column bar made the line longer than a
+/// narrow terminal, which wrapped it (#368).
 fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> ProgressBar {
     if !show || !use_color() {
         return ProgressBar::hidden();
@@ -9814,7 +9816,7 @@ fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> Pr
     pb.set_style(
         ProgressStyle::default_bar()
             .template(
-                "{msg}  [{bar:40.cyan/blue}] {bytes}/{total_bytes}  {percent}%  {bytes_per_sec}",
+                "{msg}  [{wide_bar:.cyan/blue}] {bytes}/{total_bytes}  {percent}%  {bytes_per_sec}",
             )
             .unwrap()
             .progress_chars("━╸─"),
@@ -54841,6 +54843,34 @@ fn benchmark_signal_line(signal: &BenchmarkSignal) -> String {
     }
 }
 
+/// Columns `s` takes on a terminal: a CJK or emoji character takes two.
+fn display_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+/// `cell` padded with spaces to `width` terminal columns, on the right when
+/// `left` aligned, else on the left.
+fn pad_to_width(cell: &str, width: usize, left: bool) -> String {
+    let fill = " ".repeat(width.saturating_sub(display_width(cell)));
+    if left {
+        format!("{cell}{fill}")
+    } else {
+        format!("{fill}{cell}")
+    }
+}
+
+/// The columns a benchmark table may take: the terminal's width when stdout
+/// is a terminal, none when it is a file or a pipe (they get the full table).
+fn benchmark_table_width_limit() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map(|(cols, _)| cols as usize)
+        .filter(|cols| *cols > 0)
+}
+
 /// Render one benchmark section as an aligned table in the CLI house style:
 /// a bold title, a dim header row plus a `─` rule, then plain data rows.
 /// `left[i]` picks left vs right alignment for column `i`.
@@ -54851,28 +54881,33 @@ fn print_benchmark_table(
     rows: &[Vec<String>],
     color_on: bool,
 ) {
-    let ncol = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
+    for line in render_benchmark_table(
+        title,
+        headers,
+        left,
+        rows,
+        color_on,
+        benchmark_table_width_limit(),
+    ) {
+        println!("{line}");
     }
-    let gap = "  ";
-    let total: usize = widths.iter().sum::<usize>() + gap.len() * ncol.saturating_sub(1);
-    let fmt_row = |cells: &[String]| -> String {
-        (0..ncol)
-            .map(|i| {
-                let w = widths[i];
-                if left[i] {
-                    format!("{:<w$}", cells[i], w = w)
-                } else {
-                    format!("{:>w$}", cells[i], w = w)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(gap)
-    };
+}
+
+/// The lines of [`print_benchmark_table`]. When the table is wider than
+/// `limit` columns, each row becomes a block instead: its first cell, then
+/// `Header: value` pairs wrapped to the limit. A table wider than the
+/// terminal wraps its last columns under the first ones and stays broken in
+/// the scrollback when the window is widened (#368: the download figures
+/// showed under the profile names).
+fn render_benchmark_table(
+    title: &str,
+    headers: &[&str],
+    left: &[bool],
+    rows: &[Vec<String>],
+    color_on: bool,
+    limit: Option<usize>,
+) -> Vec<String> {
+    let ncol = headers.len();
     // Capitalize the first letter of every header cell (issue #277): "profile"
     // -> "Profile", "files/s" -> "Files/s". Done centrally so all benchmark
     // tables share one casing rule and call sites keep their lowercase match keys.
@@ -54886,12 +54921,59 @@ fn print_benchmark_table(
             }
         })
         .collect();
-    println!("{}", paint_bold(title, color_on));
-    println!("  {}", paint_dim(&fmt_row(&header_cells), color_on));
-    println!("  {}", paint_dim(&"\u{2500}".repeat(total), color_on));
+    let mut widths: Vec<usize> = header_cells.iter().map(|h| display_width(h)).collect();
     for row in rows {
-        println!("  {}", fmt_row(row));
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(display_width(cell));
+        }
     }
+    let gap = "  ";
+    let indent = "  ";
+    let total: usize = widths.iter().sum::<usize>() + gap.len() * ncol.saturating_sub(1);
+    let mut lines = vec![paint_bold(title, color_on)];
+    if limit.is_some_and(|limit| indent.len() + total > limit) && ncol > 1 {
+        let limit = limit.unwrap_or(usize::MAX);
+        let inner = "    ";
+        for row in rows {
+            lines.push(format!("{indent}{}", row[0]));
+            let mut line = String::new();
+            for (header, cell) in header_cells.iter().zip(row).skip(1) {
+                let pair = format!("{header}: {cell}");
+                if !line.is_empty()
+                    && inner.len() + display_width(&line) + 3 + display_width(&pair) > limit
+                {
+                    lines.push(format!("{inner}{line}"));
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str("   ");
+                }
+                line.push_str(&pair);
+            }
+            if !line.is_empty() {
+                lines.push(format!("{inner}{line}"));
+            }
+        }
+        return lines;
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        (0..ncol)
+            .map(|i| pad_to_width(&cells[i], widths[i], left[i]))
+            .collect::<Vec<_>>()
+            .join(gap)
+    };
+    lines.push(format!(
+        "{indent}{}",
+        paint_dim(&fmt_row(&header_cells), color_on)
+    ));
+    lines.push(format!(
+        "{indent}{}",
+        paint_dim(&"\u{2500}".repeat(total), color_on)
+    ));
+    for row in rows {
+        lines.push(format!("{indent}{}", fmt_row(row)));
+    }
+    lines
 }
 
 /// One planned benchmark run of the `--all-protocols` fan-out (issue #277 B4).
@@ -88098,6 +88180,63 @@ mod tests {
 
     use super::*;
     use ftp_client_gui_lib::profile_loader::insert_profile_option;
+
+    /// The comparison rows of Ehud's #368 run, at the widths a terminal has.
+    fn comparison_table_368(limit: Option<usize>) -> Vec<String> {
+        let row = |cells: [&str; 6]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        render_benchmark_table(
+            "Comparison: latency and single-file throughput at 10.0 MB (Mbps p50, higher is better)",
+            &["profile", "server", "protocol", "latency", "upload Mbps", "download Mbps"],
+            &[true, true, true, true, false, false],
+            &[
+                row(["OneDrive", "OneDrive", "OAuth 2.0", "\u{2582}\u{2584}\u{2586}\u{b7} 189 ms", "27.22", "111.13"]),
+                row(["Filen (webdav)", "Filen", "WebDAV", "local 1 ms", "471.88", "1175.39"]),
+                row(["OpenDrive (webdav)", "OpenDrive", "WebDAV", "-", "failed", "-"]),
+                row(["\u{7f51}\u{76d8} profile with a long name", "Zoho WorkDrive", "OAuth 2.0", "\u{2582}\u{2584}\u{2586}\u{b7} 198 ms", "26.04", "18.46"]),
+            ],
+            false,
+            limit,
+        )
+    }
+
+    #[test]
+    fn benchmark_table_fits_the_terminal_width_368() {
+        for limit in [60, 80] {
+            let lines = comparison_table_368(Some(limit));
+            // The title is prose and may wrap; every row line fits.
+            for line in &lines[1..] {
+                assert!(display_width(line) <= limit, "{limit}: {line:?}");
+            }
+            // Each figure stays next to its label, never alone under a name.
+            assert!(
+                lines.iter().any(|l| l.contains("Download Mbps: 111.13")),
+                "{lines:#?}"
+            );
+            assert!(lines.iter().any(|l| l.trim() == "OneDrive"), "{lines:#?}");
+        }
+        // Wide enough, or not a terminal: the aligned table, unchanged.
+        for limit in [Some(120), None] {
+            let lines = comparison_table_368(limit);
+            assert!(lines[1].trim_start().starts_with("Profile"), "{lines:#?}");
+            assert!(lines
+                .iter()
+                .any(|l| l.contains("OneDrive") && l.contains("111.13")));
+            let widths: Vec<usize> = lines[2..].iter().map(|l| display_width(l)).collect();
+            assert!(
+                widths.windows(2).all(|w| w[0] == w[1]),
+                "aligned: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_clock_starts_when_the_first_profile_runs_368() {
+        let _ = benchmark_clock();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let started = benchmark_clock_start();
+        assert_eq!(benchmark_clock(), started);
+        assert_eq!(benchmark_elapsed_stamp(started), "[0s]");
+    }
 
     #[test]
     fn s3_sync_boundaries_refuse_both_kinds_of_entry_cap() {
