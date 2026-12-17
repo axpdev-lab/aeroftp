@@ -33113,8 +33113,9 @@ fn profile_config_resolution(
     // MEGAcmd connects can stall on the first call after the daemon was
     // stopped: the connect-time mega-df warm-up restarts the MEGAcmd Server
     // in the background, which takes several seconds. Surface that so a slow
-    // first list does not look like a hang (#275), mirroring MEGAcmd's own
-    // "Initiating in the background..." notice.
+    // first list does not look like a hang (#275). The CLI does not know
+    // whether the server is already running, so the line says only what is
+    // true either way: it read as if the server had to be started (#368).
     let is_megacmd = matches!(
         profile.get("providerId").and_then(|v| v.as_str()),
         Some("megacmd") | Some("megacmd-webdav")
@@ -33127,7 +33128,7 @@ fn profile_config_resolution(
         && !MEGACMD_WARMUP_NOTICE_PRINTED.swap(true, Ordering::Relaxed)
     {
         eprintln!(
-            "MEGAcmd: starting the local server in the background if needed (first connect can take a few seconds)..."
+            "MEGAcmd: connecting through the local MEGAcmd server (the first connect can take a few seconds)..."
         );
     }
 
