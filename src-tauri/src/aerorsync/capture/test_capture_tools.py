@@ -23,6 +23,7 @@ DECODER_UNDER_TEST=<path> does the same for the decoder cases.
 from __future__ import annotations
 
 import gzip
+import importlib.util
 import json
 import os
 import shutil
@@ -213,6 +214,131 @@ class DecoderTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, r.stdout[-300:])
 
 
+    def test_every_frozen_b1_capture_decodes(self):
+        # The B1 addendum (b1_wire_campaign.py) against a 3.2 server: devices,
+        # specials, a symlink without -l, LONG_NAME, non-UTF-8 names and io_error.
+        runs = sorted(p for p in (FROZEN / "b1").iterdir() if p.is_dir())
+        self.assertEqual(len(runs), 10)
+        for run in runs:
+            with self.subTest(run=run.name):
+                r = self.decode(run)
+                self.assertEqual(r.returncode, 0, r.stdout[-300:])
+
+    def test_symlink_length_counts_in_the_stats_total(self):
+        # flist.c adds F_LENGTH to total_size for S_ISREG || S_ISLNK. The
+        # decoder once summed regular files only, so the stats tail of any
+        # session with a symlink was refused and the NDX_DONE count ran on.
+        # b1-dev-dl-full: target.txt (7 bytes) + ln -> "target.txt" (10).
+        r = self.decode(FROZEN / "b1" / "b1-dev-dl-full")
+        self.assertEqual(r.returncode, 0, r.stdout[-300:])
+        self.assertIn("total_size=17", r.stdout)
+
+
+
+def load_decoder():
+    """The decoder as a module, for the cases no frozen capture reaches."""
+    spec = importlib.util.spec_from_file_location("decode_rsync_wire_under_test", DECODER)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def varint(n: int) -> bytes:
+    """write_varint for the small values these cases need (below 0x4000)."""
+    if n < 0x80:
+        return bytes([n])
+    assert n < 0x4000
+    return bytes([0x80 | (n >> 8), n & 0xFF])
+
+
+def vstring(s: str) -> bytes:
+    return bytes([len(s)]) + s.encode()
+
+
+class SyntheticWireTests(unittest.TestCase):
+    """Every frozen capture negotiated CF_VARINT_FLIST_FLAGS, so the classic
+    paths and the hard-linked device sequence are built here byte by byte."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.d = load_decoder()
+
+    def opts(self, short: str, compat: int):
+        o = self.d.Opts(sender_is_server=True, short=short, long_opts=[], caps="iLsfxCIvu")
+        o.compat, o.protocol = compat, 31
+        return o
+
+    def decode_entries(self, o, data: bytes):
+        out, r, st = self.d.Out(), self.d.Reader(data), self.d.FlistState()
+        results = [self.d.decode_entry(out, r, o, st, ndx) for ndx in range(4)]
+        return out.lines, r, st, results
+
+    def test_device_hard_link_restores_the_leader_major(self):
+        # -D -H: a=1/3, b=2/3, c=hardlink(a) in the same segment, d=1/5.
+        # The sender computes SAME_RDEV_MAJOR against c's major (1), so d
+        # inherits 1; recv_file_entry reloads it from a when it meets c.
+        chr_mode = (0o20644).to_bytes(4, "little")
+        zero_size, zero_time = bytes(3), bytes(4)
+        a = varint(0x1200) + b"\x01a" + zero_size + zero_time + chr_mode + varint(1) + varint(3)
+        b = varint(0x82) + b"\x01b" + zero_size + varint(2) + varint(3)
+        c = varint(0x200) + b"\x01c" + varint(0)
+        d = varint(0x182) + b"\x01d" + zero_size + varint(5)
+        lines, r, st, results = self.decode_entries(self.opts("DH", 128), a + b + c + d)
+        self.assertEqual(results, [True] * 4)
+        self.assertEqual(r.left(), 0)
+        self.assertTrue(any("rdev major 1 (SAME_RDEV_MAJOR), minor 5" in x for x in lines), "\n".join(lines))
+        self.assertEqual(st.rdev_major, 1)
+
+    def end_of_list(self, compat: int, data: bytes):
+        out, r = self.d.Out(), self.d.Reader(data)
+        more = self.d.decode_entry(out, r, self.opts("", compat), self.d.FlistState(), 0)
+        return more, r.pos, out.lines
+
+    def test_classic_io_error_terminator_carries_the_error(self):
+        # flist.c::write_end_of_flist without varint flags: the byte pair
+        # 04 10 (EXTENDED_FLAGS|IO_ERROR_ENDLIST), then the error as a varint.
+        more, pos, lines = self.end_of_list(0, b"\x04\x10" + varint(23))
+        self.assertFalse(more)
+        self.assertEqual(pos, 3)
+        self.assertTrue(any("io_error = 23" in x for x in lines), "\n".join(lines))
+
+    def test_clean_terminators_are_the_controls(self):
+        more, pos, lines = self.end_of_list(0, b"\x00")
+        self.assertEqual((more, pos), (False, 1))
+        self.assertFalse(any("io_error" in x for x in lines))
+        more, pos, lines = self.end_of_list(128, b"\x00\x00")
+        self.assertEqual((more, pos), (False, 2))
+        self.assertTrue(any("io_error = 0" in x for x in lines))
+
+    def session(self, compat: int, server_strings: bytes, client_strings: bytes) -> str:
+        work = Path(tempfile.mkdtemp(prefix="decoder-synthetic-"))
+        self.addCleanup(shutil.rmtree, work, ignore_errors=True)
+        (work / "remote_command.txt").write_text("rsync --server --sender -logDtpre.iLsfxCIvu . /src\n")
+        version = (31).to_bytes(4, "little")
+        seed = (0x12345678).to_bytes(4, "little")
+        (work / "capture_out.bin").write_bytes(version + varint(compat) + server_strings + seed)
+        (work / "capture_in.bin").write_bytes(version + client_strings)
+        r = subprocess.run([sys.executable, str(DECODER), str(work)],
+                           capture_output=True, text=True, timeout=120)
+        return r.stdout
+
+    def test_client_v_without_varint_flags_skips_the_negotiated_strings(self):
+        # A server older than 3.2 ignores the client's 'v' and leaves
+        # CF_VARINT_FLIST_FLAGS (128) clear: no strings travel, the seed
+        # follows the compat flags and the checksum is md5.
+        text = self.session(0, b"", b"")
+        self.assertNotIn("== negotiated strings", text)
+        self.assertIn(f"checksum seed {0x12345678}", text)
+        self.assertIn("checksum winner 'md5'", text)
+
+    def test_varint_flags_negotiate_the_strings_as_the_control(self):
+        text = self.session(128, vstring("md5 xxh128"), vstring("xxh128 md5"))
+        self.assertIn("== negotiated strings", text)
+        self.assertIn(f"checksum seed {0x12345678}", text)
+        self.assertIn("checksum winner 'xxh128'", text)
+
+
 class CampaignTests(unittest.TestCase):
     def test_argv_is_sanitized_on_decoded_strings(self):
         sys.path.insert(0, str(HERE))
@@ -230,14 +356,16 @@ class CampaignTests(unittest.TestCase):
         needles = [b"/home/", b"aeroftp-worktrees", b"/var/www/", str(HERE).encode()]
         files = [f for f in (FROZEN / "b0c0").rglob("*") if f.is_file()]
         self.assertGreater(len(files), 200)
+        files += [f for f in (FROZEN / "b1").rglob("*") if f.is_file()]
         for f in files:
             data = f.read_bytes()
             if f.suffix == ".gz":
                 data = gzip.decompress(data)
             with self.subTest(file=str(f.relative_to(FROZEN))):
                 self.assertFalse([n for n in needles if n in data])
-        for f in (FROZEN / "b0c0").glob("*/client.argv.json"):
-            self.assertIn("<capture>", f.read_text())
+        for campaign in ("b0c0", "b1"):
+            for f in (FROZEN / campaign).glob("*/client.argv.json"):
+                self.assertIn("<capture>", f.read_text())
 
 
 if __name__ == "__main__":
