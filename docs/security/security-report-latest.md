@@ -2,19 +2,19 @@
 
 - Frontend version: **4.2.9**
 - Backend (src-tauri) version: **4.2.9**
-- Generated: 2026-12-17T07:55:15.747Z
+- Generated: 2026-12-17T09:57:50.306Z
 - Platform: linux-x64
 
 ## Summary
 
-**1 open finding(s)** across the tools below. Review each one.
+**No open vulnerabilities** across cargo audit, npm audit, and osv-scanner.
 - 38 additional finding(s) suppressed via documented rationale in [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml)
 
 | Tool | Version | Result |
 |---|---|---|
 | cargo audit | 0.22.2 | 0 vulnerabilities, 0 warnings |
 | npm audit | 11.21.3 | 0 critical, 0 high, 0 moderate, 0 low, 0 info |
-| osv-scanner | 2.4.0 | 1 open, 38 suppressed |
+| osv-scanner | 2.4.0 | 0 open, 38 suppressed |
 
 ## cargo audit
 
@@ -26,9 +26,7 @@ No vulnerabilities found in production npm dependencies.
 
 ## osv-scanner
 
-| Ecosystem | Package | ID | CVSS | Fixed in | Summary |
-|---|---|---|---|---|---|
-| npm | semver 7.8.1 (package-lock.json) | [GHSA-rfgr-cjwv-66j6](https://osv.dev/vulnerability/GHSA-rfgr-cjwv-66j6) | CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H | 5.7.3 | node-semver has Regular Expression Denial of Service (ReDoS) in range parsing |
+No open findings. All known advisories in scope are documented in the suppression list with written rationales.
 
 ### Suppressed via [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml): 38 findings (one per package version and advisory, counted once across lockfiles)
 
