@@ -2,7 +2,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import React, { useEffect, useRef } from 'react';
-import { isEscapeClaimed } from './useGuardedClose';
+import { isEscapeClaimed, isLockScreenShown } from './useGuardedClose';
 
 type KeyHandler = (e: KeyboardEvent) => void;
 
@@ -50,6 +50,11 @@ export const useKeyboardShortcuts = (config: ShortcutConfig, deps: React.Depende
 
     useEffect(() => {
         const handleKeyDown = (event: KeyboardEvent) => {
+            // A lock screen owns the keyboard: no app shortcut runs behind it.
+            // Ctrl+L typed in its password field would otherwise open Connect
+            // to URL underneath, and the rest of the password would land in
+            // that dialog's plain-text field (pre-tag audit, 4.2.9).
+            if (isLockScreenShown()) return;
             const target = event.target instanceof HTMLElement ? event.target : null;
             const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
             if (isTextEditingTarget(target) || isTextEditingTarget(active)) {

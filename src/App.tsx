@@ -572,6 +572,7 @@ import { usePreview } from './hooks/usePreview';
 import { useOverwriteCheck } from './hooks/useOverwriteCheck';
 import { useDragAndDrop, type RemoteDragTarget } from './hooks/useDragAndDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { isLockScreenShown } from './hooks/useGuardedClose';
 import { useTransferEvents, TRANSFER_EVENT_BRIDGE, pushPendingFileEntry, removePendingFileEntry } from './hooks/useTransferEvents';
 import type { BatchProgressSnapshot } from './hooks/useTransferEvents';
 import { useCloudSync } from './hooks/useCloudSync';
@@ -6385,7 +6386,9 @@ const App: React.FC = () => {
         if (isConnected) createFolder(true);
         break;
       case 'connect_url':
-        setShowConnectUrlModal(true);
+        // The native menu stays reachable while the app is locked: never
+        // open a dialog behind the lock screen.
+        if (!isLockScreenShown()) setShowConnectUrlModal(true);
         break;
       case 'toggle_devtools':
         setDevToolsOpen(prev => !prev);
