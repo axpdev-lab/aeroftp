@@ -366,15 +366,31 @@ pub fn destination_digest(parts: &serde_json::Value) -> String {
     )
 }
 
-/// The options of a connection in one canonical order, the secret ones left
-/// out ([`crate::ai_tools::is_secret_approval_key`]): what a destination
-/// digest reads of `extra`.
+/// Options that say how a connection is made, not where it lands: host-key
+/// trust, the SCP fallback, certificate checks, the PASV address policy and
+/// the key file. The CLI sets them per run from flags (`--trust-host-key`,
+/// `--no-scp-fallback`, `--insecure`, `--key`, ...), so a bisync history or a
+/// bound profile must not read a cron run without a flag as another
+/// destination than the first run made with it.
+const TRANSPORT_POLICY_OPTIONS: [&str; 5] = [
+    "trust_unknown_hosts",
+    "allow_scp_fallback",
+    "verify_cert",
+    "trust_pasv_address",
+    "private_key_path",
+];
+
+/// The options of a connection in one canonical order, the secret ones and
+/// the transport policy ones ([`TRANSPORT_POLICY_OPTIONS`]) left out
+/// ([`crate::ai_tools::is_secret_approval_key`]): what a destination digest
+/// reads of `extra`.
 pub fn non_secret_destination_options(
     options: &std::collections::HashMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
     options
         .iter()
         .filter(|(key, _)| !crate::ai_tools::is_secret_approval_key(key))
+        .filter(|(key, _)| !TRANSPORT_POLICY_OPTIONS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -3493,6 +3509,25 @@ impl TransferProgressInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn destination_options_leave_out_transport_policy() {
+        let mut flagged = std::collections::HashMap::new();
+        flagged.insert("preset".to_string(), "x".to_string());
+        let plain = super::non_secret_destination_options(&flagged);
+        for (key, value) in [
+            ("trust_unknown_hosts", "true"),
+            ("allow_scp_fallback", "false"),
+            ("verify_cert", "false"),
+            ("trust_pasv_address", "true"),
+            ("private_key_path", "/home/u/.ssh/id_ed25519"),
+        ] {
+            flagged.insert(key.to_string(), value.to_string());
+        }
+        assert_eq!(super::non_secret_destination_options(&flagged), plain);
+        flagged.insert("container".to_string(), "c".to_string());
+        assert_ne!(super::non_secret_destination_options(&flagged), plain);
+    }
     #[test]
     fn legacy_zero_ports_resolve_the_same_defaults_as_new_profiles() {
         fn config(kind: super::ProviderType, preset: Option<&str>) -> super::ProviderConfig {
