@@ -4,7 +4,7 @@
 
 # AeroFTP
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-17_
 
 <p align="center">
   The modern FTP client that grew into a complete file management platform. Multi-protocol, 7 integrated product modules, 47 languages, one app.

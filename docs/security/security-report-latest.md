@@ -1,20 +1,20 @@
 # AeroFTP Security Report
 
-- Frontend version: **4.2.8**
-- Backend (src-tauri) version: **4.2.8**
-- Generated: 2026-11-26T18:53:19.784Z
+- Frontend version: **4.2.9**
+- Backend (src-tauri) version: **4.2.9**
+- Generated: 2026-12-17T07:55:15.747Z
 - Platform: linux-x64
 
 ## Summary
 
-**No open vulnerabilities** across cargo audit, npm audit, and osv-scanner.
-- 35 additional finding(s) suppressed via documented rationale in [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml)
+**1 open finding(s)** across the tools below. Review each one.
+- 38 additional finding(s) suppressed via documented rationale in [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml)
 
 | Tool | Version | Result |
 |---|---|---|
 | cargo audit | 0.22.2 | 0 vulnerabilities, 0 warnings |
-| npm audit | 11.19.0 | 0 critical, 0 high, 0 moderate, 0 low, 0 info |
-| osv-scanner | 2.3.8 | 0 open, 35 suppressed |
+| npm audit | 11.21.3 | 0 critical, 0 high, 0 moderate, 0 low, 0 info |
+| osv-scanner | 2.4.0 | 1 open, 38 suppressed |
 
 ## cargo audit
 
@@ -26,15 +26,18 @@ No vulnerabilities found in production npm dependencies.
 
 ## osv-scanner
 
-No open findings. All known advisories in scope are documented in the suppression list with written rationales.
+| Ecosystem | Package | ID | CVSS | Fixed in | Summary |
+|---|---|---|---|---|---|
+| npm | semver 7.8.1 (package-lock.json) | [GHSA-rfgr-cjwv-66j6](https://osv.dev/vulnerability/GHSA-rfgr-cjwv-66j6) | CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H | 5.7.3 | node-semver has Regular Expression Denial of Service (ReDoS) in range parsing |
 
-### Suppressed via [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml): 35 findings (one per package version and advisory, counted once across lockfiles)
+### Suppressed via [`src-tauri/.cargo/audit.toml`](../../src-tauri/.cargo/audit.toml): 38 findings (one per package version and advisory, counted once across lockfiles)
 
 | Ecosystem | Package | ID | CVSS | Fixed in | Summary |
 |---|---|---|---|---|---|
 | crates.io | atomic-polyfill 1.0.3 (src-tauri/Cargo.lock, src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2023-0089](https://osv.dev/vulnerability/RUSTSEC-2023-0089) | unknown |  | atomic-polyfill is unmaintained |
-| crates.io | chrono 0.4.45 (src-tauri/Cargo.lock, src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2026-0543](https://osv.dev/vulnerability/RUSTSEC-2026-0543) | unknown |  | chrono is unmaintained |
+| crates.io | chrono 0.4.46 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0543](https://osv.dev/vulnerability/RUSTSEC-2026-0543) | unknown |  | chrono is unmaintained |
 | crates.io | crypto-bigint 0.5.5 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0387](https://osv.dev/vulnerability/RUSTSEC-2026-0387) | unknown | 0.7.6 | Multiple timing variability issues in operations intended to be constant-time |
+| crates.io | curve25519-dalek 4.1.3 (src-tauri/Cargo.lock, src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2026-0620](https://osv.dev/vulnerability/RUSTSEC-2026-0620) | unknown | 5.1.0 | Scalar Multiplication Arithmetic Bug in AVX-512 Backend |
 | crates.io | glib 0.18.5 (src-tauri/Cargo.lock) | [RUSTSEC-2024-0429](https://osv.dev/vulnerability/RUSTSEC-2024-0429) | unknown | 0.20.0 | Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter` |
 | crates.io | glib 0.18.5 (src-tauri/Cargo.lock) | [GHSA-wrw7-89jp-8q8g](https://osv.dev/vulnerability/GHSA-wrw7-89jp-8q8g) | CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:L/VA:N/SC:N/SI:N/SA:N | 0.20.0 | Unsoundness in `Iterator` and `DoubleEndedIterator` impls for `glib::VariantStrIter` |
 | crates.io | heapless 0.7.17 (src-tauri/Cargo.lock, src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2026-0574](https://osv.dev/vulnerability/RUSTSEC-2026-0574) | unknown | 0.9.4 | `FindMutView::pop` after mutating the value would lead to a use after free |
@@ -53,6 +56,7 @@ No open findings. All known advisories in scope are documented in the suppressio
 | crates.io | proc-macro-error 0.4.12 (src-tauri/Cargo.lock, src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2024-0370](https://osv.dev/vulnerability/RUSTSEC-2024-0370) | unknown |  | proc-macro-error is unmaintained |
 | crates.io | proc-macro-error 1.0.4 (src-tauri/Cargo.lock) | [RUSTSEC-2024-0370](https://osv.dev/vulnerability/RUSTSEC-2024-0370) | unknown |  | proc-macro-error is unmaintained |
 | crates.io | rsa 0.9.10 (src-tauri/Cargo.lock) | [RUSTSEC-2023-0071](https://osv.dev/vulnerability/RUSTSEC-2023-0071) | CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N | 0.10.0 | Marvin Attack: potential key recovery through timing sidechannels |
+| crates.io | rsa 0.9.10 (src-tauri/Cargo.lock) | [GHSA-c38w-74pg-36hr](https://osv.dev/vulnerability/GHSA-c38w-74pg-36hr) | CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N | 0.10.0 | Marvin Attack: potential key recovery through timing sidechannels |
 | crates.io | tauri 2.11.0 (src-tauri/Cargo.lock) | [GHSA-7gmj-67g7-phm9](https://osv.dev/vulnerability/GHSA-7gmj-67g7-phm9) | CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:H | 2.11.1 | Tauri has an Origin Confusion Issue that Allows Remote Pages to Invoke Local-Only IPC Commands |
 | crates.io | unic-char-property 0.9.0 (src-tauri/Cargo.lock) | [RUSTSEC-2025-0081](https://osv.dev/vulnerability/RUSTSEC-2025-0081) | unknown |  | `unic-char-property` is unmaintained |
 | crates.io | unic-char-range 0.9.0 (src-tauri/Cargo.lock) | [RUSTSEC-2025-0075](https://osv.dev/vulnerability/RUSTSEC-2025-0075) | unknown |  | `unic-char-range` is unmaintained |
@@ -60,13 +64,14 @@ No open findings. All known advisories in scope are documented in the suppressio
 | crates.io | unic-ucd-ident 0.9.0 (src-tauri/Cargo.lock) | [RUSTSEC-2025-0100](https://osv.dev/vulnerability/RUSTSEC-2025-0100) | unknown |  | `unic-ucd-ident` is unmaintained |
 | crates.io | unic-ucd-version 0.9.0 (src-tauri/Cargo.lock) | [RUSTSEC-2025-0098](https://osv.dev/vulnerability/RUSTSEC-2025-0098) | unknown |  | `unic-ucd-version` is unmaintained |
 | crates.io | zbus_names 3.0.0 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0371](https://osv.dev/vulnerability/RUSTSEC-2026-0371) | unknown |  | `zbus_names` is unmaintained |
-| crates.io | zbus_names 4.3.4 (src-tauri/Cargo.lock, tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0371](https://osv.dev/vulnerability/RUSTSEC-2026-0371) | unknown |  | `zbus_names` is unmaintained |
+| crates.io | zbus_names 4.3.4 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0371](https://osv.dev/vulnerability/RUSTSEC-2026-0371) | unknown |  | `zbus_names` is unmaintained |
 | crates.io | zvariant 4.2.0 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0370](https://osv.dev/vulnerability/RUSTSEC-2026-0370) | unknown |  | `zvariant` is unmaintained |
-| crates.io | zvariant 5.15.0 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0370](https://osv.dev/vulnerability/RUSTSEC-2026-0370) | unknown |  | `zvariant` is unmaintained |
+| crates.io | zvariant 5.15.1 (src-tauri/Cargo.lock, tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0370](https://osv.dev/vulnerability/RUSTSEC-2026-0370) | unknown |  | `zvariant` is unmaintained |
 | crates.io | zvariant_derive 4.2.0 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0372](https://osv.dev/vulnerability/RUSTSEC-2026-0372) | unknown |  | `zvariant_derive` is unmaintained |
-| crates.io | zvariant_derive 5.15.0 (src-tauri/Cargo.lock) | [RUSTSEC-2026-0372](https://osv.dev/vulnerability/RUSTSEC-2026-0372) | unknown |  | `zvariant_derive` is unmaintained |
-| crates.io | zvariant 5.15.1 (tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0370](https://osv.dev/vulnerability/RUSTSEC-2026-0370) | unknown |  | `zvariant` is unmaintained |
-| crates.io | zvariant_derive 5.15.1 (tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0372](https://osv.dev/vulnerability/RUSTSEC-2026-0372) | unknown |  | `zvariant_derive` is unmaintained |
+| crates.io | zvariant_derive 5.15.1 (src-tauri/Cargo.lock, tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0372](https://osv.dev/vulnerability/RUSTSEC-2026-0372) | unknown |  | `zvariant_derive` is unmaintained |
+| crates.io | chrono 0.4.45 (src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2026-0543](https://osv.dev/vulnerability/RUSTSEC-2026-0543) | unknown |  | chrono is unmaintained |
+| crates.io | curve25519-dalek 5.0.0-rc.0 (src-tauri/peer-l0/Cargo.lock) | [RUSTSEC-2026-0620](https://osv.dev/vulnerability/RUSTSEC-2026-0620) | unknown | 5.1.0 | Scalar Multiplication Arithmetic Bug in AVX-512 Backend |
+| crates.io | zbus_names 4.3.5 (tests/portal-chooser/fake-portal/Cargo.lock) | [RUSTSEC-2026-0371](https://osv.dev/vulnerability/RUSTSEC-2026-0371) | unknown |  | `zbus_names` is unmaintained |
 
 ---
 

@@ -1,6 +1,6 @@
 # AeroFTP Roadmap
 
-> _Last updated: 2026-11-05_
+> _Last updated: 2026-12-17_
 
 > A transparent view of where AeroFTP has been, where it is today, and where it's headed.
 > This roadmap is updated continuously. Feature requests and feedback are welcome via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues).
@@ -23,7 +23,12 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 | Status | Item | Target |
 |---|---|---|
-| 🟡 Preparing | Public documentation reconciliation and release-channel sync; final feature list follows reviewed merged code | v4.2.5 |
+| 🔵 Up Next | Next release; work is logged in the [4.3.0 release tracker](https://github.com/axpdev-lab/aeroftp/discussions/1740) | v4.3.0 |
+| 🟢 Shipped | Open Links from Your System, New Coritan and Murena Services, Large kDrive Uploads and Stronger Account Isolation | v4.2.9 |
+| 🟢 Shipped | Direct Launch Links, New Cloud Presets, File Versions and Safer Sessions | v4.2.8 |
+| 🟢 Shipped | Network Trust, Storage Presets and Object Integrity | v4.2.7 |
+| 🟢 Shipped | SCP Support and Reliability Consolidation | v4.2.6 |
+| 🟢 Shipped | Safer Sync, Faster Proton Transfers, and Desktop Reliability | v4.2.5 |
 | 🟢 Shipped | Native Proton Drive, headless profile authorization and bounded Proton CLI bulk transfers | v4.2.4 |
 | 🟢 Shipped | Checked writes, resumable ranges, SITE commands and AeroAgent 1.7 visible GUI control | v4.2.3 |
 | 🟢 Shipped | AeroAgent MCP client and scoped read-only workers, faster SFTP and parallel selections | v4.2.2 |

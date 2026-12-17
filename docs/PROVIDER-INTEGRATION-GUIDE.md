@@ -45,7 +45,7 @@
 
 ## 1. Architecture Overview
 
-AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the seven transport protocols and 26 native integrations; inspect `providers/types.rs` for the full enum.
+AeroFTP uses a trait-based abstraction layer that decouples protocol-specific logic from the application. All storage backends implement the same `StorageProvider` trait, enabling uniform file operations across FTP, SFTP, WebDAV, S3, and the cloud APIs. The `ProviderType` enum also contains internal/local adapters, so its variant count is not a product-provider count. Use the generated [provider inventory](PROVIDER-INVENTORY.json) for the eight transport protocols (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) and 26 native integrations; inspect `providers/types.rs` for the full enum.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────┐

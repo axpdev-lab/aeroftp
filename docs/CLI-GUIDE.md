@@ -14,6 +14,8 @@ AeroFTP CLI is a production command-line client for multi-protocol file transfer
 
 One table of URL schemes serves the CLI and the desktop app: `aeroftp-cli ls <url>` and `aeroftp <url>` (also a link handed to the running app) accept the same schemes and read them the same way, with one difference: a sign-in provider (see below) opens in the CLI only through `--profile <name>`, while the app opens the saved account a link names. A URL never has to carry a secret: each scheme reads it from its environment variable, then `AEROFTP_PASSWORD` (the CLI also takes `--password-stdin` and `--token`). A password written in the URL still works for tools that pass a single argument, and it is masked in every log.
 
+Inside the app, File > Connect to URL (`Ctrl+L`) opens the same URLs. A link the operating system hands over (a click in a browser or another app, once AeroFTP is the handler in Settings > File associations) is read differently: only `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3` links whose handler is enabled are taken, sign-in providers are not, a confirmation dialog shows the destination and the matched profile before anything connects, a password written in the link is discarded, and no secret is read from the environment (an `s3` link reads no key from the AWS chain either).
+
 | Protocol | URL form | Secret from the environment |
 |----------|----------|-----------------------------|
 | FTP | `ftp://user@host/path` | `FTP_PASSWORD` |
@@ -21,7 +23,7 @@ One table of URL schemes serves the CLI and the desktop app: `aeroftp-cli ls <ur
 | FTPS, implicit TLS | `ftps://user@host/path` | `FTP_PASSWORD` |
 | SFTP | `sftp://user@host:22/path` (`ssh://` too) | `SFTP_PASSWORD`, or `--key` |
 | SCP | `scp://user@host/path` | `SFTP_PASSWORD`, or `--key` |
-| WebDAV | `webdav://user@host/path` (HTTP), `webdavs://user@host/path` (HTTPS) | `WEBDAV_PASSWORD` |
+| WebDAV | `webdav://user@host/path` (HTTP), `webdavs://user@host/path` (HTTPS); `dav://` and `davs://` too | `WEBDAV_PASSWORD` |
 | S3 and S3-compatible | `s3://ACCESS_KEY@endpoint/path?bucket=name&region=eu-central-1` (also `endpoint=`, `path_style=true`) | The AWS chain below |
 | Azure Blob | `azure://account@account.blob.core.windows.net/path?container=name` | `AZURE_STORAGE_KEY` |
 | Backblaze B2 | `backblaze://KEY_ID@bucket/path` (`b2://` too) | `B2_APPLICATION_KEY`; key id also from `B2_APPLICATION_KEY_ID` |
@@ -1282,6 +1284,8 @@ aeroftp-cli --profile "server" serve ftp _ / --addr 0.0.0.0:2121 --allow-remote-
 # Connect with any FTP client; curl asks for the password: curl -u aeroftp ftp://this-host:2121/
 ```
 
+In active mode the server connects only back to the client: a `PORT` naming another host, or a port below 1024, is refused.
+
 #### serve sftp (read-write)
 
 ```bash
@@ -2286,9 +2290,9 @@ It also emits the transfer-scheduler surface: a `protocol_transfer_capabilities`
 | `--checkers <n>` | Directories listed at once by the remote scan of `sync`, `reconcile`, `check`, `cryptcheck`, `df --scan` and `size` (default 8, range 1-64), capped by the provider's list pool; single-session providers walk one directory at a time |
 | `--partial` | Resume interrupted transfers when the provider supports partial files or remote offsets. Downloads combined with `--inplace` restart from byte 0: the final file has no source-version record. Use `--partial` without `--inplace` for source-bound download resumption on providers that support it |
 | `--include <pattern>` | Include only files matching glob pattern (repeatable) |
-| `--exclude-global <pattern>` | Exclude files matching glob pattern (repeatable). On `sync`, `sync-doctor` and `reconcile` it joins `--exclude` and follows its rules (see [sync](#sync---synchronize-directories)); an invalid pattern is exit 5 there |
+| `--exclude-global <pattern>` | Exclude files matching glob pattern (repeatable). On `sync`, `sync-doctor` and `reconcile` it joins `--exclude` and follows its rules (see [sync](#sync---synchronize-directories)) |
 | `--include-from <file>` | Read include patterns from file |
-| `--exclude-from <file>` | Read exclude patterns from file. On `sync`, `sync-doctor` and `reconcile` a file that cannot be read, or holds an invalid pattern, is exit 5 |
+| `--exclude-from <file>` | Read exclude patterns from file |
 | `--min-size <size>` | Minimum file size filter (e.g., `100k`, `1M`) |
 | `--max-size <size>` | Maximum file size filter (e.g., `1G`) |
 | `--min-age <duration>` | Skip files newer than duration (e.g., `7d`, `24h`) |
@@ -2310,6 +2314,8 @@ It also emits the transfer-scheduler surface: a `protocol_transfer_capabilities`
 | `--chunk-size <size>` | Override upload chunk size (e.g., `64M`). Min 5M for S3 multipart |
 | `--buffer-size <size>` | Override download buffer size (e.g., `256K`, `1M`) |
 | `--dump <kinds>` | Debug: `headers`, `bodies`, `auth` (comma-separated). Prints to stderr |
+
+A global filter the CLI cannot read ends any command with exit 5 before it connects: a `--min-age`, `--max-age`, `--min-size` or `--max-size` value that does not parse, an `--include` or `--exclude-global` pattern that is not a valid glob, or an `--include-from` or `--exclude-from` file that cannot be read or holds an invalid pattern. A dropped filter would widen what a command touches (`rm -rf --max-age=-1d` would otherwise delete every file), so the run is refused instead.
 
 ---
 
@@ -2563,7 +2569,7 @@ given. See [MULTI-USER.md](./MULTI-USER.md) for the partition model.
 | 2 | Not found |
 | 3 | Permission denied |
 | 4 | Transfer failed / partial |
-| 5 | Invalid config / usage error. Also, when a command transfers one file, a file larger than the provider accepts (a per-file size limit, as on OpenDrive's free plan) or a full storage quota or plan limit (WebDAV 507: storage full or maximum number of files): the same upload fails again, so it shares the code `--retries` does not repeat. Inside `sync` or a recursive `put` such a refusal is recorded as that file's error, and the command exits 4 |
+| 5 | Invalid config / usage error, including a global filter that cannot be read or parsed (see [Global Flags](#global-flags)), which ends any command before it connects. Also, when a command transfers one file, a file larger than the provider accepts (a per-file size limit, as on OpenDrive's free plan) or a full storage quota or plan limit (WebDAV 507: storage full or maximum number of files): the same upload fails again, so it shares the code `--retries` does not repeat. Inside `sync` or a recursive `put` such a refusal is recorded as that file's error, and the command exits 4 |
 | 6 | Authentication failed (credentials refused, or the server's host key rejected) |
 | 7 | Not supported |
 | 8 | Timeout or transfer-budget stop, with command-specific outcomes. A SITE reply timeout can follow a command the server applied: verify before retrying a mutation. On sync, a timeout that fails a transfer reports 4; the budget stop reports 8. JSON `over_budget` counts skipped files and can be absent at the exact budget, so inspect the configured limits |

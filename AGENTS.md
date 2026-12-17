@@ -264,7 +264,7 @@ aeroftp-cli ls --profile "Server" / --json 2>/dev/null | jq '.entries[].name'
 | 2 | Not found | Check path spelling |
 | 3 | Permission denied | Report to user |
 | 4 | Transfer failed or partial | Read the JSON `status` and errors before retrying: a partial run can also mean a scan did not read the whole tree |
-| 5 | Invalid usage | Fix command syntax (an invalid `--exclude` pattern or `--multi-thread-cutoff` value is one). Also a file over the provider's per-file size limit: do not retry the same file |
+| 5 | Invalid usage | Fix command syntax (an invalid `--exclude` pattern or `--multi-thread-cutoff` value is one). A global filter that cannot be read or parsed (`--min-age`, `--max-age`, `--min-size`, `--max-size`, `--include-from`, `--exclude-from`) ends any command with 5 before it connects. Also a file over the provider's per-file size limit: do not retry the same file |
 | 6 | Auth failed | Ask user to re-authorize |
 | 7 | Not supported | Use alternative approach |
 | 8 | Timeout or transfer-budget stop; inspect command outcome | Check configured limits. A SITE reply timeout can leave a mutation applied: verify before retrying. Sync `over_budget` counts skipped files; an exact-budget stop can omit it |

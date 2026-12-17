@@ -1,7 +1,7 @@
 # AeroFTP Protocol Features Matrix
 
-> Last Updated: 4 November 2026
-> Version: v4.2.6
+> Last Updated: 17 December 2026
+> Version: v4.2.9
 >
 > **Note**: AeroFTP organizes integrations on three tiers:
 >
@@ -16,6 +16,8 @@
 ## Opening AeroFTP from a link (URL handlers)
 
 AeroFTP can register itself as the handler for these schemes: `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3`. When the operating system hands AeroFTP a link for one of them, AeroFTP does not connect silently: it shows a confirmation first, and nothing is connected or saved until you approve it there. A password or token embedded in the link itself (`scheme://user:password@host/...`) is discarded, never used and never stored, so enter credentials in AeroFTP instead. A saved profile is created from such a link only after you approve it in that confirmation.
+
+Inside the app, File > Connect to URL (`Ctrl+L`), also reachable from the link button in My Servers, opens any supported URL with scheme suggestions and can save it to My Servers. A URL typed there is your own input, so it connects without the operating system handler confirmation. Saving never redirects an existing profile: a URL whose target, start folder, branch or S3 region differs from a saved profile creates a new profile instead.
 
 Accepting a scheme and being the operating system's default handler for it are two separate switches. In Settings, enabling a scheme controls whether AeroFTP accepts links for it at all; making AeroFTP the default handler in the operating system is a separate, explicit action and is not implied by enabling it. A link typed or pasted by you directly on the AeroFTP command line is a trusted local invocation and keeps connecting directly, without the operating system handler confirmation.
 
