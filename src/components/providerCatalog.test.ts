@@ -2,6 +2,8 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, it, expect } from 'vitest';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { CatalogCategoryId } from '../types/catalog';
 import committedCliCatalog from '../../src-tauri/src/cli_catalog.json?raw';
 import readmeRaw from '../../README.md?raw';
@@ -413,5 +415,33 @@ describe('catalog: generic OpenStack Swift entry (Add Service)', () => {
         expect(cli!.protocols).toEqual([
             { label: 'Swift', protocol: 'swift', providerId: null, paid: false, category: 'object-storage', note: null },
         ]);
+    });
+});
+
+describe('README grid logos on light and dark themes', () => {
+    const gridDir = resolve(__dirname, '../../public/icons/providers/grid');
+
+    it('every file a tile names exists', () => {
+        for (const tile of PROVIDER_GRID) {
+            for (const file of [tile.icon, tile.iconLight, tile.iconDark]) {
+                if (file) expect(existsSync(resolve(gridDir, file)), `${tile.logoId}: ${file} is missing`).toBe(true);
+            }
+        }
+    });
+
+    it('a tile with a theme variant is served through <picture>, light file as the fallback', () => {
+        const html = buildProviderGridHtml();
+        for (const tile of PROVIDER_GRID.filter(t => t.iconLight || t.iconDark)) {
+            const dir = 'public/icons/providers/grid/';
+            const dark = `${dir}${tile.iconDark ?? tile.icon}`;
+            const light = `${dir}${tile.iconLight ?? tile.icon}`;
+            expect(html, tile.logoId).toContain(
+                `<picture><source media="(prefers-color-scheme: dark)" srcset="${dark}"><img src="${light}"`,
+            );
+        }
+        // A tile without variants keeps the plain <img>.
+        const plain = PROVIDER_GRID.find(t => !t.iconLight && !t.iconDark)!;
+        expect(html).toContain(`<a href="https://docs.aeroftp.app/${plain.docsPath}"`);
+        expect(html).not.toContain(`<picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/${plain.icon}"><img src="public/icons/providers/grid/${plain.icon}"`);
     });
 });
