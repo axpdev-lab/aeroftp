@@ -258,8 +258,11 @@ def vstring(s: str) -> bytes:
 
 
 class SyntheticWireTests(unittest.TestCase):
-    """Every frozen capture negotiated CF_VARINT_FLIST_FLAGS, so the classic
-    paths and the hard-linked device sequence are built here byte by byte."""
+    """Cases built byte by byte. No frozen capture holds a hard-linked device,
+    so that sequence exists only here. The classic terminator and the
+    unnegotiated preamble also run on the 3.1.3 captures (b1-313-ioerr-dl,
+    every b1-313-*); here they are pinned with their exact values and next
+    to their varint controls."""
 
     @classmethod
     def setUpClass(cls):
