@@ -257,11 +257,12 @@ fn permanent_delete_scope_refused(status: u16, body: &str) -> bool {
 
 /// The reason given when [`permanent_delete_scope_refused`] holds: the item
 /// stays in the Dropbox trash, and what can change that.
-const PERMANENT_DELETE_SCOPE_REFUSED: &str = "Dropbox refused to delete it permanently because \
-     the Dropbox app this profile signs in with does not have the \
-     files.permanent_delete permission; the owner of that app can enable it on \
-     the Permissions tab of the Dropbox App Console and then reconnect the \
-     profile, or empty the trash on dropbox.com";
+const PERMANENT_DELETE_SCOPE_REFUSED: &str = "Dropbox refused to delete it permanently \
+     because the Dropbox app this profile signs in with does not have the \
+     files.permanent_delete permission. If you manage that app, check on its \
+     Permissions tab in the Dropbox App Console whether the permission can be \
+     enabled, then reconnect the profile; otherwise ask whoever manages the app. \
+     Until then you can delete the item from the Dropbox trash on dropbox.com";
 
 /// #397: retries of one throttled trash request (a revision probe, or the
 /// restore call) before its throttle error is returned as it came.
@@ -1353,7 +1354,7 @@ impl DropboxProvider {
             "path": full_path
         });
 
-        let url = format!("{}/files/permanently_delete", API_BASE);
+        let url = format!("{}/files/permanently_delete", self.rpc_api_base());
 
         let response = self
             .client
@@ -3315,6 +3316,61 @@ mod tests {
         assert_eq!(commit["client_modified"], "2021-03-04T05:06:07Z");
         assert_eq!(commit["mode"], "overwrite");
         assert!(commit_arg("/a.txt", None).get("client_modified").is_none());
+    }
+
+    /// `delete_permanent` against a local stand-in for `files/permanently_delete`.
+    async fn permanent_delete_answer(
+        status: u16,
+        body: &'static str,
+    ) -> Result<bool, ProviderError> {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(axum::routing::post(move || async move {
+            (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response()
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = fixture_connected();
+        provider.content_base_override = Some(format!("http://{addr}"));
+        let outcome = provider.delete_permanent("/aeroftp-bench").await;
+        server.abort();
+        outcome
+    }
+
+    /// #368: the plain-text refusal of the app's permission is a reason the
+    /// trash keeps the item (a benchmark prints it as a note), still an error
+    /// for any explicit delete; the token's `missing_scope` keeps its
+    /// reconnect hint, and any other 400 stays the error it was.
+    #[tokio::test]
+    async fn permanent_delete_refused_by_the_app_permission_is_not_supported() {
+        let refused = permanent_delete_answer(
+            400,
+            "Error in call to API function \"files/permanently_delete\": Your app (ID: 1234567) is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'. The owner of the app can enable the scope for the app using the Permissions tab on the App Console.",
+        )
+        .await;
+        match refused {
+            Err(ProviderError::NotSupported(why)) => {
+                assert!(why.contains("Permissions tab"), "{why}");
+                assert!(!why.contains("1234567"), "{why}");
+                assert!(!why.to_lowercase().contains("empty"), "{why}");
+            }
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+        let token = permanent_delete_answer(
+            400,
+            r#"{"error_summary":"missing_scope/","error":{".tag":"missing_scope","required_scope":"files.permanent_delete"}}"#,
+        )
+        .await;
+        assert!(
+            matches!(&token, Err(ProviderError::Other(m)) if m.contains("reconnect")),
+            "{token:?}"
+        );
+        let other = permanent_delete_answer(400, "Error in call to API function: bad path").await;
+        assert!(
+            matches!(&other, Err(ProviderError::Other(m)) if m.contains("Permanent delete failed 400")),
+            "{other:?}"
+        );
+        assert!(matches!(permanent_delete_answer(200, "{}").await, Ok(true)));
     }
 
     #[tokio::test]
