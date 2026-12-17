@@ -54215,15 +54215,11 @@ impl BenchmarkObserver for CliBenchmarkObserver {
                     pb.finish_and_clear();
                 }
             }
-            BenchmarkEvent::TrashPurged { path } => {
-                if self.show {
-                    eprintln!(
-                        "{} trash purge: {} hard-deleted",
-                        benchmark_elapsed_stamp(self.started),
-                        path
-                    );
-                }
-            }
+            // A purge that worked is the expected end of a run and says
+            // nothing (#368, Ehud asked for no trash lines); a trash the
+            // client cannot purge, or a purge that failed, still reaches the
+            // report as a note or an error.
+            BenchmarkEvent::TrashPurged { .. } => {}
             BenchmarkEvent::WaitedForReadable { waited } => {
                 if self.show && waited >= std::time::Duration::from_millis(100) {
                     eprintln!(
