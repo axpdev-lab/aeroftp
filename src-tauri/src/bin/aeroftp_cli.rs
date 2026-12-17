@@ -120,6 +120,119 @@ mod cli_aerovz;
 #[path = "../cli_tui/mod.rs"]
 mod cli_tui;
 
+// ── Live benchmark line (#368) ─────────────────────────────────────
+
+/// The live line a running benchmark keeps under its output: registered by
+/// [`start_benchmark_live`] for the run and gone when its guard drops.
+static LIVE_LINE: Mutex<Option<Arc<BenchmarkLiveLine>>> = Mutex::new(None);
+
+thread_local! {
+    /// Set while a write runs inside [`with_live_suspended`], so a write made
+    /// while formatting another one does not suspend the line a second time.
+    static IN_LIVE_SUSPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `write` with the live line taken off the terminal, then draw it again
+/// under what was written. Every line this binary prints goes through it
+/// (the `println!` and `eprintln!` below), so a benchmark's live line never
+/// lands between two lines of output nor erases one when it redraws.
+fn with_live_suspended<R>(write: impl FnOnce() -> R) -> R {
+    if IN_LIVE_SUSPEND.with(|inside| inside.get()) {
+        return write();
+    }
+    let live = LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match live {
+        Some(live) => live.multi.suspend(|| {
+            IN_LIVE_SUSPEND.with(|inside| inside.set(true));
+            let out = write();
+            IN_LIVE_SUSPEND.with(|inside| inside.set(false));
+            out
+        }),
+        None => write(),
+    }
+}
+
+// Every `println!` and `eprintln!` of this file below this point (not of the
+// modules declared above) goes around the live benchmark line.
+macro_rules! println {
+    ($($arg:tt)*) => {
+        crate::with_live_suspended(|| ::std::println!($($arg)*))
+    };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        crate::with_live_suspended(|| ::std::eprintln!($($arg)*))
+    };
+}
+
+/// A benchmark's live stopwatch: one line at the bottom of the terminal,
+/// from 0s when the first profile starts, ticking every second whether or not
+/// anything else happens (#368, Ehud). Progress bars of the run are drawn
+/// above it, in the same [`MultiProgress`].
+struct BenchmarkLiveLine {
+    multi: MultiProgress,
+    ticker: ProgressBar,
+}
+
+/// The text of the live line after `elapsed`.
+fn benchmark_live_text(elapsed: Duration) -> String {
+    let elapsed = Duration::from_secs(elapsed.as_secs());
+    let text = if elapsed.as_secs() < 10 {
+        format!("{}s", elapsed.as_secs())
+    } else {
+        format_benchmark_duration(elapsed)
+    };
+    format!("Elapsed {text}")
+}
+
+/// Ends the live line of a run when dropped: on success, on an error return
+/// and on Ctrl+C alike.
+struct BenchmarkLiveGuard(Option<Arc<BenchmarkLiveLine>>);
+
+impl Drop for BenchmarkLiveGuard {
+    fn drop(&mut self) {
+        if let Some(live) = self.0.take() {
+            *LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            live.ticker.finish_and_clear();
+        }
+    }
+}
+
+/// Show the live line from `started` when `enabled` (text output, not
+/// `--quiet`) and stderr is a terminal; nothing otherwise, so JSON, quiet
+/// and redirected runs never animate.
+fn start_benchmark_live(enabled: bool, started: Instant) -> BenchmarkLiveGuard {
+    if !enabled || !io::stderr().is_terminal() {
+        return BenchmarkLiveGuard(None);
+    }
+    let multi = MultiProgress::new();
+    let ticker = multi.add(ProgressBar::new_spinner());
+    let style = ProgressStyle::with_template("{stamp}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .with_key(
+            "stamp",
+            move |_: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                let _ = w.write_str(&benchmark_live_text(started.elapsed()));
+            },
+        );
+    ticker.set_style(style);
+    ticker.tick();
+    ticker.enable_steady_tick(Duration::from_secs(1));
+    let live = Arc::new(BenchmarkLiveLine { multi, ticker });
+    *LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(live.clone());
+    BenchmarkLiveGuard(Some(live))
+}
+
+/// `bar` drawn above the live line when a benchmark shows one, as is
+/// otherwise.
+fn attach_to_benchmark_live(bar: ProgressBar) -> ProgressBar {
+    let live = LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match live {
+        Some(live) if !bar.is_hidden() => live.multi.insert_before(&live.ticker, bar),
+        _ => bar,
+    }
+}
+
 // ── CLI Argument Parsing ───────────────────────────────────────────
 
 /// The URL schemes help and error texts list: the launch table the desktop
@@ -7750,7 +7863,7 @@ fn render_pending_warnings(format: OutputFormat) {
     use std::io::Write;
     let mut stderr = std::io::stderr();
     for warning in ftp_client_gui_lib::providers::take_warnings() {
-        let warning = if REDACT_ERRORS.load(Ordering::Relaxed) {
+        let warning = if redacting_errors() {
             community_benchmark::benchmark_redact_text(&warning)
         } else {
             warning
@@ -7774,11 +7887,33 @@ fn cli_error_json(msg: &str, code: i32) -> String {
 /// before any report included, go out with provider URLs and ids redacted,
 /// like the report itself (#368). Other commands print errors whole, so a
 /// user debugging a server still sees the URL that failed.
-static REDACT_ERRORS: AtomicBool = AtomicBool::new(false);
+static REDACT_ERRORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Turns [`REDACT_ERRORS`] on for as long as it lives: a benchmark command
+/// holds one, so the redaction ends with the command and is never left on
+/// for whatever the process does next.
+struct RedactErrorsGuard;
+
+impl RedactErrorsGuard {
+    fn new() -> Self {
+        REDACT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        RedactErrorsGuard
+    }
+}
+
+impl Drop for RedactErrorsGuard {
+    fn drop(&mut self) {
+        REDACT_ERRORS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn redacting_errors() -> bool {
+    REDACT_ERRORS.load(Ordering::Relaxed) > 0
+}
 
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
     let redacted;
-    let msg = if REDACT_ERRORS.load(Ordering::Relaxed) {
+    let msg = if redacting_errors() {
         redacted = community_benchmark::benchmark_redact_text(msg);
         redacted.as_str()
     } else {
@@ -9793,7 +9928,7 @@ fn many_files_progress_bar(label: &str, total: u64, show: bool) -> ProgressBar {
             .progress_chars("━╸─"),
     );
     pb.set_message(label.to_string());
-    pb
+    attach_to_benchmark_live(pb)
 }
 
 /// Minimum single-file payload that gets a byte progress bar in the benchmark
@@ -9822,7 +9957,7 @@ fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> Pr
             .progress_chars("━╸─"),
     );
     pb.set_message(label.to_string());
-    pb
+    attach_to_benchmark_live(pb)
 }
 
 fn create_spinner(msg: &str) -> ProgressBar {
@@ -13556,9 +13691,12 @@ fn warn_url_secret() {
 /// The secret typed at the terminal, or none when there is no terminal.
 fn prompt_secret() -> Result<String, String> {
     if std::io::stdin().is_terminal() {
-        eprint!("Password: ");
-        let _ = io::stderr().flush();
-        return rpassword::read_password().map_err(|e| format!("Failed to read password: {}", e));
+        // A benchmark's live line stays off the terminal while it waits.
+        return with_live_suspended(|| {
+            eprint!("Password: ");
+            let _ = io::stderr().flush();
+            rpassword::read_password().map_err(|e| format!("Failed to read password: {}", e))
+        });
     }
     Ok(String::new())
 }
@@ -54108,30 +54246,6 @@ fn format_benchmark_duration(duration: std::time::Duration) -> String {
     }
 }
 
-static BENCHMARK_STARTED: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
-
-/// When this benchmark started measuring: fixed by [`benchmark_clock_start`],
-/// else by the first call, so a comparison and each profile it runs share one
-/// clock.
-fn benchmark_clock() -> std::time::Instant {
-    *BENCHMARK_STARTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(std::time::Instant::now)
-}
-
-/// Start the benchmark clock now. A comparison calls it once its first
-/// profile is about to run, after the vault unlock, the profile picker, the
-/// first public IP check and the mode resolution, so neither the stamps nor
-/// `Total time` carry the time spent there (#368: the first stamp read
-/// `[5m 33s]`).
-fn benchmark_clock_start() -> std::time::Instant {
-    let now = std::time::Instant::now();
-    *BENCHMARK_STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
-    now
-}
-
 /// The stopwatch at the head of each progress line (#368, Ehud): the time
 /// since the benchmark command started, in whole seconds.
 fn benchmark_elapsed_stamp(started: std::time::Instant) -> String {
@@ -54154,10 +54268,10 @@ struct CliBenchmarkObserver {
 }
 
 impl CliBenchmarkObserver {
-    fn new(show: bool) -> Self {
+    fn new(show: bool, started: std::time::Instant) -> Self {
         Self {
             show,
-            started: benchmark_clock(),
+            started,
             bytes_bar: std::sync::Mutex::new(None),
             batch_bar: std::sync::Mutex::new(None),
         }
@@ -54325,6 +54439,9 @@ async fn cmd_benchmark(
     // file write and text printing are skipped, leaving the caller to render a
     // combined comparison. None for an ordinary single-profile run.
     compare_label: Option<&str>,
+    // The instant a comparison's first profile started, which its stamps and
+    // its live line count from; `None` for a single run, which starts its own.
+    sweep_started: Option<std::time::Instant>,
     out: Option<&std::cell::RefCell<Vec<(String, BenchmarkReport)>>>,
     // `--all-protocols` fan-out (issue #277 B4): the profile to connect is
     // synthesized in memory for the sibling modes of a multi-protocol account,
@@ -54340,14 +54457,7 @@ async fn cmd_benchmark(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    REDACT_ERRORS.store(true, Ordering::Relaxed);
-    // A single run unlocks the vault before its clock starts, so the master
-    // password prompt is not timed; in a comparison the vault is already open
-    // and the clock already runs.
-    if compare_label.is_none() && cli.profile.is_some() {
-        let _ = open_vault(cli);
-    }
-    let started = benchmark_clock();
+    let _redact = RedactErrorsGuard::new();
     // Warnings a previous profile left unclaimed (it stopped before its
     // report) are shown now, next to it, so they never land in this
     // profile's report.
@@ -54400,6 +54510,21 @@ async fn cmd_benchmark(
     };
 
     let show = !cli.quiet && matches!(format, OutputFormat::Text);
+    // The clock starts when the run does (#368: the first stamp read
+    // `[5m 33s]`): a comparison passes the instant its first profile started;
+    // a single run starts it here, once its options are valid and the vault
+    // is open, so the master password prompt is not timed.
+    let (started, _live) = match sweep_started {
+        Some(started) => (started, BenchmarkLiveGuard(None)),
+        None => {
+            if let Err(e) = open_vault(cli) {
+                print_error(format, &format!("cannot open vault: {}", e), 5);
+                return 5;
+            }
+            let started = std::time::Instant::now();
+            (started, start_benchmark_live(show, started))
+        }
+    };
     if matches!(level, BenchmarkLevel::Deep) && !cfg.sizes_bytes.is_empty() && show {
         let total_bytes: u64 =
             cfg.sizes_bytes.iter().sum::<u64>() * (cfg.runs_per_size + cfg.warmup_runs) as u64;
@@ -54501,7 +54626,7 @@ async fn cmd_benchmark(
         local_endpoint,
         cancel: Some(cancel_token.clone()),
     };
-    let observer = CliBenchmarkObserver::new(show);
+    let observer = CliBenchmarkObserver::new(show, started);
     let outcome =
         community_benchmark::run(provider, initial_path.own_path(), options, &observer).await;
     ctrl_c_watcher.abort();
@@ -55286,7 +55411,7 @@ async fn cmd_benchmark_compare(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    REDACT_ERRORS.store(true, Ordering::Relaxed);
+    let _redact = RedactErrorsGuard::new();
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -55495,7 +55620,14 @@ async fn cmd_benchmark_compare(
         .collect();
     let total_profiles = resolved.iter().filter(|result| result.is_ok()).count();
     let mut run_number = 0;
-    let sweep_started = benchmark_clock_start();
+    // The clock and the live line start with the first profile, after the
+    // vault unlock, the picker, the first public IP check and the mode
+    // resolution (#368: the first stamp read `[5m 33s]`).
+    let sweep_started = std::time::Instant::now();
+    let _live = start_benchmark_live(
+        !cli.quiet && matches!(format, OutputFormat::Text),
+        sweep_started,
+    );
     for (entry, resolved_profile) in plan.iter().zip(resolved) {
         // Ctrl+C stops the sweep too, not only the profile it lands on.
         if cancelled.load(Ordering::Relaxed) {
@@ -55569,6 +55701,7 @@ async fn cmd_benchmark_compare(
             file_count,
             file_size,
             Some(name.as_str()),
+            Some(sweep_started),
             Some(&sink),
             // The saved profile is connected by name as before; only a
             // synthesized sibling mode overrides the lookup.
@@ -84954,6 +85087,7 @@ async fn main() {
                     None,
                     None,
                     None,
+                    None,
                     &cancelled,
                     &cli,
                     format,
@@ -88307,12 +88441,42 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_clock_starts_when_the_first_profile_runs_368() {
-        let _ = benchmark_clock();
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        let started = benchmark_clock_start();
-        assert_eq!(benchmark_clock(), started);
-        assert_eq!(benchmark_elapsed_stamp(started), "[0s]");
+    fn benchmark_live_line_counts_from_zero_and_never_animates_off_a_terminal_368() {
+        // The first frame reads zero, then the format of the stamps.
+        assert_eq!(benchmark_live_text(Duration::ZERO), "Elapsed 0s");
+        assert_eq!(
+            benchmark_live_text(Duration::from_millis(9_900)),
+            "Elapsed 9s"
+        );
+        assert_eq!(
+            benchmark_live_text(Duration::from_secs(333)),
+            "Elapsed 5m 33s"
+        );
+        // Quiet or JSON output registers no line, and a bar stays as it was.
+        let guard = start_benchmark_live(false, Instant::now());
+        assert!(guard.0.is_none());
+        assert!(LIVE_LINE.lock().unwrap().is_none());
+        assert!(attach_to_benchmark_live(ProgressBar::hidden()).is_hidden());
+        // The stamps of a run count from the instant it was given, not from
+        // when the command started: a long setup before it is not timed.
+        let observer = CliBenchmarkObserver::new(true, Instant::now());
+        assert_eq!(benchmark_elapsed_stamp(observer.started), "[0s]");
+    }
+
+    #[test]
+    fn benchmark_error_redaction_ends_with_the_command_368() {
+        assert!(!redacting_errors());
+        {
+            let _outer = RedactErrorsGuard::new();
+            {
+                // A comparison runs each profile through `cmd_benchmark`,
+                // which holds its own guard inside the comparison's.
+                let _inner = RedactErrorsGuard::new();
+                assert!(redacting_errors());
+            }
+            assert!(redacting_errors());
+        }
+        assert!(!redacting_errors());
     }
 
     #[test]
