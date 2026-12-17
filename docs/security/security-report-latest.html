@@ -61,13 +61,13 @@
   <div class="meta">
     Frontend version: <strong>4.2.9</strong> ·
     Backend (src-tauri) version: <strong>4.2.9</strong> ·
-    Generated: 2026-12-17T07:55:15.747Z ·
+    Generated: 2026-12-17T09:57:50.306Z ·
     Host: axpnet-ThinkPad linux-x64
   </div>
 
-  <div class="summary has-findings">
+  <div class="summary all-clean">
     <div>
-      <div class="label">1 open finding(s)</div>
+      <div class="label">No open vulnerabilities</div>
       <div class="muted">38 additional finding(s) suppressed via documented audit.toml rationale</div>
     </div>
   </div>
@@ -94,23 +94,14 @@
         <p class="ok">No vulnerabilities found in production npm dependencies.</p>
       </section>
 
-      <section class="card has-issues">
+      <section class="card clean">
         <header>
           <h2>osv-scanner <span class="muted">(Google OSV DB - includes RustSec, GHSA, CVE)</span></h2>
-          <span class="badge badge-bad">
-            1 open · 38 suppressed findings
+          <span class="badge badge-ok">
+            0 open · 38 suppressed findings
           </span>
         </header>
-        <p class="muted">Open findings are advisories not yet present in <a href="../../src-tauri/.cargo/audit.toml">src-tauri/.cargo/audit.toml</a>. Review and either bump the dependency or add a justified suppression.</p>
-             <table><thead><tr><th>Ecosystem</th><th>Package</th><th>ID</th><th>CVSS</th><th>Fixed in</th><th>Summary</th></tr></thead><tbody>
-      <tr class="sev-info">
-        <td>npm</td>
-        <td>semver <span class="muted">7.8.1</span><br><span class="muted">package-lock.json</span></td>
-        <td><a href="https://osv.dev/vulnerability/GHSA-rfgr-cjwv-66j6" target="_blank" rel="noopener">GHSA-rfgr-cjwv-66j6</a></td>
-        <td>CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H</td>
-        <td>5.7.3</td>
-        <td>node-semver has Regular Expression Denial of Service (ReDoS) in range parsing</td>
-      </tr></tbody></table>
+        <p class="ok">No open findings. All known advisories in scope are documented in the audit.toml suppression list with written rationales.</p>
         <details><summary>Suppressed via <a href="../../src-tauri/.cargo/audit.toml">src-tauri/.cargo/audit.toml</a>: 38 findings (one per package version and advisory, counted once across lockfiles) - documented rationale required</summary>
               <table><thead><tr><th>Ecosystem</th><th>Package</th><th>ID</th><th>CVSS</th><th>Fixed in</th><th>Summary</th></tr></thead><tbody>
       <tr class="sev-info">
