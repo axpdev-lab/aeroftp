@@ -23,7 +23,7 @@ that tool's own config format can express it.
   can express them.
 - **Some AeroFTP-native providers have no external bridge at all** and
   round-trip only through AeroFTP's own `.aeroftp` export: aerocloud, 4shared,
-  kDrive, GitHub, GitLab, Immich, Twake and Uploadcare, which no other tool
+  GitHub, GitLab, Immich, Twake and Uploadcare, which no other tool
   speaks, and FileLu, whose rclone backend needs a different key (see the asymmetries below). Proton Drive can bridge a recoverable native session.
 
 ## Transfer protocols (all 15 tools)
@@ -107,6 +107,7 @@ rclone access (the free plan answers 402).
 | Yandex Disk     | IE | yandex     | OAuth token (AeroFTP-persisted); refreshes on rclone's first use |
 | Zoho WorkDrive  | IE | zoho       | OAuth token + region + root folder id (a profile without the root folder id is skipped) |
 | Drime           | IE | drime      | API token (default workspace; a remote pinned to a workspace or root folder id is not imported) |
+| kDrive          | IE | kdrive     | API token + drive ID (rclone 1.76.0 or newer, explicit `root_folder_id = 1`, the whole drive) |
 | Cloudinary      | IE | cloudinary | cloud name + API key + API secret (api.cloudinary.com; a remote on a regional `upload_prefix` is not imported) |
 | Proton Drive    | IE | protondrive | Native mode: cached UID, access/refresh tokens and key password; unsigned native profiles and official CLI profiles are skipped on export |
 | ImageKit        | IE | imagekit   | URL endpoint + public key + private key (a profile created in the app has no public key and is skipped on export) |
@@ -118,7 +119,7 @@ way: an importer reads whatever connection types it recognizes in the file.)
 
 | Tool | Exportable protocols |
 |-----|----------------------|
-| rclone | FTP, FTPS, SFTP, WebDAV, S3, MEGA, Internxt, Azure, Swift, Koofr, Jottacloud, Filen, Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex, Zoho WorkDrive, OpenDrive, Backblaze B2, Drime, Cloudinary, ImageKit, Proton Drive |
+| rclone | FTP, FTPS, SFTP, WebDAV, S3, MEGA, Internxt, Azure, Swift, Koofr, Jottacloud, Filen, Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex, Zoho WorkDrive, OpenDrive, Backblaze B2, Drime, kDrive, Cloudinary, ImageKit, Proton Drive |
 | WinSCP | FTP, FTPS, SFTP, WebDAV, S3 |
 | FileZilla | FTP, FTPS, SFTP, S3 |
 | Cyberduck | FTP, FTPS, SFTP, WebDAV, S3 |
@@ -146,6 +147,13 @@ way: an importer reads whatever connection types it recognizes in the file.)
   are: rclone does not obscure these fields. ImageKit also needs the account
   public key, which AeroFTP never uses: only a profile imported from rclone
   holds it, and one created in the app is skipped on export with that reason.
+- **kDrive** uses the native API through rclone 1.76.0 or newer. The bridge
+  writes the drive ID, `root_folder_id = 1` for the whole drive, and the static
+  API token in rclone's JSON format. A separate alias carries the profile's
+  start folder. rclone defaults to Private when the root ID is blank. Import
+  requires the explicit root ID `1`, the default Infomaniak API endpoint, and
+  a static Bearer token. OAuth sessions and other roots or endpoints are
+  reported as skipped.
 - **FileLu** has a rclone backend that needs the FileLu Rclone key (`RC_...`), a different key from the Developer API key AeroFTP holds: export skips a FileLu profile and import skips a `filelu` remote, each with that reason.
 - **Proton Drive** imports `protondrive` remotes into native mode and exports a native profile only when its session can be recovered from the unlocked vault. The bridge carries the cached UID, access token, refresh token and key password; it does not need or export the account password. A native profile without a saved session is skipped with a sign-in instruction. Profiles using the official Proton Drive CLI are skipped because that CLI owns its session. Existing AeroFTP profiles without an explicit mode retain CLI behavior. Treat an exported native session as a secret and encrypt the destination configuration.
 - **FileZilla** 3.72 stores a site's active/passive override as `data_mode_override`. Default-mode sites follow global `Use Pasv mode` (default `1`): global active mode produces the same per-site warning as an explicit active override, while explicit passive remains unchanged. A recognized generic proxy (`Proxy type` 1..=4: HTTP CONNECT, SOCKS5, SOCKS4, or SSH) forces passive mode in FileZilla and suppresses the separate FTP proxy warning, so it produces one file-level generic proxy warning without a false active-mode or FTP-proxy warning. An unknown generic `Proxy type` warns as unknown without suppressing active-FTP or FTP-proxy warnings. Explicit passive sites match AeroFTP's passive-only FTP; default-mode FTP sites in FileZilla can still fall back to active mode when `Allow transfermode fallback` (default `1`) is enabled and PASV/EPSV fails, which AeroFTP does not reproduce. Active-mode sites still import with a warning that AeroFTP supports passive FTP only. Site `Protocol` follows FileZilla's `ServerProtocol` numbering: `6` is plain FTP only (imported with `tlsMode` `none`) and `7` is S3, on import and export, with S3 `<RemoteDir>` mapped into `options.bucket` and `initialPath` (preserving exact prefix separators). FileZilla exports from AeroFTP releases up to v4.2.7 that wrote S3 as `Protocol=6` under `<FileZilla3 version="3.67.1" platform="*">` without native FileZilla site fields are recovered as S3 with `RemoteDir` kept as the start path and a warning to set the bucket name before connecting (those older exports did not write `options.bucket`). A standalone, unreadable, oversized, empty or truncated `filezilla.xml` produces one conditional file-level warning for proxy state and, where default-mode FTP sites exist, the unread global transfer mode. A `sitemanager.xml` that is malformed or ends before its closing tag imports the sites read before the break, with a file-level warning that later sites were not imported. Export writes `<RemoteDir>` in FileZilla's `CServerPath::GetSafePath()` format, in the server type and segments FileZilla's own path parser would store (no empty segment for FTP/SFTP, `X:\` paths as DOS), with lengths counted the way FileZilla on the exporting OS counts them (UTF-16 units on Windows); a relative start path, a path containing `..` segments, and an S3 profile without a bucket, are exported without a `<RemoteDir>`. Import decodes every FileZilla server type, accepts lengths counted by either the Windows or the macOS/Linux build, and still reads plain paths. Site-specific bookmarks inside a site are not imported and no longer replace the site's name or start directory.

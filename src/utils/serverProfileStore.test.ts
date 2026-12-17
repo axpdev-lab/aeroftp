@@ -83,6 +83,16 @@ describe('storeSavedServerProfiles', () => {
         );
     });
 
+    it('sends a duplicated Jianguoyun profile to the backend with its dav answer under the new id (review on #1712, N1)', async () => {
+        const copy = sampleProfile({ id: 'srv_copy', name: 'dav (copy)', protocol: 'webdav', providerId: 'jianguoyun', jianguoyunDavFolder: 'present' } as Partial<ServerProfile>);
+        // The backend answers with the list it stored.
+        mockInvoke.mockImplementationOnce(async (_cmd: string, args: { profiles: ServerProfile[] }) => args.profiles);
+        const stored = await storeSavedServerProfiles([sampleProfile(), copy], false, 7, 'rev-1');
+        const sent = (mockInvoke.mock.calls[0][1] as { profiles: ServerProfile[] }).profiles;
+        expect(sent.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+        expect(stored.find(p => p.id === 'srv_copy')?.jianguoyunDavFolder).toBe('present');
+    });
+
     it('dispatches PROFILES_CHANGED_EVENT after a successful write', async () => {
         mockInvoke.mockResolvedValueOnce(undefined);
         const handler = vi.fn();
@@ -310,6 +320,31 @@ describe('loadSavedServerProfilesStrict', () => {
         mockInvoke.mockRejectedValueOnce(boom);
 
         await expect(loadSavedServerProfilesStrict()).rejects.toBe(boom);
+    });
+
+    it('keeps the Jianguoyun folder as written when the store cannot answer a settle', async () => {
+        // The settle callers in App read through this reader: an unreachable
+        // partition with an empty legacy store must reach the resolver as an
+        // unreadable list (folder kept), never as a list the profile is
+        // missing from, which would strip /dav on an uncertain answer.
+        const { resolveSavedKeepWritten } = await import('./legacyStartFolder');
+        const deps = (loadProfiles: () => Promise<ServerProfile[]>) => ({
+            settle: async () => false,
+            loadProfiles,
+            endpoint: { host: 'dav.jianguoyun.com/dav', port: 443, scheme: null, username: 'alice', anonymous: false },
+            account: { before: 0, now: () => 0 },
+        });
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfilesStrict))).resolves.toBe(true);
+        // Control: the plain reader answers [] to the same sequence, and the
+        // resolver then follows the probe answer as for a removed profile.
+        mockInvoke.mockReset();
+        mockInvoke
+            .mockRejectedValueOnce(new Error('STORE_NOT_READY'))
+            .mockRejectedValueOnce(new Error('not found'));
+        await expect(resolveSavedKeepWritten('srv_1', deps(loadSavedServerProfiles))).resolves.toBe(false);
     });
 });
 

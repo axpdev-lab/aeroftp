@@ -1,6 +1,6 @@
 # AeroFTP Privacy Policy
 
-*Last updated: 2026-12-05*
+*Last updated: 2026-12-17*
 
 ## Overview
 
@@ -36,6 +36,8 @@ It is stored under the service name `com.aeroftp.AeroFTP`. That name is delibera
 - **Windows**: in Credential Manager, under Windows Credentials, where each entry is listed as its account name followed by `.com.aeroftp.AeroFTP`, for example `vault-passphrase.com.aeroftp.AeroFTP`.
 
 If the vault is protected by a master password instead, nothing is kept in the keyring: the key is stored encrypted inside the data directory and is removed along with it.
+
+The link handler choice is also kept outside those directories. When you use Make default in Settings > File associations, the operating system records AeroFTP as the handler for that link scheme in its own settings: on Linux through `xdg-mime`, in your `mimeapps.list` (an AppImage also gets its own desktop entry in `~/.local/share/applications/`); on macOS in LaunchServices; on Windows as the choice you confirm in the Default apps page that AeroFTP opens (the portable build also registers itself as a candidate under `HKEY_CURRENT_USER`). Removing the data directories does not undo it. To undo it, choose another application for the scheme in your system's default-apps settings (on Linux, for example, `xdg-mime default <other-app>.desktop x-scheme-handler/sftp`). Turning a scheme off in Settings > File associations makes AeroFTP refuse its links, but leaves the operating system's choice in place.
 
 ## External Connections
 

@@ -22,6 +22,7 @@
 import React, { useState, useRef, useCallback, useEffect, useLayoutEffect } from 'react';
 import { CropRect } from '../types';
 import { useI18n } from '../../../i18n';
+import { isLockScreenShown } from '../../../hooks/useGuardedClose';
 
 interface CropOverlayProps {
     imageRef: React.RefObject<HTMLImageElement | null>;
@@ -286,6 +287,8 @@ export const CropOverlay: React.FC<CropOverlayProps> = ({ imageRef, aspectRatio,
     // sees them: there Escape closes the whole preview.
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
+            // Keys typed on a lock screen's unlock form are not for the viewer behind it.
+            if (isLockScreenShown()) return;
             if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();

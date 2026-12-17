@@ -33,16 +33,16 @@ describe('the native menu follows the language', () => {
     it('offers Connect to URL in both native File menu builders, wired to the dialog', () => {
         // Each builder's own source slice carries the item, with the same id
         // the menu-event handler switches on: the localized rebuild builder
-        // and the plain-English fallback inside run() (the accelerator table
+        // and the plain-English fallback inside boot_app() (the accelerator table
         // and its lookup are checked separately below).
         const fnBody = (name: string) => {
             const start = libRs.indexOf(`fn ${name}(`);
             return libRs.slice(start, libRs.indexOf('\n}\n', start));
         };
         const rebuild = fnBody('rebuild_menu_on_main');
-        const run = fnBody('run');
+        const boot = fnBody('boot_app');
         expect(rebuild).toContain('"connect_url",');
-        expect(run).toContain('"connect_url",');
+        expect(boot).toContain('"connect_url",');
         // The accelerator table binds it to CmdOrCtrl+L exactly once there.
         expect(libRs).toContain('("connect_url", "CmdOrCtrl+L")');
         expect(appSource).toContain("case 'connect_url':");
@@ -71,8 +71,11 @@ describe('the native menu follows the language', () => {
         // Settings may ask for the bar before the menu exists; the startup
         // sequence applies the stored choice instead of always removing it.
         expect(fnBody('toggle_menu_bar')).toMatch(/MAIN_MENU_BAR_VISIBLE\.store\(visible,/);
-        expect(fnBody('finish_startup')).toMatch(
+        // Step 4 of the startup, shared with the rebuild of a closed main
+        // window, applies it; the startup goes through it.
+        expect(fnBody('present_main_window')).toMatch(
             /if !MAIN_MENU_BAR_VISIBLE\.load\([^)]*\) \{\s*let _ = main_window\.remove_menu\(\);/,
         );
+        expect(fnBody('finish_startup')).toMatch(/present_main_window\(&main_window,/);
     });
 });

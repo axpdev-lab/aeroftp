@@ -1,7 +1,7 @@
 # AeroFTP Protocol Features Matrix
 
-> Last Updated: 4 November 2026
-> Version: v4.2.6
+> Last Updated: 17 December 2026
+> Version: v4.2.9
 >
 > **Note**: AeroFTP organizes integrations on three tiers:
 >
@@ -10,6 +10,18 @@
 > 3. **54 pre-configured presets** in the Discover catalog, generated into [`PROVIDER-INVENTORY.json`](PROVIDER-INVENTORY.json): S3-compatible (Amazon S3, Google Cloud Storage, Cloudflare R2, Backblaze B2 S3, Wasabi, DigitalOcean Spaces, IDrive e2, Filebase, Tigris, Fastly Object Storage, Coritan Object Storage, Neon Object Storage, MEGA S4, FileLu S5, Filen Desktop S3, Storj, S3Drive, Quotaless, MinIO, Oracle Cloud, Alibaba OSS, Tencent COS, Yandex Object Storage, IBM Cloud Object Storage), WebDAV-compatible (Nextcloud, TAB.DIGITAL, Felicloud, Murena Workspace, Seafile, InfiniCLOUD, CloudMe, DriveHQ, Jianguoyun, Mail.ru Cloud, Koofr WebDAV, FileLu WebDAV, Yandex Disk WebDAV, OpenDrive WebDAV, pCloud WebDAV, 4shared WebDAV, Quotaless WebDAV, MEGAcmd WebDAV, Filen Desktop WebDAV, Puter, LifetimeCloud), FTP, FTPS and SFTP (Hetzner Storage Box, SourceForge, FileLu FTP, FileLu FTPS), MEGA, Blomp (Swift) and the media services (Cloudinary, ImageKit, Uploadcare).
 >
 > The feature matrix tables below cover the core production set. SCP capabilities and server requirements are detailed in the dedicated section below. GitHub, GitLab, Immich, ImageKit, Uploadcare, and Cloudinary have repository / media-specific semantics and are documented inline in their dedicated sections.
+
+---
+
+## Opening AeroFTP from a link (URL handlers)
+
+AeroFTP can register itself as the handler for these schemes: `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3`. When the operating system hands AeroFTP a link for one of them, AeroFTP does not connect silently: it shows a confirmation first, and nothing is connected or saved until you approve it there. A password or token embedded in the link itself (`scheme://user:password@host/...`) is discarded, never used and never stored, so enter credentials in AeroFTP instead. A saved profile is created from such a link only after you approve it in that confirmation.
+
+Inside the app, File > Connect to URL (`Ctrl+L`), also reachable from the link button in My Servers, opens any supported URL with scheme suggestions and can save it to My Servers. A URL typed there is your own input, so it connects without the operating system handler confirmation. Saving never redirects an existing profile: a URL whose target, start folder, branch or S3 region differs from a saved profile creates a new profile instead.
+
+Accepting a scheme and being the operating system's default handler for it are two separate switches. In Settings, enabling a scheme controls whether AeroFTP accepts links for it at all; making AeroFTP the default handler in the operating system is a separate, explicit action and is not implied by enabling it. A link typed or pasted by you directly on the AeroFTP command line is a trusted local invocation and keeps connecting directly, without the operating system handler confirmation.
+
+The operating system invokes the handler as `aeroftp --url-handler <URL>`; on Linux the packaged desktop entry passes opened files and links as `aeroftp --desktop-open %U`. Third-party packages that rewrite the desktop entry or the handler registration must preserve that flag exactly: an invocation without it, or with extra options inserted, is not treated as an operating system handler invocation.
 
 ---
 

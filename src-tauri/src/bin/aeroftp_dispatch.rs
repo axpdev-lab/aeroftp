@@ -133,6 +133,23 @@ mod tests {
             (vec!["aeroftp", "ls", "ftp://h"], DispatchRoute::Cli),
             (vec!["aeroftp", "--autostart"], DispatchRoute::Gui),
             (
+                vec!["aeroftp", "--url-handler", "ftp://host/path"],
+                DispatchRoute::Gui,
+            ),
+            (
+                vec!["aeroftp", "--url-handler", "s3://bucket/path"],
+                DispatchRoute::Gui,
+            ),
+            (vec!["aeroftp", "--desktop-open"], DispatchRoute::Gui),
+            (
+                vec!["aeroftp", "--desktop-open", "ftp://host/path"],
+                DispatchRoute::Gui,
+            ),
+            (
+                vec!["aeroftp", "--desktop-open", "/tmp/x.aerovault"],
+                DispatchRoute::Gui,
+            ),
+            (
                 vec!["aeroftp", "--post-update-cleanup", "C:\\old.exe"],
                 DispatchRoute::Gui,
             ),

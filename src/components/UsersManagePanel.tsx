@@ -59,6 +59,7 @@ import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { useTakeFocus } from '../hooks/useTakeFocus';
+import { useEscapeClose } from '../hooks/useEscapeClose';
 import { useInFlight } from '../hooks/useInFlight';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 
@@ -252,14 +253,13 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
     useTakeFocus(panelRef, isOpen);
     useTakeFocus(avatarEditorRef, isOpen && avatarEditingUser !== null);
 
-    React.useEffect(() => {
-        if (!isOpen) return;
-        const handleKey = (event: KeyboardEvent) => {
-            if (event.key === 'Escape') guarded.requestClose();
-        };
-        window.addEventListener('keydown', handleKey);
-        return () => window.removeEventListener('keydown', handleKey);
-    }, [isOpen, guarded.requestClose]);
+    // Escape closes the panel, and the avatar editor over it, from their own
+    // elements, so nothing behind them (or behind the account lock screen the
+    // panel can open on) sees it; see useEscapeClose.
+    const onPanelKeyDown = useEscapeClose(panelRef, guarded.requestClose, isOpen);
+    const onAvatarEditorKeyDown = useEscapeClose(avatarEditorRef, () => {
+        if (!avatarSaving) setAvatarEditingUser(null);
+    }, isOpen && avatarEditingUser !== null);
 
     // Closing drops what was typed (the user discarded it, or nothing was
     // typed): the panel stays mounted, so a reopen must start clean. Work in
@@ -526,7 +526,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
     };
 
     return (
-        <div className="fixed inset-0 z-[80] flex items-start justify-center pt-[7vh]">
+        <div className="fixed inset-0 z-[80] flex items-start justify-center pt-[7vh]" onKeyDown={onPanelKeyDown}>
             <button
                 type="button"
                 aria-label={t('manageUsers.closePanel')}
@@ -1026,7 +1026,7 @@ export const UsersManagePanel: React.FC<UsersManagePanelProps> = ({ isOpen, onCl
                 />
             )}
             {avatarEditingUser && (
-                <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[10vh]">
+                <div className="fixed inset-0 z-[90] flex items-start justify-center pt-[10vh]" onKeyDown={onAvatarEditorKeyDown}>
                     <button
                         type="button"
                         aria-label={t('manageUsers.closeAvatarEditor')}

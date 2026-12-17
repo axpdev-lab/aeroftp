@@ -4,8 +4,12 @@
   Rendered by scripts/build-msix.ps1 at pack time: the VERSION placeholder
   becomes X.Y.Z.0 (the Store requires revision 0) and the ASSOCIATIONS
   placeholder is replaced with src-tauri/msix/associations-generated.xml
-  (generated from src-tauri/installer/association-registry.json, never
-  edited by hand). Identity values come from the Partner Center reservation
+  (generated from src-tauri/installer/association-registry.json and
+  src-tauri/installer/url-schemes.json, never edited by hand). URL handlers
+  use uap3:Extension/uap3:Protocol, so this template must keep the uap3
+  namespace declared and listed in IgnorableNamespaces; the generated fragment
+  repeats the declaration on each element so it also parses on its own.
+  Identity values come from the Partner Center reservation
   (Store ID 9P8MRT623XT5); the Store re-signs the package, so no
   code-signing certificate is needed here.
 -->

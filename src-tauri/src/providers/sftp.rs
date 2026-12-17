@@ -1094,10 +1094,11 @@ impl Handler for SshHandler {
         // is a decision instead of an accident.
         //
         // Every client takes `host_key_certificates` from the default through
-        // `ssh_client_config.rs`. AeroRsync's only `key` override lists
-        // Ed25519, three ECDSA curves and two RSA hashes, every one a plain-key
-        // algorithm. The arm goes live if the shared policy fills that list,
-        // or if a `key` list gains a `*-cert-v01@openssh.com` algorithm.
+        // `ssh_client_config.rs`. AeroRsync's delta leg (`aerorsync_preferred`)
+        // offers a prefix of the shared SFTP host-key list (omitting trailing
+        // `ssh-rsa`), every one a plain-key algorithm. The arm goes live if the
+        // shared policy fills that list, or if a `key` list gains a
+        // `*-cert-v01@openssh.com` algorithm.
         //
         // WHOEVER ENABLES HOST CERTIFICATES MUST COME BACK TO ALL FOUR
         // HANDLERS FIRST. Filling that list makes this arm live, and accepting

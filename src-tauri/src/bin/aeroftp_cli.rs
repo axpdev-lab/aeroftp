@@ -456,18 +456,20 @@ struct Cli {
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    include_from: Option<String>,
+    include_from: Option<PatternFile>,
 
     /// Read exclude patterns from file (one per line, # comments)
     #[arg(
         long,
         global = true,
         hide_short_help = true,
-        help_heading = "Filter options"
+        help_heading = "Filter options",
+        value_parser = parse_pattern_file
     )]
-    exclude_from: Option<String>,
+    exclude_from: Option<PatternFile>,
 
     /// Read file list from file (one path per line). Only listed files are transferred.
     #[arg(
@@ -2679,6 +2681,15 @@ enum Commands {
         /// Files without a known modification time are never deleted. Default: 1h.
         #[arg(long, default_value = "1h")]
         min_age: String,
+        /// Only cancel unfinished large-file uploads at least this old
+        /// (e.g. 30m, 2h, 1d). On Backblaze B2 an upload started with
+        /// b2_start_large_file and never finished keeps billing its parts
+        /// until cancelled; one still running on another machine looks the
+        /// same, so the threshold is deliberately higher than --min-age.
+        /// Uploads without a known start time are reported but never
+        /// cancelled. Default: 24h.
+        #[arg(long, default_value = "24h")]
+        unfinished_min_age: String,
     },
     /// Find duplicate files on a remote by content hash and optionally remove them.
     Dedupe {
@@ -4784,7 +4795,8 @@ const EXPORT_PROFILES_HELP: &str = "Comma-separated profiles to export, each sel
 enum ExportCommands {
     /// Export profiles to rclone.conf format: FTP/FTPS, SFTP, WebDAV, S3,
     /// MEGA, Filen, Internxt, Azure, Swift, Koofr, OpenDrive, Backblaze B2,
-    /// Drime, Cloudinary, ImageKit, Jottacloud, and the OAuth providers
+    /// Drime, kDrive (rclone 1.76.0 or newer, API token), Cloudinary,
+    /// ImageKit, Jottacloud, and the OAuth providers
     /// (Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex Disk, Zoho
     /// WorkDrive) with their token and the client ID that minted it. An
     /// Internxt remote needs one `rclone config reconnect "<remote>:"` before
@@ -7642,6 +7654,14 @@ fn invalid_usage_exit(message: &str) -> ! {
     std::process::exit(5);
 }
 
+/// [`invalid_usage_exit`]'s message and code, returned instead of ending the
+/// process where the caller already hands a code back (the connect path, so a
+/// test can drive it in-process). The process still exits with 5 from `main`.
+fn usage_error_code(message: &str) -> i32 {
+    eprintln!("Error: {message}");
+    5
+}
+
 fn expand_aliases(args: &[String], config: &CliConfigFile) -> Result<Vec<String>, String> {
     let mut expanded = args.to_vec();
     let mut seen = std::collections::HashSet::new();
@@ -7704,6 +7724,8 @@ fn prepare_cli_args(args: Vec<String>) -> Result<Vec<String>, String> {
 }
 
 fn print_json<T: Serialize>(value: &T) {
+    #[cfg(test)]
+    tests::record_printed_json(value);
     match serde_json::to_string_pretty(value) {
         Ok(json) => println!("{}", json),
         Err(e) => eprintln!("Error: failed to serialize JSON: {}", e),
@@ -8533,8 +8555,8 @@ fn sync_effective_exclude_patterns(
 ) -> Result<Vec<String>, i32> {
     let mut patterns = exclude.to_vec();
     patterns.extend(cli.exclude_global.iter().cloned());
-    if let Some(path) = &cli.exclude_from {
-        match load_patterns_from_file(path) {
+    if let Some(file) = &cli.exclude_from {
+        match file.lines.clone() {
             Ok(from_file) => patterns.extend(from_file),
             Err(e) => {
                 print_error(format, &e, 5);
@@ -9266,11 +9288,33 @@ fn parse_age_filter(s: &str) -> Result<u64, String> {
         Some(b'y') => (&s[..s.len() - 1], 31536000u64), // 365 days
         _ => (s, 86400u64),                            // default: days
     };
-    num_str
+    let n = num_str
         .trim()
         .parse::<f64>()
-        .map(|n| (n * multiplier as f64) as u64)
-        .map_err(|e| format!("Invalid duration '{}': {}", s, e))
+        .map_err(|e| format!("Invalid duration '{}': {}", s, e))?;
+    // A negative, infinite or NaN age used to saturate to 0 ("everything is
+    // old enough"), which lets a typo make every recent file or unfinished
+    // upload eligible for removal.
+    if !n.is_finite() || n < 0.0 {
+        return Err(format!(
+            "Invalid duration '{}': must be a finite, non-negative number",
+            s
+        ));
+    }
+    // Round up: a fractional age never shrinks to a smaller one. Rounded
+    // down, `0.5s` or `0.0001h` became 0 ("everything is old enough") and
+    // let `cleanup --force` cancel an upload that had just started.
+    let secs = (n * multiplier as f64).ceil();
+    if secs > i64::MAX as f64 {
+        return Err(format!("Invalid duration '{}': too large", s));
+    }
+    Ok(secs as u64)
+}
+
+/// An age from [`parse_age_filter`] as signed seconds, refused instead of
+/// wrapping negative when it does not fit.
+fn age_secs_as_i64(secs: u64) -> Result<i64, String> {
+    i64::try_from(secs).map_err(|_| format!("duration of {secs} seconds is too large"))
 }
 
 /// Parse a human storage size into bytes for the manual quota override
@@ -9407,28 +9451,121 @@ fn load_patterns_from_file(path: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// A `--include-from` / `--exclude-from` file, read when the command line
+/// is parsed, and only then. Every reader (the filter check, `build_filter`,
+/// the sync excludes) takes these lines: reading the file again drained a
+/// pipe (`--include-from /proc/self/fd/0`) on the first read, so the include
+/// list came back empty and `rm -r` selected every file. A file that cannot
+/// be read keeps its error, which the filter check reports with exit 5.
+#[derive(Clone, Debug, PartialEq)]
+struct PatternFile {
+    path: String,
+    lines: Result<Vec<String>, String>,
+}
+
+impl PatternFile {
+    fn read(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            lines: load_patterns_from_file(path),
+        }
+    }
+}
+
+fn parse_pattern_file(path: &str) -> Result<PatternFile, String> {
+    Ok(PatternFile::read(path))
+}
+
 /// Build a filter function from CLI global flags.
 /// Returns a closure that takes (name, size, modified_timestamp) and returns true if the entry passes.
 /// Filter predicate: (filename, size_bytes, modified_timestamp_secs) -> passes
 type FilterFn = Box<dyn Fn(&str, u64, Option<u64>) -> bool + Send + Sync>;
+
+/// The first global filter value that does not parse, as a message for the
+/// user. `build_filter` drops a filter it cannot parse, and a dropped age,
+/// size or exclude filter widens what a command touches (`rm -rf
+/// --max-age=-1d` would delete every file), so `main` refuses the run first.
+fn invalid_global_filter(cli: &Cli) -> Option<String> {
+    let ages = [("--min-age", &cli.min_age), ("--max-age", &cli.max_age)];
+    for (flag, value) in ages {
+        if let Some(value) = value {
+            if let Err(e) = parse_age_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let sizes = [("--min-size", &cli.min_size), ("--max-size", &cli.max_size)];
+    for (flag, value) in sizes {
+        if let Some(value) = value {
+            if let Err(e) = parse_size_filter(value) {
+                return Some(format!("invalid {flag} '{value}': {e}"));
+            }
+        }
+    }
+    let patterns = [
+        ("--include", &cli.include),
+        ("--exclude-global", &cli.exclude_global),
+    ];
+    for (flag, values) in patterns {
+        for value in values {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}': {e}"));
+            }
+        }
+    }
+    // A pattern file is read the same way `build_filter` reads it: a file
+    // that cannot be read, or a line that is not a glob, would otherwise be
+    // dropped and widen an `rm -r` / `purge` scope the file meant to narrow.
+    let files = [
+        ("--include-from", &cli.include_from),
+        ("--exclude-from", &cli.exclude_from),
+    ];
+    for (flag, file) in files {
+        let Some(PatternFile { path, lines }) = file else {
+            continue;
+        };
+        let lines = match lines {
+            Ok(lines) => lines,
+            Err(e) => return Some(format!("invalid {flag}: {e}")),
+        };
+        // An include list with no pattern builds no include set, and no set
+        // means "everything passes": `rm -r --include-from empty.txt` would
+        // delete the whole tree. An empty exclude list excludes nothing.
+        if flag == "--include-from" && lines.is_empty() && cli.include.is_empty() {
+            return Some(format!(
+                "invalid {flag}: '{path}' holds no pattern, so it would select every file"
+            ));
+        }
+        for value in lines {
+            if let Err(e) = globset::Glob::new(value) {
+                return Some(format!("invalid {flag} pattern '{value}' in '{path}': {e}"));
+            }
+        }
+    }
+    None
+}
 
 fn build_filter(cli: &Cli) -> FilterFn {
     use globset::{Glob, GlobSetBuilder};
 
     // Collect include patterns
     let mut include_patterns = cli.include.clone();
-    if let Some(ref path) = cli.include_from {
-        if let Ok(patterns) = load_patterns_from_file(path) {
-            include_patterns.extend(patterns);
-        }
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.include_from
+    {
+        include_patterns.extend(patterns.iter().cloned());
     }
 
     // Collect exclude patterns (merge global + per-command)
     let mut exclude_patterns = cli.exclude_global.clone();
-    if let Some(ref path) = cli.exclude_from {
-        if let Ok(patterns) = load_patterns_from_file(path) {
-            exclude_patterns.extend(patterns);
-        }
+    if let Some(PatternFile {
+        lines: Ok(patterns),
+        ..
+    }) = &cli.exclude_from
+    {
+        exclude_patterns.extend(patterns.iter().cloned());
     }
 
     // Build glob sets
@@ -9475,12 +9612,12 @@ fn build_filter(cli: &Cli) -> FilterFn {
         .min_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
     let max_age_ts = cli
         .max_age
         .as_ref()
         .and_then(|s| parse_age_filter(s).ok())
-        .map(|secs| now - secs);
+        .map(|secs| now.saturating_sub(secs));
 
     Box::new(move |name: &str, size: u64, modified: Option<u64>| {
         // Include filter: if set, file must match at least one include pattern
@@ -9897,6 +10034,13 @@ struct CliBase {
     /// or a name not there yet. A command given no path acts on it, never on
     /// the folder that holds it (`rm sftp://host/a/b -r` removed all of `/a`).
     url_target: Option<String>,
+    /// The destination digest of the configuration the connection actually
+    /// opened ([`opened_destination`]): provider, login, endpoint and
+    /// collection or bucket, overlay and the settled base, no secret and no
+    /// URL in the clear. Part of the equality, so two connections that read
+    /// the same base path but opened another collection, account or overlay
+    /// are two bases. `None` only on a connection a test seam hands out.
+    destination: Option<String>,
 }
 
 impl CliBase {
@@ -9905,7 +10049,13 @@ impl CliBase {
             path: path.into(),
             start_folder,
             url_target: None,
+            destination: None,
         }
+    }
+
+    fn with_destination(mut self, destination: Option<String>) -> Self {
+        self.destination = destination;
+        self
     }
 
     fn with_url_target(mut self, url_target: Option<String>) -> Self {
@@ -11232,6 +11382,25 @@ fn interrupted_by_user() -> ProviderError {
     ftp_client_gui_lib::transfer_dag_single_file::transfer_cancelled_error()
 }
 
+/// Message shown when Ctrl-C interrupts an upload. If finish was already in
+/// flight (either reported by the DAG via `was_applied` or tracked by a direct
+/// upload provider via `finish_was_in_flight`), keep reconciliation guidance
+/// instead of replacing it with the generic pre-finish cancellation text.
+fn interrupted_upload_message(
+    err: &ProviderError,
+    finish_in_flight: bool,
+    fallback: &str,
+) -> String {
+    if ftp_client_gui_lib::providers::was_applied(err) {
+        err.to_string()
+    } else if finish_in_flight {
+        "the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again"
+            .to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
 /// How long a command stopped by Ctrl-C waits for its connection to close.
 /// The server may be the reason the user pressed it: a close it never
 /// answers must not hold the command until the second Ctrl-C.
@@ -11816,16 +11985,58 @@ impl<R> WorkerJobDone<R> {
 }
 
 /// Opens one connection for a worker of [`run_on_worker_connections`], with
-/// the error text the per-file paths have always reported.
-async fn connect_transfer_worker(
+/// the error text the per-file paths have always reported. Every worker of a
+/// command whose paths were planned on a scan connection that opened
+/// `planned` dials through this one function: a connection that opens
+/// another destination (a Jianguoyun `dav` folder that appeared since the
+/// scan, another collection or bucket of the same host, another account or
+/// overlay, though the base path reads the same) is closed and refused,
+/// because the planned absolute paths would resolve there and land in
+/// another folder (reviews on #1712).
+async fn connect_transfer_worker_on_base(
     url: &str,
     cli: &Cli,
     format: OutputFormat,
+    planned: &CliBase,
 ) -> Result<Box<dyn StorageProvider>, String> {
-    create_and_connect(url, cli, format)
+    let (mut provider, opened) = create_and_connect(url, cli, format)
         .await
-        .map(|(provider, _)| provider)
-        .map_err(|code| format!("connection failed with exit code {}", code))
+        .map_err(|code| format!("connection failed with exit code {}", code))?;
+    if opened != *planned {
+        let _ = provider.disconnect().await;
+        return Err(format!(
+            "the remote destination changed while the command ran: this connection opened '{}' where the scan used '{}' (or another collection, account or overlay under the same base); nothing was transferred on it",
+            opened, planned
+        ));
+    }
+    Ok(provider)
+}
+
+/// [`create_and_connect`] for a connection of a command that planned its paths
+/// on a scan connection that opened `planned` and then opens more of its own
+/// (the windows of a segmented download, its source check, its second reading,
+/// its single-stream fallback): one that opens another destination is closed
+/// and refused with exit code 4 (CR13 round 2, decision 4), as
+/// [`connect_transfer_worker_on_base`] refuses a worker.
+async fn create_and_connect_on_base(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    planned: &CliBase,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    let (mut provider, opened) = create_and_connect(url, cli, format).await?;
+    if opened != *planned {
+        let _ = provider.disconnect().await;
+        print_error(
+            format,
+            &format!(
+                "the remote destination changed while the command ran: this connection opened '{opened}' where the scan used '{planned}' (or another collection, account or overlay under the same base); nothing was transferred on it"
+            ),
+            4,
+        );
+        return Err(4);
+    }
+    Ok((provider, opened))
 }
 
 /// Jobs one worker connection carries before it is closed and the next job
@@ -13524,7 +13735,7 @@ fn url_to_provider_config(url: &str, cli: &Cli) -> Result<(ProviderConfig, Strin
     }
     let host_str = target.host.clone();
     let (provider_type, effective_host) = match scheme.scheme {
-        "webdav" | "http" => {
+        "webdav" | "dav" | "http" => {
             let port_str = url_obj
                 .port()
                 .map(|p| format!(":{}", p))
@@ -13549,7 +13760,7 @@ fn url_to_provider_config(url: &str, cli: &Cli) -> Result<(ProviderConfig, Strin
                 format!("http://{}{}{}", host_str, port_str, base_path),
             )
         }
-        "webdavs" | "https" => {
+        "webdavs" | "davs" | "https" => {
             let port_str = url_obj
                 .port()
                 .map(|p| format!(":{}", p))
@@ -14142,7 +14353,7 @@ fn ensure_active_user_unlocked(
     // the partition layer already records. We do NOT call set_active_user
     // here: --user is per-invocation, persistence is `users switch`.
     let target = if let Some(ref name) = cli.user {
-        user_partitions::cli_find_user_by_name(store, name)?
+        find_cli_user_by_name(store, name)?
     } else {
         match user_partitions::cli_get_active_user(store)? {
             Some(u) => u,
@@ -14183,6 +14394,18 @@ fn ensure_active_user_unlocked(
     }
 }
 
+/// The account `--user <name>` names, as [`ensure_active_user_unlocked`] and
+/// [`scoped_credential_user_id`] look it up.
+fn find_cli_user_by_name(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    name: &str,
+) -> Result<ftp_client_gui_lib::user_partitions::UserMetadata, String> {
+    let found = ftp_client_gui_lib::user_partitions::cli_find_user_by_name(store, name);
+    #[cfg(test)]
+    let found = tests::inject_user_lookup_failure(found);
+    found
+}
+
 // --- MUV-3: per-user `server_*` credential dual-write helpers (CLI) ---------
 //
 // The vault stays the source of truth + fallback; `server_<id>` secrets are
@@ -14193,16 +14416,20 @@ fn ensure_active_user_unlocked(
 // user per-invocation; contexts without a `Cli` use the persisted active user.
 
 /// Scoped user id for `--user`-aware credential reads/writes, resolved without
-/// unlocking. `None` means "no user resolvable" -> vault-only.
+/// unlocking. `None` means "no user resolvable" -> vault-only. Without
+/// `--user`, a command thread that already resolved its profile account
+/// ([`profile_target`]) reads and writes the secrets of that account, the one
+/// its profiles came from, not the account another process made active since
+/// (review on #1712).
 fn scoped_credential_user_id(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
 ) -> Option<i64> {
     use ftp_client_gui_lib::user_partitions;
     if let Some(ref name) = cli.user {
-        user_partitions::cli_find_user_by_name(store, name)
-            .ok()
-            .map(|u| u.id)
+        find_cli_user_by_name(store, name).ok().map(|u| u.id)
+    } else if let Some(pinned) = PROFILE_ACCOUNT.with(|slot| slot.borrow().as_ref().map(|u| u.id)) {
+        Some(pinned)
     } else {
         user_partitions::cli_get_active_user(store)
             .ok()
@@ -14262,6 +14489,42 @@ fn dual_store_server_cred_checked(
             .store(credential_id, secret)
             .map_err(|e| e.to_string()),
     }
+}
+
+fn dual_store_signed_in_typed_cred_checked(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    uid: Option<i64>,
+    credential_id: &str,
+    credential_type: &str,
+    secret: &str,
+) -> Result<(), String> {
+    match uid {
+        Some(uid) => {
+            ftp_client_gui_lib::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                store,
+                uid,
+                credential_id,
+                credential_type,
+                secret,
+            )
+        }
+        None => store
+            .store(credential_id, secret)
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Persist a secret for a profile whose owning account id was already resolved
+/// (or propagate an account-resolution failure without falling back to the
+/// shared vault).
+fn store_profile_secret_for_resolved_user(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    target_uid: Result<i64, String>,
+    credential_id: &str,
+    secret: &str,
+) -> Result<(), String> {
+    let uid = target_uid?;
+    dual_store_server_cred_checked(store, Some(uid), credential_id, secret)
 }
 
 /// Dual-write with an EXPLICIT credential type (vault + the user's partition
@@ -14330,6 +14593,8 @@ fn load_active_user_profiles(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
 ) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(test)]
+    tests::PROFILE_LIST_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let target = profile_target(cli, store)?;
     load_profiles_of(cli, store, &target)
 }
@@ -14378,12 +14643,17 @@ fn unpin_profile_account() {
 /// Like [`load_active_user_profiles`] but also returns the account the list
 /// was read under, so callers can bind later reads (exports) to it. `Some(id)`
 /// means the list came from that account's partition; `None` means the legacy
-/// `config_server_profiles` blob fallback served it and its owning account is
-/// unknown, so a credential-bearing export must not claim that account.
+/// `config_server_profiles` blob fallback served it after that partition
+/// could not be read. [`profile_target`] always resolves an account first, so
+/// `None` never means "no account": the blob's owner cannot be verified, and
+/// no credential-bearing step (export, connect, overlay unlock, secret
+/// update) may use the list's secrets ([`ProfileSecrets::Unverified`]).
 fn load_active_user_profiles_with_account(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
 ) -> Result<(Vec<serde_json::Value>, Option<i64>), String> {
+    #[cfg(test)]
+    tests::PROFILE_LIST_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let target = profile_target(cli, store)?;
     load_profiles_of_with_account(cli, store, &target)
 }
@@ -14399,14 +14669,18 @@ fn load_profiles_of(
 
 /// [`load_profiles_of`] also reporting the account the list came from:
 /// `Some(id)` for that account's partition, `None` when the legacy blob
-/// fallback served it (its owning account is unknown).
+/// fallback served it after a partition error (its owner is unverifiable,
+/// although `target` is an account context).
 fn load_profiles_of_with_account(
     cli: &Cli,
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     target: &ftp_client_gui_lib::user_partitions::UserMetadata,
 ) -> Result<(Vec<serde_json::Value>, Option<i64>), String> {
     use ftp_client_gui_lib::user_partitions;
-    match user_partitions::cli_list_server_profiles_for_user(store, target.id) {
+    let listed = user_partitions::cli_list_server_profiles_for_user(store, target.id);
+    #[cfg(test)]
+    let listed = tests::inject_profile_list_failure(listed);
+    match listed {
         Ok(mut profiles) => {
             // rclone-crypt secrets that `import rclone --apply` used to leave in
             // a profile's options move to the vault and a binding, once; the list
@@ -14451,8 +14725,10 @@ fn load_profiles_of_with_account(
             // legacy blob so the user is not locked out of their CLI history.
             // Note: legacy blob is single-user, so `--user` cannot be honoured
             // on this path - log a clear stderr hint and serve the blob. The
-            // returned account is `None`: the blob's owning account is unknown,
-            // so credential reads must not be bound to an account on this path.
+            // returned account is `None`: the blob's owner cannot be verified
+            // (it mirrors whichever account was active when it was written),
+            // so its profiles are for listing only and every step that reads
+            // or writes their secrets refuses them (review on #1712).
             if cli.user.is_some() && cli.verbose > 0 {
                 eprintln!(
                     "Warning: user partition unavailable, --user override ignored (falling back to legacy blob)."
@@ -14465,6 +14741,70 @@ fn load_profiles_of_with_account(
                 .map_err(|e| format!("Failed to parse server profiles: {}", e))?;
             Ok((profiles, None))
         }
+    }
+}
+
+/// The profile list of a step that reads or writes its profiles' secrets
+/// (server credential, overlay secrets, OAuth or session tokens), with the
+/// account it was read under (review on #1712). Every such step reads and
+/// writes those secrets under the returned account, never under
+/// [`scoped_credential_user_id`]. A list the legacy blob fallback served has
+/// no verifiable owner and is refused here ([`PROFILE_SOURCE_UNVERIFIED`]),
+/// before any secret is read or written, any request is sent or any cache is
+/// written. Read-only listings use [`load_active_user_profiles_with_account`]
+/// and read no secret for a fallback list ([`listed_profile_auth_state`]).
+fn load_profiles_for_secrets(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+) -> Result<(Vec<serde_json::Value>, i64), String> {
+    let (profiles, account) = load_active_user_profiles_with_account(cli, store)?;
+    Ok((profiles, verified_list_account(account)?))
+}
+
+/// [`load_profiles_for_secrets`] for an account already resolved.
+fn load_profiles_of_for_secrets(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    target: &ftp_client_gui_lib::user_partitions::UserMetadata,
+) -> Result<(Vec<serde_json::Value>, i64), String> {
+    let (profiles, account) = load_profiles_of_with_account(cli, store, target)?;
+    Ok((profiles, verified_list_account(account)?))
+}
+
+/// The account a profile list was read under, or the refusal of a list the
+/// legacy blob fallback served (`None`): the one decision every secret step
+/// on a loaded list goes through.
+fn verified_list_account(account: Option<i64>) -> Result<i64, String> {
+    account.ok_or_else(|| PROFILE_SOURCE_UNVERIFIED.to_string())
+}
+
+/// The auth state a listing shows for profile `p` of a list read under
+/// `list_account`, from local vault state only. A list the legacy blob
+/// fallback served (`None`) is still listed, but its owner is unverifiable:
+/// its profiles show "unknown" and no token is read for them (review on
+/// #1712).
+fn listed_profile_auth_state(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    accounts: &std::collections::HashSet<String>,
+    p: &serde_json::Value,
+    list_account: Option<i64>,
+) -> &'static str {
+    let Some(account) = list_account else {
+        return "unknown";
+    };
+    let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+    if proto.eq_ignore_ascii_case("github") {
+        ftp_client_gui_lib::profile_auth::saved_github_readiness(store, id, Some(p), Some(account))
+    } else {
+        ftp_client_gui_lib::profile_auth_state::derive_profile_auth_state_for_user(
+            store,
+            accounts,
+            id,
+            proto,
+            ftp_client_gui_lib::profile_auth_state::profile_auth_source(p),
+            Some(account),
+        )
     }
 }
 
@@ -14671,9 +15011,10 @@ fn change_profiles_in_legacy_blob<R, E>(
     };
     let mut sent = held.clone();
     let result = change(&mut sent)?;
-    // No two profiles of one name in the blob either: the list it holds decides
-    // who had a name first, as the partition does.
-    let (stored, _) = ftp_client_gui_lib::util::profile_name::unique_profile_names(&held, &sent);
+    // Stored as the partition stores a list: no two profiles of one name (the
+    // list the blob holds decides who had a name first), and no `dav` answer
+    // carried over from another endpoint.
+    let (stored, _) = ftp_client_gui_lib::user_partitions::settle_written_profiles(&held, &sent);
     let serialized = serde_json::to_string(&stored)
         .map_err(|e| failed(format!("Failed to serialize profiles: {e}")))?;
     store
@@ -19358,6 +19699,35 @@ mod pwd_root_tests {
         }
     }
 
+    /// The saved answer that the account has a real top-level `dav` folder
+    /// keeps `/dav` as the connect's start folder, as an encrypted binding
+    /// does; "absent" and a missing answer read the old-preset root.
+    #[test]
+    fn a_real_dav_folder_is_the_connect_start_folder() {
+        let profile = |field: Option<&str>| {
+            let mut profile = json!({
+                "protocol": "webdav",
+                "providerId": "jianguoyun",
+                "username": "a@b.c",
+                "host": "https://dav.jianguoyun.com/dav",
+                "initialPath": "/dav/",
+            });
+            if let Some(field) = field {
+                profile["jianguoyunDavFolder"] = json!(field);
+            }
+            profile
+        };
+        assert_eq!(super::profile_connect_start(&profile(None)).unwrap(), "/");
+        assert_eq!(
+            super::profile_connect_start(&profile(Some("absent"))).unwrap(),
+            "/"
+        );
+        assert_eq!(
+            super::profile_connect_start(&profile(Some("present"))).unwrap(),
+            "/dav/"
+        );
+    }
+
     /// One profile, one start folder: the connect, `pwd`, the agent connect
     /// (`profile_start_folder`, which MCP uses too) and the shared rule give
     /// the same base, crypt-bound or not, and a relative path lands inside the
@@ -19708,7 +20078,7 @@ fn list_vault_profiles(cli: &Cli, format: OutputFormat, overrides: ProfilesViewO
         }
     };
 
-    let mut profiles = match load_active_user_profiles(cli, &store) {
+    let (mut profiles, list_account) = match load_active_user_profiles_with_account(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("Failed to load profiles: {}", e), 5);
@@ -19786,23 +20156,7 @@ fn list_vault_profiles(cli: &Cli, format: OutputFormat, overrides: ProfilesViewO
             .map(|(p, number)| {
                 let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-                let auth_state = if proto.eq_ignore_ascii_case("github") {
-                    ftp_client_gui_lib::profile_auth::saved_github_readiness(
-                        &store,
-                        id,
-                        Some(p),
-                        scoped_credential_user_id(cli, &store),
-                    )
-                } else {
-                    ftp_client_gui_lib::profile_auth_state::derive_profile_auth_state_for_user(
-                        &store,
-                        &accounts,
-                        id,
-                        proto,
-                        ftp_client_gui_lib::profile_auth_state::profile_auth_source(p),
-                        scoped_credential_user_id(cli, &store),
-                    )
-                };
+                let auth_state = listed_profile_auth_state(&store, &accounts, p, list_account);
                 let used = profile_effective_used(p);
                 let total = profile_effective_total(p);
                 // Honor the provenance the GUI/scan persisted; only fall
@@ -21817,6 +22171,7 @@ fn build_profile_views(
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
             total: profile_effective_total(p),
+            options: p.get("options"),
         })
         .collect()
 }
@@ -22236,6 +22591,7 @@ fn render_profiles_text(
             username: p.get("username").and_then(|v| v.as_str()).unwrap_or(""),
             used: profile_effective_used(p),
             total: profile_effective_total(p),
+            options: p.get("options"),
         })
         .collect();
     let summary = ftp_client_gui_lib::storage_dedup::aggregate(&views);
@@ -27068,7 +27424,9 @@ async fn cmd_proton(
             return 5;
         }
     };
-    let profiles = match load_active_user_profiles(cli, &store) {
+    // The session is this list's account's; a list the legacy fallback served
+    // is refused (review on #1712).
+    let (profiles, list_account) = match load_profiles_for_secrets(cli, &store) {
         Ok(profiles) => profiles,
         Err(e) => {
             print_error(format, &format!("Failed to read profiles: {e}"), 5);
@@ -27091,7 +27449,7 @@ async fn cmd_proton(
     };
     #[cfg(not(feature = "proton-native"))]
     {
-        let _ = (id, name, cancelled);
+        let _ = (id, name, cancelled, list_account);
         print_error(format, "this build has no native Proton Drive client", 7);
         7
     }
@@ -27102,17 +27460,17 @@ async fn cmd_proton(
                 format,
                 &id,
                 &name,
-                scoped_credential_user_id(cli, &store),
+                Some(list_account),
                 *no_browser,
                 cancelled,
             )
             .await
         }
         ProtonCommands::SignOut { .. } => {
-            proton_sign_out(format, &id, &name, scoped_credential_user_id(cli, &store)).await
+            proton_sign_out(format, &id, &name, Some(list_account)).await
         }
         ProtonCommands::Status { .. } => {
-            proton_status(format, &id, &name, scoped_credential_user_id(cli, &store)).await
+            proton_status(format, &id, &name, Some(list_account)).await
         }
     }
 }
@@ -27482,7 +27840,7 @@ fn cmd_profile_add(
     let resolved_initial_path = resolved["initialPath"].as_str().unwrap_or("/");
     let stored_protocol = resolved["protocol"].as_str().unwrap_or(protocol);
     let resolved_provider_id = resolved.get("providerId").and_then(|value| value.as_str());
-    let (new_id, stored_name) = match persist_new_profile_entry(
+    let (new_id, stored_name, target_uid) = match persist_new_profile_entry(
         cli,
         &store,
         trimmed_name,
@@ -27522,8 +27880,8 @@ fn cmd_profile_add(
     let seeded_credential = credential_value.is_some();
     if let Some(cred) = credential_value {
         let key = format!("server_{}", new_id);
-        let scoped_uid = scoped_credential_user_id(cli, &store);
-        if let Err(e) = dual_store_server_cred_checked(&store, scoped_uid, &key, &cred) {
+        if let Err(e) = store_profile_secret_for_resolved_user(&store, Ok(target_uid), &key, &cred)
+        {
             print_error(
                 format,
                 &format!(
@@ -27536,16 +27894,16 @@ fn cmd_profile_add(
         }
     }
 
-    // Issue #230: seed the Filen CLI API key into its own vault slot
-    // (`filen_api_key_<id>`), exactly where the GUI Edit modal writes it and
-    // where `collect_provider_secrets_for_server` reads it for the profile
-    // export. Same hard-error contract as the main credential.
+    // Issue #230: seed the Filen CLI API key into its own partitioned slot
+    // (`filen_api_key_<id>`) for the exact account that created the profile
+    // (no second lookup and no fallback to the shared vault). Same hard-error
+    // contract as the main credential.
     let seeded_filen_api_key = filen_api_key.is_some();
     if let Some(key) = filen_api_key {
         let vault_key = format!("filen_api_key_{}", new_id);
-        if let Err(e) = ftp_client_gui_lib::user_partitions::store_active_credential_dual(
-            &store, &vault_key, key,
-        ) {
+        if let Err(e) =
+            store_profile_secret_for_resolved_user(&store, Ok(target_uid), &vault_key, key)
+        {
             print_error(
                 format,
                 &format!(
@@ -27630,7 +27988,7 @@ fn persist_new_profile_entry(
     skip_delta_eligibility_prompt: bool,
     has_filen_api_key: bool,
     profile_options: Option<&serde_json::Value>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, i64), String> {
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     let rand_suffix: String = {
         use rand::Rng;
@@ -27729,9 +28087,11 @@ fn persist_new_profile_entry(
     }
 
     let entry = serde_json::Value::Object(entry);
-    let (_, _, stored) = update_active_user_profiles(
+    let target = profile_target(cli, store).map_err(|e| unreadable_profiles(&e))?;
+    let (_, _, stored) = update_profiles_of(
         cli,
         store,
+        &target,
         |e| e,
         |profiles| {
             profiles.insert(0, entry.clone());
@@ -27739,7 +28099,7 @@ fn persist_new_profile_entry(
         },
     )?;
     let stored_name = name_of(&stored, &new_id).unwrap_or(name).to_string();
-    Ok((new_id, stored_name))
+    Ok((new_id, stored_name, target.id))
 }
 
 /// Protocols whose endpoint is user-supplied (self-hosted / generic network),
@@ -28195,7 +28555,7 @@ fn interactive_new_profile(
     apply_proton_creation_mode(&protocol, None, &mut profile_options)?;
     let native_proton = is_native_proton_options(Some(&profile_options));
     let profile_options = serde_json::Value::Object(profile_options);
-    let (id, name) = persist_new_profile_entry(
+    let (id, name, _) = persist_new_profile_entry(
         cli,
         store,
         &name,
@@ -28281,12 +28641,14 @@ fn resolve_mode_password(
     Ok(None)
 }
 
-/// Copy every per-profile secret of `source_id` onto `new_id`, in the vault and
-/// the scoped user's partition, all or nothing
+/// Copy every per-profile secret of `source_id` onto `new_id` for the account
+/// `uid` the duplicate was saved under, all or nothing
 /// ([`ftp_client_gui_lib::profile_secret_copy::copy_profile_secret_keys`]).
+/// The account is the one the command already resolved, never looked up again:
+/// a second lookup that failed would read and write the shared vault instead.
 fn copy_duplicate_secrets(
     store: &CredentialStore,
-    scoped_uid: Option<i64>,
+    uid: i64,
     source_id: &str,
     new_id: &str,
     protocol: Option<&str>,
@@ -28296,57 +28658,63 @@ fn copy_duplicate_secrets(
         source_id,
         new_id,
         ftp_client_gui_lib::per_profile_vault_keys(source_id, protocol),
-        |key| match scoped_uid {
-            // A key with no partition home is read as its connection reads it.
-            Some(uid) if profile_secret_copy::is_shared_vault_key(key) => {
+        |key| {
+            if profile_secret_copy::is_shared_vault_key(key) {
+                // A key with no partition home is read as its connection reads it.
                 ftp_client_gui_lib::user_partitions::resolve_credential_for_user(store, uid, key)
+            } else {
+                // Owner-aware: a shared vault entry under the same key may be another
+                // account's (an imported profile keeps its id), so only the proven
+                // legacy owner falls back to it.
+                profile_secret_copy::read_owner_aware_secret(store, uid, key)
             }
-            // Owner-aware: a shared vault entry under the same key may be another
-            // account's (an imported profile keeps its id), so only the proven
-            // legacy owner falls back to it.
-            Some(uid) => {
-                ftp_client_gui_lib::user_partitions::resolve_credential_for_user_owner_aware(
-                    store, uid, key,
-                )
-            }
-            None => profile_secret_copy::read_vault_secret(store, key),
         },
         |base, target_key, value| {
             #[cfg(feature = "proton-native")]
             if base == "proton_native_session" {
                 use ftp_client_gui_lib::providers::proton_native::vault;
                 return vault::restore_session_blocking(
-                    vault::SessionOwner::for_user(scoped_uid),
+                    vault::SessionOwner::for_user(Some(uid)),
                     new_id,
                     value,
                 )
                 .map_err(|error| error.to_string());
             }
             match profile_secret_copy::copied_secret_type(base) {
+                Some(kind) if kind == "filen_api_key" => dual_store_signed_in_typed_cred_checked(
+                    store,
+                    Some(uid),
+                    target_key,
+                    kind,
+                    value,
+                ),
                 Some(kind) => {
-                    dual_store_typed_cred_checked(store, scoped_uid, target_key, kind, value)
+                    dual_store_typed_cred_checked(store, Some(uid), target_key, kind, value)
                 }
-                None => dual_store_server_cred_checked(store, scoped_uid, target_key, value),
+                None => dual_store_server_cred_checked(store, Some(uid), target_key, value),
             }
         },
         |base, target_key| {
-            profile_secret_copy::remove_copied_secret(store, scoped_uid, new_id, base, target_key)
+            profile_secret_copy::remove_copied_secret(store, Some(uid), new_id, base, target_key)
         },
     )
     .map(|_| ())
 }
 
-/// Remove a duplicate whose secrets could not be copied, never its source, and
-/// return `error` with what the removal could not do.
+/// Remove a duplicate whose secrets could not be copied, never its source, from
+/// the account `target` it was saved under, and return `error` with what the
+/// removal could not do.
 fn remove_incomplete_duplicate(
     cli: &Cli,
     store: &CredentialStore,
+    target: &ftp_client_gui_lib::user_partitions::UserMetadata,
     new_id: &str,
     error: String,
 ) -> String {
-    let removed = update_active_user_profiles(
+    let removed = update_profiles_of(
         cli,
         store,
+        target,
         |e| e,
         |profiles| {
             profiles.retain(|profile| profile.get("id").and_then(|id| id.as_str()) != Some(new_id));
@@ -28397,9 +28765,20 @@ fn cmd_profile_duplicate(
         }
     };
 
-    let updated = update_active_user_profiles(
+    // The account is resolved once: the save, the secret copy and the rollback
+    // of an incomplete copy all work on it.
+    let target = match profile_target(cli, &store) {
+        Ok(target) => target,
+        Err(e) => {
+            let code = 5;
+            print_error(format, &unreadable_profiles(&e), code);
+            return code;
+        }
+    };
+    let updated = update_profiles_of(
         cli,
         &store,
+        &target,
         |e| (e, 5),
         |profiles| {
             let source_idx = resolve_profile_selector(profiles, selector)
@@ -28487,14 +28866,12 @@ fn cmd_profile_duplicate(
     // cannot be read or written removes the copy, so no duplicate is left
     // without a secret its source has.
     if !source_id.is_empty() {
-        let scoped_uid = scoped_credential_user_id(cli, &store);
         let protocol = source.get("protocol").and_then(|v| v.as_str());
-        if let Err(error) =
-            copy_duplicate_secrets(&store, scoped_uid, &source_id, &new_id, protocol)
+        if let Err(error) = copy_duplicate_secrets(&store, target.id, &source_id, &new_id, protocol)
         {
             print_error(
                 format,
-                &remove_incomplete_duplicate(cli, &store, &new_id, error),
+                &remove_incomplete_duplicate(cli, &store, &target, &new_id, error),
                 5,
             );
             return 5;
@@ -28589,7 +28966,9 @@ fn cmd_profile_relocate_user(
         }
     };
 
-    let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
+    // The relocation moves this profile's secrets; a list the legacy
+    // fallback served is refused (review on #1712).
+    let (profiles, _) = match load_profiles_for_secrets(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("Failed to read profiles: {}", e), 5);
@@ -29796,7 +30175,9 @@ fn delete_profile_in_vault(
     // session all belong to the account the command started on.
     let target =
         profile_target(cli, store).map_err(|e| format!("Failed to read profiles: {}", e))?;
-    let profiles: Vec<serde_json::Value> = load_profiles_of(cli, store, &target)
+    // A list the legacy fallback served is refused before any secret goes
+    // (review on #1712).
+    let (profiles, _) = load_profiles_of_for_secrets(cli, store, &target)
         .map_err(|e| format!("Failed to read profiles: {}", e))?;
     // Capture the protocol before removing the entry, so the OAuth-token key can
     // be derived for the orphan cleanup below.
@@ -29921,7 +30302,9 @@ fn cmd_profile_delete(cli: &Cli, format: OutputFormat, selector: &str, skip_conf
         }
     };
 
-    let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
+    // The profile picked here has its secrets deleted below: it is picked from
+    // a verified list only (review on #1712).
+    let (profiles, _) = match load_profiles_for_secrets(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("Failed to read profiles: {}", e), 5);
@@ -30236,7 +30619,9 @@ fn cmd_profile_set_password(
         }
     };
 
-    let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
+    // The secrets below are this list's account's; a list the legacy
+    // fallback served is refused (review on #1712).
+    let (profiles, list_account) = match load_profiles_for_secrets(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("Failed to read profiles: {}", e), 5);
@@ -30254,7 +30639,7 @@ fn cmd_profile_set_password(
     let target = &profiles[target_idx];
     let scope = ftp_client_gui_lib::profile_auth::AuthScope {
         store: &store,
-        user_id: scoped_credential_user_id(cli, &store),
+        user_id: Some(list_account),
     };
     if let Err(error) = ftp_client_gui_lib::profile_auth::validate_server_seed(
         Some(&scope),
@@ -30287,8 +30672,9 @@ fn cmd_profile_set_password(
     let key = format!("server_{}", target_id);
     // MUV-3: dual-write (vault is authoritative; the scoped user's partition is
     // mirrored best-effort). The vault error is surfaced as a hard failure.
-    let scoped_uid = scoped_credential_user_id(cli, &store);
-    if let Err(e) = dual_store_server_cred_checked(&store, scoped_uid, &key, &credential_value) {
+    if let Err(e) =
+        dual_store_server_cred_checked(&store, Some(list_account), &key, &credential_value)
+    {
         print_error(
             format,
             &format!("Failed to write credential to vault: {}", e),
@@ -30331,9 +30717,13 @@ fn duplicate_profile_in_vault(
     source_id: &str,
     new_name: Option<&str>,
 ) -> Result<(String, String, Vec<serde_json::Value>), String> {
-    let ((new_id, resolved_name), _, stored) = update_active_user_profiles(
+    // The account is resolved once: the save, the secret copy and the rollback
+    // of an incomplete copy all work on it.
+    let target = profile_target(cli, store).map_err(|e| unreadable_profiles(&e))?;
+    let ((new_id, resolved_name), _, stored) = update_profiles_of(
         cli,
         store,
+        &target,
         |e| e,
         |profiles| {
             let source = profiles
@@ -30380,14 +30770,13 @@ fn duplicate_profile_in_vault(
     )?;
     // MUV-3: clone every secret into vault + the scoped user's partition, as
     // `profile duplicate` does; a copy that cannot be completed is removed.
-    let scoped_uid = scoped_credential_user_id(cli, store);
     let protocol = stored
         .iter()
         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(new_id.as_str()))
         .and_then(|p| p.get("protocol"))
         .and_then(|v| v.as_str());
-    copy_duplicate_secrets(store, scoped_uid, source_id, &new_id, protocol)
-        .map_err(|error| remove_incomplete_duplicate(cli, store, &new_id, error))?;
+    copy_duplicate_secrets(store, target.id, source_id, &new_id, protocol)
+        .map_err(|error| remove_incomplete_duplicate(cli, store, &target, &new_id, error))?;
     // The name that selects the copy: " (1)", ... when it was taken.
     let resolved_name = name_of(&stored, &new_id)
         .map(str::to_string)
@@ -30707,17 +31096,13 @@ fn truncate_str(s: &str, max: usize) -> String {
 
 fn safe_vault_profiles(cli: &Cli) -> Result<Vec<serde_json::Value>, String> {
     let store = open_vault(cli)?;
-    let profiles = match load_active_user_profiles(cli, &store) {
+    let (profiles, list_account) = match load_active_user_profiles_with_account(cli, &store) {
         Ok(p) => p,
         Err(e) if e == "USER_LOCKED" || e == "NO_ACTIVE_USER" => return Err(e),
         Err(_) => return Ok(vec![]),
     };
 
-    Ok(safe_profile_records(
-        &store,
-        &profiles,
-        scoped_credential_user_id(cli, &store),
-    ))
+    Ok(safe_profile_records(&store, &profiles, list_account))
 }
 
 /// Build the agent-facing records for a list of saved profiles, listing the vault
@@ -30728,7 +31113,7 @@ fn safe_vault_profiles(cli: &Cli) -> Result<Vec<serde_json::Value>, String> {
 fn safe_profile_records(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     profiles: &[serde_json::Value],
-    user_id: Option<i64>,
+    list_account: Option<i64>,
 ) -> Vec<serde_json::Value> {
     // List vault keys ONCE; per-profile auth-state derivation then checks
     // existence in this set instead of issuing N decryptions.
@@ -30740,26 +31125,10 @@ fn safe_profile_records(
     profiles
         .iter()
         .map(|p| {
-            let id = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-            let auth_state = if proto.eq_ignore_ascii_case("github") {
-                ftp_client_gui_lib::profile_auth::saved_github_readiness(
-                    store,
-                    id,
-                    Some(p),
-                    user_id,
-                )
-            } else {
-                ftp_client_gui_lib::profile_auth_state::derive_profile_auth_state_for_user(
-                    store,
-                    &accounts,
-                    id,
-                    proto,
-                    ftp_client_gui_lib::profile_auth_state::profile_auth_source(p),
-                    user_id,
-                )
-            };
-            safe_profile_record(p, auth_state)
+            safe_profile_record(
+                p,
+                listed_profile_auth_state(store, &accounts, p, list_account),
+            )
         })
         .collect()
 }
@@ -30793,6 +31162,14 @@ fn safe_profile_record(p: &serde_json::Value, auth_state: &str) -> serde_json::V
 
 /// Create a provider connection from a server profile name (for agent tool context).
 /// Uses the cached vault and existing profile resolution.
+///
+/// The agent works on the persistent active account (it takes no `--user`):
+/// that account is captured once, its own partition is read by id, and every
+/// secret of the connection (the password, the S3 session token, the overlay
+/// secrets and the overlay cache) is read under it, whatever another process
+/// makes active while the connect runs. A partition that cannot be read is
+/// refused ([`PROFILE_SOURCE_UNVERIFIED`]) before any dial: the legacy blob
+/// that would stand in for it has no verifiable owner (review on #1712).
 async fn create_and_connect_for_agent(
     server_query: &str,
 ) -> Result<
@@ -30804,20 +31181,23 @@ async fn create_and_connect_for_agent(
 > {
     let store = ftp_client_gui_lib::credential_store::CredentialStore::from_cache()
         .ok_or_else(|| "Vault not open. Cannot connect to server.".to_string())?;
-    let profiles =
-        match ftp_client_gui_lib::user_partitions::cli_list_active_server_profiles(&store) {
-            Ok(p) => p,
-            Err(e) if e == "USER_LOCKED" || e == "NO_ACTIVE_USER" => {
-                return Err(format!("Failed to read profiles: {}", e))
-            }
-            Err(_) => {
-                let profiles_json = store
-                    .get("config_server_profiles")
-                    .map_err(|e| format!("Failed to read profiles: {}", e))?;
-                serde_json::from_str(&profiles_json)
-                    .map_err(|e| format!("Failed to parse profiles: {}", e))?
-            }
-        };
+    let account = ftp_client_gui_lib::user_partitions::cli_get_active_user(&store)
+        .map_err(|e| format!("Failed to read profiles: {e}"))?
+        .ok_or_else(|| "Failed to read profiles: NO_ACTIVE_USER".to_string())?
+        .id;
+    let listed =
+        ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(&store, account);
+    #[cfg(test)]
+    let listed = tests::inject_profile_list_failure(listed);
+    let profiles = match listed {
+        Ok(p) => p,
+        Err(e) if e == "USER_LOCKED" || e == "NO_ACTIVE_USER" => {
+            return Err(format!("Failed to read profiles: {}", e))
+        }
+        // The agent never connects from the legacy blob.
+        Err(_) => return Err(PROFILE_SOURCE_UNVERIFIED.to_string()),
+    };
+    let identity = CredentialIdentity::Account(account);
 
     // Find the matching profile: 1-based numeric selector (AGENT-02), then exact
     // id, then exact (case-insensitive) name with duplicate detection (AGENT-01),
@@ -30924,25 +31304,21 @@ async fn create_and_connect_for_agent(
     // anchor is read with; `/` when it names none.
     let initial_path = profile_start_folder(matched);
 
-    // Resolve password from the active user's partition (profiles were listed
-    // for the active user above), falling back to the legacy vault (MUV-3).
-    let password = read_server_cred(
-        &store,
-        active_credential_user_id(&store),
-        &format!("server_{}", profile_id),
-    )
-    .unwrap_or_default();
+    // The password of the account the list was read under (MUV-3), never of
+    // an account made active since; a secret that cannot be read is an
+    // error, not an empty password.
+    #[cfg(test)]
+    tests::reach_step("agent-password");
+    let password = identity
+        .read(&store, &format!("server_{}", profile_id))?
+        .unwrap_or_default();
 
     // APPENDIX-DEVICE-PROFILES Phase 4: MTP device profiles open by fingerprint.
     if protocol.eq_ignore_ascii_case("mtp") {
         let (provider, path) = connect_mtp_device_profile_agent(matched).await?;
         // Crypt-overlay chokepoint (same as factory path below): MTP is not
         // crypt-compatible yet, but wrap is identity when unbound.
-        let provider =
-            ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile(
-                provider, matched, &store,
-            )
-            .await?;
+        let provider = wrap_agent_overlay(provider, matched, &store, account).await?;
         return Ok((provider, path));
     }
 
@@ -30976,7 +31352,6 @@ async fn create_and_connect_for_agent(
                 host = resolved_endpoint;
             }
         }
-        let active_uid = active_credential_user_id(&store);
         let requires_stored_session_token = matched
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -30987,8 +31362,10 @@ async fn create_and_connect_for_agent(
             requires_stored_session_token,
             &mut extra,
             |key| {
-                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_owner_aware(
-                    &store, active_uid, key,
+                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_captured(
+                    &store,
+                    identity.account(),
+                    key,
                 )
             },
         )?;
@@ -31013,6 +31390,22 @@ async fn create_and_connect_for_agent(
         extra,
     };
 
+    // Jianguoyun `dav` settle, as the ordinary profile connect and the MCP
+    // pool do (`cli_settle`): the prevalidation opens, and reports, the
+    // folder the agent's tools will open, not the unsettled account root
+    // (review on #1712). A profile that is not a probe candidate is
+    // returned unchanged by `cli_settle`.
+    let mut config = config;
+    let mut settled_profile = matched.clone();
+    let settled = cli_settle(&config, Some((account, &store)), &mut settled_profile).await;
+    let initial_path = if settled.probed || settled.ignored_foreign_answer {
+        let start = profile_start_folder(&settled_profile);
+        config.initial_path = Some(start.clone());
+        start
+    } else {
+        initial_path
+    };
+
     let mut provider = ftp_client_gui_lib::providers::ProviderFactory::create(&config)
         .map_err(|e| format!("Failed to create provider for '{}': {}", profile_name, e))?;
 
@@ -31027,12 +31420,31 @@ async fn create_and_connect_for_agent(
     // a crypt-bound profile would read ciphertext and inject plaintext into the
     // encrypted store. A non-crypt profile is returned byte-identical; a
     // bound-but-locked vault refuses rather than running raw.
-    let provider = ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile(
-        provider, matched, &store,
-    )
-    .await?;
+    let provider = wrap_agent_overlay(provider, matched, &store, account).await?;
 
     Ok((provider, initial_path.to_string()))
+}
+
+/// The crypt overlay of a profile the agent connected, its secrets read and
+/// its public config cached under `account`, the account the agent captured
+/// with the profile list (review on #1712).
+async fn wrap_agent_overlay(
+    provider: Box<dyn ftp_client_gui_lib::providers::StorageProvider>,
+    profile: &serde_json::Value,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    account: i64,
+) -> Result<Box<dyn ftp_client_gui_lib::providers::StorageProvider>, String> {
+    #[cfg(test)]
+    tests::reach_step("agent-overlay");
+    ftp_client_gui_lib::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
+        provider,
+        profile,
+        &ftp_client_gui_lib::profile_auth::AuthScope {
+            store,
+            user_id: Some(account),
+        },
+    )
+    .await
 }
 
 /// `agent-info`: the capabilities JSON an orchestrating agent reads first —
@@ -31819,6 +32231,23 @@ fn resolve_url_or_profile(
     resolve_url_or_profile_with(url, cli, cli.profile.as_deref(), format)
 }
 
+/// UX-002: a URL given beside `--profile` is refused, whatever the profile
+/// is: the command would act on one of the two and ignore the other. Read from
+/// `cli.profile`, what the user typed, never from a profile override a caller
+/// passes for its own lookup (the benchmark compare connects each profile by
+/// name while `--profile` stays unset).
+fn refuse_url_beside_profile(url: &str, cli: &Cli, format: OutputFormat) -> Result<(), i32> {
+    if cli.profile.is_some() && url.contains("://") {
+        print_error(
+            format,
+            "Cannot specify both --profile and URL. Use either --profile <NAME> or a URL, not both.",
+            5,
+        );
+        return Err(5);
+    }
+    Ok(())
+}
+
 /// Like `resolve_url_or_profile` but with an explicit profile-name override.
 /// Used by multi-profile benchmark compare, where `--profile` stays unset and
 /// each profile is resolved by name in turn.
@@ -31828,15 +32257,7 @@ fn resolve_url_or_profile_with(
     profile_override: Option<&str>,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
-    // UX-002: Reject ambiguous invocations where both --profile and a URL are given
-    if cli.profile.is_some() && url.contains("://") {
-        print_error(
-            format,
-            "Cannot specify both --profile and URL. Use either --profile <NAME> or a URL, not both.",
-            5,
-        );
-        return Err(5);
-    }
+    refuse_url_beside_profile(url, cli, format)?;
 
     // If a profile is selected, the "url" field is actually the first positional
     // arg (path); we ignore the url and use the profile.
@@ -32189,6 +32610,24 @@ fn profile_to_provider_config(
     cli: &Cli,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
+    let (store, profile, account) = match_saved_profile_for_connect(profile_name, cli, format)?;
+    profile_value_to_provider_config(
+        &profile,
+        ProfileSecrets::of_list(account),
+        &store,
+        cli,
+        format,
+    )
+}
+
+/// The saved profile `profile_name` names in the active list, with the vault
+/// and the account that list was read under (`None`: the legacy blob served
+/// it, and its secrets are refused).
+fn match_saved_profile_for_connect(
+    profile_name: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<(CredentialStore, serde_json::Value, Option<i64>), i32> {
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -32197,8 +32636,8 @@ fn profile_to_provider_config(
         }
     };
 
-    let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
-        Ok(p) if !p.is_empty() => p,
+    let (profiles, account) = match load_active_user_profiles_with_account(cli, &store) {
+        Ok((p, account)) if !p.is_empty() => (p, account),
         Ok(_) => {
             print_error(
                 format,
@@ -32240,8 +32679,8 @@ fn profile_to_provider_config(
             return Err(5);
         }
     };
-
-    profile_value_to_provider_config(profile, &store, cli, format)
+    let profile = profile.clone();
+    Ok((store, profile, account))
 }
 
 /// A profile's `{username}` template filled for the CLI: the server URL
@@ -32280,9 +32719,126 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
         text("providerId").unwrap_or(""),
         username,
         text("host").unwrap_or(""),
-        ftp_client_gui_lib::profile_loader::profile_overlay_bound(profile),
+        ftp_client_gui_lib::jianguoyun_dav_folder::keeps_written_start(profile),
     )
     .start)
+}
+
+/// The login and the password a saved profile connects with: its saved
+/// credential (`stored`, the `server_<id>` secret) read as a structured
+/// record or as a bare password beside the profile's `username`, then a
+/// local bridge's defaults. The one reading of it: the connect builds its
+/// config from it, and `crypt init` checks with it that the login its connect
+/// resolved is still the profile's ([`crypt_init_login_unchanged`]).
+fn profile_login_and_password(
+    profile: &serde_json::Value,
+    stored: Option<&str>,
+) -> (String, String) {
+    let username = profile
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let (mut user, mut password) = match stored {
+        Some(stored) => {
+            ftp_client_gui_lib::profile_loader::parse_server_credential(stored, &username)
+        }
+        None => (username, String::new()),
+    };
+    // Filen Desktop local bridges default to admin/admin unless the user changed
+    // them; the GUI applies that fallback at connect time but the saved profile
+    // stays blank, so the CLI must apply parity here (#368). Shared with the MCP
+    // pool via profile_loader to prevent drift. Explicit values win.
+    ftp_client_gui_lib::profile_loader::apply_local_bridge_credential_defaults(
+        profile.get("providerId").and_then(|v| v.as_str()),
+        &mut user,
+        &mut password,
+    );
+    (user, password)
+}
+
+/// The provider kinds a saved profile opens with no `ProviderConfig`: an MTP
+/// device, a mounted vault and a peer drive. The one predicate of both readers
+/// of a profile: [`profile_config_resolution`] refuses them (they have no
+/// configuration to build), and [`same_opened_destination`] compares them by
+/// [`profile_identity_parts`] instead of by a configuration, so a binding
+/// edited after such a connection opened is still re-read (CR13 round 2,
+/// decision 4).
+fn opens_without_provider_config(kind: ProviderType) -> bool {
+    matches!(
+        kind,
+        ProviderType::Mtp | ProviderType::AeroVaultMount | ProviderType::Peer
+    )
+}
+
+/// [`opens_without_provider_config`] for the protocol a saved profile names.
+/// The MTP connect reads the token without regard to case
+/// (`connect_with_base_path_from`), so it is read the same way here.
+fn profile_opens_without_provider_config(profile: &serde_json::Value) -> bool {
+    let protocol = profile
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    protocol == "mtp"
+        || ProviderType::from_lowercase(&protocol).is_some_and(opens_without_provider_config)
+}
+
+/// What a saved profile that opens with no `ProviderConfig` names as its
+/// destination, the crypt binding and the start folder left out (the caller
+/// adds the start folder it settled on): the protocol, preset, record id,
+/// login, server, port, the non-secret options and, for an MTP device, its
+/// fingerprint (the host field of a device is only a label, so it is not
+/// part of it). `None` for an MTP profile with no fingerprint: it opens
+/// nothing, and two of them are never the same destination.
+fn profile_identity_parts(profile: &serde_json::Value) -> Option<serde_json::Value> {
+    let text = |key: &str| {
+        profile
+            .get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let protocol = text("protocol").to_ascii_lowercase();
+    let fingerprint = profile
+        .pointer("/deviceFingerprint/canonical")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if protocol == "mtp" && fingerprint.is_empty() {
+        return None;
+    }
+    // The binding is not identity: the block itself and the options that only
+    // record an imported rclone remote's secret form.
+    let mut unbound = profile.clone();
+    if let Some(object) = unbound.as_object_mut() {
+        object.remove("aeroCryptOverlay");
+    }
+    if let Some(options) = unbound.get_mut("options").and_then(|v| v.as_object_mut()) {
+        options.remove("rcloneCryptOverlayName");
+        options.remove("rcloneCryptRemote");
+    }
+    let mut options = std::collections::HashMap::new();
+    ftp_client_gui_lib::profile_loader::apply_profile_options(&mut options, &unbound);
+    let host = if protocol == "mtp" {
+        String::new()
+    } else {
+        text("host")
+    };
+    Some(serde_json::json!([
+        "profile",
+        protocol,
+        text("providerId"),
+        text("id"),
+        text("username"),
+        host,
+        profile.get("port").and_then(|v| v.as_u64()),
+        fingerprint,
+        ftp_client_gui_lib::providers::non_secret_destination_options(&options),
+    ]))
 }
 
 /// Build a `ProviderConfig` from an ALREADY resolved saved-profile value.
@@ -32295,10 +32851,31 @@ fn profile_connect_start(profile: &serde_json::Value) -> Result<String, (i32, St
 /// synthesized value that keeps its source id resolves the source's password.
 fn profile_value_to_provider_config(
     profile: &serde_json::Value,
+    secrets: ProfileSecrets,
     store: &CredentialStore,
     cli: &Cli,
     format: OutputFormat,
 ) -> Result<(ProviderConfig, String), i32> {
+    profile_config_resolution(profile, secrets, store, cli, format, true)
+}
+
+/// [`profile_value_to_provider_config`], or with `report` false the same
+/// resolution without a word on stderr (no error text, no banner, no MEGAcmd
+/// notice): what [`same_opened_destination`] reads of two readings of a
+/// profile, so a comparison never speaks for a connection.
+fn profile_config_resolution(
+    profile: &serde_json::Value,
+    secrets: ProfileSecrets,
+    store: &CredentialStore,
+    cli: &Cli,
+    format: OutputFormat,
+    report: bool,
+) -> Result<(ProviderConfig, String), i32> {
+    let print_error = |format: OutputFormat, msg: &str, code: i32| {
+        if report {
+            print_error(format, msg, code);
+        }
+    };
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let name = profile
         .get("name")
@@ -32330,11 +32907,6 @@ fn profile_value_to_provider_config(
         .get("port")
         .and_then(|v| v.as_u64())
         .map(|p| p as u16);
-    let username = profile
-        .get("username")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
     let protocol = profile
         .get("protocol")
         .and_then(|v| v.as_str())
@@ -32347,44 +32919,40 @@ fn profile_value_to_provider_config(
         }
     };
 
-    // Load credentials from the scoped user's partition, falling back to the
-    // legacy vault (MUV-3). Password is stored as a raw string (not JSON) in
-    // server_{id}.
-    let (mut cred_user, mut cred_pass) = if !id.is_empty() {
-        match read_server_cred(
-            store,
-            scoped_credential_user_id(cli, store),
-            &format!("server_{}", id),
-        ) {
-            Some(password_str) => ftp_client_gui_lib::profile_loader::parse_server_credential(
-                &password_str,
-                &username,
-            ),
-            None => (username.clone(), String::new()),
+    // The identity every secret of this profile is read under, resolved
+    // once: the account whose list the profile came from (`secrets`), with
+    // the checked legacy vault fallback (MUV-3), never an account another
+    // process made active since that list was read; a list the legacy blob
+    // fallback served is refused here, before any secret read or request
+    // (review on #1712).
+    let identity = match secrets.identity(cli, store) {
+        Ok(identity) => identity,
+        Err(e) => {
+            print_error(format, &e, 5);
+            return Err(5);
         }
-    } else {
-        (username.clone(), String::new())
     };
-
-    // Filen Desktop local bridges default to admin/admin unless the user changed
-    // them; the GUI applies that fallback at connect time but the saved profile
-    // stays blank, so the CLI must apply parity here (#368). Shared with the MCP
-    // pool via profile_loader to prevent drift. Explicit values win.
-    ftp_client_gui_lib::profile_loader::apply_local_bridge_credential_defaults(
-        profile.get("providerId").and_then(|v| v.as_str()),
-        &mut cred_user,
-        &mut cred_pass,
-    );
+    // Password is stored as a raw string (not JSON) in server_{id}. A read
+    // that fails is reported, never taken for "no password".
+    let stored_password = if id.is_empty() {
+        None
+    } else {
+        match identity.read(store, &format!("server_{}", id)) {
+            Ok(stored) => stored,
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!("Failed to read the profile's saved credential: {e}"),
+                    5,
+                );
+                return Err(5);
+            }
+        }
+    };
+    let (cred_user, cred_pass) = profile_login_and_password(profile, stored_password.as_deref());
 
     let provider_type = match ProviderType::from_lowercase(protocol) {
-        Some(kind)
-            if !matches!(
-                kind,
-                ProviderType::Mtp | ProviderType::AeroVaultMount | ProviderType::Peer
-            ) =>
-        {
-            kind
-        }
+        Some(kind) if !opens_without_provider_config(kind) => kind,
         _ => {
             print_error(
                 format,
@@ -32463,7 +33031,11 @@ fn profile_value_to_provider_config(
             }
         }
         let profile_id = profile.get("id").and_then(|v| v.as_str());
-        let scoped_uid = scoped_credential_user_id(cli, store);
+        // The session token follows the identity the password was read
+        // under: the captured account's partition, or the checked legacy-only
+        // read for a genuine no-account context. An explicit token (the
+        // profile's inline `sessionToken`) keeps precedence.
+        let sts_account = identity.account();
         let requires_stored_session_token = profile
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
@@ -32474,8 +33046,10 @@ fn profile_value_to_provider_config(
             requires_stored_session_token,
             &mut extra,
             |key| {
-                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_owner_aware(
-                    store, scoped_uid, key,
+                ftp_client_gui_lib::profile_loader::resolve_vault_s3_session_token_captured(
+                    store,
+                    sts_account,
+                    key,
                 )
             },
         ) {
@@ -32533,7 +33107,7 @@ fn profile_value_to_provider_config(
     print_profile_banner_once(
         name,
         format!("{} -> {}{}", transport, host, preset_suffix),
-        cli.quiet,
+        cli.quiet || !report,
     );
 
     // MEGAcmd connects can stall on the first call after the daemon was
@@ -32547,6 +33121,7 @@ fn profile_value_to_provider_config(
     ) || (provider_type == ProviderType::Mega
         && extra.get("mega_mode").map(String::as_str) == Some("megacmd"));
     if is_megacmd
+        && report
         && !cli.quiet
         && !JSON_MODE.load(Ordering::Relaxed)
         && !MEGACMD_WARMUP_NOTICE_PRINTED.swap(true, Ordering::Relaxed)
@@ -32644,30 +33219,323 @@ mod undecrypted_note_tests {
     }
 }
 
+/// The saved profile a connection opened, with the account its list was
+/// read under (`None`: the legacy blob fallback, owner unverifiable), as
+/// captured before the connect.
+type OpenedProfile<'a> = (&'a serde_json::Value, Option<i64>);
+
+/// Refusal of a credential-bearing step on a profile the legacy blob fallback
+/// served: neutral, it names no profile, account or secret.
+const PROFILE_SOURCE_UNVERIFIED: &str = "profile list provenance is unknown (legacy blob fallback after an account read error); refusing to use its saved credentials. Retry the command";
+
+/// Whose copies a saved profile's secrets are read from, and where the public
+/// overlay config an unlock caches goes, fixed once for a connection (review
+/// on #1712): the transport credential, the S3 session token, the OAuth token,
+/// the overlay secrets and the overlay cache follow the list the profile came
+/// from, never an account another process makes active while the connect
+/// runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileSecrets {
+    /// The account whose list the profile was read from.
+    Captured(i64),
+    /// The legacy blob served the list after the account's partition could
+    /// not be read. An account context existed ([`profile_target`]), so the
+    /// blob's owner cannot be verified: its shared vault copies may be the
+    /// last mirror of another account, and that account's session token may
+    /// be readable. No secret is read and no cache is written for it.
+    Unverified,
+    /// No list was captured (a synthesized profile): `--user`, else the
+    /// command's account, else the active one, resolved once.
+    Resolve,
+}
+
+/// The identity a connection's secrets are read under, resolved once per
+/// opened profile ([`ProfileSecrets::identity`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialIdentity {
+    /// An account: its partition, with the checked vault fallback.
+    Account(i64),
+    /// A genuine no-account context: the verified legacy-only reads, refused
+    /// once an account has become active. [`profile_target`] never yields it
+    /// (no active account is `NO_ACTIVE_USER`); only a synthesized profile
+    /// resolved while no account exists can.
+    NoAccount,
+}
+
+impl ProfileSecrets {
+    /// The secrets of a profile read from a list under `account` (`None`:
+    /// the legacy blob fallback).
+    fn of_list(account: Option<i64>) -> Self {
+        account.map_or(Self::Unverified, Self::Captured)
+    }
+
+    /// The identity this profile's secrets are read under. A list the
+    /// fallback served is refused here, before any secret read, network
+    /// request, OAuth refresh, overlay unlock or cache write.
+    fn identity(
+        self,
+        cli: &Cli,
+        store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    ) -> Result<CredentialIdentity, String> {
+        match self {
+            Self::Captured(account) => Ok(CredentialIdentity::Account(account)),
+            Self::Unverified => Err(PROFILE_SOURCE_UNVERIFIED.to_string()),
+            Self::Resolve => scoped_credential_identity(cli, store),
+        }
+    }
+}
+
+/// [`scoped_credential_user_id`] with its errors kept and its "no account"
+/// told apart from a failed lookup: `--user` (an unknown name is an error),
+/// else the account this command thread resolved, else the active account,
+/// else [`CredentialIdentity::NoAccount`].
+fn scoped_credential_identity(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+) -> Result<CredentialIdentity, String> {
+    use ftp_client_gui_lib::user_partitions;
+    if let Some(ref name) = cli.user {
+        return user_partitions::cli_find_user_by_name(store, name)
+            .map(|user| CredentialIdentity::Account(user.id));
+    }
+    if let Some(pinned) = PROFILE_ACCOUNT.with(|slot| slot.borrow().as_ref().map(|u| u.id)) {
+        return Ok(CredentialIdentity::Account(pinned));
+    }
+    Ok(match user_partitions::cli_get_active_user(store)? {
+        Some(user) => CredentialIdentity::Account(user.id),
+        None => CredentialIdentity::NoAccount,
+    })
+}
+
+impl CredentialIdentity {
+    /// The account the overlay unlock caches under and the S3 session token
+    /// is read for (`None`: the legacy-only scope).
+    fn account(self) -> Option<i64> {
+        match self {
+            Self::Account(account) => Some(account),
+            Self::NoAccount => None,
+        }
+    }
+
+    /// Read `key` under this identity. `Ok(None)` is an absent secret; any
+    /// other failure is an error the caller reports, never read as absent.
+    fn read(
+        self,
+        store: &ftp_client_gui_lib::credential_store::CredentialStore,
+        key: &str,
+    ) -> Result<Option<String>, String> {
+        use ftp_client_gui_lib::user_partitions;
+        let value = match self {
+            Self::Account(account) => {
+                user_partitions::cli_read_credential_with_fallback(store, account, key)?
+            }
+            Self::NoAccount => user_partitions::resolve_legacy_only_credential_checked(store, key)?,
+        };
+        Ok(value.map(|secret| secret.to_string()))
+    }
+
+    /// The OAuth scope: the account's, or the legacy-only capture's.
+    fn auth_scope<'a>(
+        self,
+        store: &'a ftp_client_gui_lib::credential_store::CredentialStore,
+    ) -> ftp_client_gui_lib::profile_auth::AuthScope<'a> {
+        ftp_client_gui_lib::profile_auth::AuthScope {
+            store,
+            user_id: Some(
+                self.account()
+                    .unwrap_or(ftp_client_gui_lib::user_partitions::LEGACY_ONLY_ACCOUNT),
+            ),
+        }
+    }
+}
+
+/// Whether two readings of a saved profile name one destination: both
+/// resolved by the CLI's own configuration resolution
+/// ([`profile_config_resolution`]: the preset's defaults, the effective port,
+/// for WebDAV the URL the provider opens), the same provider, login, endpoint
+/// and non-secret options ([`ProviderConfig::destination_parts`]) and the
+/// same start folder as written. The crypt binding is not part of it, so a
+/// binding-only edit is still the same destination. A reading that does not
+/// resolve names no destination, so two that fail are never equal (review on
+/// #1712, CR13 round 2, #14): a port 0 on the Filen Desktop preset is 1900,
+/// not 443.
+///
+/// `dialled` is what the connection's own factory configuration named,
+/// captured when it was built ([`ProviderConfig::destination_parts`]), so the
+/// reading of the opened side is the login and the endpoint it really
+/// dialled. Without it (a connection that has no factory configuration, the
+/// OAuth providers) the login the connection holds cannot be shown, and a
+/// second resolution would read a credential replaced since for both sides,
+/// so the refreshed reading is never adopted and the opened snapshot stays
+/// (review on #1712, CR13 round 2, second report A). The destination is
+/// compared in its written form (a WebDAV address is not yet known to serve a
+/// file or a folder), so a spelling only the connect could settle is not
+/// adopted.
+///
+/// A profile that opens with no configuration (an MTP device, a mounted
+/// vault, a peer drive: [`opens_without_provider_config`]) is compared by
+/// [`same_configless_destination`] instead, both readings or neither: a
+/// profile saved as another kind of destination is another destination. So a
+/// binding-only edit of such a profile is read after the connection opened
+/// (review thread #14, owner decision 4), and a binding saved for another
+/// device, drive or start folder is never adopted.
+fn same_opened_destination(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    dialled: Option<&serde_json::Value>,
+    secrets: ProfileSecrets,
+    store: &CredentialStore,
+    cli: &Cli,
+) -> bool {
+    match (
+        profile_opens_without_provider_config(a),
+        profile_opens_without_provider_config(b),
+    ) {
+        (true, true) => return same_configless_destination(a, b),
+        (false, false) => {}
+        _ => return false,
+    }
+    let resolved = |profile: &serde_json::Value| {
+        profile_config_resolution(profile, secrets, store, cli, OutputFormat::Text, false)
+            .ok()
+            .and_then(|(config, _)| config.destination_parts(None))
+    };
+    let start = |profile: &serde_json::Value| {
+        profile
+            .get("initialPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    let Some(opened) = dialled else {
+        return false;
+    };
+    match resolved(a) {
+        Some(a_parts) => a_parts == *opened && start(a) == start(b),
+        None => false,
+    }
+}
+
+/// [`same_opened_destination`] for two readings of a profile that opens with
+/// no `ProviderConfig`: the same [`profile_identity_parts`] and the same start
+/// folder as written. A reading with no identity names no destination, so it
+/// never equals anything, itself included.
+fn same_configless_destination(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let start = |profile: &serde_json::Value| {
+        profile
+            .get("initialPath")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_string()
+    };
+    match (profile_identity_parts(a), profile_identity_parts(b)) {
+        (Some(a_parts), Some(b_parts)) => a_parts == b_parts && start(a) == start(b),
+        _ => false,
+    }
+}
+
+/// The binding source of the profile a connection opened (review on #1712):
+/// that profile re-read by id from the list of the account it came from, so a
+/// binding edited since is current, and never the profile another process
+/// moved into its slot or under its name while the connect waited (the
+/// Jianguoyun probe), nor one whose saved credential now names another login
+/// than the one the connection dialled (`dialled`, see
+/// [`same_opened_destination`]). A profile gone from that list keeps the
+/// snapshot the connection opened with.
+fn opened_overlay_profile(
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    cli: &Cli,
+    (opened, account): OpenedProfile<'_>,
+    dialled: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let id = opened.get("id").and_then(|v| v.as_str());
+    let reread = match (account, id) {
+        (Some(account), Some(id)) => {
+            ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(store, account)
+                .ok()
+                .and_then(|list| {
+                    list.into_iter()
+                        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+                        // A binding edited since is current only while the saved
+                        // profile still names the destination this connection
+                        // opened: a profile of the same id that was moved to
+                        // another target is not the one that was dialled.
+                        .filter(|p| {
+                            same_opened_destination(
+                                p,
+                                opened,
+                                dialled,
+                                ProfileSecrets::of_list(Some(account)),
+                                store,
+                                cli,
+                            )
+                        })
+                })
+        }
+        _ => None,
+    };
+    reread.unwrap_or_else(|| opened.clone())
+}
+
+/// [`cli_apply_crypt_overlay_described`] for a caller that has no use for
+/// the binding it applied (the overlay tests; every command path uses the
+/// described form).
+#[cfg(test)]
 async fn cli_apply_crypt_overlay(
     provider: Box<dyn StorageProvider>,
     cli: &Cli,
     profile_query: Option<&str>,
+    opened: Option<OpenedProfile<'_>>,
     format: OutputFormat,
 ) -> Result<Box<dyn StorageProvider>, i32> {
+    cli_apply_crypt_overlay_described(provider, cli, profile_query, opened, None, format)
+        .await
+        .map(|(provider, _)| provider)
+}
+
+async fn cli_apply_crypt_overlay_described(
+    provider: Box<dyn StorageProvider>,
+    cli: &Cli,
+    profile_query: Option<&str>,
+    opened: Option<OpenedProfile<'_>>,
+    dialled: Option<&serde_json::Value>,
+    format: OutputFormat,
+) -> Result<(Box<dyn StorageProvider>, Option<serde_json::Value>), i32> {
     // No profile (raw URL) -> nothing to bind. A vault/profile-load hiccup must
     // not mask a plain connection, so fall through to the raw provider until the
     // binding itself is confirmed; from that point on we are fail-closed.
     let Some(profile_name) = profile_query else {
-        return Ok(provider);
+        return Ok((provider, None));
     };
     let Ok(store) = open_vault(cli) else {
-        return Ok(provider);
+        return Ok((provider, None));
     };
-    let Ok(profiles) = load_active_user_profiles(cli, &store) else {
-        return Ok(provider);
+    // The profile this connection opened when the caller captured it: its
+    // binding, read by id under its own account. Only a connect that captured
+    // none (a URL resolved without a saved match) looks the query up again,
+    // and then keeps the account that list was read under: the secrets and
+    // the overlay cache below follow it, not the account active later.
+    let (owned, secrets) = match opened {
+        Some(opened) => (
+            opened_overlay_profile(&store, cli, opened, dialled),
+            ProfileSecrets::of_list(opened.1),
+        ),
+        None => {
+            let Ok((profiles, account)) = load_active_user_profiles_with_account(cli, &store)
+            else {
+                return Ok((provider, None));
+            };
+            match match_profile_by_query(&profiles, profile_name) {
+                ProfileMatch::One(p) => (p.clone(), ProfileSecrets::of_list(account)),
+                _ => return Ok((provider, None)),
+            }
+        }
     };
-    let profile = match match_profile_by_query(&profiles, profile_name) {
-        ProfileMatch::One(p) => p,
-        _ => return Ok(provider),
-    };
+    let profile = &owned;
     if !profile_has_crypt_overlay(profile) {
-        return Ok(provider);
+        return Ok((provider, None));
     }
 
     // GUI Crypt On/Off toggle parity: --no-crypt connects a crypt-bound profile
@@ -32680,7 +33548,7 @@ async fn cli_apply_crypt_overlay(
                 "Crypt overlay bypassed (--no-crypt): connecting raw; on-wire names and content stay encrypted"
             );
         }
-        return Ok(provider);
+        return Ok((provider, None));
     }
 
     // Confirmed bound above, so from here on fail closed.
@@ -32689,28 +33557,52 @@ async fn cli_apply_crypt_overlay(
         return Err(6);
     };
     let kind = binding.kind.clone();
+    // What this connection applies of the binding, secrets aside: part of the
+    // destination it opened, since the same remote folder maps to other names
+    // when the scope or the naming moves.
+    let overlay_descriptor = serde_json::json!({
+        "kind": binding.kind,
+        "scope": binding.remote_scope,
+        "filenames": binding.filename_encryption,
+        "directories": binding.directory_name_encryption,
+        "suffix": binding.off_suffix,
+        "header": binding.with_header,
+        "defaultSalt": binding.use_default_salt,
+        "profile": binding.profile_id,
+    });
     let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
 
     // Scope the overlay-secret read to the SAME user the profile was loaded for
-    // (honor --user), matching cli_unlock_crypt_compare_keys.
-    let uid = scoped_credential_user_id(cli, &store);
+    // (honor --user), matching cli_unlock_crypt_compare_keys. A list the legacy
+    // fallback served is refused here, before any secret read or unlock.
+    let identity = match secrets.identity(cli, &store) {
+        Ok(identity) => identity,
+        Err(e) => {
+            print_error(format, &e, 5);
+            return Err(5);
+        }
+    };
+    // A secret that cannot be read is an error, not an absent secret that
+    // the environment would then stand in for.
+    let read = |key: String| {
+        identity.read(&store, &key).map_err(|e| {
+            print_error(format, &format!("Crypt overlay unlock failed: {e}"), 6);
+            6
+        })
+    };
     // Tier 1 keyfile second factor: the profile-bound keyfile path (same
     // per-profile vault key the GUI stores, honoring --user scoping like the
     // pw/salt reads) resolved fail-closed to its digest, BEFORE the password
     // guard: a keyfile-only AeroCrypt vault legally has an empty password. A
     // stored-but-unreadable keyfile refuses the connection; a keyfile vault
     // never unlocks password-only.
-    let keyfile_path = read_server_cred(
-        &store,
-        uid,
-        &format!("aerocrypt_overlay_keyfile_path_{}", id),
-    )
-    .filter(|s| !s.is_empty())
-    .or_else(|| {
-        std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let keyfile_path = read(format!("aerocrypt_overlay_keyfile_path_{}", id))?
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     let keyfile_digest = match keyfile_path {
         None => None,
         Some(p) => match ftp_client_gui_lib::crypt_overlay_provider::keyfile_digest_from_path(&p) {
@@ -32721,7 +33613,7 @@ async fn cli_apply_crypt_overlay(
             }
         },
     };
-    let stored_password = read_server_cred(&store, uid, &format!("aerocrypt_overlay_pw_{}", id));
+    let stored_password = read(format!("aerocrypt_overlay_pw_{}", id))?;
     // A secret from the environment carries no recorded form.
     let password_from_env = stored_password.is_none();
     let password = stored_password
@@ -32736,14 +33628,13 @@ async fn cli_apply_crypt_overlay(
         );
         return Err(5);
     }
-    let stored_salt = read_server_cred(&store, uid, &format!("aerocrypt_overlay_salt_{}", id));
+    let stored_salt = read(format!("aerocrypt_overlay_salt_{}", id))?;
     let salt_from_env = stored_salt.is_none();
     let salt = stored_salt
         .or_else(|| std::env::var("AEROFTP_CRYPT_OVERLAY_SALT").ok())
         .unwrap_or_default();
     let local_config_json =
-        read_server_cred(&store, uid, &format!("aerocrypt_overlay_config_{}", id))
-            .filter(|s| !s.is_empty());
+        read(format!("aerocrypt_overlay_config_{}", id))?.filter(|s| !s.is_empty());
 
     let params = ftp_client_gui_lib::crypt_compare::OverlayUnlockParams {
         profile_id: Some(id.to_string()),
@@ -32765,12 +33656,17 @@ async fn cli_apply_crypt_overlay(
         ),
         ..binding
     };
-    match ftp_client_gui_lib::crypt_overlay_provider::wrap_provider_with_overlay_if_bound(
+    // The unlock reads the overlay metadata and caches the public config and
+    // salt under the identity the secrets above were read under (`None`, a
+    // genuine no-account context, is the legacy store), never under the
+    // account active when it runs (review on #1712).
+    match ftp_client_gui_lib::crypt_overlay_provider::wrap_provider_with_overlay_for_account(
         provider,
         Some(&params),
         &password,
         &salt,
         keyfile_digest.as_ref(),
+        identity.account(),
     )
     .await
     {
@@ -32795,7 +33691,7 @@ async fn cli_apply_crypt_overlay(
                     eprintln!("Warning: {note}");
                 }
             }
-            Ok(wrapped)
+            Ok((wrapped, Some(overlay_descriptor)))
         }
         Err(e) => {
             print_error(format, &format!("Crypt overlay unlock failed: {}", e), 6);
@@ -32804,11 +33700,60 @@ async fn cli_apply_crypt_overlay(
     }
 }
 
+/// The destination a connection opened, from the configuration it was built
+/// with and the overlay actually applied to it: the provider, login, endpoint
+/// and collection or bucket ([`ProviderConfig::destination_parts`]), the start
+/// folder it settled on, and the overlay binding, as one versioned digest
+/// with no secret and no URL in the clear (review on #1712, CR13 round 2,
+/// #21 and #22). `serves_single_file` is the answer of the connected
+/// provider itself (`StorageProvider::serves_single_file`): a WebDAV address
+/// serving a file and the same address serving a folder are two destinations.
+/// `None` when the configuration opens nothing.
+fn opened_destination(
+    config: &ProviderConfig,
+    overlay: Option<&serde_json::Value>,
+    serves_single_file: bool,
+) -> Option<String> {
+    let parts = config.destination_parts(Some(serves_single_file))?;
+    let base = config
+        .initial_path
+        .as_deref()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    Some(ftp_client_gui_lib::providers::destination_digest(
+        &serde_json::json!(["opened", parts, base, overlay]),
+    ))
+}
+
+/// [`opened_destination`] for a saved profile that opened with no
+/// `ProviderConfig` (an MTP device, an OAuth account): the profile's identity,
+/// preset, login, server and non-secret options, the base the connection
+/// returned, and the overlay applied.
+fn opened_profile_destination(
+    profile: &serde_json::Value,
+    base: &str,
+    overlay: Option<&serde_json::Value>,
+) -> String {
+    ftp_client_gui_lib::providers::destination_digest(&serde_json::json!([
+        "opened-profile",
+        profile_identity_parts(profile),
+        base.trim_end_matches('/'),
+        overlay,
+    ]))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConnectMetadata {
     host: String,
     port: u16,
     username: String,
+    /// The login a saved profile's connect resolved from the profile and its
+    /// saved credential ([`profile_login_and_password`]); `None` for a URL,
+    /// a synthesized profile, an MTP device or an OAuth account.
+    profile_login: Option<String>,
+    /// The destination digest of what the connect opened
+    /// ([`opened_destination`]); `None` until a connect sets it.
+    destination: Option<String>,
 }
 
 impl ConnectMetadata {
@@ -32824,6 +33769,8 @@ impl ConnectMetadata {
             },
             port: config.effective_port(),
             username: config.username.clone().unwrap_or_default(),
+            profile_login: None,
+            destination: None,
         }
     }
 
@@ -32852,6 +33799,8 @@ impl ConnectMetadata {
                 .and_then(|value| value.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            profile_login: None,
+            destination: None,
         }
     }
 }
@@ -32863,6 +33812,11 @@ thread_local! {
     /// command (scan, planning, report) against an in-memory tree. Test builds
     /// only: a release binary has no way to reach it.
     static TEST_CONNECTED_PROVIDER: std::cell::RefCell<Option<Box<dyn StorageProvider>>> =
+        const { std::cell::RefCell::new(None) };
+    /// The destination digest `create_and_connect` reports for the connection
+    /// of the two seams above, so a test can drive a command against what
+    /// looks like another collection, account or overlay of the same tree.
+    static TEST_CONNECT_DESTINATION: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
     /// Makes a connected provider for every `create_and_connect` on this
     /// thread once the one-shot slot above is empty, so a command that opens
@@ -32880,13 +33834,17 @@ async fn create_and_connect(
 ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
     #[cfg(test)]
     if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
-        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        let base = CliBase::for_provider("/", provider.as_mut())
+            .await
+            .with_destination(TEST_CONNECT_DESTINATION.with(|slot| slot.borrow().clone()));
         return Ok((provider, base));
     }
     #[cfg(test)]
     if let Some(make) = TEST_PROVIDER_FACTORY.with(|slot| slot.borrow().clone()) {
         let mut provider = make();
-        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        let base = CliBase::for_provider("/", provider.as_mut())
+            .await
+            .with_destination(TEST_CONNECT_DESTINATION.with(|slot| slot.borrow().clone()));
         return Ok((provider, base));
     }
     create_and_connect_detailed(url, cli, format)
@@ -32917,9 +33875,112 @@ async fn create_and_connect_raw(
         let base = CliBase::for_provider("/", provider.as_mut()).await;
         return Ok((provider, base));
     }
+    #[cfg(test)]
+    tests::reach_step("crypt-raw-connect");
     create_and_connect_with(url, cli, cli.profile.as_deref(), format, false, None)
         .await
         .map(|(provider, path, _metadata)| (provider, path))
+}
+
+/// [`create_and_connect_raw`] to the saved profile a `crypt` command matched
+/// once (`profile`, from the list read under `account`), never to a second
+/// match of `--profile` against the list as it is now: an index, a name or
+/// a substring can name another profile once the list was reordered or
+/// edited, and the command would act on one server while it reads and
+/// writes the metadata and the binding of another (review on #1712, R9
+/// finding 3). Everything else is the saved-profile connect: its secrets,
+/// OAuth token and Jianguoyun settle under `account`, MTP, the start folder.
+async fn create_and_connect_raw_verified(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    create_and_connect_raw_verified_login(url, cli, format, profile, account)
+        .await
+        .map(|(provider, base, _)| (provider, base))
+}
+
+/// [`create_and_connect_raw_verified`] with the login the connect resolved
+/// from the profile and its saved credential (`None` when it resolved none:
+/// an MTP device, an OAuth account).
+async fn create_and_connect_raw_verified_login(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase, Option<String>), i32> {
+    #[cfg(test)]
+    if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base, None));
+    }
+    #[cfg(test)]
+    tests::reach_step("crypt-raw-connect");
+    let (provider, base, metadata) =
+        connect_verified_profile(url, cli, format, false, profile, account).await?;
+    Ok((provider, base, metadata.profile_login))
+}
+
+/// [`create_and_connect`] to a saved profile its caller matched once
+/// (`profile`, from the list read under `account`), with the profile's crypt
+/// overlay applied as `create_and_connect` applies it: a command that also
+/// reads the profile itself (the sync doctor's S3 checks) describes the
+/// profile it connected to, never a second match of `--profile` (review on
+/// #1712, R9 finding 3).
+async fn create_and_connect_verified(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+    #[cfg(test)]
+    if let Some(mut provider) = TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take()) {
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base));
+    }
+    #[cfg(test)]
+    if let Some(make) = TEST_PROVIDER_FACTORY.with(|slot| slot.borrow().clone()) {
+        let mut provider = make();
+        let base = CliBase::for_provider("/", provider.as_mut()).await;
+        return Ok((provider, base));
+    }
+    connect_verified_profile(url, cli, format, true, profile, account)
+        .await
+        .map(|(provider, base, _)| (provider, base))
+}
+
+async fn connect_verified_profile(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+    apply_overlay: bool,
+    profile: &serde_json::Value,
+    account: i64,
+) -> Result<(Box<dyn StorageProvider>, CliBase, ConnectMetadata), i32> {
+    let label = cli
+        .profile
+        .as_deref()
+        .or_else(|| profile.get("id").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let (mut provider, path, url_target, metadata) = connect_with_base_path_from(
+        url,
+        cli,
+        Some(label),
+        format,
+        apply_overlay,
+        None,
+        Some((profile, account)),
+    )
+    .await?;
+    let base = CliBase::for_provider(path, provider.as_mut())
+        .await
+        .with_url_target(url_target)
+        .with_destination(metadata.destination.clone());
+    Ok((provider, base, metadata))
 }
 
 /// Like `create_and_connect` but with an explicit profile-name override instead
@@ -32953,11 +34014,37 @@ async fn create_and_connect_with(
     let mut provider = provider;
     let base = CliBase::for_provider(path, provider.as_mut())
         .await
-        .with_url_target(url_target);
+        .with_url_target(url_target)
+        .with_destination(metadata.destination.clone());
     Ok((provider, base, metadata))
 }
 
 /// [`create_and_connect_with`] before the base learns its provider's root rule.
+/// The Jianguoyun `dav` settle of a saved-profile connect. A profile read
+/// for an account, with the vault open, is probed and its certain answer
+/// recorded there (`settle_before_connect`). One the legacy blob served
+/// (`account` None, or a vault that cannot be opened) is
+/// never probed or written, but its saved answer is still checked against
+/// the endpoint and login this connection opens, as the account path checks
+/// it: an answer about another endpoint (a `--tls` override, say) is dropped
+/// from this connection's copy (review on #1712, M13).
+async fn cli_settle(
+    config: &ProviderConfig,
+    account: Option<(i64, &CredentialStore)>,
+    profile: &mut serde_json::Value,
+) -> ftp_client_gui_lib::jianguoyun_dav_folder::Settled {
+    use ftp_client_gui_lib::jianguoyun_dav_folder as dav;
+    match account {
+        Some((account, store)) => {
+            dav::settle_before_connect(config, store, Some(account), profile).await
+        }
+        None if dav::needs_probe(profile) => {
+            dav::forget_foreign_answer(config, profile).unwrap_or_default()
+        }
+        None => dav::Settled::default(),
+    }
+}
+
 async fn connect_with_base_path(
     url: &str,
     cli: &Cli,
@@ -32974,53 +34061,92 @@ async fn connect_with_base_path(
     ),
     i32,
 > {
+    connect_with_base_path_from(
+        url,
+        cli,
+        profile_override,
+        format,
+        apply_overlay,
+        synth_profile,
+        None,
+    )
+    .await
+}
+
+/// [`connect_with_base_path`], or, with `verified`, the connect of a saved
+/// profile already matched in the list read under its account
+/// ([`create_and_connect_raw_verified`]): the list is not read and
+/// `profile_override` is not matched again, and a vault that cannot be
+/// opened is refused rather than falling back to another lookup.
+async fn connect_with_base_path_from(
+    url: &str,
+    cli: &Cli,
+    profile_override: Option<&str>,
+    format: OutputFormat,
+    apply_overlay: bool,
+    synth_profile: Option<&serde_json::Value>,
+    verified: Option<(&serde_json::Value, i64)>,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        String,
+        Option<String>,
+        ConnectMetadata,
+    ),
+    i32,
+> {
+    // The saved profile this connect resolved, kept for the Jianguoyun
+    // `dav` probe before the provider is built (`settle_before_connect`
+    // below), with the account its list was read under: the answer is
+    // recorded there, whatever account another process makes active
+    // meanwhile. A synthesized profile is not a saved one and never records
+    // an answer.
+    let mut saved_profile_for_settle: Option<serde_json::Value> = None;
+    let mut settle_account: Option<i64> = None;
+
+    // UX-002 before anything opens: an MTP or OAuth profile below opens its
+    // device or its account and returns before the direct resolution
+    // (`resolve_url_or_profile_with`) that refuses it too (review on #1712,
+    // R10 finding 6).
+    refuse_url_beside_profile(url, cli, format)?;
+
+    let verified_vault = match verified {
+        Some(_) => Some(open_vault(cli).map_err(|e| {
+            print_error(format, &e, 5);
+            5
+        })?),
+        None => None,
+    };
     // Check if the selected profile points to an OAuth provider - handle separately
     // Uses the same strict matching as profile_to_provider_config (exact → ID → disambiguated substring)
     if let Some(profile_name) = profile_override {
-        if let Ok(store) = open_vault(cli) {
-            if let Ok(profiles) = load_active_user_profiles(cli, &store) {
+        if let Some(store) = verified_vault.or_else(|| open_vault(cli).ok()) {
+            let listed = match verified {
+                Some((_, account)) => Ok((Vec::new(), Some(account))),
+                None => load_active_user_profiles_with_account(cli, &store),
+            };
+            if let Ok((profiles, account)) = listed {
                 {
-                    let profile_lower = profile_name.to_lowercase();
+                    // The same matcher every other `--profile` reader uses:
+                    // 1-based index (0 is no profile), exact name, exact id,
+                    // then a unique substring. No match or an ambiguous one
+                    // falls through to `resolve_url_or_profile_with`, which
+                    // reports it. A verified profile is not matched again.
                     let matched = if let Some(synth) = synth_profile {
                         Some(synth.clone())
-                    } else if let Ok(idx) = profile_name.parse::<usize>() {
-                        profiles.get(idx.saturating_sub(1)).cloned()
+                    } else if let Some((profile, _)) = verified {
+                        Some(profile.clone())
                     } else {
-                        // Exact name → exact ID → disambiguated substring (same as profile_to_provider_config)
-                        let exact = profiles.iter().find(|p| {
-                            p.get("name")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_lowercase()
-                                == profile_lower
-                        });
-                        if exact.is_some() {
-                            exact.cloned()
-                        } else {
-                            let by_id = profiles.iter().find(|p| {
-                                p.get("id").and_then(|v| v.as_str()).unwrap_or("") == profile_name
-                            });
-                            if by_id.is_some() {
-                                by_id.cloned()
-                            } else {
-                                let matches: Vec<_> = profiles
-                                    .iter()
-                                    .filter(|p| {
-                                        p.get("name")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_lowercase()
-                                            .contains(&profile_lower)
-                                    })
-                                    .collect();
-                                match matches.len() {
-                                    1 => Some(matches[0].clone()),
-                                    _ => None, // 0 or ambiguous - let profile_to_provider_config handle the error
-                                }
-                            }
+                        match match_profile_by_query(&profiles, profile_name) {
+                            ProfileMatch::One(p) => Some(p.clone()),
+                            ProfileMatch::None | ProfileMatch::Ambiguous(_) => None,
                         }
                     };
                     if let Some(profile) = matched {
+                        if synth_profile.is_none() {
+                            saved_profile_for_settle = Some(profile.clone());
+                            settle_account = account;
+                        }
                         let metadata = ConnectMetadata::from_profile(&profile);
                         let protocol = profile
                             .get("protocol")
@@ -33030,13 +34156,28 @@ async fn connect_with_base_path(
                         // profiles open by fingerprint match + open_device.
                         // Never route through ProviderFactory host create.
                         if protocol.eq_ignore_ascii_case("mtp") {
+                            #[cfg(test)]
+                            tests::reach_step("mtp-device-open");
                             let (provider, path) =
                                 connect_mtp_device_profile(&profile, cli, format).await?;
-                            let provider = if apply_overlay {
-                                cli_apply_crypt_overlay(provider, cli, profile_override, format)
-                                    .await?
+                            let (provider, overlay) = if apply_overlay {
+                                cli_apply_crypt_overlay_described(
+                                    provider,
+                                    cli,
+                                    profile_override,
+                                    synth_profile.is_none().then_some((&profile, account)),
+                                    None,
+                                    format,
+                                )
+                                .await?
                             } else {
-                                provider
+                                (provider, None)
+                            };
+                            let destination =
+                                opened_profile_destination(&profile, &path, overlay.as_ref());
+                            let metadata = ConnectMetadata {
+                                destination: Some(destination),
+                                ..metadata
                             };
                             return Ok((provider, path, None, metadata));
                         }
@@ -33048,10 +34189,23 @@ async fn connect_with_base_path(
                         // saved server carries an id we scope the token to
                         // that profile, otherwise fall back to the legacy
                         // singleton key by passing an empty string.
-                        let scope = ftp_client_gui_lib::profile_auth::AuthScope {
-                            store: &store,
-                            user_id: scoped_credential_user_id(cli, &store),
+                        // The token is read and refreshed under the account
+                        // whose list the profile came from, as its overlay
+                        // and its credential are (review on #1712). A list
+                        // the legacy blob fallback served is refused here,
+                        // before the token is read or refreshed.
+                        let secrets = if synth_profile.is_some() {
+                            ProfileSecrets::Resolve
+                        } else {
+                            ProfileSecrets::of_list(account)
                         };
+                        let identity = secrets.identity(cli, &store).map_err(|error| {
+                            print_error(format, &error, 5);
+                            5
+                        })?;
+                        #[cfg(test)]
+                        tests::record_oauth_scope(identity);
+                        let scope = identity.auth_scope(&store);
                         let authenticated = ftp_client_gui_lib::profile_auth::provider_for_profile(
                             &scope, &profile,
                         )
@@ -33090,10 +34244,24 @@ async fn connect_with_base_path(
                             // protocol-agnostic). Wrap before returning
                             // unless the caller wants the raw provider (the
                             // standalone `crypt` commands, F4).
-                            let p = if apply_overlay {
-                                cli_apply_crypt_overlay(p, cli, profile_override, format).await?
+                            let (p, overlay) = if apply_overlay {
+                                cli_apply_crypt_overlay_described(
+                                    p,
+                                    cli,
+                                    profile_override,
+                                    synth_profile.is_none().then_some((&profile, account)),
+                                    None,
+                                    format,
+                                )
+                                .await?
                             } else {
-                                p
+                                (p, None)
+                            };
+                            let destination =
+                                opened_profile_destination(&profile, &path, overlay.as_ref());
+                            let metadata = ConnectMetadata {
+                                destination: Some(destination),
+                                ..metadata
                             };
                             return Ok((p, path, None, metadata));
                         }
@@ -33103,7 +34271,10 @@ async fn connect_with_base_path(
         }
     }
 
-    let (config, path) = match synth_profile {
+    // The login the saved profile's config is built with, for a caller that
+    // binds what this connect opened (`crypt init`).
+    let mut profile_login = None;
+    let (mut config, mut path) = match synth_profile {
         // Synthesized (in-memory) profile: same translation as a saved one, so
         // the fan-out cannot drift from the normal connect path. The credential
         // is still read from the vault under the value's own `id`.
@@ -33115,7 +34286,13 @@ async fn connect_with_base_path(
                     return Err(5);
                 }
             };
-            let (mut config, path) = profile_value_to_provider_config(synth, &store, cli, format)?;
+            let (mut config, path) = profile_value_to_provider_config(
+                synth,
+                ProfileSecrets::Resolve,
+                &store,
+                cli,
+                format,
+            )?;
             // A fan-out mode with credentials of its own carries them in the
             // synthesized value (see `synth_profile_from_snapshot`). Read here
             // only, so a saved profile can never supply one.
@@ -33128,10 +34305,85 @@ async fn connect_with_base_path(
             }
             (config, path)
         }
-        None => resolve_url_or_profile_with(url, cli, profile_override, format)?,
+        // The saved profile resolved above: its config is translated from
+        // that same snapshot, so the `dav` probe below can never pair one
+        // profile's probe rule with another profile's config (a list
+        // reordered between two reads, review on #1712). A URL beside
+        // `--profile` was refused above.
+        None => match saved_profile_for_settle.as_ref() {
+            Some(profile) => {
+                let store = match open_vault(cli) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        print_error(format, &e, 5);
+                        return Err(5);
+                    }
+                };
+                let resolved = profile_value_to_provider_config(
+                    profile,
+                    ProfileSecrets::of_list(settle_account),
+                    &store,
+                    cli,
+                    format,
+                )?;
+                profile_login = resolved.0.username.clone();
+                resolved
+            }
+            _ => resolve_url_or_profile_with(url, cli, profile_override, format)?,
+        },
     };
-    let metadata = ConnectMetadata::from_config(&config);
+    let metadata = ConnectMetadata {
+        profile_login,
+        ..ConnectMetadata::from_config(&config)
+    };
     let url_target = config.extra.get("url_target").cloned();
+
+    // R21/G4: resolve and validate the download tuning before any network
+    // I/O, the Jianguoyun `dav` settle below included, so an invalid
+    // --multi-thread-cutoff is a usage error (exit 5) that sends no request
+    // and changes nothing in the saved profile, not a connection error. The
+    // setter application stays in the post-connect block. `config` names the
+    // provider the factory is about to build, so its type is the one the
+    // built provider reports.
+    let is_sftp = config.provider_type == ProviderType::Sftp;
+    let sftp_tuning = match resolve_cli_sftp_download_tuning(cli, is_sftp) {
+        Ok(tuning) => tuning,
+        Err(error) => return Err(usage_error_code(&error)),
+    };
+    let (effective_mt_streams, mt_cutoff) = match resolve_cli_download_tuning(cli, sftp_tuning) {
+        Ok(tuning) => tuning,
+        Err(error) => return Err(usage_error_code(&error)),
+    };
+
+    // Jianguoyun `dav` probe, before the real provider exists: a saved
+    // profile that matches the old-preset rule gets a short-lived connection
+    // at the account root that asks the server whether a real top-level `dav`
+    // folder exists, records a certain answer in the profile and applies it
+    // to this in-memory copy. The provider is then built on the settled
+    // start folder, so its `server_root` opens where the files are; a `cd`
+    // after connect could never move that root.
+    // A profile with no account to record into (`None`: a vault that cannot
+    // be opened; a list the legacy blob fallback served never gets here, its
+    // credential read refuses it) is not probed: its answer would have no
+    // list of its own to go to. Its saved answer is still checked against
+    // this connection (`cli_settle`).
+    if let Some(profile) = saved_profile_for_settle.as_mut() {
+        {
+            let store = settle_account.and_then(|_| open_vault(cli).ok());
+            let settled = cli_settle(&config, settle_account.zip(store.as_ref()), profile).await;
+            // On this path `path` is always the profile's own start folder
+            // (`profile_value_to_provider_config` returns it): a path the user
+            // types is joined to the returned base by the caller, never read
+            // here. So a certain answer moves both the provider root and the
+            // base to the settled start.
+            if settled.probed || settled.ignored_foreign_answer {
+                if let Ok(start) = profile_connect_start(profile) {
+                    config.initial_path = Some(start.clone());
+                    path = start;
+                }
+            }
+        }
+    }
 
     dump_connection_info(cli, &config);
 
@@ -33160,21 +34412,20 @@ async fn connect_with_base_path(
     // OAuth-early-return caveat as KE-B3.
     apply_google_drive_runtime_knobs(&mut provider, cli);
 
-    // R21/G4: resolve and validate the download tuning before any network
-    // I/O, so an invalid --multi-thread-cutoff fails here as a usage error
-    // (exit 5), not as a connection error. The setter application stays in
-    // the post-connect block below.
-    let is_sftp = provider.provider_type() == ProviderType::Sftp;
-    let sftp_tuning = resolve_cli_sftp_download_tuning(cli, is_sftp)
-        .unwrap_or_else(|error| invalid_usage_exit(&error));
-    let (effective_mt_streams, mt_cutoff) = resolve_cli_download_tuning(cli, sftp_tuning)
-        .unwrap_or_else(|error| invalid_usage_exit(&error));
-
     if let Err(e) = provider.connect().await {
         let code = provider_error_to_exit_code(&e);
         print_error(format, &connect_failure_message(&e), code);
         return Err(code);
     }
+    // What the address this connection opened serves (a WebDAV URL answers as
+    // a file or as a folder, and only the connect's discovery says which),
+    // read from the provider itself: the overlay below wraps it in a
+    // decorator that does not carry the answer. It is part of the destination
+    // digest, since `/item` serving a file and `/item/` serving a folder are
+    // two resources one slash apart (review on #1712, CR13 round 2, second
+    // report B2).
+    let serves_single_file = provider.serves_single_file();
+
     // A server with no SFTP went on over SCP: said once per server, on
     // stderr, where it mixes with no listing and no JSON.
     if !cli.quiet
@@ -33228,8 +34479,9 @@ async fn connect_with_base_path(
     // Apply --multi-thread-streams / --multi-thread-cutoff (U-13).
     // Only forward to the provider when the user actually asked for >1 stream,
     // so providers that override `set_multi_thread_download` see the disabled
-    // state as a no-op. The values were resolved and validated before
-    // connect() above; an invalid cutoff never reaches this point.
+    // state as a no-op. The values were resolved and validated before any
+    // network I/O (the Jianguoyun settle included); an invalid cutoff never
+    // reaches this point.
     //
     // KE-A1: when the provider is SFTP and `--sftp-concurrency` is set,
     // it OVERRIDES `--multi-thread-streams` for that one transfer.
@@ -33286,10 +34538,43 @@ async fn connect_with_base_path(
     // callers fall back to whole-file paths. Fail-closed on a bound profile.
     // Skipped (raw provider) for the standalone `crypt` commands, which are the
     // crypt layer themselves and would otherwise double-encrypt (F4).
-    let mut provider = if apply_overlay {
-        cli_apply_crypt_overlay(provider, cli, profile_override, format).await?
+    // The destination this connection dialled, as the configuration the
+    // factory built it from names it: the identity a binding re-read of the
+    // saved profile is compared with, not a second resolution of the profile
+    // that would read the credential again (CR13 round 2, second report A).
+    let dialled = config.destination_parts(None);
+    let (mut provider, overlay) = if apply_overlay {
+        cli_apply_crypt_overlay_described(
+            provider,
+            cli,
+            profile_override,
+            saved_profile_for_settle
+                .as_ref()
+                .map(|profile| (profile, settle_account)),
+            dialled.as_ref(),
+            format,
+        )
+        .await?
     } else {
-        provider
+        (provider, None)
+    };
+    // What this connection opened, from the configuration it was built with
+    // (settled start folder included) and the overlay applied to it: carried
+    // by the base, so the shared connection and every worker are compared to
+    // the scan by it before they are used.
+    let Some(destination) = opened_destination(&config, overlay.as_ref(), serves_single_file)
+    else {
+        print_error(
+            format,
+            "Cannot tell which destination this connection opened",
+            5,
+        );
+        let _ = provider.disconnect().await;
+        return Err(5);
+    };
+    let metadata = ConnectMetadata {
+        destination: Some(destination),
+        ..metadata
     };
 
     // The URL named something inside the folder the session entered (see
@@ -37174,6 +38459,7 @@ async fn cmd_get(
             let _ = provider.disconnect().await;
             return pget_segmented_download(
                 url,
+                &initial_path,
                 remote,
                 local_path,
                 segments,
@@ -37508,6 +38794,7 @@ fn pget_planned_segments(file_size: u64, segments: usize, cutoff: u64) -> usize 
 #[allow(clippy::too_many_arguments)]
 async fn pget_segmented_download(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     local_path: &str,
     segments: usize,
@@ -37533,6 +38820,7 @@ async fn pget_segmented_download(
         // the caller, so reconnect and stream once (honest, no overclaim).
         return pget_fallback_single(
             url,
+            planned,
             remote_path,
             local_path,
             cli,
@@ -37578,7 +38866,8 @@ async fn pget_segmented_download(
         let before = match unpinned_from {
             Some(before) => before,
             None => {
-                let mut checker = match create_and_connect(url, cli, format).await {
+                let mut checker = match create_and_connect_on_base(url, cli, format, planned).await
+                {
                     Ok((provider, _)) => provider,
                     Err(_) => {
                         report_download_fallback(
@@ -37613,7 +38902,7 @@ async fn pget_segmented_download(
 
         let mut conns: Vec<Box<dyn StorageProvider>> = Vec::with_capacity(actual_segments);
         for _ in 0..actual_segments {
-            match create_and_connect(url, cli, format).await {
+            match create_and_connect_on_base(url, cli, format, planned).await {
                 Ok((mut p, _)) => {
                     // Pin every window to the version the first reading saw, as
                     // the shared executor does: on S3 this is the `If-Match` that
@@ -37643,6 +38932,7 @@ async fn pget_segmented_download(
         Some(None) => {
             return pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -37848,7 +39138,7 @@ async fn pget_segmented_download(
             // that is complete.
             let second_reading = run_until_interrupted(
                 &cancelled,
-                pget_read_again(url, remote_path, cli, format, &before),
+                pget_read_again(url, planned, remote_path, cli, format, &before),
             )
             .await;
             // Stopped before the file could be checked: nothing is published.
@@ -37882,6 +39172,7 @@ async fn pget_segmented_download(
                 );
                 return pget_fallback_single(
                     url,
+                    planned,
                     remote_path,
                     local_path,
                     cli,
@@ -37897,7 +39188,7 @@ async fn pget_segmented_download(
                 let reading = run_until_interrupted(&cancelled, async {
                     let opened =
                         ftp_client_gui_lib::providers::multi_thread::open_after_transfer(|| {
-                            create_and_connect(url, cli, format)
+                            create_and_connect_on_base(url, cli, format, planned)
                         })
                         .await;
                     let (mut reader, _) = match opened {
@@ -37948,6 +39239,7 @@ async fn pget_segmented_download(
                     );
                     return pget_fallback_single(
                         url,
+                        planned,
                         remote_path,
                         local_path,
                         cli,
@@ -38003,6 +39295,7 @@ async fn pget_segmented_download(
             report_download_fallback("pget: the server ignored Range");
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38025,7 +39318,7 @@ async fn pget_segmented_download(
             // an unchanged one is read again without the pin.
             let Some(changed) = run_until_interrupted(
                 &cancelled,
-                pget_read_again(url, remote_path, cli, format, &before),
+                pget_read_again(url, planned, remote_path, cli, format, &before),
             )
             .await
             else {
@@ -38042,6 +39335,7 @@ async fn pget_segmented_download(
                 }
                 return Box::pin(pget_segmented_download(
                     url,
+                    planned,
                     remote_path,
                     local_path,
                     segments,
@@ -38057,6 +39351,7 @@ async fn pget_segmented_download(
             report_download_fallback(&format!("pget: {}", verdict.notice()));
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38078,6 +39373,7 @@ async fn pget_segmented_download(
             });
             pget_fallback_single(
                 url,
+                planned,
                 remote_path,
                 local_path,
                 cli,
@@ -38098,6 +39394,7 @@ async fn pget_segmented_download(
 /// reading once before it discards a finished download.
 async fn pget_read_again(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     cli: &Cli,
     format: OutputFormat,
@@ -38106,7 +39403,7 @@ async fn pget_read_again(
     use ftp_client_gui_lib::providers::multi_thread::{
         open_after_transfer, range_source_changed_through,
     };
-    match open_after_transfer(|| create_and_connect(url, cli, format)).await {
+    match open_after_transfer(|| create_and_connect_on_base(url, cli, format, planned)).await {
         Ok((mut session, _)) => {
             let changed = range_source_changed_through(session.as_mut(), remote_path, before).await;
             let _ = session.disconnect().await;
@@ -38137,6 +39434,7 @@ fn pget_fallback_time<'a>(
 #[allow(clippy::too_many_arguments)]
 async fn pget_fallback_single(
     url: &str,
+    planned: &CliBase,
     remote_path: &str,
     local_path: &str,
     cli: &Cli,
@@ -38151,12 +39449,16 @@ async fn pget_fallback_single(
     }
 
     const NOT_FINISHED: &str = "the download did not finish";
-    let (mut provider, _) =
-        match run_until_interrupted(cancelled, create_and_connect(url, cli, format)).await {
-            Some(Ok(v)) => v,
-            Some(Err(code)) => return code,
-            None => return interrupted_exit(None, format, NOT_FINISHED).await,
-        };
+    let (mut provider, _) = match run_until_interrupted(
+        cancelled,
+        create_and_connect_on_base(url, cli, format, planned),
+    )
+    .await
+    {
+        Some(Ok(v)) => v,
+        Some(Err(code)) => return code,
+        None => return interrupted_exit(None, format, NOT_FINISHED).await,
+    };
 
     let filename = remote_path.rsplit('/').next().unwrap_or("download");
     // After a refusal the stream may read another object than the listing saw:
@@ -38961,7 +40263,7 @@ async fn cmd_get_recursive(
                     files,
                     &cancelled,
                     resolve_max_transfer(cli),
-                    || connect_transfer_worker(url, cli, format),
+                    || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                     |conn, (remote_path, local_path, size)| {
                         let cancelled = cancelled.clone();
                         let aggregate = aggregate.clone();
@@ -39269,7 +40571,7 @@ async fn cmd_get_glob(
                 files,
                 &cancelled,
                 resolve_max_transfer(cli),
-                || connect_transfer_worker(url, cli, format),
+                || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                 |conn, (remote_path, local_path, _size)| {
                     let cancelled = cancelled.clone();
                     let aggregate = aggregate.clone();
@@ -39804,11 +41106,15 @@ async fn cmd_put(
         .unwrap_or_else(|| Err(interrupted_by_user()));
         (provider, res)
     };
-    if up_result.is_err() && cancelled.load(Ordering::Relaxed) {
-        if let Some(pb) = pb {
-            pb.finish_and_clear();
+    if let Err(ref err) = up_result {
+        if cancelled.load(Ordering::Relaxed) {
+            if let Some(pb) = pb {
+                pb.finish_and_clear();
+            }
+            let message =
+                interrupted_upload_message(err, provider.finish_was_in_flight(), &not_finished);
+            return interrupted_exit(Some(&mut *provider), format, &message).await;
         }
-        return interrupted_exit(Some(&mut *provider), format, &not_finished).await;
     }
 
     match up_result {
@@ -39982,6 +41288,14 @@ async fn cmd_put_recursive(
         }
     }
 
+    // Queue the files in remote path order (byte order), not in the order the
+    // filesystem lists a directory (hashed on ext4, reversed on tmpfs): the
+    // same set of files starts from the same queue on every machine, and a
+    // retry run is reproducible. This fixes the queue, not the order of
+    // completion: workers, bulk grouping and retries still reorder transfers.
+    // The sort runs on the kept files only; a sorting walker would read and
+    // sort each whole directory before the entry cap above could stop it.
+    files.sort_by(|left, right| left.1.cmp(&right.1));
     let total_bytes: u64 = files.iter().map(|(_, _, s)| *s).sum();
     let total_files = files.len();
 
@@ -40211,7 +41525,7 @@ async fn cmd_put_recursive(
             files,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (local_path, remote_path, size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -41356,6 +42670,13 @@ async fn cmd_rm(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
+    // `build_filter` drops an age it cannot parse (`.ok()`), so
+    // `rm -rf --max-age=-1d` used to delete every file. Stop here, before
+    // any connection, and delete nothing. `main` refuses the same value.
+    if let Some(error) = invalid_global_filter(cli) {
+        print_error(format, &error, 5);
+        return 5;
+    }
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
         Err(code) => return code,
@@ -44775,27 +46096,22 @@ async fn cmd_export_rclone(
             // root folder is unknown, a crypt name already taken).
             let mut skipped = collected.skipped.clone();
             skipped.extend(unreadable.iter().cloned());
-            skipped.extend(
-                outcome
-                    .skipped
-                    .iter()
-                    .map(|s| (s.name.clone(), s.reason.clone())),
-            );
+            let report = rclone_export_report(skipped, &outcome);
             if outcome.exported == 0 {
                 // Nothing usable was written. This used to print a success
                 // envelope and exit 0, while the adjacent "nothing selected"
                 // case exits 4: identical outcome for the operator, opposite
                 // contract for anything scripted on top of it.
-                emit_empty_export(json, &skipped);
+                emit_empty_export(json, &report.skipped);
                 return 4;
             }
             emit_export_success(
                 json,
                 "rclone.conf",
-                outcome.exported,
+                report.profiles,
                 &target_path,
-                &skipped,
-                &[],
+                &report.skipped,
+                &report.warnings,
             );
             0
         }
@@ -47243,7 +48559,9 @@ async fn cmd_aerorsync_probe(
                 return 5;
             }
         };
-        let profiles: Vec<serde_json::Value> = match load_active_user_profiles(cli, &store) {
+        // The credential is this list's account's; a list the legacy fallback
+        // served is refused before any request (review on #1712).
+        let (profiles, list_account) = match load_profiles_for_secrets(cli, &store) {
             Ok(p) => p,
             Err(e) => {
                 print_error(format, &format!("Failed to read profiles: {}", e), 5);
@@ -47292,12 +48610,23 @@ async fn cmd_aerorsync_probe(
         // fall back to the raw string. Missing credential is not a hard
         // error: we let the regular --password-* / TTY path take over.
         if !target_id.is_empty() {
-            // MUV-3: scoped user's partition with fallback to the legacy vault.
-            if let Some(blob) = read_server_cred(
-                &store,
-                scoped_credential_user_id(cli, &store),
-                &format!("server_{}", target_id),
-            ) {
+            // MUV-3: the list's account's partition with the checked fallback
+            // to the legacy vault. A read that fails is an error, not "no
+            // credential".
+            let stored = match CredentialIdentity::Account(list_account)
+                .read(&store, &format!("server_{}", target_id))
+            {
+                Ok(stored) => stored,
+                Err(e) => {
+                    print_error(
+                        format,
+                        &format!("Failed to read the profile's saved credential: {e}"),
+                        5,
+                    );
+                    return 5;
+                }
+            };
+            if let Some(blob) = stored {
                 let trimmed = blob.trim();
                 if !trimmed.is_empty() {
                     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
@@ -47596,6 +48925,45 @@ fn classify_keystore_error(err: &ftp_client_gui_lib::keystore_export::KeystoreEx
         // Both cover too many distinct causes for one code to say anything
         // useful, so they say nothing rather than something false.
         E::Serialization(_) | E::Encryption(_) => 99,
+    }
+}
+
+/// `(profile name, reason)` pairs, as an export lists its refusals and its
+/// warnings.
+type ExportNotes = Vec<(String, String)>;
+
+/// What `export rclone` reports, as the GUI reads it through
+/// `into_export_parts`.
+struct RcloneExportReport {
+    /// Profiles written: one profile can write three remotes (its own, a
+    /// start-folder alias, a crypt overlay), and the operator counts profiles.
+    profiles: usize,
+    /// Profiles this command left out, plus the exporter's own refusals.
+    skipped: ExportNotes,
+    /// Profiles exported without part of what they hold, such as a start
+    /// folder the exporter left out.
+    warnings: ExportNotes,
+}
+
+fn rclone_export_report(
+    mut skipped: ExportNotes,
+    outcome: &ftp_client_gui_lib::rclone_import::RcloneExportOutcome,
+) -> RcloneExportReport {
+    skipped.extend(
+        outcome
+            .skipped
+            .iter()
+            .map(|s| (s.name.clone(), s.reason.clone())),
+    );
+    let warnings = outcome
+        .warnings
+        .iter()
+        .map(|s| (s.name.clone(), s.reason.clone()))
+        .collect();
+    RcloneExportReport {
+        profiles: outcome.profiles,
+        skipped,
+        warnings,
     }
 }
 
@@ -53762,7 +55130,7 @@ async fn cmd_benchmark_compare(
             return 5;
         }
     };
-    let profiles = match load_active_user_profiles(cli, &store) {
+    let (profiles, list_account) = match load_active_user_profiles_with_account(cli, &store) {
         Ok(p) => p,
         Err(e) => {
             print_error(format, &format!("cannot load profiles: {}", e), 5);
@@ -53771,6 +55139,14 @@ async fn cmd_benchmark_compare(
     };
     if profiles.is_empty() {
         print_error(format, "no saved profiles to benchmark", 5);
+        return 5;
+    }
+    // `--all-protocols` builds each mode's profile in memory from this list
+    // and connects it without looking it up again, its secrets read under
+    // this command's account: a list the legacy blob fallback served has no
+    // verifiable owner, so no mode is built from it (review on #1712).
+    if all_protocols && list_account.is_none() {
+        print_error(format, PROFILE_SOURCE_UNVERIFIED, 5);
         return 5;
     }
 
@@ -53931,7 +55307,9 @@ async fn cmd_benchmark_compare(
 
     // Resolve each mode once, before numbering the runs. Unsupported modes
     // remain in the skip report but cannot inflate either progress counter.
-    let scoped_user = scoped_credential_user_id(cli, &store);
+    // The modes' own credentials belong to the account the list was read
+    // under, as the profiles they are built from do.
+    let scoped_user = list_account;
     let resolved: Vec<_> = plan
         .iter()
         .map(|entry| {
@@ -55367,18 +56745,134 @@ async fn cmd_trash_delete(id: &str, url: &str, cli: &Cli, format: OutputFormat) 
     }
 }
 
+/// Human age of an unfinished upload for the cleanup report: the largest
+/// whole unit ("3d", "26h", "45m", "12s"), or "unknown age" when the
+/// provider did not say when the session started.
+fn abandoned_upload_age_label(started_at_millis: Option<i64>, now_millis: i64) -> String {
+    let Some(started) = started_at_millis else {
+        return "unknown age".to_string();
+    };
+    let age_secs = ((now_millis - started) / 1000).max(0);
+    if age_secs >= 86_400 {
+        format!("{}d", age_secs / 86_400)
+    } else if age_secs >= 3_600 {
+        format!("{}h", age_secs / 3_600)
+    } else if age_secs >= 60 {
+        format!("{}m", age_secs / 60)
+    } else {
+        format!("{}s", age_secs)
+    }
+}
+
+/// The human section listing every unfinished upload the provider reported:
+/// path, age (or "unknown age") and whether the age gate keeps or cancels it.
+fn print_abandoned_uploads(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    now_millis: i64,
+    min_age_label: &str,
+) {
+    eprintln!(
+        "\nUnfinished large-file uploads still billing storage ({} found, {} eligible when at least {} old):",
+        entries.len(),
+        entries.iter().filter(|(_, eligible)| *eligible).count(),
+        min_age_label
+    );
+    for (u, eligible) in entries {
+        eprintln!(
+            "  {} ({}, {})",
+            u.path,
+            abandoned_upload_age_label(u.started_at_millis, now_millis),
+            if *eligible { "eligible" } else { "kept" }
+        );
+    }
+}
+
+/// The `abandoned_*` keys of a cleanup JSON report, the same shape the
+/// `aeroftp_cleanup` agent tool emits: counts of every upload found and of
+/// the eligible ones, the threshold applied, one entry per upload, and on a
+/// real run the cancel tallies. Callers add these keys only when the
+/// provider listed uploads at all.
+fn abandoned_uploads_json(
+    entries: &[(ftp_client_gui_lib::providers::AbandonedUpload, bool)],
+    min_age_secs: i64,
+    cancelled: Option<(u32, u32)>,
+) -> serde_json::Value {
+    let files: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(u, eligible)| {
+            serde_json::json!({
+                "path": u.path,
+                "started_at_millis": u.started_at_millis,
+                "eligible": eligible,
+            })
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "abandoned_uploads": entries.len(),
+        "abandoned_stale": entries.iter().filter(|(_, eligible)| *eligible).count(),
+        "abandoned_min_age_secs": min_age_secs,
+        "abandoned_files": files,
+    });
+    if let Some((cancelled, cancel_errors)) = cancelled {
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancelled".to_string(),
+                serde_json::json!(cancelled),
+            );
+        out.as_object_mut()
+            .expect("abandoned fragment is an object")
+            .insert(
+                "abandoned_cancel_errors".to_string(),
+                serde_json::json!(cancel_errors),
+            );
+    }
+    out
+}
+
+/// The global selection flags `cleanup` refuses, as the user types them.
+/// A test checks each against the parser, so the message names real flags.
+const CLEANUP_REFUSED_FLAGS: &[&str] = &[
+    "--include",
+    "--exclude-global",
+    "--include-from",
+    "--exclude-from",
+    "--files-from",
+    "--files-from-raw",
+    "--min-size",
+    "--max-size",
+    "--max-age",
+    "--max-depth",
+];
+
+/// Whether a global selection flag `cleanup` cannot apply is set. The global
+/// `--min-age` is left out: clap fills it from cleanup's own `--min-age`
+/// (the orphan staleness threshold), which cleanup does apply.
+fn cleanup_selection_flags(cli: &Cli) -> bool {
+    !cli.include.is_empty()
+        || !cli.exclude_global.is_empty()
+        || cli.include_from.is_some()
+        || cli.exclude_from.is_some()
+        || cli.min_size.is_some()
+        || cli.max_size.is_some()
+        || cli.max_age.is_some()
+        || cli.max_depth.is_some()
+        || files_from_source(cli).is_some()
+}
+
 async fn cmd_cleanup(
     url: &str,
     path: &str,
     force: bool,
     min_age: &str,
+    unfinished_min_age: &str,
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
     // CLEAN-01: parse the staleness threshold up front so an invalid value fails
     // before we connect or delete anything.
-    let min_age_secs = match parse_age_filter(min_age) {
-        Ok(secs) => secs as i64,
+    let min_age_secs = match parse_age_filter(min_age).and_then(age_secs_as_i64) {
+        Ok(secs) => secs,
         Err(e) => {
             print_error(
                 format,
@@ -55388,6 +56882,35 @@ async fn cmd_cleanup(
             return 5;
         }
     };
+    let unfinished_min_age_secs =
+        match parse_age_filter(unfinished_min_age).and_then(age_secs_as_i64) {
+            Ok(secs) => secs,
+            Err(e) => {
+                print_error(
+                    format,
+                    &format!(
+                        "invalid --unfinished-min-age '{}': {}",
+                        unfinished_min_age, e
+                    ),
+                    5,
+                );
+                return 5;
+            }
+        };
+    // Cleanup never applied the global selection flags: it cleaned the whole
+    // path, so `--exclude` meant to protect a folder protected nothing.
+    // Refuse them instead of ignoring them.
+    if cleanup_selection_flags(cli) {
+        print_error(
+            format,
+            &format!(
+                "cleanup does not take {}: narrow the path instead (its own --min-age and --unfinished-min-age set the staleness)",
+                CLEANUP_REFUSED_FLAGS.join(", ")
+            ),
+            5,
+        );
+        return 5;
+    }
 
     let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
         Ok(v) => v,
@@ -55478,8 +57001,45 @@ async fn cmd_cleanup(
         path.as_str()
     });
 
-    if orphans.is_empty() {
+    // Unfinished large-file uploads still billing parts (Backblaze B2).
+    // `None` means the provider has no such concept and adds no output; a
+    // listing failure counts as one scan error and the run goes partial,
+    // exactly like a folder the walk could not list.
+    let now_millis = chrono::Utc::now().timestamp_millis();
+    let abandoned: Option<Vec<(ftp_client_gui_lib::providers::AbandonedUpload, bool)>> =
+        match provider.list_abandoned_uploads(path).await {
+            Ok(None) => None,
+            Ok(Some(list)) => Some(
+                list.into_iter()
+                    .map(|u| {
+                        let eligible = ftp_client_gui_lib::providers::abandoned_upload_is_stale(
+                            u.started_at_millis,
+                            now_millis,
+                            unfinished_min_age_secs,
+                        );
+                        (u, eligible)
+                    })
+                    .collect(),
+            ),
+            Err(e) => {
+                scan_errors += 1;
+                if exit_code == 0 {
+                    exit_code = provider_error_to_exit_code(&e);
+                }
+                if !quiet {
+                    eprintln!("  Failed to list unfinished uploads: {}", e);
+                }
+                None
+            }
+        };
+
+    // Nothing to report or act on: no orphan, and no unfinished upload (a
+    // provider that lists none, B2 included, ends here with its keys).
+    if orphans.is_empty() && abandoned.as_ref().is_none_or(Vec::is_empty) {
         if !quiet {
+            if abandoned.is_some() {
+                eprintln!("No unfinished large-file uploads found.");
+            }
             if scan_errors == 0 {
                 eprintln!("No orphaned .aerotmp files found.");
             } else {
@@ -55490,7 +57050,7 @@ async fn cmd_cleanup(
             }
         }
         if matches!(format, OutputFormat::Json) {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if scan_errors == 0 { "ok" } else { "partial" },
                 "cleaned": 0,
                 "bytes_freed": 0,
@@ -55501,7 +57061,15 @@ async fn cmd_cleanup(
                 "skipped_no_mtime": 0,
                 "scan_errors": scan_errors,
                 "delete_errors": 0,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let tallies = force.then_some((0, 0));
+                let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, tallies);
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
         let _ = provider.disconnect().await;
         return if scan_errors == 0 {
@@ -55550,14 +57118,17 @@ async fn cmd_cleanup(
                 for (p, s) in &eligible {
                     eprintln!("  {} ({})", p, format_size(*s));
                 }
-                eprintln!("\nUse --force to delete the eligible files (adjust --min-age to change the staleness window).");
+                if let Some(entries) = &abandoned {
+                    print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+                }
+                eprintln!("\nUse --force to delete the eligible files and cancel the eligible unfinished uploads (adjust --min-age and --unfinished-min-age to change the staleness windows).");
             }
             OutputFormat::Json => {
                 let files: Vec<serde_json::Value> = eligible
                     .iter()
                     .map(|(p, s)| serde_json::json!({"path": p, "size": s}))
                     .collect();
-                print_json(&serde_json::json!({
+                let mut out = serde_json::json!({
                     "status": if scan_errors == 0 { "dry_run" } else { "partial" },
                     "dry_run": true,
                     "orphans": orphans.len(),
@@ -55572,7 +57143,14 @@ async fn cmd_cleanup(
                     "scan_errors": scan_errors,
                     "delete_errors": 0,
                     "files": files,
-                }));
+                });
+                if let Some(entries) = &abandoned {
+                    let extra = abandoned_uploads_json(entries, unfinished_min_age_secs, None);
+                    out.as_object_mut()
+                        .expect("cleanup report is an object")
+                        .extend(extra.as_object().expect("fragment is an object").clone());
+                }
+                print_json(&out);
             }
         }
         let _ = provider.disconnect().await;
@@ -55605,7 +57183,34 @@ async fn cmd_cleanup(
         }
     }
 
-    let had_partial_errors = scan_errors > 0 || delete_errors > 0;
+    // Cancel only the unfinished uploads proven stale: an unknown or recent
+    // start time may be a transfer still running on another machine.
+    let mut abandoned_cancelled = 0u32;
+    let mut abandoned_cancel_errors = 0u32;
+    if let Some(entries) = &abandoned {
+        if !quiet {
+            print_abandoned_uploads(entries, now_millis, unfinished_min_age);
+        }
+        for (u, _) in entries.iter().filter(|(_, eligible)| *eligible) {
+            match provider.cancel_abandoned_upload(&u.id).await {
+                Ok(()) => {
+                    abandoned_cancelled += 1;
+                    if !quiet {
+                        eprintln!("  Cancelled unfinished upload {}", u.path);
+                    }
+                }
+                Err(e) => {
+                    abandoned_cancel_errors += 1;
+                    if exit_code == 0 {
+                        exit_code = provider_error_to_exit_code(&e);
+                    }
+                    eprintln!("  Failed to cancel unfinished upload {}: {}", u.path, e);
+                }
+            }
+        }
+    }
+
+    let had_partial_errors = scan_errors > 0 || delete_errors > 0 || abandoned_cancel_errors > 0;
 
     match format {
         OutputFormat::Text => {
@@ -55616,15 +57221,28 @@ async fn cmd_cleanup(
                 skipped_recent,
                 skipped_no_mtime
             );
+            if abandoned.is_some() {
+                eprintln!(
+                    "Cancelled {} unfinished upload(s), {} kept, {} failed to cancel.",
+                    abandoned_cancelled,
+                    abandoned
+                        .as_ref()
+                        .map(|entries| {
+                            entries.iter().filter(|(_, eligible)| !*eligible).count()
+                        })
+                        .unwrap_or(0),
+                    abandoned_cancel_errors
+                );
+            }
             if had_partial_errors {
                 eprintln!(
-                    "Completed with {} scan error(s) and {} delete error(s).",
-                    scan_errors, delete_errors
+                    "Completed with {} scan error(s), {} delete error(s) and {} cancel error(s).",
+                    scan_errors, delete_errors, abandoned_cancel_errors
                 );
             }
         }
         OutputFormat::Json => {
-            print_json(&serde_json::json!({
+            let mut out = serde_json::json!({
                 "status": if had_partial_errors { "partial" } else { "ok" },
                 "cleaned": cleaned,
                 "bytes_freed": bytes_freed,
@@ -55636,7 +57254,18 @@ async fn cmd_cleanup(
                 "truncated": truncated,
                 "scan_errors": scan_errors,
                 "delete_errors": delete_errors,
-            }));
+            });
+            if let Some(entries) = &abandoned {
+                let extra = abandoned_uploads_json(
+                    entries,
+                    unfinished_min_age_secs,
+                    Some((abandoned_cancelled, abandoned_cancel_errors)),
+                );
+                out.as_object_mut()
+                    .expect("cleanup report is an object")
+                    .extend(extra.as_object().expect("fragment is an object").clone());
+            }
+            print_json(&out);
         }
     }
 
@@ -56425,9 +58054,80 @@ struct BisyncSnapshot {
     synced_at: String,
     /// Map of relative_path → (size, mtime_iso_or_empty)
     files: HashMap<String, (u64, String)>,
+    /// The destination the run recorded this history for
+    /// ([`bisync_destination`]): the account, endpoint, collection or bucket,
+    /// overlay and settled base its connection opened, and the remote folder
+    /// its command resolved, as one versioned digest. History recorded for
+    /// another destination is not history for this one. Absent in a snapshot
+    /// an older CLI wrote, which proves no destination and is read as no
+    /// history, whatever folder it might have been recorded for.
+    #[serde(default)]
+    destination: Option<String>,
 }
 
 const BISYNC_SNAPSHOT_FILE: &str = ".aeroftp-bisync.json";
+
+/// [`load_bisync_snapshot`] for a run whose destination is `destination`
+/// ([`bisync_destination`]): a snapshot recorded for another destination, or
+/// with no recorded destination at all (an older CLI wrote it), is no history
+/// here, so it can authorize no deletion and no local removal: the run
+/// initializes its baseline instead (review on #1712, CR13 round 2, #22).
+/// Nothing is inferred from the name of a folder. `None` on both sides
+/// matches, which only a test connection (it opens no configuration) can
+/// produce: every real connect carries a digest.
+fn load_bisync_snapshot_for_destination(
+    local_dir: &str,
+    destination: Option<&str>,
+) -> Option<BisyncSnapshot> {
+    load_bisync_snapshot(local_dir)
+        .filter(|snapshot| snapshot.destination.as_deref() == destination)
+}
+
+/// The destination a `sync` run's history belongs to: what its connection
+/// opened (`base.destination`, captured from the configuration actually
+/// opened, the settled base and the overlay included) and the remote folder the
+/// command resolved, trailing slashes folded. `None` when the connection
+/// recorded no digest. One opaque digest, no URL and no secret.
+fn bisync_destination(base: &CliBase, remote: &str) -> Option<String> {
+    let opened = base.destination.as_deref()?;
+    let remote = match remote.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    };
+    Some(ftp_client_gui_lib::providers::destination_digest(
+        &serde_json::json!(["bisync", opened, remote]),
+    ))
+}
+
+/// What a `--direction both` run tells the user when the bisync history in
+/// `local_dir` cannot be used for the destination it opened
+/// (`destination`, [`bisync_destination`]): the file exists but cannot be
+/// read, an older AeroFTP wrote it with no destination (so none can be
+/// verified), or it was recorded for another destination. The run then starts a
+/// fresh baseline: files present on one side only are copied, none is deleted,
+/// and the history it saves carries the destination, so the next run
+/// propagates a deletion again (owner decision 1). `None` when there is no
+/// history file, when the history is usable, or when `quiet` (`--quiet`).
+fn bisync_history_warning(
+    local_dir: &str,
+    destination: Option<&str>,
+    quiet: bool,
+) -> Option<String> {
+    if quiet || !Path::new(local_dir).join(BISYNC_SNAPSHOT_FILE).exists() {
+        return None;
+    }
+    let reason = match load_bisync_snapshot(local_dir) {
+        None => "could not be read",
+        Some(history) if history.destination.as_deref() == destination => return None,
+        Some(history) if history.destination.is_none() => {
+            "records no verifiable destination (an older AeroFTP wrote it)"
+        }
+        Some(_) => "was recorded for another remote destination",
+    };
+    Some(format!(
+        "the bisync history in {local_dir} {reason}. This run starts a fresh baseline: files present on one side only are copied and no deletion is inferred from the old history; deletions are propagated again from the next run on"
+    ))
+}
 
 fn load_bisync_snapshot(local_dir: &str) -> Option<BisyncSnapshot> {
     let path = Path::new(local_dir).join(BISYNC_SNAPSHOT_FILE);
@@ -56513,6 +58213,9 @@ fn bisync_outcome(
     outcome
 }
 
+/// [`save_bisync_snapshot_at_destination`] for a caller with no destination
+/// to record (the unit tests of the merge rules).
+#[cfg(test)]
 fn save_bisync_snapshot(
     local_dir: &str,
     local_entries: &[(String, u64, Option<String>)],
@@ -56521,6 +58224,29 @@ fn save_bisync_snapshot(
     listed: Option<&std::collections::HashSet<String>>,
     bound: &ftp_client_gui_lib::sync_core::ScanBound,
     left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
+) {
+    save_bisync_snapshot_at_destination(
+        local_dir,
+        local_entries,
+        remote_entries,
+        outcome,
+        listed,
+        bound,
+        left_alone,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_bisync_snapshot_at_destination(
+    local_dir: &str,
+    local_entries: &[(String, u64, Option<String>)],
+    remote_entries: &[(String, u64, Option<String>)],
+    outcome: &BisyncOutcome,
+    listed: Option<&std::collections::HashSet<String>>,
+    bound: &ftp_client_gui_lib::sync_core::ScanBound,
+    left_alone: &[ftp_client_gui_lib::sync_core::SkippedLink],
+    destination: Option<&str>,
 ) {
     // A `--files-from` run saw only the listed paths, and a bounded run left
     // every path its scans could not see alone, so either may rewrite only what
@@ -56552,7 +58278,7 @@ fn save_bisync_snapshot(
         .chain(remote_entries.iter())
         .map(|(path, _, _)| path.as_str())
         .collect();
-    let mut files = load_bisync_snapshot(local_dir)
+    let mut files = load_bisync_snapshot_for_destination(local_dir, destination)
         .map(|previous| previous.files)
         .unwrap_or_default();
     // Of the paths the run saw, one gone from both sides loses its entry; one
@@ -56568,6 +58294,7 @@ fn save_bisync_snapshot(
     let snapshot = BisyncSnapshot {
         synced_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         files,
+        destination: destination.map(str::to_string),
     };
     // S1: the snapshot lives on the LOCAL side, not the remote.
     // Ensure the local dir exists before writing: download-first runs
@@ -59400,6 +61127,10 @@ async fn cmd_sync(
     }
 
     let remote = &resolve_cli_remote_path(&initial_path, remote);
+    // What this run's bisync history belongs to: the destination its
+    // connection opened and the remote folder it resolved (review on #1712,
+    // CR13 round 2, #22).
+    let destination = bisync_destination(&initial_path, remote);
     let quiet = cli.quiet || matches!(format, OutputFormat::Json);
     let error_correction_enabled = error_correction_pct.is_some();
     let mut ec_counters = CliSyncEcCounters::default();
@@ -59746,7 +61477,22 @@ async fn cmd_sync(
 
     // Load previous snapshot for bisync delta detection (--direction both only)
     let prev_snapshot = if direction == "both" && !resync {
-        load_bisync_snapshot(local)
+        // The history counts only for the destination this run opened and
+        // the remote folder it resolved: after another collection, account,
+        // overlay or settled folder, or for a history that proves none (an
+        // older CLI's), it authorizes no deletion and no local removal, and
+        // the run initializes its baseline (review on #1712).
+        let usable = load_bisync_snapshot_for_destination(local, destination.as_deref());
+        if usable.is_none() {
+            // A warning on stderr, in JSON mode too (as a JSON line), and only
+            // `--quiet` silences it: the next run propagates deletions again,
+            // and the user should know this one did not.
+            if let Some(warning) = bisync_history_warning(local, destination.as_deref(), cli.quiet)
+            {
+                eprintln!("{}", warning_line(format, &warning));
+            }
+        }
+        usable
     } else {
         if resync && !quiet {
             eprintln!("--resync: ignoring previous snapshot, full scan");
@@ -60865,30 +62611,34 @@ async fn cmd_sync(
                 .collect();
 
             match create_and_connect(url, cli, format).await {
-                Ok((base, _)) => match run_shared_provider_upload_batch(
-                    base,
-                    &upload_files,
-                    cli,
-                    overall_pb.clone(),
-                    cancelled.clone(),
-                )
-                .await
-                {
-                    Ok(outcome) => {
-                        uploaded += outcome.uploaded;
-                        over_budget += outcome.over_budget;
-                        errors.extend(outcome.errors);
-                        absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
-                        false
+                Ok((base, opened)) if opened == initial_path => {
+                    match run_shared_provider_upload_batch(
+                        base,
+                        &upload_files,
+                        cli,
+                        overall_pb.clone(),
+                        cancelled.clone(),
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            uploaded += outcome.uploaded;
+                            over_budget += outcome.over_budget;
+                            errors.extend(outcome.errors);
+                            absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
+                            false
+                        }
+                        Err(base) => {
+                            legacy_upload_seed = Some(base);
+                            true
+                        }
                     }
-                    Err(base) => {
-                        legacy_upload_seed = Some(base);
-                        true
-                    }
-                },
-                // Could not open the shared base (transient): degrade to the
-                // legacy batch rather than dropping the uploads.
-                Err(_) => true,
+                }
+                // Could not open the shared base (transient), or it opened
+                // another folder than the scan: degrade to the legacy batch
+                // rather than dropping the uploads (its workers refuse a
+                // changed folder, `connect_transfer_worker_on_base`).
+                _ => true,
             }
         };
 
@@ -60901,7 +62651,7 @@ async fn cmd_sync(
                 leftover_upload_jobs,
                 &cancelled,
                 resolve_max_transfer(cli),
-                || connect_transfer_worker(url, cli, format),
+                || connect_transfer_worker_on_base(url, cli, format, &initial_path),
                 |conn, (path, local_path, remote_path, _size)| {
                     let cancelled = cancelled.clone();
                     let aggregate = aggregate.clone();
@@ -60992,7 +62742,7 @@ async fn cmd_sync(
         conflict_jobs,
         &cancelled,
         resolve_max_transfer(cli),
-        || connect_transfer_worker(url, cli, format),
+        || connect_transfer_worker_on_base(url, cli, format, &initial_path),
         |conn, (orig_path, conflict_path)| {
             let cancelled = cancelled.clone();
             async move {
@@ -61309,37 +63059,41 @@ async fn cmd_sync(
         false
     } else {
         match create_and_connect(url, cli, format).await {
-            Ok((base, _)) => match run_shared_provider_download_batch(
-                base,
-                &download_files,
-                &remote_mtimes,
-                cli,
-                overall_pb.clone(),
-                cancelled.clone(),
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    downloaded += outcome.downloaded;
-                    for (local_path, state) in outcome.landed {
-                        if let Some(relative) = relative_of_local.get(&local_path) {
-                            landed.insert(relative.clone(), state);
+            Ok((base, opened)) if opened == initial_path => {
+                match run_shared_provider_download_batch(
+                    base,
+                    &download_files,
+                    &remote_mtimes,
+                    cli,
+                    overall_pb.clone(),
+                    cancelled.clone(),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        downloaded += outcome.downloaded;
+                        for (local_path, state) in outcome.landed {
+                            if let Some(relative) = relative_of_local.get(&local_path) {
+                                landed.insert(relative.clone(), state);
+                            }
                         }
+                        over_budget += outcome.over_budget;
+                        errors.extend(outcome.errors);
+                        absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
+                        download_segments = Some(outcome.download_segments);
+                        false
                     }
-                    over_budget += outcome.over_budget;
-                    errors.extend(outcome.errors);
-                    absorb_engine_stats(&mut engine_stats, outcome.engine_stats);
-                    download_segments = Some(outcome.download_segments);
-                    false
+                    Err(base) => {
+                        legacy_download_seed = Some(base);
+                        true
+                    }
                 }
-                Err(base) => {
-                    legacy_download_seed = Some(base);
-                    true
-                }
-            },
-            // Could not open the shared base (transient): degrade to the
-            // legacy batch rather than dropping the downloads.
-            Err(_) => true,
+            }
+            // Could not open the shared base (transient), or it opened
+            // another folder than the scan: degrade to the legacy batch
+            // rather than dropping the downloads (its workers refuse a
+            // changed folder, `connect_transfer_worker_on_base`).
+            _ => true,
         }
     };
 
@@ -61352,7 +63106,7 @@ async fn cmd_sync(
             download_jobs,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (path, local_path, remote_path, _size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -61680,7 +63434,7 @@ async fn cmd_sync(
                 over_budget == 0 && !cancelled.load(Ordering::Relaxed),
             )
         };
-        save_bisync_snapshot(
+        save_bisync_snapshot_at_destination(
             local,
             local_entries,
             &remote_entries,
@@ -61688,6 +63442,7 @@ async fn cmd_sync(
             files_from_set.as_ref(),
             &bound,
             &reported_links,
+            destination.as_deref(),
         );
         if !quiet {
             eprintln!(
@@ -65451,9 +67206,55 @@ fn resolve_profile_id_for_query(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
     profile_query: &str,
     format: OutputFormat,
-) -> Result<String, i32> {
-    let profiles = match load_active_user_profiles(cli, store) {
-        Ok(p) if !p.is_empty() => p,
+) -> Result<(String, i64), i32> {
+    resolve_profile_for_query(cli, store, profile_query, format)
+        .map(|(_, id, account)| (id, account))
+}
+
+/// [`resolve_profile_id_for_query`] with the profile itself, as the verified
+/// list it was matched in holds it: a step that decides from the profile's
+/// fields (start folder, binding) reads them from this one object, never from
+/// another read of the list (review on #1712).
+fn resolve_profile_for_query(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    profile_query: &str,
+    format: OutputFormat,
+) -> Result<(serde_json::Value, String, i64), i32> {
+    let (profile, list_account) = match_verified_profile(cli, store, profile_query, format)?;
+    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    if id.is_empty() {
+        print_profile_without_id(profile_query, format);
+        return Err(5);
+    }
+    let id = id.to_string();
+    Ok((profile, id, list_account))
+}
+
+fn print_profile_without_id(profile_query: &str, format: OutputFormat) {
+    print_error(
+        format,
+        &format!(
+            "Profile '{}' has no id. Headerless crypt init needs a saved profile id; use --with-header for URL mode.",
+            profile_query
+        ),
+        5,
+    );
+}
+
+/// The profile `profile_query` names in the list read for its secrets, with
+/// the account that list was read under; the profile may have no id.
+fn match_verified_profile(
+    cli: &Cli,
+    store: &ftp_client_gui_lib::credential_store::CredentialStore,
+    profile_query: &str,
+    format: OutputFormat,
+) -> Result<(serde_json::Value, i64), i32> {
+    // The id with the account its list was read under: every crypt step
+    // reads and writes the profile's overlay secrets under that account. A
+    // list the legacy fallback served is refused (review on #1712).
+    let (profiles, list_account) = match load_profiles_for_secrets(cli, store) {
+        Ok((p, account)) if !p.is_empty() => (p, account),
         Ok(_) => {
             print_error(
                 format,
@@ -65493,66 +67294,53 @@ fn resolve_profile_id_for_query(
             return Err(5);
         }
     };
-    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    if id.is_empty() {
-        print_error(
-            format,
-            &format!(
-                "Profile '{}' has no id. Headerless crypt init needs a saved profile id; use --with-header for URL mode.",
-                profile_query
-            ),
-            5,
-        );
-        return Err(5);
+    Ok((profile.clone(), list_account))
+}
+
+/// The saved profile a standalone `crypt` command acts on, matched once in
+/// its verified list: the raw connect opens this profile
+/// ([`create_and_connect_raw_verified`]) and the command reads and writes its
+/// local metadata and its binding under its id and account, never under a
+/// second match of `--profile` (review on #1712, R9 finding 3).
+struct CryptTarget {
+    store: ftp_client_gui_lib::credential_store::CredentialStore,
+    profile: serde_json::Value,
+    id: String,
+    account: i64,
+}
+
+impl CryptTarget {
+    async fn connect_raw(
+        &self,
+        url: &str,
+        cli: &Cli,
+        format: OutputFormat,
+    ) -> Result<(Box<dyn StorageProvider>, CliBase), i32> {
+        create_and_connect_raw_verified(url, cli, format, &self.profile, self.account).await
     }
-    Ok(id.to_string())
+
+    /// [`Self::connect_raw`] with the login the connect resolved from the
+    /// profile and its saved credential: `crypt init` binds only while the
+    /// profile still resolves it ([`crypt_init_login_unchanged`]).
+    async fn connect_raw_with_login(
+        &self,
+        url: &str,
+        cli: &Cli,
+        format: OutputFormat,
+    ) -> Result<(Box<dyn StorageProvider>, CliBase, Option<String>), i32> {
+        create_and_connect_raw_verified_login(url, cli, format, &self.profile, self.account).await
+    }
 }
 
-fn resolve_headerless_init_target(
+/// The profile `--profile` names, for a `crypt` command that needs it to
+/// have an id (`missing` is the refusal without `--profile`).
+fn resolve_crypt_target(
     cli: &Cli,
     format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        Option<i64>,
-        String,
-    ),
-    i32,
-> {
-    ensure_headerless_init_profile_selector(cli.profile.as_deref(), false).map_err(|msg| {
-        print_error(format, msg, 5);
-        5
-    })?;
-    let profile_query = cli.profile.as_deref().expect("checked above");
-    let store = match open_vault(cli) {
-        Ok(s) => s,
-        Err(e) => {
-            print_error(format, &e, 5);
-            return Err(5);
-        }
-    };
-    let profile_id = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    let uid = scoped_credential_user_id(cli, &store);
-    Ok((store, uid, profile_id))
-}
-
-fn resolve_crypt_migration_target(
-    cli: &Cli,
-    format: OutputFormat,
-) -> Result<
-    (
-        ftp_client_gui_lib::credential_store::CredentialStore,
-        Option<i64>,
-        String,
-    ),
-    i32,
-> {
+    missing: &str,
+) -> Result<CryptTarget, i32> {
     let Some(profile_query) = cli.profile.as_deref() else {
-        print_error(
-            format,
-            "AeroCrypt metadata migration requires a saved profile id. Pass --profile <name-or-index>.",
-            5,
-        );
+        print_error(format, missing, 5);
         return Err(5);
     };
     let store = match open_vault(cli) {
@@ -65562,12 +67350,66 @@ fn resolve_crypt_migration_target(
             return Err(5);
         }
     };
-    let profile_id = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    let uid = scoped_credential_user_id(cli, &store);
-    Ok((store, uid, profile_id))
+    let (profile, id, account) = resolve_profile_for_query(cli, &store, profile_query, format)?;
+    Ok(CryptTarget {
+        store,
+        profile,
+        id,
+        account,
+    })
 }
 
-fn read_cli_headerless_config(cli: &Cli, format: OutputFormat) -> Result<Option<String>, i32> {
+fn resolve_headerless_init_target(cli: &Cli, format: OutputFormat) -> Result<CryptTarget, i32> {
+    ensure_headerless_init_profile_selector(cli.profile.as_deref(), false).map_err(|msg| {
+        print_error(format, msg, 5);
+        5
+    })?;
+    resolve_crypt_target(cli, format, headerless_init_missing_profile_message())
+}
+
+fn resolve_crypt_migration_target(cli: &Cli, format: OutputFormat) -> Result<CryptTarget, i32> {
+    resolve_crypt_target(
+        cli,
+        format,
+        "AeroCrypt metadata migration requires a saved profile id. Pass --profile <name-or-index>.",
+    )
+}
+
+/// [`resolve_crypt_migration_target`] for `crypt to-headed` and
+/// `to-headerless`, which end by recording the vault's headed intent on the
+/// profile's binding ([`set_profile_crypt_with_header`]): that intent is
+/// checked on the verified profile here, before any remote effect, so a
+/// binding of another overlay kind refuses the migration with the server
+/// untouched (review on #1712). The connect and every local step of the
+/// migration act on the returned profile.
+fn resolve_crypt_header_migration_target(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<CryptTarget, i32> {
+    let target = resolve_crypt_migration_target(cli, format)?;
+    if let Err(e) = binding_with_header_intent(target.profile.get("aeroCryptOverlay"), true) {
+        print_error(format, &e, 5);
+        return Err(5);
+    }
+    Ok(target)
+}
+
+/// The saved profile of a standalone `crypt` command that may read the
+/// profile's local headerless metadata once it is connected (ls, put, get,
+/// migrate-v4 and the slot commands), matched once in its verified list;
+/// `None` in URL mode. Unlike [`CryptTarget`] the profile may have no id: it
+/// still connects, and only a read of its headerless metadata refuses it.
+struct CryptCommandProfile {
+    store: ftp_client_gui_lib::credential_store::CredentialStore,
+    profile: serde_json::Value,
+    query: String,
+    account: i64,
+}
+
+fn resolve_crypt_command_profile(
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<Option<CryptCommandProfile>, i32> {
     let Some(profile_query) = cli.profile.as_deref() else {
         return Ok(None);
     };
@@ -65578,9 +67420,56 @@ fn read_cli_headerless_config(cli: &Cli, format: OutputFormat) -> Result<Option<
             return Err(5);
         }
     };
-    let profile_id = resolve_profile_id_for_query(cli, &store, profile_query, format)?;
-    let uid = scoped_credential_user_id(cli, &store);
-    match read_headerless_config_from_store(&store, uid, &profile_id) {
+    let (profile, account) = match_verified_profile(cli, &store, profile_query, format)?;
+    Ok(Some(CryptCommandProfile {
+        store,
+        profile,
+        query: profile_query.to_string(),
+        account,
+    }))
+}
+
+/// The raw connect of such a command: to the profile it matched, whose
+/// headerless metadata [`load_or_reopen_crypt_config`] then reads.
+async fn connect_crypt_command_raw(
+    url: &str,
+    cli: &Cli,
+    format: OutputFormat,
+) -> Result<
+    (
+        Box<dyn StorageProvider>,
+        CliBase,
+        Option<CryptCommandProfile>,
+    ),
+    i32,
+> {
+    let profile = resolve_crypt_command_profile(cli, format)?;
+    let (provider, base) = match &profile {
+        Some(p) => create_and_connect_raw_verified(url, cli, format, &p.profile, p.account).await?,
+        None => create_and_connect_raw(url, cli, format).await?,
+    };
+    Ok((provider, base, profile))
+}
+
+/// The local headerless metadata of the profile a crypt command connected
+/// to; `None` in URL mode.
+fn read_crypt_command_headerless_config(
+    profile: Option<&CryptCommandProfile>,
+    format: OutputFormat,
+) -> Result<Option<String>, i32> {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    let id = profile
+        .profile
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if id.is_empty() {
+        print_profile_without_id(&profile.query, format);
+        return Err(5);
+    }
+    match read_headerless_config_from_store(&profile.store, Some(profile.account), id) {
         Ok(config) => Ok(config),
         Err(e) => {
             print_error(format, &e, 5);
@@ -65669,15 +67558,26 @@ async fn read_remote_crypt_marker(
 async fn load_crypt_config_json(
     provider: &mut dyn StorageProvider,
     base_path: &str,
+    profile: Option<&CryptCommandProfile>,
     cli: &Cli,
     format: OutputFormat,
     missing_message: &str,
 ) -> Result<String, i32> {
-    load_or_reopen_crypt_config(provider, base_path, cli, format, missing_message, None).await
+    load_or_reopen_crypt_config(
+        provider,
+        base_path,
+        profile,
+        cli,
+        format,
+        missing_message,
+        None,
+    )
+    .await
 }
 
 /// The overlay config a standalone `crypt` command unlocks with: the remote
-/// marker, else the profile's keystore copy, else, when `reopen` carries the
+/// marker, else the keystore copy of the profile it connected to
+/// (`profile`, never another match of `--profile`), else, when `reopen` carries the
 /// factors of a default-salt vault (`--use-default-salt`), its config rebuilt
 /// from them and checked against the names it encrypted
 /// ([`ftp_client_gui_lib::crypt_overlay_provider::reopen_default_salt_vault`]).
@@ -65686,6 +67586,7 @@ async fn load_crypt_config_json(
 async fn load_or_reopen_crypt_config(
     provider: &mut dyn StorageProvider,
     base_path: &str,
+    profile: Option<&CryptCommandProfile>,
     cli: &Cli,
     format: OutputFormat,
     missing_message: &str,
@@ -65707,7 +67608,7 @@ async fn load_or_reopen_crypt_config(
             return Err(code);
         }
     }
-    if let Some(config_json) = read_cli_headerless_config(cli, format)? {
+    if let Some(config_json) = read_crypt_command_headerless_config(profile, format)? {
         return Ok(config_json);
     }
     let Some((password, keyfile_digest)) = reopen else {
@@ -66208,14 +68109,21 @@ async fn cmd_crypt_to_headerless(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let target = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
     };
+    let CryptTarget {
+        store,
+        id: profile_id,
+        account,
+        ..
+    } = target;
+    let uid = Some(account);
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
     let marker_exists = match provider.exists(&config_path).await {
@@ -66350,7 +68258,7 @@ async fn cmd_crypt_to_headerless(
     }
     // Clear headed intent so connect no longer tries to auto-heal a marker the
     // user deliberately removed (tracker #421 #7).
-    if let Err(e) = set_profile_crypt_with_header(cli, &store, &profile_id, false) {
+    if let Err(e) = set_profile_crypt_with_header(&store, account, &profile_id, false) {
         eprintln!("Warning: marker removed but could not clear profile withHeader: {e}");
     }
     crypt_migration_result(cli, format, &base_path, "headed", "headerless", true);
@@ -66369,14 +68277,21 @@ async fn cmd_crypt_to_headed(
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::overlay;
 
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let target = match resolve_crypt_header_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
         Ok(provider) => provider,
         Err(code) => return code,
     };
+    let CryptTarget {
+        store,
+        id: profile_id,
+        account,
+        ..
+    } = target;
+    let uid = Some(account);
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
     match provider.exists(&config_path).await {
@@ -66558,7 +68473,7 @@ async fn cmd_crypt_to_headed(
 
     // Persist headed intent on the profile so subsequent connect/CLI wrap will
     // auto-heal if the marker is deleted again (tracker #421 #7).
-    if let Err(e) = set_profile_crypt_with_header(cli, &store, &profile_id, true) {
+    if let Err(e) = set_profile_crypt_with_header(&store, account, &profile_id, true) {
         eprintln!("Warning: marker published but could not set profile withHeader: {e}");
     }
 
@@ -67047,33 +68962,311 @@ fn is_valid_overlay_scope(scope: &str, remote_path: &str) -> bool {
     s == r || s.starts_with(&format!("{}/", r))
 }
 
-/// Read a saved profile's `initialPath` (the GUI's remote landing path), used
-/// as the default overlay scope for `crypt bind` when no path is given.
-/// The saved profile's `aeroCryptOverlay` binding, when it has one. A profile
-/// set that cannot be read is an error, never "no binding": a re-bind that took
-/// it for absent would overwrite the intents the binding records.
-fn profile_overlay_binding(
-    cli: &Cli,
-    store: &CredentialStore,
-    profile_id: &str,
-) -> Result<Option<serde_json::Value>, String> {
-    let profiles = load_active_user_profiles(cli, store)?;
-    Ok(profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .and_then(|p| p.get("aeroCryptOverlay"))
+/// What `crypt bind` decides from, read from one stored profile: its Remote
+/// Path (`initialPath`, the scope a binding must stay inside; `/` when it
+/// names none) and its current `aeroCryptOverlay` binding, whose intents a
+/// re-bind of the same scope keeps. The bind takes both from the profile its
+/// verified list matched, and writes only while the stored profile still has
+/// both (review on #1712).
+type OverlayBindBasis = (String, Option<serde_json::Value>);
+
+fn overlay_bind_basis(profile: &serde_json::Value) -> OverlayBindBasis {
+    let remote_path = profile
+        .get("initialPath")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("/")
+        .to_string();
+    let binding = profile
+        .get("aeroCryptOverlay")
         .filter(|v| v.is_object())
-        .cloned())
+        .cloned();
+    (remote_path, binding)
 }
 
-fn profile_initial_path(cli: &Cli, store: &CredentialStore, profile_id: &str) -> Option<String> {
-    let profiles = load_active_user_profiles(cli, store).ok()?;
-    profiles
+/// What `crypt init` decided from, read from the profile it matched once
+/// ([`CryptTarget`]): where a connection to the profile lands (protocol,
+/// host, port, provider preset, MTP device, the digest of its non-secret
+/// options as written, bucket, region, TLS mode and the like, and the digest
+/// of the options and host its loader resolves from them, so a swap of two
+/// spellings of one option is a change: review on #1712, R11 finding 4),
+/// the login it opens it with, and its Remote Path and binding
+/// ([`overlay_bind_basis`]). The login the connect resolved from the
+/// profile's saved credential is checked apart
+/// ([`crypt_init_login_unchanged`]): it is not in the profile JSON.
+/// Another process can edit the profile, keeping its id, after the init
+/// matched it: the init stores its headerless config and writes its binding
+/// only while the stored profile still has all of this, or they would name a
+/// vault on a server the profile no longer opens (review on #1712, R10
+/// finding 3). What a connect or the GUI records about the same destination
+/// (a Jianguoyun `dav` answer, the last quota, the last connect time) is not
+/// part of it, so it never voids a valid init.
+#[derive(Debug, Clone, PartialEq)]
+struct CryptInitBasis {
+    destination: serde_json::Value,
+    login: serde_json::Value,
+    bind: OverlayBindBasis,
+}
+
+fn crypt_init_basis(profile: &serde_json::Value) -> CryptInitBasis {
+    let field = |key: &str| profile.get(key).cloned().unwrap_or_default();
+    CryptInitBasis {
+        destination: serde_json::json!([
+            field("protocol"),
+            field("host"),
+            field("port"),
+            field("providerId"),
+            field("deviceFingerprint"),
+            ftp_client_gui_lib::ai_core::credential_provider::profile_destination(profile),
+            ftp_client_gui_lib::ai_core::credential_provider::effective_profile_destination(
+                profile
+            ),
+        ]),
+        login: field("username"),
+        bind: overlay_bind_basis(profile),
+    }
+}
+
+/// The refusal of a `crypt init` whose profile changed after it was matched.
+const CRYPT_INIT_PROFILE_CHANGED: &str =
+    "the profile's destination, login, Remote Path or overlay binding changed after crypt init read it";
+
+/// Whether the saved credential of `profile` (the profile a `crypt init`
+/// matched) in `account`, read now as a connect reads it, still resolves the
+/// login `opened` that the init's raw connect resolved from it (review on
+/// #1712, R11 finding 4): another process can replace the credential with
+/// another login and keep the profile JSON as it was. `None`: the connect
+/// resolved no login from a saved credential (an MTP device, an OAuth
+/// account). The login never goes into the refusal.
+fn crypt_init_login_unchanged(
+    store: &CredentialStore,
+    account: i64,
+    profile: &serde_json::Value,
+    opened: Option<&str>,
+) -> Result<(), String> {
+    let Some(opened) = opened else {
+        return Ok(());
+    };
+    let id = profile.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let stored = if id.is_empty() {
+        None
+    } else {
+        CredentialIdentity::Account(account)
+            .read(store, &format!("server_{id}"))
+            .map_err(|_| "the profile's saved credential could not be read again".to_string())?
+    };
+    let (login, _) = profile_login_and_password(profile, stored.as_deref());
+    if login == opened {
+        Ok(())
+    } else {
+        Err(CRYPT_INIT_PROFILE_CHANGED.to_string())
+    }
+}
+
+/// The refusal of a `crypt init` binding, for why the profile changed.
+fn crypt_init_bind_refusal(why: &str) -> String {
+    format!(
+        "{why}; the binding was not written. The overlay and its Emergency Kit are kept: check the profile, then run 'crypt bind'"
+    )
+}
+
+/// What a binding write checks the stored profile against, inside its
+/// transaction, before it changes anything.
+enum BindBasis<'a> {
+    /// `crypt bind`: the Remote Path and binding it decided the scope and
+    /// the intents from.
+    Bind(&'a OverlayBindBasis),
+    /// `crypt init`: the destination it initialized, its login, Remote Path
+    /// and binding, read from `profile`, the profile it matched, and the
+    /// login its raw connect resolved from that profile's saved credential.
+    Init {
+        basis: &'a CryptInitBasis,
+        profile: &'a serde_json::Value,
+        login: Option<&'a str>,
+    },
+}
+
+impl BindBasis<'_> {
+    /// Why the write is refused for the credentials as stored now: checked
+    /// before the transaction opens, with no credential published until it
+    /// commits ([`change_saved_profile_in_partition_checked`]).
+    fn credential_refusal(&self, store: &CredentialStore, account: i64) -> Result<(), String> {
+        match self {
+            Self::Bind(_) => Ok(()),
+            Self::Init { profile, login, .. } => {
+                crypt_init_login_unchanged(store, account, profile, *login)
+                    .map_err(|why| crypt_init_bind_refusal(&why))
+            }
+        }
+    }
+
+    /// Why the write is refused for the profile as `stored` now; `None`
+    /// while it still has the basis.
+    fn refusal(&self, stored: &serde_json::Value) -> Option<String> {
+        match self {
+            Self::Bind(expected) => (overlay_bind_basis(stored) != **expected).then(|| {
+                "The profile's Remote Path or overlay binding changed since it was read; nothing was changed. Run the command again"
+                    .to_string()
+            }),
+            Self::Init { basis, .. } => (crypt_init_basis(stored) != **basis)
+                .then(|| crypt_init_bind_refusal(CRYPT_INIT_PROFILE_CHANGED)),
+        }
+    }
+}
+
+/// Whether the saved profile `profile_id` of `account`, read now from that
+/// account's partition, still has `basis`: checked by a headerless `crypt
+/// init` just before it stores its config under the profile's id, a
+/// keystore write the profile transaction does not cover. A partition that
+/// cannot be read refuses.
+fn crypt_init_profile_unchanged(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    basis: &CryptInitBasis,
+) -> Result<(), String> {
+    let profiles =
+        ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(store, account)
+            .map_err(|_| PROFILE_SOURCE_UNVERIFIED.to_string())?;
+    match profiles
         .iter()
         .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .and_then(|p| p.get("initialPath").and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
+    {
+        Some(stored) if crypt_init_basis(stored) == *basis => Ok(()),
+        Some(_) => Err(CRYPT_INIT_PROFILE_CHANGED.to_string()),
+        None => Err(format!(
+            "profile {profile_id} is no longer saved in this account"
+        )),
+    }
+}
+
+/// Why a change of one saved profile in its account's partition did not
+/// happen ([`change_saved_profile_in_partition`]). Nothing was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProfileChangeError {
+    /// The change refused the profile as it is stored now: gone, another
+    /// overlay kind, changed since the command read it.
+    Refused(String),
+    /// The partition could not be opened: the only list left to change would
+    /// be the legacy blob, whose owner cannot be verified.
+    Unverified,
+    /// The partition write failed.
+    Write(String),
+}
+
+impl ProfileChangeError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Write(_) => 4,
+            Self::Refused(_) | Self::Unverified => 5,
+        }
+    }
+}
+
+impl std::fmt::Display for ProfileChangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(why) => f.write_str(why),
+            Self::Unverified => f.write_str(PROFILE_SOURCE_UNVERIFIED),
+            Self::Write(e) => write!(f, "Failed to write profiles: {e}"),
+        }
+    }
+}
+
+/// Change the saved profile `profile_id` of `account` inside one transaction
+/// on that account's partition, the account the command's verified list was
+/// read under (review on #1712). `change` sees the profile as stored now and
+/// edits only the fields it is asked to; it refuses (nothing written) when the
+/// stored profile is no longer the one the command decided on. A profile gone
+/// from the partition is refused. There is no legacy blob fallback: with the
+/// partition unavailable the change is refused ([`PROFILE_SOURCE_UNVERIFIED`]),
+/// so a binding is never written where its owner cannot be verified. The
+/// change lands before the caller writes any secret that goes with it.
+fn change_saved_profile_in_partition<R>(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    change: impl FnOnce(&mut serde_json::Value) -> Result<R, String>,
+) -> Result<R, ProfileChangeError> {
+    change_saved_profile_in_partition_checked(
+        store,
+        account,
+        profile_id,
+        None::<fn() -> Result<(), String>>,
+        change,
+    )
+}
+
+/// [`change_saved_profile_in_partition`] that first runs `check`, when
+/// given, under the profile list lock and the exclusive credential publish
+/// lock, both held until the transaction commits
+/// (`user_partitions::cli_update_server_profiles_for_user_while`): no
+/// credential lands between what `check` read and the change. A refusal of
+/// `check` writes nothing.
+fn change_saved_profile_in_partition_checked<R>(
+    store: &CredentialStore,
+    account: i64,
+    profile_id: &str,
+    check: Option<impl FnOnce() -> Result<(), String>>,
+    change: impl FnOnce(&mut serde_json::Value) -> Result<R, String>,
+) -> Result<R, ProfileChangeError> {
+    use ftp_client_gui_lib::user_partitions;
+    #[cfg(test)]
+    tests::reach_step("profile-transaction");
+    let mut outcome = None;
+    let apply = |list: &mut Vec<serde_json::Value>| {
+        let result = match list
+            .iter_mut()
+            .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
+            .filter(|p| p.is_object())
+        {
+            Some(profile) => change(profile),
+            None => Err(format!(
+                "Profile {profile_id} is no longer saved in this account; nothing was changed. Run the command again"
+            )),
+        };
+        let write = result.is_ok();
+        outcome = Some(result);
+        write
+    };
+    let mut refused = None;
+    let update = |apply| match check {
+        Some(check) => user_partitions::cli_update_server_profiles_for_user_while(
+            store,
+            account,
+            || check().inspect_err(|why| refused = Some(why.clone())),
+            apply,
+        ),
+        None => user_partitions::cli_update_server_profiles_for_user(store, account, apply),
+    };
+    #[cfg(test)]
+    let written = if tests::take_profile_write_failure() {
+        Err(format!(
+            "{}: injected",
+            user_partitions::PARTITION_UNAVAILABLE
+        ))
+    } else {
+        update(apply)
+    };
+    #[cfg(not(test))]
+    let written = update(apply);
+    if let Some(why) = refused {
+        return Err(ProfileChangeError::Refused(why));
+    }
+    match (written, outcome) {
+        (_, Some(Err(why))) => Err(ProfileChangeError::Refused(why)),
+        (Err(e), _) if e.starts_with(user_partitions::PARTITION_UNAVAILABLE) => {
+            Err(ProfileChangeError::Unverified)
+        }
+        (Err(e), _) => Err(ProfileChangeError::Write(e)),
+        (Ok(_), Some(Ok(result))) => {
+            user_partitions::mirror_latest_profiles_to_legacy_blob(store, account);
+            Ok(result)
+        }
+        (Ok(_), None) => Err(ProfileChangeError::Write(
+            "the list write did not run".to_string(),
+        )),
+    }
 }
 
 /// Bind a native AeroCrypt overlay to a saved profile so the whole app (the CLI
@@ -67084,9 +69277,21 @@ fn profile_initial_path(cli: &Cli, store: &CredentialStore, profile_id: &str) ->
 /// `with_header` is the headed intent; `use_default_salt` is written as
 /// `useDefaultSalt` only when set, so a per-vault binding keeps exactly the JSON
 /// it always had.
+///
+/// The binding is written in one transaction on the partition of `uid`, the
+/// account the profile was read under, before any secret
+/// ([`change_saved_profile_in_partition`]); never to the legacy blob alone.
+/// `basis` is what the caller decided from: the write, and so every secret
+/// that goes with it, is refused unless the stored profile still has it.
+///
+/// `Err` when the binding was not written. Once it is written, a secret the
+/// keystore does not store leaves the binding in place (no rollback of the
+/// binding or of the vault it names) and comes back as `Ok(Some(warning))`,
+/// the warning naming each secret to store again, never its value (review on
+/// #1712, R11 finding 5): transparent decrypt fails, or uses the secret
+/// stored before, until it is.
 #[allow(clippy::too_many_arguments)]
 fn bind_crypt_overlay_to_profile(
-    cli: &Cli,
     store: &CredentialStore,
     uid: Option<i64>,
     profile_id: &str,
@@ -67095,7 +69300,9 @@ fn bind_crypt_overlay_to_profile(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
-) -> Result<(), String> {
+    basis: BindBasis<'_>,
+) -> Result<Option<String>, String> {
+    let account = uid.ok_or_else(|| PROFILE_SOURCE_UNVERIFIED.to_string())?;
     let mut binding = serde_json::json!({
         "enabled": true,
         "kind": "aerocrypt",
@@ -67107,29 +69314,89 @@ fn bind_crypt_overlay_to_profile(
     if use_default_salt {
         binding["useDefaultSalt"] = serde_json::json!(true);
     }
-    update_profile_field_in_vault(cli, store, profile_id, "aeroCryptOverlay", binding)?;
-    if !password.is_empty() {
-        dual_store_server_cred(
+    let check = matches!(basis, BindBasis::Init { .. })
+        .then_some(|| basis.credential_refusal(store, account));
+    change_saved_profile_in_partition_checked(store, account, profile_id, check, |profile| {
+        if let Some(why) = basis.refusal(profile) {
+            return Err(why);
+        }
+        profile["aeroCryptOverlay"] = binding;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let mut unstored = Vec::new();
+    if !password.is_empty()
+        && store_binding_secret(
             store,
             uid,
             &format!("aerocrypt_overlay_pw_{}", profile_id),
             password,
-        );
+        )
+        .is_err()
+    {
+        unstored.push("overlay password");
     }
     if let Some(path) = keyfile_path.filter(|p| !p.is_empty()) {
-        dual_store_server_cred(
+        if store_binding_secret(
             store,
             uid,
             &format!("aerocrypt_overlay_keyfile_path_{}", profile_id),
             path,
-        );
+        )
+        .is_err()
+        {
+            unstored.push("keyfile path");
+        }
     }
-    Ok(())
+    Ok((!unstored.is_empty()).then(|| unstored_binding_secrets_warning(&unstored)))
+}
+
+/// The warning of a binding written without some of its secrets: which ones
+/// to store again (`unstored`, by name), never their values, nor the
+/// keystore's error.
+fn unstored_binding_secrets_warning(unstored: &[&str]) -> String {
+    format!(
+        "the binding was written, but the keystore did not store its {}: transparent decrypt fails, or uses what was stored before, until 'crypt bind' stores it again",
+        unstored.join(" and its ")
+    )
+}
+
+/// Store `secret`, one of the secrets that go with a binding (its overlay
+/// password, its keyfile path), under `key` in the vault and the account's
+/// partition.
+fn store_binding_secret(
+    store: &CredentialStore,
+    uid: Option<i64>,
+    key: &str,
+    secret: &str,
+) -> Result<(), String> {
+    #[cfg(test)]
+    if tests::take_binding_secret_failure(key) {
+        return Err("injected keystore failure".to_string());
+    }
+    dual_store_server_cred_checked(store, uid, key, secret)
+}
+
+/// A line a crypt binding prints for the user: a note on stdout, a warning
+/// on stderr.
+fn print_bind_line(warning: bool, line: &str) {
+    if warning {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
+    }
+    #[cfg(test)]
+    tests::record_printed_line(if warning { "stderr" } else { "stdout" }, line);
 }
 
 /// Best-effort bind after a successful `crypt init --profile` (non-fatal: the
 /// overlay was already created, so a binding hiccup must not fail the whole
-/// init). Prints a one-line confirmation on success, a warning on failure.
+/// init). Prints a one-line confirmation on success, a warning on failure,
+/// and returns what happened, which the init reports as `bound` (review on
+/// #1712, R10 finding 4): an init whose binding failed never says the profile
+/// is bound. A binding written without one of its secrets is bound, with a
+/// warning on stderr and no promise of a transparent decrypt (R11 finding 5). `basis` is the profile the init matched: the binding is written
+/// only while the stored profile still has it ([`CryptInitBasis`]).
 #[allow(clippy::too_many_arguments)]
 fn bind_after_init(
     cli: &Cli,
@@ -67142,9 +69409,11 @@ fn bind_after_init(
     keyfile_path: Option<&str>,
     with_header: bool,
     use_default_salt: bool,
-) {
-    match bind_crypt_overlay_to_profile(
-        cli,
+    basis: &CryptInitBasis,
+    profile: &serde_json::Value,
+    login: Option<&str>,
+) -> Result<Option<String>, String> {
+    let bound = bind_crypt_overlay_to_profile(
         store,
         uid,
         profile_id,
@@ -67153,18 +69422,47 @@ fn bind_after_init(
         keyfile_path,
         with_header,
         use_default_salt,
-    ) {
-        Ok(()) => {
+        BindBasis::Init {
+            basis,
+            profile,
+            login,
+        },
+    );
+    match &bound {
+        Ok(Some(warning)) => print_bind_line(true, &format!("Warning: {warning}")),
+        Ok(None) => {
             if !cli.quiet && !matches!(format, OutputFormat::Json) {
-                println!(
-                    "Bound overlay to profile (transparent decrypt on connect; use --raw to bypass, 'crypt unbind' to remove)"
+                print_bind_line(
+                    false,
+                    "Bound overlay to profile (transparent decrypt on connect; use --raw to bypass, 'crypt unbind' to remove)",
                 );
             }
         }
         Err(e) => {
-            eprintln!("Warning: overlay created but profile binding failed: {e}");
+            print_bind_line(
+                true,
+                &format!("Warning: overlay created but profile binding failed: {e}"),
+            );
         }
     }
+    bound
+}
+
+/// The JSON answer of a `crypt init`: `bound` is true only when the binding
+/// was written (`bind` is `None` when the init binds nothing: `--no-bind`,
+/// or URL mode), a failed binding is named in `bind_error`, and a binding
+/// written without one of its secrets says which in `bind_warning`.
+fn crypt_init_json(
+    mut answer: serde_json::Value,
+    bind: Option<&Result<Option<String>, String>>,
+) -> serde_json::Value {
+    answer["bound"] = serde_json::json!(matches!(bind, Some(Ok(_))));
+    match bind {
+        Some(Err(e)) => answer["bind_error"] = serde_json::json!(e),
+        Some(Ok(Some(warning))) => answer["bind_warning"] = serde_json::json!(warning),
+        _ => {}
+    }
+    answer
 }
 
 /// What `crypt set-form` writes: `overlay` with the given forms recorded and
@@ -67230,28 +69528,38 @@ fn cmd_crypt_set_form(
             return 5;
         }
     };
-    let profile_id = match resolve_profile_id_for_query(cli, &store, profile_query, format) {
-        Ok(id) => id,
-        Err(code) => return code,
-    };
-    let profiles = match load_active_user_profiles(cli, &store) {
-        Ok(profiles) => profiles,
-        Err(e) => {
-            print_error(format, &format!("Could not load the profiles: {e}"), 5);
-            return 5;
-        }
-    };
-    let current = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id.as_str()))
-        .and_then(|p| p.get("aeroCryptOverlay"))
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let overlay = match binding_with_recorded_forms(&current, password_form, salt_form) {
+    // The profile and its account from one verified list (review on #1712):
+    // its binding is checked here, and the forms are then recorded on the
+    // binding the account's partition holds inside the write, only those two
+    // fields changing. No other read of the list decides what is written.
+    let (profile, profile_id, account) =
+        match resolve_profile_for_query(cli, &store, profile_query, format) {
+            Ok(found) => found,
+            Err(code) => return code,
+        };
+    let verified = profile
+        .get("aeroCryptOverlay")
+        .unwrap_or(&serde_json::Value::Null);
+    if let Err(e) = binding_with_recorded_forms(verified, password_form, salt_form) {
+        print_error(format, &e, 5);
+        return 5;
+    }
+    let overlay = match change_saved_profile_in_partition(&store, account, &profile_id, |stored| {
+        let overlay = binding_with_recorded_forms(
+            stored
+                .get("aeroCryptOverlay")
+                .unwrap_or(&serde_json::Value::Null),
+            password_form,
+            salt_form,
+        )?;
+        stored["aeroCryptOverlay"] = overlay.clone();
+        Ok(overlay)
+    }) {
         Ok(overlay) => overlay,
         Err(e) => {
-            print_error(format, &e, 5);
-            return 5;
+            let code = e.exit_code();
+            print_error(format, &format!("Could not save the profile: {e}"), code);
+            return code;
         }
     };
     let recorded = (
@@ -67264,12 +69572,6 @@ fn cmd_crypt_set_form(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     );
-    if let Err(e) =
-        update_profile_field_in_vault(cli, &store, &profile_id, "aeroCryptOverlay", overlay)
-    {
-        print_error(format, &format!("Could not save the profile: {e}"), 4);
-        return 4;
-    }
     if matches!(format, OutputFormat::Json) {
         print_json(&serde_json::json!({
             "status": "ok",
@@ -67287,33 +69589,56 @@ fn cmd_crypt_set_form(
     0
 }
 
+/// `overlay` (a profile's `aeroCryptOverlay`, absent or not an object: none)
+/// with the headed intent `with_header` recorded: `enabled`, `kind` and
+/// `withHeader` set, every other field as it was. Refused for a binding of
+/// another overlay kind, which a headed intent would turn into an AeroCrypt
+/// one.
+fn binding_with_header_intent(
+    overlay: Option<&serde_json::Value>,
+    with_header: bool,
+) -> Result<serde_json::Value, String> {
+    let mut overlay = overlay
+        .filter(|v| v.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let Some(obj) = overlay.as_object_mut() else {
+        return Err("The profile's overlay binding is not an object".to_string());
+    };
+    match obj.get("kind").and_then(|v| v.as_str()) {
+        None | Some("aerocrypt") => {}
+        Some(kind) => {
+            return Err(format!(
+                "This profile's overlay is {kind}, not AeroCrypt: its headed intent cannot be recorded. Nothing was changed"
+            ))
+        }
+    }
+    obj.insert("enabled".into(), serde_json::json!(true));
+    obj.insert("kind".into(), serde_json::json!("aerocrypt"));
+    obj.insert("withHeader".into(), serde_json::json!(with_header));
+    Ok(overlay)
+}
+
 /// Set or clear `aeroCryptOverlay.withHeader` on a saved profile without
 /// touching secrets. Used by `crypt to-headed` / `to-headerless` so connect-time
-/// heal knows the vault's headed intent (tracker #421 item #7).
+/// heal knows the vault's headed intent (tracker #421 item #7). The intent is
+/// recorded on the binding the partition of `account` (the one the profile
+/// was read under) holds inside the write, only its own fields changing; a
+/// profile gone or bound to another overlay kind meanwhile is refused, and so
+/// is a write the partition cannot take: never the legacy blob (review on
+/// #1712).
 fn set_profile_crypt_with_header(
-    cli: &Cli,
     store: &CredentialStore,
+    account: i64,
     profile_id: &str,
     with_header: bool,
 ) -> Result<(), String> {
-    let profiles = load_active_user_profiles(cli, store)?;
-    let profile = profiles
-        .iter()
-        .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
-        .ok_or_else(|| format!("Profile {profile_id} not found"))?;
-    let mut overlay = profile
-        .get("aeroCryptOverlay")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !overlay.is_object() {
-        overlay = serde_json::json!({});
-    }
-    if let Some(obj) = overlay.as_object_mut() {
-        obj.insert("enabled".into(), serde_json::json!(true));
-        obj.insert("kind".into(), serde_json::json!("aerocrypt"));
-        obj.insert("withHeader".into(), serde_json::json!(with_header));
-    }
-    update_profile_field_in_vault(cli, store, profile_id, "aeroCryptOverlay", overlay).map(|_| ())
+    change_saved_profile_in_partition(store, account, profile_id, |stored| {
+        let overlay = binding_with_header_intent(stored.get("aeroCryptOverlay"), with_header)?;
+        stored["aeroCryptOverlay"] = overlay;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// `crypt kit-verify`: re-parse a saved Emergency Kit / marker and confirm it
@@ -67328,26 +69653,28 @@ async fn cmd_crypt_kit_verify(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (store, uid, profile_id) = match resolve_crypt_migration_target(cli, format) {
+    let target = match resolve_crypt_migration_target(cli, format) {
         Ok(target) => target,
         Err(code) => return code,
     };
-    let active_config = match read_headerless_config_from_store(&store, uid, &profile_id) {
-        Ok(Some(cfg)) => cfg,
-        Ok(None) => {
-            print_error(
+    let profile_id = target.id.as_str();
+    let active_config =
+        match read_headerless_config_from_store(&target.store, Some(target.account), profile_id) {
+            Ok(Some(cfg)) => cfg,
+            Ok(None) => {
+                print_error(
                 format,
                 "No recovery kit cached for this profile yet. Connect to its vault once so its \
                  public configuration is stored locally, then re-run kit-verify.",
                 2,
             );
-            return 2;
-        }
-        Err(e) => {
-            print_error(format, &e, 5);
-            return 5;
-        }
-    };
+                return 2;
+            }
+            Err(e) => {
+                print_error(format, &e, 5);
+                return 5;
+            }
+        };
 
     let (candidate, candidate_source) = if let Some(text) = kit_text {
         (text.to_string(), "kit-text-arg".to_string())
@@ -67360,8 +69687,9 @@ async fn cmd_crypt_kit_verify(
             }
         }
     } else {
-        // No local kit: probe the remote headed marker (optional network path).
-        let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+        // No local kit: probe the remote headed marker (optional network
+        // path) of the profile whose cached config it is compared with.
+        let (mut provider, initial_path) = match target.connect_raw(url, cli, format).await {
             Ok(provider) => provider,
             Err(code) => return code,
         };
@@ -67475,13 +69803,17 @@ async fn cmd_crypt_bind(
             return 5;
         }
     };
-    let profile_id = match resolve_profile_id_for_query(cli, &store, profile_query, format) {
-        Ok(id) => id,
-        Err(code) => return code,
-    };
-    let uid = scoped_credential_user_id(cli, &store);
-    let remote_path =
-        profile_initial_path(cli, &store, &profile_id).unwrap_or_else(|| "/".to_string());
+    // The profile, its id and its account come from one verified list, and
+    // its Remote Path and binding from that same object: a second read of the
+    // list could be the legacy blob's or another state (review on #1712).
+    let (profile, profile_id, account) =
+        match resolve_profile_for_query(cli, &store, profile_query, format) {
+            Ok(found) => found,
+            Err(code) => return code,
+        };
+    let uid = Some(account);
+    let basis = overlay_bind_basis(&profile);
+    let remote_path = basis.0.clone();
     // Resolve the scope: an explicit non-root path wins, else the profile's
     // Remote Path, else "/".
     let scope = if path != "/" && !path.is_empty() {
@@ -67510,18 +69842,7 @@ async fn cmd_crypt_bind(
     // scope is another folder: nothing carries over, or a connect could heal
     // the previous vault's marker into it or create a default-salt vault the
     // user never asked for.
-    let existing = match profile_overlay_binding(cli, &store, &profile_id) {
-        Ok(existing) => existing,
-        Err(e) => {
-            print_error(
-                format,
-                &format!("Cannot read the profile's binding: {e}"),
-                5,
-            );
-            return 5;
-        }
-    };
-    let same_scope = existing.filter(|b| {
+    let same_scope = basis.1.clone().filter(|b| {
         b.get("remoteScope")
             .and_then(|v| v.as_str())
             .is_some_and(|prev| prev.trim_end_matches('/') == scope.trim_end_matches('/'))
@@ -67535,8 +69856,7 @@ async fn cmd_crypt_bind(
         || same_scope
             .as_ref()
             .is_some_and(ftp_client_gui_lib::crypt_overlay_provider::overlay_uses_default_salt);
-    if let Err(e) = bind_crypt_overlay_to_profile(
-        cli,
+    let unstored = match bind_crypt_overlay_to_profile(
         &store,
         uid,
         &profile_id,
@@ -67545,22 +69865,38 @@ async fn cmd_crypt_bind(
         keyfile_path,
         with_header,
         use_default_salt,
+        BindBasis::Bind(&basis),
     ) {
-        print_error(format, &format!("Failed to bind overlay: {}", e), 5);
-        return 5;
+        Ok(unstored) => unstored,
+        Err(e) => {
+            print_error(format, &format!("Failed to bind overlay: {}", e), 5);
+            return 5;
+        }
+    };
+    // The binding is written: a secret the keystore did not store is a
+    // warning, never a promise of transparent decrypt (R11 finding 5).
+    if let Some(warning) = &unstored {
+        print_bind_line(true, &format!("Warning: {warning}"));
     }
     if matches!(format, OutputFormat::Json) {
-        print_json(&serde_json::json!({
+        let mut answer = serde_json::json!({
             "status": "ok",
             "bound": true,
             "profile": profile_query,
             "remoteScope": scope,
             "useDefaultSalt": use_default_salt,
-        }));
-    } else if !cli.quiet {
-        println!(
-            "Bound crypt overlay to profile '{}' at {} (transparent decrypt on connect; use --raw to bypass).",
-            profile_query, scope
+        });
+        if let Some(warning) = &unstored {
+            answer["bind_warning"] = serde_json::json!(warning);
+        }
+        print_json(&answer);
+    } else if !cli.quiet && unstored.is_none() {
+        print_bind_line(
+            false,
+            &format!(
+                "Bound crypt overlay to profile '{}' at {} (transparent decrypt on connect; use --raw to bypass).",
+                profile_query, scope
+            ),
         );
     }
     0
@@ -67588,17 +69924,21 @@ async fn cmd_crypt_unbind(cli: &Cli, format: OutputFormat) -> i32 {
             return 5;
         }
     };
-    let profile_id = match resolve_profile_id_for_query(cli, &store, profile_query, format) {
-        Ok(id) => id,
-        Err(code) => return code,
-    };
-    if let Err(e) = update_profile_field_in_vault(
-        cli,
-        &store,
-        &profile_id,
-        "aeroCryptOverlay",
-        serde_json::Value::Null,
-    ) {
+    // The binding is removed in one transaction on the partition of the
+    // account the profile was read under, never in the legacy blob alone: a
+    // blob-only unbind would report success while the partition, which the
+    // next connect reads, keeps the binding (review on #1712).
+    let (profile_id, account) =
+        match resolve_profile_id_for_query(cli, &store, profile_query, format) {
+            Ok(found) => found,
+            Err(code) => return code,
+        };
+    if let Err(e) = change_saved_profile_in_partition(&store, account, &profile_id, |stored| {
+        if let Some(fields) = stored.as_object_mut() {
+            fields.remove("aeroCryptOverlay");
+        }
+        Ok(())
+    }) {
         print_error(format, &format!("Failed to unbind overlay: {}", e), 5);
         return 5;
     }
@@ -67786,25 +70126,51 @@ async fn cmd_crypt_init(
         }
     };
 
-    let headerless_target = if with_header {
-        None
-    } else {
+    // The saved profile this init writes for, matched once before any
+    // remote effect: a headerless init stores its config under it, a headed
+    // init binds it, and the raw connect opens it (review on #1712, R9
+    // finding 3). A headed init in URL mode or with --no-bind has none.
+    let init_target = if !with_header {
         match resolve_headerless_init_target(cli, format) {
             Ok(target) => Some(target),
             Err(code) => return code,
         }
+    } else if !no_bind && cli.profile.is_some() {
+        match resolve_crypt_target(cli, format, "") {
+            Ok(target) => Some(target),
+            Err(code) => return code,
+        }
+    } else {
+        None
     };
 
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
+    // The login the raw connect resolved from the profile's saved
+    // credential: the init binds only while the profile still resolves it.
+    let connected = match &init_target {
+        Some(target) => target.connect_raw_with_login(url, cli, format).await,
+        None => create_and_connect_raw(url, cli, format)
+            .await
+            .map(|(provider, base)| (provider, base, None)),
+    };
+    let (mut provider, initial_path, opened_login) = match connected {
         Ok(v) => v,
         Err(code) => return code,
     };
+    #[cfg(test)]
+    tests::reach_step("crypt-init-connected");
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_path = format!("{}/.aerocrypt.tsv", base_path.trim_end_matches('/'));
 
     if !with_header {
-        let (store, uid, profile_id) = headerless_target.expect("resolved above");
+        let CryptTarget {
+            store,
+            id: profile_id,
+            account,
+            profile,
+        } = init_target.expect("resolved above");
+        let init_basis = crypt_init_basis(&profile);
+        let uid = Some(account);
         let config_key = format!("aerocrypt_overlay_config_{}", profile_id);
         if !force && read_server_cred(&store, uid, &config_key).is_some_and(|s| !s.is_empty()) {
             print_error(
@@ -67827,6 +70193,20 @@ async fn cmd_crypt_init(
             Err(code) => return code,
         };
         ensure_crypt_init_scope(provider.as_mut(), &base_path).await;
+        // The config goes under the profile's id: only while the profile
+        // still names what this init opened (review on #1712, R10 finding 3).
+        if let Err(e) = crypt_init_profile_unchanged(&store, account, &profile_id, &init_basis)
+            .and_then(|()| {
+                crypt_init_login_unchanged(&store, account, &profile, opened_login.as_deref())
+            })
+        {
+            print_error(
+                format,
+                &format!("{e}; nothing was stored. Run the command again"),
+                5,
+            );
+            return 5;
+        }
         let salt_b64 = base64::engine::general_purpose::STANDARD.encode(salt);
         match store_headerless_init_config(&store, uid, &profile_id, &config_json, &salt_b64) {
             Ok(()) => {
@@ -67894,7 +70274,7 @@ async fn cmd_crypt_init(
 
                 // Bind the profile by default so the whole app decrypts it
                 // transparently on connect (--no-bind opts out). Non-fatal.
-                if !no_bind {
+                let bind = (!no_bind).then(|| {
                     bind_after_init(
                         cli,
                         format,
@@ -67906,17 +70286,22 @@ async fn cmd_crypt_init(
                         keyfile_path,
                         false, // headerless init
                         use_default_salt,
-                    );
-                }
+                        &init_basis,
+                        &profile,
+                        opened_login.as_deref(),
+                    )
+                });
 
                 if matches!(format, OutputFormat::Json) {
-                    print_json(&serde_json::json!({
-                        "status": "ok",
-                        "path": base_path,
-                        "headerless": true,
-                        "config_key": config_key,
-                        "bound": !no_bind,
-                    }));
+                    print_json(&crypt_init_json(
+                        serde_json::json!({
+                            "status": "ok",
+                            "path": base_path,
+                            "headerless": true,
+                            "config_key": config_key,
+                        }),
+                        bind.as_ref(),
+                    ));
                 } else if !cli.quiet {
                     println!("Crypt overlay initialized at {}", base_path);
                     println!("Config: local keystore {}", config_key);
@@ -68065,42 +70450,29 @@ async fn cmd_crypt_init(
             // Bind the profile by default so the whole app decrypts it
             // transparently on connect (--no-bind opts out; URL mode has no
             // profile to bind). Non-fatal: the headed marker already exists.
-            let mut bound = false;
-            if !no_bind {
-                if let Some(profile_q) = cli.profile.as_deref() {
-                    match open_vault(cli) {
-                        Ok(store) => {
-                            match resolve_profile_id_for_query(cli, &store, profile_q, format) {
-                                Ok(pid) => {
-                                    let uid = scoped_credential_user_id(cli, &store);
-                                    bind_after_init(
-                                        cli,
-                                        format,
-                                        &store,
-                                        uid,
-                                        &pid,
-                                        base_path.trim_end_matches('/'),
-                                        password,
-                                        keyfile_path,
-                                        true, // headed init (--with-header)
-                                        use_default_salt,
-                                    );
-                                    bound = true;
-                                }
-                                Err(_) => { /* error already printed; leave unbound */ }
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: cannot open vault to bind profile: {e}");
-                        }
-                    }
-                }
-            }
+            let bind = init_target.as_ref().map(|target| {
+                bind_after_init(
+                    cli,
+                    format,
+                    &target.store,
+                    Some(target.account),
+                    &target.id,
+                    base_path.trim_end_matches('/'),
+                    password,
+                    keyfile_path,
+                    true, // headed init (--with-header)
+                    use_default_salt,
+                    &crypt_init_basis(&target.profile),
+                    &target.profile,
+                    opened_login.as_deref(),
+                )
+            });
 
             if matches!(format, OutputFormat::Json) {
-                print_json(
-                    &serde_json::json!({"status": "ok", "path": config_path, "bound": bound}),
-                );
+                print_json(&crypt_init_json(
+                    serde_json::json!({"status": "ok", "path": config_path}),
+                    bind.as_ref(),
+                ));
             } else if !cli.quiet {
                 println!("Crypt overlay initialized at {}", base_path);
                 println!("Config: {}", config_path);
@@ -68232,14 +70604,16 @@ async fn cmd_crypt_migrate_v4(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -68313,14 +70687,16 @@ async fn cmd_crypt_list_slots(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -68387,14 +70763,16 @@ async fn cmd_crypt_add_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -68493,14 +70871,16 @@ async fn cmd_crypt_remove_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -68593,14 +70973,16 @@ async fn cmd_crypt_rotate_slot(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
     let config_str = match load_crypt_config_json(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -68706,16 +71088,18 @@ async fn cmd_crypt_ls(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::names;
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -68918,16 +71302,18 @@ async fn cmd_crypt_put(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::{names, overlay};
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, remote_path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found. Run 'crypt init' first.",
@@ -69275,16 +71661,18 @@ async fn cmd_crypt_get(
     format: OutputFormat,
 ) -> i32 {
     use ftp_client_gui_lib::aerocrypt::{names, overlay};
-    let (mut provider, initial_path) = match create_and_connect_raw(url, cli, format).await {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
+    let (mut provider, initial_path, crypt_profile) =
+        match connect_crypt_command_raw(url, cli, format).await {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
 
     let base_path = normalize_remote_path(&resolve_cli_remote_path(&initial_path, path));
 
     let config_str = match load_or_reopen_crypt_config(
         &mut *provider,
         &base_path,
+        crypt_profile.as_ref(),
         cli,
         format,
         "No crypt overlay found.",
@@ -70017,7 +72405,7 @@ async fn cmd_put_glob(
     } else {
         let _ = probe_provider.disconnect().await;
         match create_and_connect(url, cli, format).await {
-            Ok((provider, _)) => {
+            Ok((provider, opened)) if opened == initial_path => {
                 match run_shared_provider_upload_batch(
                     provider,
                     &files,
@@ -70040,7 +72428,11 @@ async fn cmd_put_glob(
                     }
                 }
             }
-            Err(_) => true,
+            // Could not open the shared base, or it opened another
+            // destination than the scan: the per-file path sends the files,
+            // and its workers refuse a changed destination
+            // (`connect_transfer_worker_on_base`).
+            _ => true,
         }
     };
 
@@ -70053,7 +72445,7 @@ async fn cmd_put_glob(
             files,
             &cancelled,
             resolve_max_transfer(cli),
-            || connect_transfer_worker(url, cli, format),
+            || connect_transfer_worker_on_base(url, cli, format, &initial_path),
             |conn, (local_path, remote_path, _size)| {
                 let cancelled = cancelled.clone();
                 let aggregate = aggregate.clone();
@@ -71116,19 +73508,44 @@ async fn sync_doctor_report(
         }
     };
 
-    let doctor_cfg = if let Some(profile_name) = cli.profile.as_deref() {
-        match profile_to_provider_config(profile_name, cli, format) {
-            Ok((cfg, _)) => Some(cfg),
-            Err(code) => return Err(code),
+    // The saved profile the report describes and the connect opens, matched
+    // once: its S3 checks and the remote it lists are one profile's, whatever
+    // another process does to the list meanwhile (review on #1712, R9
+    // finding 3). A list the legacy blob served is refused here, as its
+    // credential read refuses it, before any request.
+    let doctor_profile = match cli.profile.as_deref() {
+        Some(profile_name) => {
+            let (store, profile, account) =
+                match_saved_profile_for_connect(profile_name, cli, format)?;
+            let (cfg, _) = profile_value_to_provider_config(
+                &profile,
+                ProfileSecrets::of_list(account),
+                &store,
+                cli,
+                format,
+            )?;
+            let account = verified_list_account(account).map_err(|e| {
+                print_error(format, &e, 5);
+                5
+            })?;
+            Some((profile, account, cfg))
         }
-    } else {
-        None
+        None => None,
     };
 
-    let (mut provider, initial_path) = match create_and_connect(url, cli, format).await {
+    #[cfg(test)]
+    tests::reach_step("doctor-connect");
+    let connected = match &doctor_profile {
+        Some((profile, account, _)) => {
+            create_and_connect_verified(url, cli, format, profile, *account).await
+        }
+        None => create_and_connect(url, cli, format).await,
+    };
+    let (mut provider, initial_path) = match connected {
         Ok(v) => v,
         Err(code) => return Err(code),
     };
+    let doctor_cfg = doctor_profile.map(|(_, _, cfg)| cfg);
     let remote = resolve_cli_remote_path(&initial_path, remote);
 
     let local_dir = Path::new(local);
@@ -71221,7 +73638,12 @@ async fn sync_doctor_report(
             &remote_entries,
             default_time_ref,
             (direction == "both" && !resync)
-                .then(|| load_bisync_snapshot(local))
+                .then(|| {
+                    load_bisync_snapshot_for_destination(
+                        local,
+                        bisync_destination(&initial_path, &remote).as_deref(),
+                    )
+                })
                 .flatten()
                 .as_ref(),
         );
@@ -73240,6 +75662,61 @@ mod hashsum_digest_tests {
         );
     }
 
+    /// `export rclone` reports a start folder the exporter left out as a
+    /// warning, in the text and in the JSON, not as a clean export: before,
+    /// the CLI passed no warnings at all while the GUI listed them.
+    #[test]
+    fn rclone_export_reports_an_omitted_start_folder_as_a_warning() {
+        use ftp_client_gui_lib::rclone_import::{export_rclone, RcloneExportServer};
+        let dir = tempfile::tempdir().unwrap();
+        let conf = dir.path().join("rclone.conf");
+        let kdrive = |path: &str| RcloneExportServer {
+            id: "kd-id".into(),
+            name: "kd".into(),
+            host: String::new(),
+            port: 0,
+            username: String::new(),
+            protocol: Some("kdrive".into()),
+            options: Some(serde_json::json!({
+                "drive_id": "12345",
+                "initial_path": path,
+            })),
+            provider_id: None,
+        };
+        let passwords = std::collections::HashMap::from([(
+            "kd-id".to_string(),
+            "kdrive-synthetic-token".to_string(),
+        )]);
+
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/ Docs")], &passwords, &conf).unwrap();
+        let report = rclone_export_report(vec![("other".into(), "not selected".into())], &outcome);
+        assert_eq!(
+            report.skipped,
+            vec![("other".to_string(), "not selected".to_string())]
+        );
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert_eq!(report.warnings[0].0, "kd");
+        assert!(
+            report.warnings[0].1.contains("kdrive encoding"),
+            "{:?}",
+            report.warnings
+        );
+        let json =
+            format_export_success_json(report.profiles, &conf, &report.skipped, &report.warnings);
+        assert_eq!(json["warnings"][0][0], "kd", "{json}");
+        assert_eq!(json["exported"], 1, "{json}");
+
+        // A start folder that travels writes two remotes (the drive and its
+        // alias) for one profile: the operator is told one profile.
+        let outcome =
+            export_rclone(&[kdrive("/Common documents/Docs")], &passwords, &conf).unwrap();
+        assert_eq!(outcome.exported, 2);
+        let report = rclone_export_report(Vec::new(), &outcome);
+        assert_eq!(report.profiles, 1);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    }
+
     /// `import rclone --apply` keeps an imported Filen CLI API key out of the
     /// saved profile and writes it with the profile's other secrets, under
     /// `filen_api_key_<id>` (issue #230), as the GUI import does.
@@ -73614,8 +76091,16 @@ async fn cli_unlock_crypt_compare_keys(
     let Ok(store) = open_vault(cli) else {
         return Ok(None);
     };
-    let Ok(profiles) = load_active_user_profiles(cli, &store) else {
-        return Ok(None);
+    // The overlay secrets are this list's account's. A list the legacy
+    // fallback served is refused before any secret is read or unlocked
+    // (review on #1712); any other failure falls through as before.
+    let (profiles, list_account) = match load_profiles_for_secrets(cli, &store) {
+        Ok(found) => found,
+        Err(e) if e == PROFILE_SOURCE_UNVERIFIED => {
+            print_error(format, &e, 5);
+            return Err(5);
+        }
+        Err(_) => return Ok(None),
     };
     let profile = match match_profile_by_query(&profiles, profile_name) {
         ProfileMatch::One(p) => p,
@@ -73643,25 +76128,28 @@ async fn cli_unlock_crypt_compare_keys(
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
 
-    // Scope the overlay-secret read to the SAME user the profile was loaded for
-    // (honor --user), not the persistent active user: otherwise `--user other`
-    // reads the wrong partition's overlay password.
-    let uid = scoped_credential_user_id(cli, &store);
+    // Scope the overlay-secret read to the account the profile's list was read
+    // under (honor --user), not the persistent active user: otherwise `--user
+    // other` reads the wrong partition's overlay password. A read that fails
+    // is an error, not an absent secret.
+    let identity = CredentialIdentity::Account(list_account);
+    let read = |key: String| {
+        identity.read(&store, &key).map_err(|e| {
+            print_error(format, &format!("Crypt overlay unlock failed: {e}"), 6);
+            6
+        })
+    };
     // Tier 1 keyfile second factor: the profile-bound keyfile path (same
     // per-profile vault key the GUI stores, honoring --user scoping like the
     // pw/salt reads) resolved fail-closed to its digest, BEFORE the password
     // guard: a keyfile-only AeroCrypt vault legally has an empty password.
-    let keyfile_path = read_server_cred(
-        &store,
-        uid,
-        &format!("aerocrypt_overlay_keyfile_path_{}", id),
-    )
-    .filter(|s| !s.is_empty())
-    .or_else(|| {
-        std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
-            .ok()
-            .filter(|s| !s.is_empty())
-    });
+    let keyfile_path = read(format!("aerocrypt_overlay_keyfile_path_{}", id))?
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("AEROFTP_CRYPT_OVERLAY_KEYFILE")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     let keyfile_digest = match keyfile_path {
         None => None,
         Some(p) => match ftp_client_gui_lib::crypt_overlay_provider::keyfile_digest_from_path(&p) {
@@ -73672,7 +76160,7 @@ async fn cli_unlock_crypt_compare_keys(
             }
         },
     };
-    let stored_password = read_server_cred(&store, uid, &format!("aerocrypt_overlay_pw_{}", id));
+    let stored_password = read(format!("aerocrypt_overlay_pw_{}", id))?;
     // A secret from the environment carries no recorded form.
     let password_from_env = stored_password.is_none();
     let password = stored_password
@@ -73687,15 +76175,14 @@ async fn cli_unlock_crypt_compare_keys(
         );
         return Err(5);
     }
-    let stored_salt = read_server_cred(&store, uid, &format!("aerocrypt_overlay_salt_{}", id));
+    let stored_salt = read(format!("aerocrypt_overlay_salt_{}", id))?;
     let salt_from_env = stored_salt.is_none();
     let salt = stored_salt
         .or_else(|| std::env::var("AEROFTP_CRYPT_OVERLAY_SALT").ok())
         .unwrap_or_default();
     let (password_form, salt_form) = ftp_client_gui_lib::rclone_crypt::crypt_secret_forms(profile);
     let local_config_json =
-        read_server_cred(&store, uid, &format!("aerocrypt_overlay_config_{}", id))
-            .filter(|s| !s.is_empty());
+        read(format!("aerocrypt_overlay_config_{}", id))?.filter(|s| !s.is_empty());
 
     let params = ftp_client_gui_lib::crypt_compare::OverlayUnlockParams {
         kind,
@@ -80409,8 +82896,11 @@ async fn cmd_agent(
                     )
                 }
                 Err(e) => {
-                    print_error(format, &format!("agent pre-connect failed: {}", e), 6);
-                    return 6;
+                    // An unverifiable profile list is the exit code every
+                    // other refusal of it has.
+                    let code = if e == PROFILE_SOURCE_UNVERIFIED { 5 } else { 6 };
+                    print_error(format, &format!("agent pre-connect failed: {}", e), code);
+                    return code;
                 }
             }
         };
@@ -81328,6 +83818,10 @@ async fn main() {
     if let Err(error) = normalize_profile_positionals(&mut cli, &matches) {
         print_error(format, &error.message(), 2);
         std::process::exit(2);
+    }
+    if let Some(error) = invalid_global_filter(&cli) {
+        print_error(format, &error, 5);
+        std::process::exit(5);
     }
     // The one answer to "JSON or text" for the handlers that take a bool:
     // `--json` in any position, `--machine`, AEROFTP_MACHINE and `--format
@@ -82322,9 +84816,10 @@ async fn main() {
             path,
             force,
             min_age,
+            unfinished_min_age,
         } => {
             let (u, p) = (url.as_str(), path.as_str());
-            cmd_cleanup(u, p, *force, min_age, &cli, format).await
+            cmd_cleanup(u, p, *force, min_age, unfinished_min_age, &cli, format).await
         }
         Commands::Dedupe {
             url,
@@ -83951,10 +86446,13 @@ async fn main() {
                 print_error(format, &error, 5);
                 5
             })?;
-            let profiles = load_active_user_profiles(&cli, &store).map_err(|error| {
-                print_error(format, &error, 5);
-                5
-            })?;
+            // The auth state is this list's account's; a list the legacy
+            // fallback served is refused (review on #1712).
+            let (profiles, list_account) =
+                load_profiles_for_secrets(&cli, &store).map_err(|error| {
+                    print_error(format, &error, 5);
+                    5
+                })?;
             let profile = match match_profile_by_query(&profiles, selector) {
                 ProfileMatch::One(profile) => profile,
                 _ => {
@@ -83972,7 +86470,7 @@ async fn main() {
             })?;
             let scope = ftp_client_gui_lib::profile_auth::AuthScope {
                 store: &store,
-                user_id: scoped_credential_user_id(&cli, &store),
+                user_id: Some(list_account),
             };
             let result = ftp_client_gui_lib::profile_auth::execute(&scope, profile, &request)
                 .await
@@ -85278,6 +87776,190 @@ mod isolated_cli;
 
 #[cfg(test)]
 mod tests {
+    /// How many times `load_active_user_profiles` read the profile list.
+    pub(super) static PROFILE_LIST_READS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// How many `--user` lookups ([`super::find_cli_user_by_name`]) pass
+    /// before every later one fails (`-1`: none fails).
+    static USER_LOOKUP_FAILS_AFTER: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(-1);
+
+    /// Make every `--user` lookup after the next `pass` ones fail, as an
+    /// account renamed or a database that stopped answering mid-command does.
+    pub(super) fn arm_user_lookup_failure_after(pass: usize) {
+        USER_LOOKUP_FAILS_AFTER.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// No `--user` lookup fails any more.
+    pub(super) fn disarm_user_lookup_failure() {
+        USER_LOOKUP_FAILS_AFTER.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed failure in place of the lookup's answer.
+    pub(super) fn inject_user_lookup_failure<T>(found: Result<T, String>) -> Result<T, String> {
+        let left = USER_LOOKUP_FAILS_AFTER.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |left| (left > 0).then(|| left - 1),
+        );
+        if left == Err(0) {
+            Err("injected --user lookup failure".to_string())
+        } else {
+            found
+        }
+    }
+
+    /// One-shot failure of an account's profile-list read: how many reads
+    /// pass before the next one fails (`-1`: none fails).
+    static PROFILE_LIST_FAILURE: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(-1);
+
+    /// Whether the armed failure keeps failing every later read too.
+    static PROFILE_LIST_FAILURE_STICKS: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Make the profile-list read after the next `pass` ones fail once, as a
+    /// partition that cannot be read does (the legacy blob fallback).
+    pub(super) fn arm_profile_list_failure(pass: usize) {
+        PROFILE_LIST_FAILURE_STICKS.store(false, std::sync::atomic::Ordering::SeqCst);
+        PROFILE_LIST_FAILURE.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make every profile-list read after the next `pass` ones fail, until
+    /// [`disarm_profile_list_failure`].
+    pub(super) fn arm_profile_list_failure_from(pass: usize) {
+        PROFILE_LIST_FAILURE_STICKS.store(true, std::sync::atomic::Ordering::SeqCst);
+        PROFILE_LIST_FAILURE.store(pass as isize, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// No profile-list read fails any more.
+    pub(super) fn disarm_profile_list_failure() {
+        PROFILE_LIST_FAILURE.store(-1, std::sync::atomic::Ordering::SeqCst);
+        PROFILE_LIST_FAILURE_STICKS.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The armed failure in place of the partition's answer: once, or on
+    /// every read from then on when armed with [`arm_profile_list_failure_from`].
+    pub(super) fn inject_profile_list_failure<T>(listed: Result<T, String>) -> Result<T, String> {
+        let sticks = PROFILE_LIST_FAILURE_STICKS.load(std::sync::atomic::Ordering::SeqCst);
+        let fires = matches!(
+            PROFILE_LIST_FAILURE.fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| match left {
+                    0 if sticks => None,
+                    left if left >= 0 => Some(left - 1),
+                    _ => None,
+                },
+            ),
+            Ok(0) | Err(0)
+        );
+        if fires {
+            Err("injected partition read failure".to_string())
+        } else {
+            listed
+        }
+    }
+
+    /// One-shot failure of the next profile transaction
+    /// ([`super::change_saved_profile_in_partition`]): the partition cannot be
+    /// opened.
+    static PROFILE_WRITE_FAILURE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn arm_profile_write_failure() {
+        PROFILE_WRITE_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn take_profile_write_failure() -> bool {
+        PROFILE_WRITE_FAILURE.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// One-shot keystore failure of the next binding secret whose key starts
+    /// with the armed prefix ([`super::store_binding_secret`]).
+    static BINDING_SECRET_FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub(super) fn arm_binding_secret_failure(key_prefix: &str) {
+        *BINDING_SECRET_FAILURE.lock().unwrap() = Some(key_prefix.to_string());
+    }
+
+    pub(super) fn take_binding_secret_failure(key: &str) -> bool {
+        let mut armed = BINDING_SECRET_FAILURE.lock().unwrap();
+        let fires = armed
+            .as_deref()
+            .is_some_and(|prefix| key.starts_with(prefix));
+        if fires {
+            *armed = None;
+        }
+        fires
+    }
+
+    /// Every line [`super::print_bind_line`] printed while a test collects
+    /// them, as `stdout: <line>` or `stderr: <line>`.
+    static PRINTED_LINES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+    pub(super) fn record_printed_line(stream: &str, line: &str) {
+        if let Some(printed) = PRINTED_LINES.lock().unwrap().as_mut() {
+            printed.push(format!("{stream}: {line}"));
+        }
+    }
+
+    /// The lines printed while `run` runs, with its result.
+    pub(super) fn collect_printed_lines<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
+        *PRINTED_LINES.lock().unwrap() = Some(Vec::new());
+        let result = run();
+        let printed = PRINTED_LINES.lock().unwrap().take().unwrap_or_default();
+        (result, printed)
+    }
+
+    /// What a test runs when a command reaches a named step: another process
+    /// editing a profile or switching the active account at that moment.
+    type StepHook = Box<dyn FnMut(&str) + Send>;
+    static STEP_HOOK: std::sync::Mutex<Option<StepHook>> = std::sync::Mutex::new(None);
+
+    pub(super) fn on_step(hook: impl FnMut(&str) + Send + 'static) {
+        *STEP_HOOK.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(super) fn clear_step_hook() {
+        *STEP_HOOK.lock().unwrap() = None;
+    }
+
+    /// Run the step hook, if any, for `step`.
+    pub(super) fn reach_step(step: &str) {
+        if let Some(hook) = STEP_HOOK.lock().unwrap().as_mut() {
+            hook(step);
+        }
+    }
+
+    /// Every JSON answer `print_json` printed while a test collects them
+    /// ([`collect_printed_json`]); `None` when no test does.
+    static PRINTED_JSON: std::sync::Mutex<Option<Vec<serde_json::Value>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn record_printed_json<T: serde::Serialize>(value: &T) {
+        if let Some(printed) = PRINTED_JSON.lock().unwrap().as_mut() {
+            printed.push(serde_json::to_value(value).expect("a printed answer is JSON"));
+        }
+    }
+
+    /// The JSON answers printed while `run` runs, with its result.
+    pub(super) fn collect_printed_json<R>(run: impl FnOnce() -> R) -> (R, Vec<serde_json::Value>) {
+        *PRINTED_JSON.lock().unwrap() = Some(Vec::new());
+        let result = run();
+        let printed = PRINTED_JSON.lock().unwrap().take().unwrap_or_default();
+        (result, printed)
+    }
+
+    /// The identity of every OAuth scope a profile connect built.
+    pub(super) static OAUTH_SCOPES: std::sync::Mutex<Vec<super::CredentialIdentity>> =
+        std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn record_oauth_scope(identity: super::CredentialIdentity) {
+        OAUTH_SCOPES.lock().unwrap().push(identity);
+    }
+
     #[test]
     fn update_notice_points_store_builds_at_the_store() {
         assert_eq!(
@@ -89353,6 +92035,6754 @@ mod tests {
         );
     }
 
+    /// T4 / F2: a CLI connect of a profile whose stored answer is "present"
+    /// while the account no longer has a `dav` folder learns "absent" before
+    /// the provider is built. The base path the connect returns and the
+    /// provider's own root are both the account root (a `cd` after connect
+    /// would have moved neither the WebDAV server root nor the base), and the
+    /// certain answer is stored in the account's profile.
+    #[test]
+    fn a_cli_connect_that_learns_absent_opens_the_account_root() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_PRESENT_TO_ABSENT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    // PROPFIND answers by (path, Depth): the endpoint is a
+                    // collection holding one file, and it has no `dav`
+                    // folder (both stat forms 404); anything else 404s.
+                    let collection = |href: &str, children: &[&str]| {
+                        let mut doc = format!(
+                            r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                        );
+                        for name in children {
+                            doc.push_str(&format!(
+                                r#"<d:response><d:href>{href}{name}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                            ));
+                        }
+                        doc.push_str("</d:multistatus>");
+                        doc
+                    };
+                    let mut script = std::collections::HashMap::new();
+                    for path in ["/dav", "/dav/"] {
+                        script.insert((path.to_string(), "0".to_string()), collection(path, &[]));
+                    }
+                    script.insert(
+                        ("/dav/".to_string(), "1".to_string()),
+                        collection("/dav/", &["account-root.txt"]),
+                    );
+                    let script = std::sync::Arc::new(script);
+                    let app = axum::Router::new().fallback(axum::routing::any(
+                        move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                            let script = script.clone();
+                            async move {
+                                use axum::response::IntoResponse;
+                                let depth = headers
+                                    .get("depth")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_string();
+                                match script.get(&(uri.path().to_string(), depth)) {
+                                    Some(body) => (axum::http::StatusCode::MULTI_STATUS, body.clone())
+                                        .into_response(),
+                                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                                }
+                            }
+                        },
+                    ));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        axum::serve(listener, app).await.ok();
+                    });
+
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        &[serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                            "jianguoyunDavFolder": "present",
+                        })],
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+
+                    let reads_before = PROFILE_LIST_READS.load(std::sync::atomic::Ordering::SeqCst);
+                    let (mut provider, path, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    // One snapshot of the profile list: the profile the probe
+                    // rule matched is the one the config is built from.
+                    assert_eq!(
+                        PROFILE_LIST_READS.load(std::sync::atomic::Ordering::SeqCst) - reads_before,
+                        1,
+                        "the connect read the profile list once"
+                    );
+                    assert_eq!(path, "/", "the base follows the settled start folder");
+                    assert_eq!(provider.pwd().await.unwrap(), "/");
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|e| e.name)
+                        .collect();
+                    assert_eq!(names, ["account-root.txt"], "the root is the account root");
+                    let stored = up::cli_list_server_profiles_for_user(&store, user).unwrap();
+                    assert_eq!(stored[0]["jianguoyunDavFolder"], "absent");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_connect_that_learns_absent_opens_the_account_root",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV endpoint at `/dav` whose account has no `dav` folder: `/dav`
+    /// is a collection, both stat forms of `/dav/dav` answer 404.
+    async fn serve_dav_without_a_dav_folder() -> std::net::SocketAddr {
+        let collection = |href: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        let mut script = std::collections::HashMap::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), collection(path));
+            script.insert((path.to_string(), "1".to_string()), collection(path));
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// [`serve_dav_without_a_dav_folder`] that counts every request it
+    /// receives, so a test can assert that a command sent none.
+    async fn serve_dav_counting_requests(
+        requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let collection = |href: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            )
+        };
+        let mut script = std::collections::HashMap::new();
+        for path in ["/dav", "/dav/"] {
+            script.insert((path.to_string(), "0".to_string()), collection(path));
+            script.insert((path.to_string(), "1".to_string()), collection(path));
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                let requests = requests.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// R21/G4 (review on #1712): the download tuning is validated before the
+    /// Jianguoyun `dav` settle, so an invalid --multi-thread-cutoff is a usage
+    /// error that sends no request and leaves the saved answer as it was. A
+    /// valid cutoff still settles and records the certain answer.
+    #[test]
+    fn an_invalid_cutoff_is_refused_before_the_dav_settle() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_INVALID_CUTOFF_SETTLE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr = serve_dav_counting_requests(requests.clone()).await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let field = || {
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(field(), "present");
+
+                    // Invalid cutoff: refused as a usage error before any
+                    // request, and the saved answer is untouched.
+                    let mut bad = test_cli();
+                    bad.multi_thread_cutoff = Some("abc".to_string());
+                    let refused = connect_with_base_path(
+                        "",
+                        &bad,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert_eq!(refused.err(), Some(5), "the cutoff is a usage error");
+                    assert_eq!(
+                        requests.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "no DAV request was sent"
+                    );
+                    assert_eq!(field(), "present", "the saved answer is unchanged");
+
+                    // Valid cutoff: the settle asks the server and records the
+                    // certain "absent" answer of this endpoint.
+                    let mut good = test_cli();
+                    good.multi_thread_cutoff = Some("1M".to_string());
+                    let (_provider, base, _, _) = connect_with_base_path(
+                        "",
+                        &good,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    assert!(
+                        requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+                        "the settle asked the server"
+                    );
+                    assert_eq!(base, "/", "the base follows the settled start folder");
+                    assert_eq!(field(), "absent", "the settle recorded its answer");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::an_invalid_cutoff_is_refused_before_the_dav_settle",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The crypt overlay and the `dav` answer follow the profile the
+    /// connection opened (review on #1712). `--profile 1` captures Alice's
+    /// unbound profile, which has no saved answer yet. While the probe's
+    /// request is in flight, another process puts a crypt-bound profile with
+    /// no stored password into Alice's slot 1 and makes Bob active, whose
+    /// profile with the same id is crypt-bound too. The answer the probe
+    /// learns lands on the opened profile in Alice's list, the listing is
+    /// that profile's own raw `dav` folder (neither bound profile's overlay
+    /// is chosen, so the command does not fail on a missing password), and
+    /// nothing is written to Bob's list.
+    #[test]
+    fn the_overlay_follows_the_profile_opened_while_the_list_is_reordered() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_FOLLOWS_OPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let profiles = |addr: std::net::SocketAddr| {
+                        let opened = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        let bound = |id: &str| {
+                            serde_json::json!({
+                                "id": id, "name": id, "providerId": "jianguoyun",
+                                "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                                "port": addr.port(), "username": "a@b.c",
+                                "initialPath": "/dav/", "jianguoyunDavFolder": "absent",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "rclone-crypt",
+                                    "remoteScope": "/enc"
+                                },
+                            })
+                        };
+                        (opened, bound("srv_bound"), bound("srv_dav"))
+                    };
+                    // While the probe's request is pending, another process
+                    // puts the bound profile first in Alice's list (slot 1
+                    // now names it) and makes Bob active.
+                    let reordered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+                    let reorder_store = open_vault(&cli).expect("open CLI test vault");
+                    let done = reordered.clone();
+                    let while_probed: WhileProbed = Box::new(move || {
+                        let (opened, bound, _) = profiles(addr_rx.recv().unwrap());
+                        up::cli_replace_server_profiles_for_user(
+                            &reorder_store,
+                            alice,
+                            &[bound, opened],
+                        )
+                        .unwrap();
+                        up::cli_set_active_user(&reorder_store, bob).unwrap();
+                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    });
+                    let addr =
+                        serve_dav_with_a_dav_folder_holding_the_probe("/dav", Some(while_probed))
+                            .await;
+                    addr_tx.send(addr).unwrap();
+                    let (opened, bound, bobs) = profiles(addr);
+                    assert!(ftp_client_gui_lib::jianguoyun_dav_folder::needs_probe(
+                        &opened
+                    ));
+                    up::cli_replace_server_profiles_for_user(&store, alice, &[opened, bound])
+                        .unwrap();
+                    up::store_credential_for_user(&store, alice, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    up::cli_replace_server_profiles_for_user(&store, bob, &[bobs]).unwrap();
+                    up::store_credential_for_user(&store, bob, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let bobs_list = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+
+                    let connected =
+                        connect_with_base_path("", &cli, Some("1"), OutputFormat::Text, true, None)
+                            .await;
+                    assert!(
+                        reordered.load(std::sync::atomic::Ordering::SeqCst),
+                        "the list was reordered while the probe was pending"
+                    );
+                    assert_eq!(
+                        up::cli_get_active_user(&store).unwrap().unwrap().id,
+                        bob,
+                        "Bob is active now"
+                    );
+                    let alices_list = up::cli_list_server_profiles_for_user(&store, alice).unwrap();
+                    assert_eq!(
+                        alices_list[0]["id"], "srv_bound",
+                        "slot 1 names the bound profile now"
+                    );
+                    assert_eq!(alices_list[1]["id"], "srv_dav", "the opened profile");
+                    assert_eq!(
+                        alices_list[1]["jianguoyunDavFolder"], "present",
+                        "the answer lands on the opened profile, by id"
+                    );
+                    assert_eq!(
+                        alices_list[0]["jianguoyunDavFolder"], "absent",
+                        "the profile now in slot 1 keeps its own answer"
+                    );
+                    assert_eq!(
+                        up::cli_list_server_profiles_for_user(&store, bob).unwrap(),
+                        bobs_list,
+                        "nothing is written to Bob's list"
+                    );
+                    let (mut provider, base, _, _) = connected.unwrap_or_else(|code| {
+                        panic!("the opened unbound profile failed with exit code {code}")
+                    });
+                    assert!(
+                        !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            provider.as_mut()
+                        ),
+                        "the opened profile is unbound: no overlay"
+                    );
+                    assert_eq!(base, "/dav/", "the opened profile's settled start folder");
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(
+                        names,
+                        ["dav-folder.txt"],
+                        "the opened profile's own dav folder, raw"
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_overlay_follows_the_profile_opened_while_the_list_is_reordered",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV endpoint at `/dav` that holds a headed AeroCrypt vault: every
+    /// folder is an empty collection, `.aerocrypt.tsv` is `marker` in both
+    /// stat and GET, the legacy marker is absent. It accepts only the login
+    /// `u` with `password`: a request that carries any other credential is
+    /// counted in `foreign` and refused.
+    async fn serve_dav_with_an_aerocrypt_marker(
+        marker: String,
+        password: &'static str,
+        foreign: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        use base64::Engine as _;
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("u:{password}"))
+        );
+        let marker = std::sync::Arc::new(marker);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method,
+                  uri: axum::http::Uri,
+                  headers: axum::http::HeaderMap| {
+                let marker = marker.clone();
+                let expected = expected.clone();
+                let foreign = foreign.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let unauthorized = || {
+                        (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            [("www-authenticate", "Basic realm=\"t\"")],
+                        )
+                            .into_response()
+                    };
+                    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                        None => return unauthorized(),
+                        Some(sent) if sent != expected => {
+                            foreign.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            return unauthorized();
+                        }
+                        Some(_) => {}
+                    }
+                    let path = uri.path().to_string();
+                    let is_marker = path.ends_with("/.aerocrypt.tsv");
+                    if path.ends_with("/.aeroftp-crypt.json") {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    if method == axum::http::Method::GET {
+                        return if is_marker {
+                            (axum::http::StatusCode::OK, marker.as_str().to_string())
+                                .into_response()
+                        } else {
+                            axum::http::StatusCode::NOT_FOUND.into_response()
+                        };
+                    }
+                    if method.as_str() != "PROPFIND" {
+                        return axum::http::StatusCode::METHOD_NOT_ALLOWED.into_response();
+                    }
+                    let kind = if is_marker {
+                        format!(
+                            "<d:resourcetype/><d:getcontentlength>{}</d:getcontentlength>",
+                            marker.len()
+                        )
+                    } else {
+                        "<d:resourcetype><d:collection/></d:resourcetype>".to_string()
+                    };
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{path}</d:href><d:propstat><d:prop>{kind}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                    );
+                    (axum::http::StatusCode::MULTI_STATUS, body).into_response()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// The crypt overlay of a CLI connection unlocks and caches under the
+    /// account the profile was read from (review on #1712). Alice and Bob
+    /// hold profiles with the same ids, each with its own server password and
+    /// overlay password; the vault on the server is Alice's. The command
+    /// resolves Alice, then another process makes Bob active. The connect
+    /// logs in with Alice's password only, and the unlock caches the vault's
+    /// public config and salt in Alice's partition, never in Bob's. A list
+    /// the legacy blob fallback served (no account captured) is refused and
+    /// caches nothing, and an overlay step that captured no profile reads the
+    /// account of the list it looks the profile up in.
+    #[test]
+    fn a_cli_overlay_unlock_caches_under_the_account_it_was_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_CACHE_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                // Alice's headed vault, sealed with her overlay password.
+                let salt = [7u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[9u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let profile = |id: &str| {
+                        serde_json::json!({
+                            "id": id, "name": id, "protocol": "webdav",
+                            "host": format!("http://{addr}/dav"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                            "aeroCryptOverlay": {
+                                "enabled": true, "kind": "aerocrypt",
+                                "remoteScope": "/Vault", "withHeader": true
+                            },
+                        })
+                    };
+                    let ids = ["enc_a", "enc_l", "enc_n"];
+                    for (account, server_pw, overlay_pw) in [
+                        (alice, "pw-alice", "overlay-alice"),
+                        (bob, "pw-bob", "overlay-bob"),
+                    ] {
+                        let list: Vec<_> = ids.iter().map(|id| profile(id)).collect();
+                        up::cli_replace_server_profiles_for_user(&store, account, &list).unwrap();
+                        for id in ids {
+                            up::store_credential_for_user(
+                                &store,
+                                account,
+                                &format!("server_{id}"),
+                                "server",
+                                server_pw,
+                            )
+                            .unwrap();
+                            up::store_credential_for_user(
+                                &store,
+                                account,
+                                &format!("aerocrypt_overlay_pw_{id}"),
+                                "crypt",
+                                overlay_pw,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    // The legacy list's secrets are the vault's copies.
+                    store
+                        .store("aerocrypt_overlay_pw_enc_l", "overlay-alice")
+                        .unwrap();
+                    // An account's copy: its partition row, else the vault's
+                    // (asserted empty where it matters).
+                    let cached = |account: i64, id: &str, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_{id}"),
+                        )
+                        .unwrap()
+                        .map(|value| value.to_string())
+                    };
+                    let in_vault = |id: &str, key: &str| {
+                        store.get(&format!("aerocrypt_overlay_{key}_{id}")).is_ok()
+                    };
+                    for id in ids {
+                        for key in ["config", "salt"] {
+                            assert_eq!(cached(alice, id, key), None, "nothing cached yet");
+                            assert_eq!(cached(bob, id, key), None, "nothing cached yet");
+                        }
+                    }
+
+                    // This command resolves its account (Alice), then another
+                    // process makes Bob active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    assert_eq!(
+                        scoped_credential_user_id(&cli, &store),
+                        Some(alice),
+                        "the command's secrets stay those of the account it resolved"
+                    );
+
+                    // The saved connect: Alice's login, Alice's overlay.
+                    let (wrapped, _, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("enc_a"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the connect failed with exit code {code}"));
+                    let mut wrapped = wrapped;
+                    assert!(
+                        ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            wrapped.as_mut()
+                        ),
+                        "the overlay is on"
+                    );
+                    assert_eq!(
+                        foreign.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "no request carried Bob's server password"
+                    );
+                    for key in ["config", "salt"] {
+                        assert!(
+                            cached(alice, "enc_a", key).is_some(),
+                            "Alice's partition caches the {key}"
+                        );
+                        assert_eq!(cached(bob, "enc_a", key), None, "Bob's {key} cache");
+                        assert!(!in_vault("enc_a", key), "the legacy store's {key} cache");
+                    }
+
+                    // A raw connection for the two direct overlay steps.
+                    let raw = || async {
+                        connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("enc_a"),
+                            OutputFormat::Text,
+                            false,
+                            None,
+                        )
+                        .await
+                        .unwrap_or_else(|code| panic!("the raw connect failed: {code}"))
+                        .0
+                    };
+
+                    // A list the legacy blob fallback served (no account
+                    // captured): its owner is unverifiable, so the overlay
+                    // step refuses before reading a secret or caching.
+                    let legacy = profile("enc_l");
+                    let refused = cli_apply_crypt_overlay(
+                        raw().await,
+                        &cli,
+                        Some("enc_l"),
+                        Some((&legacy, None)),
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .err();
+                    assert_eq!(refused, Some(5), "the fallback list's overlay is refused");
+                    for key in ["config", "salt"] {
+                        assert!(!in_vault("enc_l", key), "the legacy store's {key} cache");
+                        assert_eq!(cached(alice, "enc_l", key), None, "Alice's {key} cache");
+                        assert_eq!(cached(bob, "enc_l", key), None, "Bob's {key} cache");
+                    }
+
+                    // No capture: the profile is looked up in the command's
+                    // list (Alice's), and read and cached under Alice.
+                    cli_apply_crypt_overlay(
+                        raw().await,
+                        &cli,
+                        Some("enc_n"),
+                        None,
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the uncaptured overlay failed: {code}"));
+                    for key in ["config", "salt"] {
+                        assert!(
+                            cached(alice, "enc_n", key).is_some(),
+                            "Alice's partition caches the {key}"
+                        );
+                        assert_eq!(cached(bob, "enc_n", key), None, "Bob's {key} cache");
+                        assert!(!in_vault("enc_n", key), "the legacy store's {key} cache");
+                    }
+                    assert_eq!(foreign.load(std::sync::atomic::Ordering::SeqCst), 0);
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_overlay_unlock_caches_under_the_account_it_was_read_from",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Every request the server receives, answered 401: a refused connect
+    /// must send none.
+    async fn serve_counting_every_request(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::net::SocketAddr {
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            let hits = hits.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::UNAUTHORIZED
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// A profile list the legacy blob fallback served after the account's
+    /// partition read failed (one injected failure on the list read only)
+    /// has no verifiable owner (review on #1712). Alice and Bob hold profiles
+    /// with the same ids and distinct sentinel secrets; the shared vault
+    /// copies are Bob's last mirror; the legacy blob holds the same ids. With
+    /// the account pinned by an earlier read and Bob made active, and again
+    /// with `--user` Alice, every credential-bearing step on the fallback
+    /// list is refused with exit 5 before any request, OAuth read, overlay
+    /// unlock or cache write: the WebDAV connect with its header overlay, the
+    /// S3 connect with a stored session token, the GitHub OAuth connect, the
+    /// direct profile config, the overlay step and the `--all-protocols`
+    /// fan-out. So do the other steps that read or write a listed profile's
+    /// secrets: crypt bind, the headerless config read, the compare unlock,
+    /// the rsync SSH probe (no connection opened), set-password and delete.
+    /// The list itself still reads, and the agent listing shows every profile
+    /// with auth state "unknown", no token read.
+    #[test]
+    fn a_fallback_profile_list_never_lends_its_profiles_a_credential() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_FALLBACK_LIST_REFUSED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice_meta = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account");
+                let alice = alice_meta.id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr = serve_counting_every_request(hits.clone()).await;
+                    // Every TCP connection an SSH probe would open.
+                    let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let ssh_port = tcp.local_addr().unwrap().port();
+                    {
+                        let dials = dials.clone();
+                        tokio::spawn(async move {
+                            while let Ok((socket, _)) = tcp.accept().await {
+                                dials.fetch_add(1, SeqCst);
+                                drop(socket);
+                            }
+                        });
+                    }
+                    let list = |tag: &str| {
+                        vec![
+                            serde_json::json!({
+                                "id": "dav_x", "name": "dav_x", "protocol": "webdav",
+                                "host": format!("http://{addr}/{tag}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "aerocrypt",
+                                    "remoteScope": "/Vault", "withHeader": true
+                                },
+                            }),
+                            serde_json::json!({
+                                "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": format!("AKID{tag}"), "hasStoredSessionToken": true,
+                                "options": {"bucket": "b", "region": "us-east-1"},
+                            }),
+                            serde_json::json!({
+                                "id": "gh_x", "name": "gh_x", "protocol": "github",
+                                "host": "octo/repo", "username": "",
+                                "options": {"githubAuthMode": "authorize"},
+                            }),
+                            serde_json::json!({
+                                "id": "ssh_x", "name": "ssh_x", "protocol": "sftp",
+                                "host": "127.0.0.1", "port": ssh_port,
+                                "username": format!("u{tag}"),
+                            }),
+                        ]
+                    };
+                    up::cli_replace_server_profiles_for_user(&store, alice, &list("alice"))
+                        .unwrap();
+                    up::cli_replace_server_profiles_for_user(&store, bob, &list("bob")).unwrap();
+                    let legacy_list = list("legacy");
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&legacy_list).unwrap(),
+                        )
+                        .unwrap();
+                    let secrets = [
+                        ("server_dav_x", "server"),
+                        ("aerocrypt_overlay_pw_dav_x", "crypt"),
+                        ("server_s3_x", "server"),
+                        ("aws_session_token_s3_x", "aws_session_token"),
+                        ("github_oauth_gh_x", "oauth"),
+                        ("server_ssh_x", "server"),
+                    ];
+                    for (key, kind) in secrets {
+                        up::store_credential_for_user(&store, alice, key, kind, "alice-secret")
+                            .unwrap();
+                        up::store_credential_for_user(&store, bob, key, kind, "bob-secret")
+                            .unwrap();
+                    }
+                    // The shared copies are Bob's last mirror (the GitHub
+                    // token stays in the rows, so no step can reach GitHub).
+                    for (key, _) in &secrets[..4] {
+                        store.store(key, "bob-secret").unwrap();
+                    }
+                    let watched = [
+                        "server_dav_x",
+                        "aerocrypt_overlay_pw_dav_x",
+                        "aerocrypt_overlay_config_dav_x",
+                        "aerocrypt_overlay_salt_dav_x",
+                        "server_s3_x",
+                        "aws_session_token_s3_x",
+                        "github_oauth_gh_x",
+                        "profile_auth_deadline_gh_x",
+                        "server_ssh_x",
+                        "config_server_profiles",
+                    ];
+                    let snapshot = || {
+                        let mut seen = Vec::new();
+                        for key in watched {
+                            seen.push(store.get(key).ok());
+                            for account in [alice, bob] {
+                                seen.push(
+                                    up::cli_read_credential_with_fallback(&store, account, key)
+                                        .unwrap()
+                                        .map(|value| value.to_string()),
+                                );
+                            }
+                        }
+                        for account in [alice, bob] {
+                            seen.push(Some(
+                                serde_json::to_string(
+                                    &up::cli_list_server_profiles_for_user(&store, account)
+                                        .unwrap(),
+                                )
+                                .unwrap(),
+                            ));
+                        }
+                        seen
+                    };
+                    let before = snapshot();
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+
+                    // The fallback list still reads, without an account.
+                    tests::arm_profile_list_failure(0);
+                    let (shown, account) =
+                        load_active_user_profiles_with_account(&cli, &store).unwrap();
+                    assert_eq!(account, None);
+                    assert_eq!(shown, legacy_list, "the legacy blob is listed");
+
+                    // The account pinned by an earlier read (Alice), then Bob
+                    // made active by another process; then `--user` Alice.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    for by_name in [false, true] {
+                        if by_name {
+                            unpin_profile_account();
+                            cli.user = Some(alice_meta.name.clone());
+                        }
+                        for name in ["dav_x", "s3_x", "gh_x"] {
+                            tests::arm_profile_list_failure(0);
+                            let refused = connect_with_base_path(
+                                "",
+                                &cli,
+                                Some(name),
+                                OutputFormat::Text,
+                                true,
+                                None,
+                            )
+                            .await
+                            .err();
+                            assert_eq!(refused, Some(5), "{name} (--user: {by_name})");
+                            tests::arm_profile_list_failure(0);
+                            assert_eq!(
+                                profile_to_provider_config(name, &cli, OutputFormat::Text).err(),
+                                Some(5),
+                                "{name} config (--user: {by_name})"
+                            );
+                        }
+                    }
+                    cli.user = None;
+
+                    // The overlay step on a profile the fallback served.
+                    let raw = ProviderFactory::create(&ProviderConfig {
+                        name: "raw".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: format!("http://{addr}/legacy"),
+                        port: Some(addr.port()),
+                        username: Some("u".into()),
+                        password: Some(String::new()),
+                        initial_path: None,
+                        extra: Default::default(),
+                    })
+                    .unwrap();
+                    let refused = cli_apply_crypt_overlay(
+                        raw,
+                        &cli,
+                        Some("dav_x"),
+                        Some((&legacy_list[0], None)),
+                        OutputFormat::Text,
+                    )
+                    .await
+                    .err();
+                    assert_eq!(refused, Some(5), "the overlay step is refused");
+
+                    // The `--all-protocols` fan-out builds no mode from it.
+                    tests::arm_profile_list_failure(0);
+                    let code = cmd_benchmark_compare(
+                        Some("dav_x"),
+                        None,
+                        false,
+                        true,
+                        false,
+                        false,
+                        BenchmarkLevel::Quick,
+                        None,
+                        None,
+                        None,
+                        false,
+                        false,
+                        None,
+                        Some(5),
+                        None,
+                        false,
+                        None,
+                        "1K",
+                        &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        &cli,
+                        OutputFormat::Text,
+                    )
+                    .await;
+                    assert_eq!(code, 5, "the fan-out is refused");
+
+                    // The other steps that read or write a listed profile's
+                    // secrets refuse the fallback list the same way.
+                    let on = |profile: &str| {
+                        let mut cli = test_cli();
+                        cli.profile = Some(profile.to_string());
+                        tests::arm_profile_list_failure(0);
+                        cli
+                    };
+                    // Crypt: bind, headerless config read, compare unlock.
+                    let crypt = on("dav_x");
+                    assert_eq!(
+                        cmd_crypt_bind("/", "overlay-new", None, false, &crypt, OutputFormat::Text)
+                            .await,
+                        5,
+                        "crypt bind"
+                    );
+                    let crypt = on("dav_x");
+                    assert_eq!(
+                        resolve_crypt_command_profile(&crypt, OutputFormat::Text).err(),
+                        Some(5),
+                        "headerless config read"
+                    );
+                    let crypt = on("dav_x");
+                    let mut plain = ProviderFactory::create(&ProviderConfig {
+                        name: "raw".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: format!("http://{addr}/legacy"),
+                        port: Some(addr.port()),
+                        username: Some("u".into()),
+                        password: Some(String::new()),
+                        initial_path: None,
+                        extra: Default::default(),
+                    })
+                    .unwrap();
+                    assert_eq!(
+                        cli_unlock_crypt_compare_keys(plain.as_mut(), &crypt, OutputFormat::Text)
+                            .await
+                            .err(),
+                        Some(5),
+                        "compare unlock"
+                    );
+                    // rsync: the SSH probe dials nothing.
+                    let probe = on("ssh_x");
+                    assert_eq!(
+                        cmd_aerorsync_probe(
+                            None,
+                            None,
+                            22,
+                            None,
+                            false,
+                            Some("ssh_x"),
+                            true,
+                            "rsync --version",
+                            2,
+                            &probe,
+                            OutputFormat::Text,
+                        )
+                        .await,
+                        5,
+                        "rsync probe"
+                    );
+                    // Secret updates: set-password and delete.
+                    let update = on("dav_x");
+                    assert_eq!(
+                        cmd_profile_set_password(
+                            &update,
+                            OutputFormat::Text,
+                            "dav_x",
+                            Some("pw-new"),
+                            None,
+                            false,
+                            None,
+                            None,
+                        ),
+                        5,
+                        "set-password"
+                    );
+                    let update = on("dav_x");
+                    assert_eq!(
+                        cmd_profile_delete(&update, OutputFormat::Text, "dav_x", true),
+                        5,
+                        "delete"
+                    );
+                    // The agent listing still lists the fallback list, with
+                    // no token read for it.
+                    let listing = on("dav_x");
+                    let records = safe_vault_profiles(&listing).unwrap();
+                    assert_eq!(records.len(), legacy_list.len());
+                    for record in &records {
+                        assert_eq!(record["auth_state"], "unknown", "{record}");
+                    }
+
+                    assert_eq!(dials.load(SeqCst), 0, "no SSH connection was opened");
+                    assert_eq!(hits.load(SeqCst), 0, "no request left the process");
+                    assert!(
+                        tests::OAUTH_SCOPES.lock().unwrap().is_empty(),
+                        "no OAuth token was read"
+                    );
+                    assert!(before == snapshot(), "no secret, cache or list changed");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_fallback_profile_list_never_lends_its_profiles_a_credential",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The positive side of the fallback refusal (review on #1712): a profile
+    /// read from Alice's partition keeps every secret on Alice while Bob is
+    /// made active. The WebDAV connect logs in with Alice's password only and
+    /// its header overlay caches config and salt in Alice's partition; the
+    /// GitHub OAuth read is scoped to Alice; and after this process's own
+    /// switch to Bob (the pin forgotten), the S3 config built from Alice's
+    /// captured list carries Alice's secret key and session token, while an
+    /// explicit inline session token keeps precedence over the stored one. A
+    /// crypt bind of a profile from Alice's list writes the binding and its
+    /// overlay password to Alice only.
+    #[test]
+    fn a_captured_profile_reads_every_secret_under_its_account() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CAPTURED_PROFILE_SECRETS_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let salt = [7u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[9u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let addr =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let list = vec![
+                        serde_json::json!({
+                            "id": "enc_x", "name": "enc_x", "protocol": "webdav",
+                            "host": format!("http://{addr}/dav"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                            "aeroCryptOverlay": {
+                                "enabled": true, "kind": "aerocrypt",
+                                "remoteScope": "/Vault", "withHeader": true
+                            },
+                        }),
+                        serde_json::json!({
+                            "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                            "host": "http://127.0.0.1:9", "port": 9, "username": "AKIDX",
+                            "hasStoredSessionToken": true,
+                            "options": {"bucket": "b", "region": "us-east-1"},
+                        }),
+                        serde_json::json!({
+                            "id": "s3_e", "name": "s3_e", "protocol": "s3",
+                            "host": "http://127.0.0.1:9", "port": 9, "username": "AKIDE",
+                            "hasStoredSessionToken": true,
+                            "options": {"bucket": "b", "region": "us-east-1",
+                                        "sessionToken": "sts-explicit"},
+                        }),
+                        serde_json::json!({
+                            "id": "gh_x", "name": "gh_x", "protocol": "github",
+                            "host": "octo/repo", "username": "",
+                            "options": {"githubAuthMode": "authorize"},
+                        }),
+                    ];
+                    for (account, tag) in [(alice, "alice"), (bob, "bob")] {
+                        up::cli_replace_server_profiles_for_user(&store, account, &list).unwrap();
+                        for (key, kind, value) in [
+                            ("server_enc_x", "server", format!("pw-{tag}")),
+                            (
+                                "aerocrypt_overlay_pw_enc_x",
+                                "crypt",
+                                format!("overlay-{tag}"),
+                            ),
+                            ("server_s3_x", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_x",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                            ("server_s3_e", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_e",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                        ] {
+                            up::store_credential_for_user(&store, account, key, kind, &value)
+                                .unwrap();
+                        }
+                    }
+                    // Bob's last mirror in the shared copies.
+                    store.store("server_enc_x", "pw-bob").unwrap();
+                    store
+                        .store("aerocrypt_overlay_pw_enc_x", "overlay-bob")
+                        .unwrap();
+                    let cached = |account: i64, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_enc_x"),
+                        )
+                        .unwrap()
+                        .is_some()
+                    };
+
+                    // This command resolves Alice, then Bob is made active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+                    let (wrapped, _, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("enc_x"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("the connect failed with exit code {code}"));
+                    let mut wrapped = wrapped;
+                    assert!(
+                        ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                            wrapped.as_mut()
+                        ),
+                        "the overlay is on"
+                    );
+                    assert_eq!(foreign.load(SeqCst), 0, "no request carried Bob's password");
+                    for key in ["config", "salt"] {
+                        // Alice's row, not the vault fallback: the vault
+                        // copies are asserted empty.
+                        assert!(cached(alice, key), "Alice's partition caches the {key}");
+                        assert!(
+                            store
+                                .get(&format!("aerocrypt_overlay_{key}_enc_x"))
+                                .is_err(),
+                            "the shared {key} cache"
+                        );
+                        assert!(!cached(bob, key), "Bob's {key} cache");
+                    }
+
+                    // The OAuth read of a GitHub profile: Alice's scope.
+                    let oauth = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("gh_x"),
+                        OutputFormat::Text,
+                        true,
+                        None,
+                    )
+                    .await
+                    .err();
+                    assert_eq!(oauth, Some(6), "Alice holds no GitHub token");
+                    assert_eq!(
+                        tests::OAUTH_SCOPES.lock().unwrap().as_slice(),
+                        &[
+                            CredentialIdentity::Account(alice),
+                            CredentialIdentity::Account(alice)
+                        ],
+                        "both connects read their OAuth scope under Alice"
+                    );
+
+                    // Crypt bind of a profile from Alice's list: the binding
+                    // and its overlay password go to Alice, never Bob.
+                    let mut bind = test_cli();
+                    bind.profile = Some("s3_x".to_string());
+                    assert_eq!(
+                        cmd_crypt_bind(
+                            "/",
+                            "overlay-bound",
+                            None,
+                            false,
+                            &bind,
+                            OutputFormat::Text
+                        )
+                        .await,
+                        0,
+                        "crypt bind"
+                    );
+                    let bound_pw = |account: i64| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            "aerocrypt_overlay_pw_s3_x",
+                        )
+                        .unwrap()
+                        .map(|value| value.to_string())
+                    };
+                    assert_eq!(bound_pw(alice).as_deref(), Some("overlay-bound"));
+                    assert_eq!(bound_pw(bob), None, "Bob's overlay password");
+                    let binding = |account: i64| {
+                        up::cli_list_server_profiles_for_user(&store, account)
+                            .unwrap()
+                            .into_iter()
+                            .find(|p| p["id"] == "s3_x")
+                            .unwrap()
+                            .get("aeroCryptOverlay")
+                            .cloned()
+                    };
+                    assert!(binding(alice).is_some(), "Alice's profile is bound");
+                    assert_eq!(binding(bob), None, "Bob's profile is not");
+
+                    // A list captured under Alice, then this process's own
+                    // switch to Bob: the captured account keeps the secrets.
+                    let (profiles, account) =
+                        load_active_user_profiles_with_account(&cli, &store).unwrap();
+                    assert_eq!(account, Some(alice));
+                    unpin_profile_account();
+                    assert_eq!(
+                        up::cli_get_active_user(&store).unwrap().map(|u| u.id),
+                        Some(bob)
+                    );
+                    let build = |id: &str| {
+                        let profile = profiles.iter().find(|p| p["id"] == id).unwrap();
+                        profile_value_to_provider_config(
+                            profile,
+                            ProfileSecrets::of_list(account),
+                            &store,
+                            &cli,
+                            OutputFormat::Text,
+                        )
+                        .unwrap_or_else(|code| panic!("{id} failed with exit code {code}"))
+                        .0
+                    };
+                    let s3 = build("s3_x");
+                    assert_eq!(s3.password.as_deref(), Some("sk-alice"));
+                    assert_eq!(
+                        s3.extra.get("session_token").map(String::as_str),
+                        Some("sts-alice"),
+                        "the stored session token is the captured account's"
+                    );
+                    let explicit = build("s3_e");
+                    assert_eq!(explicit.password.as_deref(), Some("sk-alice"));
+                    assert_eq!(
+                        explicit.extra.get("session_token").map(String::as_str),
+                        Some("sts-explicit"),
+                        "an explicit session token wins"
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_captured_profile_reads_every_secret_under_its_account",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt bind` decides from the one profile its verified list matched
+    /// (review on #1712, R8 finding 2). Alice's profile has the Remote Path
+    /// `/vault` and a headed default-salt binding there, and so has the
+    /// legacy blob. With every list read after the first one failing, and
+    /// again with only the second one failing: an explicit sibling scope is
+    /// refused (exit 5) with the profile, the blob, the overlay password and
+    /// the keyfile path unchanged; the default scope binds `/vault`, never the
+    /// root, and keeps the binding's intents. A profile another process edits
+    /// or deletes between the read and the write is refused with nothing
+    /// written, and so is a write whose partition cannot be opened (no legacy
+    /// blob fallback, no secret). Control: `/vault/sub` is bound with every
+    /// other field of the profile unchanged.
+    #[test]
+    fn a_crypt_bind_decides_from_its_one_verified_profile() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_BIND_ONE_READ_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                cli.profile = Some("enc_v".to_string());
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let original = serde_json::json!({
+                    "id": "enc_v", "name": "enc_v", "protocol": "webdav",
+                    "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                    "initialPath": "/vault", "note": "kept",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt", "remoteScope": "/vault",
+                        "filenameEncryption": "standard", "directoryNameEncryption": true,
+                        "withHeader": true, "useDefaultSalt": true
+                    },
+                });
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&original),
+                    )
+                    .unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&[&original]).unwrap(),
+                        )
+                        .unwrap();
+                    for (key, value) in [
+                        ("aerocrypt_overlay_pw_enc_v", "overlay-old"),
+                        ("aerocrypt_overlay_keyfile_path_enc_v", "/old/keyfile"),
+                    ] {
+                        up::store_credential_for_user(&store, alice, key, "crypt", value).unwrap();
+                        store.store(key, value).unwrap();
+                    }
+                };
+                let stored = || {
+                    up::cli_list_server_profiles_for_user(&store, alice)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p["id"] == "enc_v")
+                };
+                let snapshot = || {
+                    let blob: serde_json::Value =
+                        serde_json::from_str(&store.get("config_server_profiles").unwrap())
+                            .unwrap();
+                    let mut secrets = Vec::new();
+                    for key in [
+                        "aerocrypt_overlay_pw_enc_v",
+                        "aerocrypt_overlay_keyfile_path_enc_v",
+                    ] {
+                        secrets.push(
+                            up::cli_read_credential_with_fallback(&store, alice, key)
+                                .unwrap()
+                                .map(|value| value.to_string()),
+                        );
+                        secrets.push(store.get(key).ok());
+                    }
+                    (stored(), blob, secrets)
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let bind = |path: &str| {
+                    rt.block_on(cmd_crypt_bind(
+                        path,
+                        "overlay-new",
+                        Some("/new/keyfile"),
+                        false,
+                        &cli,
+                        OutputFormat::Text,
+                    ))
+                };
+                type Arm = fn(usize);
+                let arms: [(&str, Arm); 2] = [
+                    (
+                        "every read after the first",
+                        tests::arm_profile_list_failure_from,
+                    ),
+                    ("the second read only", tests::arm_profile_list_failure),
+                ];
+
+                // An explicit sibling scope: refused, nothing written.
+                for (label, arm) in arms {
+                    reset();
+                    let before = snapshot();
+                    arm(1);
+                    assert_eq!(bind("/sibling"), 5, "/sibling ({label})");
+                    tests::disarm_profile_list_failure();
+                    assert!(before == snapshot(), "nothing changed ({label})");
+                }
+
+                // The default scope: the Remote Path, with its intents.
+                for (label, arm) in arms {
+                    reset();
+                    arm(1);
+                    assert_eq!(bind("/"), 0, "default scope ({label})");
+                    tests::disarm_profile_list_failure();
+                    let bound = stored().unwrap();
+                    let overlay = &bound["aeroCryptOverlay"];
+                    assert_eq!(overlay["remoteScope"], "/vault", "not the root ({label})");
+                    assert_eq!(overlay["withHeader"], true, "headed intent ({label})");
+                    assert_eq!(overlay["useDefaultSalt"], true, "default salt ({label})");
+                    let mut rest = bound.clone();
+                    rest.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                    let mut expected = original.clone();
+                    expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                    assert_eq!(rest, expected, "every other field ({label})");
+                }
+
+                // Another process edits, then deletes, the profile between
+                // the read and the write: refused, nothing written.
+                for edit in ["start folder", "binding", "delete"] {
+                    reset();
+                    let before = snapshot();
+                    let store_path = edit.to_string();
+                    tests::on_step(move |step| {
+                        if step != "profile-transaction" {
+                            return;
+                        }
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_update_server_profiles_for_user(&store, alice, |list| {
+                            match store_path.as_str() {
+                                "start folder" => list[0]["initialPath"] = "/elsewhere".into(),
+                                "binding" => {
+                                    list[0]["aeroCryptOverlay"]["remoteScope"] = "/vault/x".into()
+                                }
+                                _ => list.clear(),
+                            }
+                            true
+                        })
+                        .unwrap();
+                    });
+                    assert_eq!(bind("/vault/sub"), 5, "{edit} changed meanwhile");
+                    tests::clear_step_hook();
+                    let after = snapshot();
+                    assert_eq!(after.2, before.2, "no secret written ({edit})");
+                    match edit {
+                        "delete" => assert_eq!(after.0, None),
+                        _ => {
+                            let kept = after.0.unwrap();
+                            assert_ne!(
+                                kept["aeroCryptOverlay"]["remoteScope"], "/vault/sub",
+                                "{edit}: the bind did not land"
+                            );
+                        }
+                    }
+                }
+
+                // The partition cannot be opened for the write: refused, no
+                // legacy blob write and no secret.
+                reset();
+                let before = snapshot();
+                tests::arm_profile_write_failure();
+                assert_eq!(bind("/vault/sub"), 5, "unavailable partition");
+                assert!(
+                    before == snapshot(),
+                    "nothing changed (unavailable partition)"
+                );
+
+                // Control: a folder inside the Remote Path is bound, the rest
+                // of the profile unchanged.
+                reset();
+                assert_eq!(bind("/vault/sub"), 0, "/vault/sub");
+                let bound = stored().unwrap();
+                assert_eq!(bound["aeroCryptOverlay"]["remoteScope"], "/vault/sub");
+                assert_eq!(
+                    bound["aeroCryptOverlay"]["withHeader"], false,
+                    "a new scope"
+                );
+                let mut rest = bound.clone();
+                rest.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                let mut expected = original.clone();
+                expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                assert_eq!(rest, expected, "every other field");
+                assert_eq!(
+                    up::cli_read_credential_with_fallback(
+                        &store,
+                        alice,
+                        "aerocrypt_overlay_pw_enc_v"
+                    )
+                    .unwrap()
+                    .map(|value| value.to_string())
+                    .as_deref(),
+                    Some("overlay-new")
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_bind_decides_from_its_one_verified_profile",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt unbind` removes the binding in the partition of the account its
+    /// profile was read under, never in the legacy blob alone (review on
+    /// #1712). With the partition unavailable for the write, and with the
+    /// profile deleted by another process before it, the unbind exits 5 with
+    /// the partition and the blob unchanged. An ordinary unbind removes only
+    /// `aeroCryptOverlay`, keeps every other field, and the blob mirrors the
+    /// partition after it.
+    #[test]
+    fn a_crypt_unbind_clears_the_binding_in_its_partition_only() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_UNBIND_PARTITION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                cli.profile = Some("enc_u".to_string());
+                cli.quiet = true;
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let original = serde_json::json!({
+                    "id": "enc_u", "name": "enc_u", "protocol": "webdav",
+                    "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                    "initialPath": "/vault", "note": "kept",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt", "remoteScope": "/vault",
+                        "withHeader": true
+                    },
+                });
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&original),
+                    )
+                    .unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&[&original]).unwrap(),
+                        )
+                        .unwrap();
+                };
+                let snapshot = || {
+                    let blob: serde_json::Value =
+                        serde_json::from_str(&store.get("config_server_profiles").unwrap())
+                            .unwrap();
+                    (
+                        up::cli_list_server_profiles_for_user(&store, alice).unwrap(),
+                        blob,
+                    )
+                };
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let unbind = || rt.block_on(cmd_crypt_unbind(&cli, OutputFormat::Text));
+
+                // The partition cannot take the write: nothing changes.
+                reset();
+                let before = snapshot();
+                tests::arm_profile_write_failure();
+                assert_eq!(unbind(), 5, "unavailable partition");
+                assert!(before == snapshot(), "partition and blob unchanged");
+
+                // The profile deleted by another process before the write.
+                reset();
+                tests::on_step(move |step| {
+                    if step == "profile-transaction" {
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_replace_server_profiles_for_user(&store, alice, &[]).unwrap();
+                    }
+                });
+                assert_eq!(unbind(), 5, "profile gone");
+                tests::clear_step_hook();
+                let (partition, blob) = snapshot();
+                assert!(partition.is_empty(), "the delete stands");
+                assert_eq!(blob, serde_json::json!([original]), "the blob is untouched");
+
+                // Ordinary unbind: only the binding goes.
+                reset();
+                assert_eq!(unbind(), 0, "unbind");
+                let mut expected = original.clone();
+                expected.as_object_mut().unwrap().remove("aeroCryptOverlay");
+                let (partition, blob) = snapshot();
+                assert_eq!(partition, vec![expected.clone()], "every other field kept");
+                assert_eq!(blob, serde_json::json!([expected]), "the blob mirrors it");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_unbind_clears_the_binding_in_its_partition_only",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A server of named files in memory, shared with the test that hands it
+    /// to a command: what a crypt migration probes, reads, stages, publishes
+    /// and deletes.
+    struct MarkerFilesProvider {
+        files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for MarkerFilesProvider {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Sftp
+        }
+        fn display_name(&self) -> String {
+            "marker-files".to_string()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".to_string())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            let body = self.download_to_bytes(remote_path).await?;
+            std::fs::write(local_path, body)
+                .map_err(|e| ProviderError::TransferFailed(e.to_string()))
+        }
+        async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(remote_path)
+                .cloned()
+                .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))
+        }
+        async fn upload(
+            &mut self,
+            local_path: &str,
+            remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            let body = std::fs::read(local_path)
+                .map_err(|e| ProviderError::TransferFailed(e.to_string()))?;
+            self.files
+                .lock()
+                .unwrap()
+                .insert(remote_path.to_string(), body);
+            Ok(())
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path)
+                .map(|_| ())
+                .ok_or_else(|| ProviderError::NotFound(path.to_string()))
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+            let mut files = self.files.lock().unwrap();
+            let body = files
+                .remove(from)
+                .ok_or_else(|| ProviderError::NotFound(from.to_string()))?;
+            files.insert(to.to_string(), body);
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            let size = self.size(path).await?;
+            let name = path.rsplit('/').next().unwrap_or(path).to_string();
+            Ok(RemoteEntry::file(name, path.to_string(), size))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            self.files
+                .lock()
+                .unwrap()
+                .get(path)
+                .map(|body| body.len() as u64)
+                .ok_or_else(|| ProviderError::NotFound(path.to_string()))
+        }
+        async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+            Ok(self.files.lock().unwrap().contains_key(path))
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("marker-files".to_string())
+        }
+    }
+
+    /// `crypt set-form`, `to-headed` and `to-headerless` change only their
+    /// own fields of the binding Alice's partition holds (review on #1712, R8
+    /// finding 4). The legacy blob holds the same profile ids with another
+    /// scope and other flags. With every list read after the first one
+    /// failing, and again with only the second one failing, no field of the
+    /// blob's binding enters Alice's profile: set-form adds the two forms,
+    /// the migrations set the headed intent, and every other field of the
+    /// profile and of its binding stays as Alice saved it (the ordinary
+    /// success alike). A profile another process deletes or binds to another
+    /// overlay kind before the write is refused (exit 5, nothing written), and
+    /// so is a write the partition cannot take (never the legacy blob). A
+    /// migration of a profile bound to rclone-crypt is refused before it
+    /// connects.
+    #[test]
+    fn a_binding_update_changes_only_its_fields_of_the_partition_binding() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_BINDING_UPDATE_IN_PARTITION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli_for = |profile: &str| {
+                    let mut cli = test_cli();
+                    cli.profile = Some(profile.to_string());
+                    cli.quiet = true;
+                    cli
+                };
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let profile = |id: &str, overlay: serde_json::Value| {
+                    serde_json::json!({
+                        "id": id, "name": id, "protocol": "sftp",
+                        "host": "127.0.0.1", "port": 9, "username": "u",
+                        "initialPath": "/", "note": "kept", "aeroCryptOverlay": overlay,
+                    })
+                };
+                let alices = vec![
+                    profile(
+                        "rc_f",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/a",
+                            "filenameEncryption": "standard", "directoryNameEncryption": true,
+                        }),
+                    ),
+                    profile(
+                        "enc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "aerocrypt", "remoteScope": "/A",
+                            "filenameEncryption": "standard", "directoryNameEncryption": true,
+                            "withHeader": true,
+                        }),
+                    ),
+                    profile(
+                        "rc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/r",
+                        }),
+                    ),
+                ];
+                let blobs = vec![
+                    profile(
+                        "rc_f",
+                        serde_json::json!({
+                            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/b",
+                            "filenameEncryption": "off", "directoryNameEncryption": false,
+                            "suffix": ".bin",
+                        }),
+                    ),
+                    profile(
+                        "enc_m",
+                        serde_json::json!({
+                            "enabled": true, "kind": "aerocrypt", "remoteScope": "/B",
+                            "filenameEncryption": "off", "withHeader": false,
+                            "useDefaultSalt": true,
+                        }),
+                    ),
+                    alices[2].clone(),
+                ];
+                let reset = || {
+                    up::cli_replace_server_profiles_for_user(&store, alice, &alices).unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&blobs).unwrap(),
+                        )
+                        .unwrap();
+                };
+                let stored = |id: &str| {
+                    up::cli_list_server_profiles_for_user(&store, alice)
+                        .unwrap()
+                        .into_iter()
+                        .find(|p| p["id"] == id)
+                };
+                let blob = || -> serde_json::Value {
+                    serde_json::from_str(&store.get("config_server_profiles").unwrap()).unwrap()
+                };
+                // Alice's profile `index` with `fields` set on its binding.
+                let alices_with = |index: usize, fields: &[(&str, serde_json::Value)]| {
+                    let mut expected = alices[index].clone();
+                    for (key, value) in fields {
+                        expected["aeroCryptOverlay"][*key] = value.clone();
+                    }
+                    expected
+                };
+                type Arm = fn(usize);
+                let arms: [(&str, Arm); 3] = [
+                    (
+                        "every read after the first",
+                        tests::arm_profile_list_failure_from,
+                    ),
+                    ("the second read only", tests::arm_profile_list_failure),
+                    ("no failure", |_| tests::disarm_profile_list_failure()),
+                ];
+                let set_form = |profile: &str| {
+                    cmd_crypt_set_form(
+                        Some(RecordedFormArg::Clear),
+                        Some(RecordedFormArg::Obscured),
+                        &cli_for(profile),
+                        OutputFormat::Text,
+                    )
+                };
+                let forms = [
+                    ("passwordForm", serde_json::json!("clear")),
+                    ("saltForm", serde_json::json!("obscured")),
+                ];
+
+                // set-form: only the two forms, on Alice's binding.
+                for (label, arm) in arms {
+                    reset();
+                    arm(1);
+                    assert_eq!(set_form("rc_f"), 0, "set-form ({label})");
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(
+                        stored("rc_f").unwrap(),
+                        alices_with(0, &forms),
+                        "set-form ({label})"
+                    );
+                }
+
+                // set-form refusals: the profile deleted, or bound to another
+                // kind, by another process before the write; the partition
+                // unavailable for it. Nothing is written.
+                for edit in ["delete", "kind"] {
+                    reset();
+                    let what = edit.to_string();
+                    tests::on_step(move |step| {
+                        if step != "profile-transaction" {
+                            return;
+                        }
+                        let store = open_vault(&test_cli()).unwrap();
+                        up::cli_update_server_profiles_for_user(&store, alice, |list| {
+                            match what.as_str() {
+                                "delete" => list.retain(|p| p["id"] != "rc_f"),
+                                _ => list[0]["aeroCryptOverlay"]["kind"] = "aerocrypt".into(),
+                            }
+                            true
+                        })
+                        .unwrap();
+                    });
+                    assert_eq!(set_form("rc_f"), 5, "set-form after {edit}");
+                    tests::clear_step_hook();
+                    let after = stored("rc_f");
+                    match edit {
+                        "delete" => assert_eq!(after, None),
+                        _ => assert_eq!(
+                            after.unwrap(),
+                            alices_with(0, &[("kind", "aerocrypt".into())]),
+                            "the kind change alone"
+                        ),
+                    }
+                }
+                reset();
+                let before = (stored("rc_f"), blob());
+                tests::arm_profile_write_failure();
+                assert_eq!(set_form("rc_f"), 5, "set-form, partition unavailable");
+                assert!(before == (stored("rc_f"), blob()), "nothing written");
+
+                // The migrations, on a vault whose marker Alice's password
+                // opens.
+                let password = "migration-pw";
+                let salt = [5u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    password,
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[6u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let serve = |files: &[(&str, &str)]| {
+                    let files = std::sync::Arc::new(std::sync::Mutex::new(
+                        files
+                            .iter()
+                            .map(|(path, body)| (path.to_string(), body.as_bytes().to_vec()))
+                            .collect::<std::collections::HashMap<_, _>>(),
+                    ));
+                    TEST_CONNECTED_PROVIDER.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(MarkerFilesProvider {
+                            files: files.clone(),
+                        }))
+                    });
+                    files
+                };
+                for (label, arm) in arms {
+                    reset();
+                    // Headed to headerless: the marker becomes local metadata.
+                    let files = serve(&[("/.aerocrypt.tsv", marker.as_str())]);
+                    arm(1);
+                    let code = rt.block_on(cmd_crypt_to_headerless(
+                        "",
+                        "/",
+                        password,
+                        None,
+                        &cli_for("enc_m"),
+                        OutputFormat::Text,
+                    ));
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(code, 0, "to-headerless ({label})");
+                    assert!(files.lock().unwrap().is_empty(), "the marker is gone");
+                    assert_eq!(
+                        stored("enc_m").unwrap(),
+                        alices_with(1, &[("withHeader", false.into())]),
+                        "to-headerless ({label})"
+                    );
+
+                    // Headerless to headed: the marker is published again.
+                    let files = serve(&[]);
+                    arm(1);
+                    let code = rt.block_on(cmd_crypt_to_headed(
+                        "",
+                        "/",
+                        password,
+                        None,
+                        &cli_for("enc_m"),
+                        OutputFormat::Text,
+                    ));
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(code, 0, "to-headed ({label})");
+                    assert!(
+                        files.lock().unwrap().contains_key("/.aerocrypt.tsv"),
+                        "the marker is back"
+                    );
+                    assert_eq!(
+                        stored("enc_m").unwrap(),
+                        alices_with(1, &[("withHeader", true.into())]),
+                        "to-headed ({label})"
+                    );
+                }
+
+                // A migration of a profile bound to rclone-crypt is refused
+                // before it connects: the provider is never taken.
+                reset();
+                let files = serve(&[("/.aerocrypt.tsv", marker.as_str())]);
+                let code = rt.block_on(cmd_crypt_to_headerless(
+                    "",
+                    "/",
+                    password,
+                    None,
+                    &cli_for("rc_m"),
+                    OutputFormat::Text,
+                ));
+                assert_eq!(code, 5, "to-headerless of an rclone-crypt binding");
+                assert!(
+                    TEST_CONNECTED_PROVIDER.with(|slot| slot.borrow_mut().take().is_some()),
+                    "no connection was made"
+                );
+                assert_eq!(files.lock().unwrap().len(), 1, "the marker is untouched");
+                assert_eq!(
+                    stored("rc_m").unwrap(),
+                    alices[2],
+                    "its binding is untouched"
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_binding_update_changes_only_its_fields_of_the_partition_binding",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A local folder served with the routes of `serve webdav`, recording
+    /// the method and path of every request it receives.
+    async fn serve_recorded_dav_folder(
+        folder: &std::path::Path,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let (config, base_path) =
+            url_to_provider_config(folder.to_str().unwrap(), &test_cli()).unwrap();
+        let mut local = ProviderFactory::create(&config).unwrap();
+        local.connect().await.unwrap();
+        let state = ServeHttpState {
+            provider: Arc::new(AsyncMutex::new(local)),
+            provider_label: "local".to_string(),
+            base_path,
+            auth_token: None,
+            warnings: ServedWarnings::stderr(OutputFormat::Text),
+            governor: ftp_client_gui_lib::transfer_dag::governor::global(),
+        };
+        let app = webdav_app(state).layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                requests.lock().unwrap().push(format!(
+                    "{} {}",
+                    request.method(),
+                    request.uri().path()
+                ));
+                next.run(request)
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    const TWO_SERVERS_PASSWORD: &str = "pw-crypt-two-servers";
+
+    /// A v3 AeroCrypt marker of `password`, with salt and vault id `seed`.
+    fn seeded_crypt_marker(password: &str, seed: u8) -> String {
+        use ftp_client_gui_lib::aerocrypt::overlay;
+        let salt = [seed; 32];
+        let master =
+            overlay::derive_master_key(&overlay::OverlayConfig::v3_bootstrap(salt), password)
+                .unwrap();
+        overlay::init_config_v3_with_vault_id(
+            &salt,
+            &master,
+            &[seed; overlay::VAULT_ID_SIZE],
+            overlay::SaltMode::PerVault,
+        )
+        .unwrap()
+    }
+
+    /// Alice's saved WebDAV profiles A (`crypt_a`, first in her list) and B
+    /// (`crypt_b`), each a local folder served over WebDAV that records its
+    /// requests, both bound to an AeroCrypt overlay at their root, and a
+    /// marker of [`TWO_SERVERS_PASSWORD`] for each.
+    struct TwoCryptServers {
+        rt: tokio::runtime::Runtime,
+        store: CredentialStore,
+        alice: i64,
+        folders: [tempfile::TempDir; 2],
+        requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2],
+        profiles: [serde_json::Value; 2],
+        markers: [String; 2],
+    }
+
+    impl TwoCryptServers {
+        const IDS: [&'static str; 2] = ["crypt_a", "crypt_b"];
+        const SEEDS: [u8; 2] = [21, 22];
+
+        fn new() -> Self {
+            let store = open_vault(&test_cli()).expect("open CLI test vault");
+            let alice = ftp_client_gui_lib::user_partitions::cli_get_active_user(&store)
+                .unwrap()
+                .expect("the migration makes an account")
+                .id;
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2] = Default::default();
+            let addrs = [0, 1].map(|i| {
+                rt.block_on(serve_recorded_dav_folder(
+                    folders[i].path(),
+                    requests[i].clone(),
+                ))
+            });
+            let profiles = [0, 1].map(|i| {
+                serde_json::json!({
+                    "id": Self::IDS[i], "name": Self::IDS[i], "protocol": "webdav",
+                    "host": format!("http://{}/", addrs[i]), "port": addrs[i].port(),
+                    "username": "u", "initialPath": "/",
+                    "aeroCryptOverlay": {
+                        "enabled": true, "kind": "aerocrypt",
+                        "remoteScope": "/", "withHeader": true
+                    },
+                })
+            });
+            let markers = Self::SEEDS.map(|seed| seeded_crypt_marker(TWO_SERVERS_PASSWORD, seed));
+            Self {
+                rt,
+                store,
+                alice,
+                folders,
+                requests,
+                profiles,
+                markers,
+            }
+        }
+
+        /// `--profile 1`: A, as long as A is first in the list.
+        fn cli(&self) -> Cli {
+            let mut cli = test_cli();
+            cli.profile = Some("1".to_string());
+            cli.quiet = true;
+            cli
+        }
+
+        /// Each folder holds `files` alone, Alice's list is A then B as
+        /// saved, no local metadata is stored and no request is recorded.
+        fn reset(&self, files: [&[(&str, &str)]; 2]) {
+            for (folder, files) in self.folders.iter().zip(files) {
+                for entry in std::fs::read_dir(folder.path()).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        std::fs::remove_dir_all(&path).unwrap();
+                    } else {
+                        std::fs::remove_file(&path).unwrap();
+                    }
+                }
+                for (name, body) in files {
+                    std::fs::write(folder.path().join(name), body).unwrap();
+                }
+            }
+            ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                &self.store,
+                self.alice,
+                &self.profiles,
+            )
+            .unwrap();
+            for id in Self::IDS {
+                for key in ["config", "salt", "pw", "keyfile_path"] {
+                    let key = format!("aerocrypt_overlay_{key}_{id}");
+                    if read_server_cred(&self.store, Some(self.alice), &key).is_some() {
+                        dual_delete_server_cred(&self.store, Some(self.alice), &key).unwrap();
+                    }
+                }
+            }
+            for requests in &self.requests {
+                requests.lock().unwrap().clear();
+            }
+        }
+
+        /// The local headerless metadata of profile `index`: the marker of
+        /// `password` with that profile's seed.
+        fn store_local_config(&self, index: usize, password: &str) {
+            let seed = Self::SEEDS[index];
+            let config = if password == TWO_SERVERS_PASSWORD {
+                self.markers[index].clone()
+            } else {
+                seeded_crypt_marker(password, seed)
+            };
+            let salt = base64::engine::general_purpose::STANDARD.encode([seed; 32]);
+            store_headerless_init_config(
+                &self.store,
+                Some(self.alice),
+                Self::IDS[index],
+                &config,
+                &salt,
+            )
+            .unwrap();
+        }
+
+        /// Another process puts B first in Alice's list when the command
+        /// reaches its raw connect.
+        fn reorder_before_connect(&self) {
+            let alice = self.alice;
+            let reordered = vec![self.profiles[1].clone(), self.profiles[0].clone()];
+            tests::on_step(move |step| {
+                if step == "crypt-raw-connect" {
+                    let store = open_vault(&test_cli()).unwrap();
+                    ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                        &store, alice, &reordered,
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
+        fn stored(&self, index: usize) -> serde_json::Value {
+            ftp_client_gui_lib::user_partitions::cli_list_server_profiles_for_user(
+                &self.store,
+                self.alice,
+            )
+            .unwrap()
+            .into_iter()
+            .find(|p| p["id"] == Self::IDS[index])
+            .expect("the profile is in the list")
+        }
+
+        /// The overlay password a binding of profile `index` stored.
+        fn binding_secret(&self, index: usize) -> Option<String> {
+            read_server_cred(
+                &self.store,
+                Some(self.alice),
+                &format!("aerocrypt_overlay_pw_{}", Self::IDS[index]),
+            )
+            .map(|secret| secret.to_string())
+        }
+
+        /// Another process saves A as `edited`, keeping its id, when the
+        /// command reaches `at`.
+        fn save_a_at(&self, at: &'static str, edited: serde_json::Value) {
+            let alice = self.alice;
+            tests::on_step(move |step| {
+                if step == at {
+                    let store = open_vault(&test_cli()).unwrap();
+                    ftp_client_gui_lib::user_partitions::cli_update_server_profiles_for_user(
+                        &store,
+                        alice,
+                        |list| {
+                            for profile in list.iter_mut() {
+                                if profile["id"] == Self::IDS[0] {
+                                    *profile = edited.clone();
+                                }
+                            }
+                            true
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+        }
+
+        /// A `crypt init` of `path` on the selected profile, or on `url`,
+        /// with `--json`, its kit written to `kit`: the exit code and the
+        /// JSON answers it printed.
+        fn init_json(
+            &self,
+            cli: &Cli,
+            url: &str,
+            path: &str,
+            with_header: bool,
+            no_bind: bool,
+            kit: &std::path::Path,
+        ) -> (i32, Vec<serde_json::Value>) {
+            let ((code, printed), _) = self.init_as(
+                cli,
+                url,
+                path,
+                with_header,
+                no_bind,
+                None,
+                OutputFormat::Json,
+                kit,
+            );
+            (code, printed)
+        }
+
+        /// [`Self::init_json`] with a keyfile path for the binding and the
+        /// output format given: the exit code, the JSON answers and the
+        /// binding's lines ([`print_bind_line`]) it printed.
+        #[allow(clippy::too_many_arguments)]
+        fn init_as(
+            &self,
+            cli: &Cli,
+            url: &str,
+            path: &str,
+            with_header: bool,
+            no_bind: bool,
+            keyfile_path: Option<&str>,
+            format: OutputFormat,
+            kit: &std::path::Path,
+        ) -> ((i32, Vec<serde_json::Value>), Vec<String>) {
+            let destination =
+                emergency_kit_destination(Some(kit.to_str().unwrap()), None, format).unwrap();
+            let run = tests::collect_printed_lines(|| {
+                tests::collect_printed_json(|| {
+                    self.rt.block_on(cmd_crypt_init(
+                        url,
+                        path,
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        None,
+                        with_header,
+                        false,
+                        destination,
+                        no_bind,
+                        keyfile_path,
+                        false,
+                        "128",
+                        false,
+                        cli,
+                        format,
+                    ))
+                })
+            });
+            tests::clear_step_hook();
+            run
+        }
+
+        fn local_config(&self, index: usize) -> Option<String> {
+            read_headerless_config_from_store(&self.store, Some(self.alice), Self::IDS[index])
+                .unwrap()
+        }
+
+        /// Every file under folder `index`, by its path there, with its bytes.
+        fn files(&self, index: usize) -> Vec<(String, Vec<u8>)> {
+            let root = self.folders[index].path();
+            let mut files = Vec::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else {
+                        let name = path.strip_prefix(root).unwrap().to_string_lossy().into();
+                        files.push((name, std::fs::read(&path).unwrap()));
+                    }
+                }
+            }
+            files.sort();
+            files
+        }
+
+        fn requests(&self, index: usize) -> Vec<String> {
+            self.requests[index].lock().unwrap().clone()
+        }
+
+        /// B received no request and its profile is as saved.
+        fn assert_b_untouched(&self, what: &str) {
+            assert_eq!(
+                self.requests(1),
+                Vec::<String>::new(),
+                "requests on B: {what}"
+            );
+            assert_eq!(self.stored(1), self.profiles[1], "B's profile: {what}");
+            assert!(
+                !self.requests(0).is_empty(),
+                "the command talked to A: {what}"
+            );
+        }
+    }
+
+    /// `crypt to-headerless` and `to-headed` connect to the profile they
+    /// verified (review on #1712, R9 finding 3). A and B are two local WebDAV
+    /// servers whose markers the same password opens; `--profile 1` selects
+    /// A, and another process puts B first in the list just before the raw
+    /// connect. To-headerless stores A's marker as A's metadata and removes
+    /// it from A; to-headed, with B holding no marker, publishes A's marker
+    /// on A. B receives no request (no PUT, MOVE or DELETE), keeps its files,
+    /// gets no metadata, and only A's binding changes. The same runs without
+    /// the reorder are the positive control.
+    #[test]
+    fn a_crypt_migration_connects_to_the_profile_it_verified() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_MIGRATION_VERIFIED_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let marker = ".aerocrypt.tsv";
+                for reorder in [true, false] {
+                    let case = if reorder {
+                        "B put first before the connect"
+                    } else {
+                        "no reorder"
+                    };
+
+                    // Headed to headerless.
+                    world.reset([
+                        &[(marker, world.markers[0].as_str())],
+                        &[(marker, world.markers[1].as_str()), ("keep.txt", "b")],
+                    ]);
+                    let b_files = world.files(1);
+                    if reorder {
+                        world.reorder_before_connect();
+                    }
+                    let code = world.rt.block_on(cmd_crypt_to_headerless(
+                        "",
+                        "/",
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        &world.cli(),
+                        OutputFormat::Text,
+                    ));
+                    tests::clear_step_hook();
+                    assert_eq!(code, 0, "to-headerless ({case})");
+                    world.assert_b_untouched(&format!("to-headerless ({case})"));
+                    assert_eq!(world.files(1), b_files, "B keeps its marker ({case})");
+                    assert!(world.files(0).is_empty(), "A's marker is gone ({case})");
+                    assert_eq!(
+                        world.local_config(0).as_deref(),
+                        Some(world.markers[0].as_str()),
+                        "A's metadata is A's marker ({case})"
+                    );
+                    assert_eq!(world.local_config(1), None, "B has no metadata ({case})");
+                    assert_eq!(
+                        world.stored(0)["aeroCryptOverlay"]["withHeader"],
+                        false,
+                        "A's binding ({case})"
+                    );
+
+                    // Headerless to headed, with no marker on B.
+                    world.reset([&[], &[("keep.txt", "b")]]);
+                    world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                    let b_files = world.files(1);
+                    if reorder {
+                        world.reorder_before_connect();
+                    }
+                    let code = world.rt.block_on(cmd_crypt_to_headed(
+                        "",
+                        "/",
+                        TWO_SERVERS_PASSWORD,
+                        None,
+                        &world.cli(),
+                        OutputFormat::Text,
+                    ));
+                    tests::clear_step_hook();
+                    assert_eq!(code, 0, "to-headed ({case})");
+                    world.assert_b_untouched(&format!("to-headed ({case})"));
+                    assert_eq!(world.files(1), b_files, "no marker on B ({case})");
+                    let a_files = world.files(0);
+                    assert_eq!(a_files.len(), 1, "A holds its marker alone ({case})");
+                    assert_eq!(a_files[0].0, marker, "A's marker ({case})");
+                    assert_eq!(world.local_config(1), None, "B has no metadata ({case})");
+                    assert_eq!(
+                        world.stored(0)["aeroCryptOverlay"]["withHeader"],
+                        true,
+                        "A's binding ({case})"
+                    );
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_migration_connects_to_the_profile_it_verified",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The other standalone `crypt` commands that match `--profile` and
+    /// connect act on one profile too (review on #1712, R9 finding 3). With
+    /// `--profile 1` (A) and B put first in the list just before the raw
+    /// connect: `kit-verify` compares A's cached config with A's marker, a
+    /// headerless `init` creates its folder on A and stores its config under
+    /// A, a headed `init` publishes its marker on A and binds A, and `put`
+    /// encrypts with A's local metadata (never B's, which the password does
+    /// not open) and uploads to A. B receives no request and its profile is
+    /// untouched; every run succeeds.
+    #[test]
+    fn the_crypt_commands_connect_to_the_profile_they_matched() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_COMMANDS_MATCHED_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let marker = ".aerocrypt.tsv";
+                let local = tempfile::tempdir().unwrap();
+                let kit = |name: &str| {
+                    emergency_kit_destination(
+                        Some(local.path().join(name).to_str().unwrap()),
+                        None,
+                        OutputFormat::Text,
+                    )
+                    .unwrap()
+                };
+
+                // kit-verify with no kit given: A's remote marker.
+                world.reset([
+                    &[(marker, world.markers[0].as_str())],
+                    &[(marker, world.markers[1].as_str())],
+                ]);
+                world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_kit_verify(
+                    "",
+                    "/",
+                    None,
+                    None,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "kit-verify matches A's marker");
+                world.assert_b_untouched("kit-verify");
+
+                // Headerless init.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_init(
+                    "",
+                    "/hl",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    None,
+                    false,
+                    false,
+                    kit("hl-kit.txt"),
+                    false,
+                    None,
+                    false,
+                    "128",
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "headerless init");
+                world.assert_b_untouched("headerless init");
+                assert!(
+                    world.folders[0].path().join("hl").is_dir(),
+                    "its folder is on A"
+                );
+                assert!(world.local_config(0).is_some(), "its config is A's");
+                assert_eq!(world.local_config(1), None, "B has no config");
+                assert_eq!(
+                    world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                    "/hl",
+                    "A is bound"
+                );
+
+                // Headed init with its binding.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_init(
+                    "",
+                    "/hd",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    None,
+                    true,
+                    false,
+                    kit("hd-kit.txt"),
+                    false,
+                    None,
+                    false,
+                    "128",
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "headed init");
+                world.assert_b_untouched("headed init");
+                assert!(
+                    world.folders[0].path().join("hd").join(marker).is_file(),
+                    "its marker is on A"
+                );
+                assert_eq!(
+                    world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                    "/hd",
+                    "A is bound"
+                );
+
+                // put on a headerless vault: A's local metadata.
+                world.reset([&[], &[("keep.txt", "b")]]);
+                world.store_local_config(0, TWO_SERVERS_PASSWORD);
+                world.store_local_config(1, "not-the-password");
+                let plain = local.path().join("plain.txt");
+                std::fs::write(&plain, b"plain text").unwrap();
+                world.reorder_before_connect();
+                let code = world.rt.block_on(cmd_crypt_put(
+                    "",
+                    plain.to_str().unwrap(),
+                    "/",
+                    TWO_SERVERS_PASSWORD,
+                    None,
+                    false,
+                    false,
+                    &world.cli(),
+                    OutputFormat::Text,
+                ));
+                tests::clear_step_hook();
+                assert_eq!(code, 0, "put with A's metadata");
+                world.assert_b_untouched("put");
+                assert_eq!(world.files(0).len(), 1, "the encrypted file is on A");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_crypt_commands_connect_to_the_profile_they_matched",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt init --json` reports `bound` as it happened, in both forms
+    /// (review on #1712, R10 finding 4). With the profile write failing (the
+    /// partition cannot be opened) the init still succeeds, its config or
+    /// marker and its kit are kept, A's profile and its binding secrets stay
+    /// as they were, and the answer says `bound: false` with the reason. A
+    /// binding that is written says `bound: true`; `--no-bind`, and a headed
+    /// init of a URL, which has no profile, say `bound: false` and bind
+    /// nothing.
+    #[test]
+    fn a_crypt_init_reports_a_failed_binding_as_unbound() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BOUND_AS_HAPPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let local = tempfile::tempdir().unwrap();
+                let url = world.profiles[0]["host"].as_str().unwrap().to_string();
+                for with_header in [false, true] {
+                    let form = if with_header { "headed" } else { "headerless" };
+                    // (case, write fails, --no-bind, URL mode)
+                    let mut cases = vec![
+                        ("binding write fails", true, false, false),
+                        ("bound", false, false, false),
+                        ("--no-bind", false, true, false),
+                    ];
+                    if with_header {
+                        cases.push(("URL mode", false, false, true));
+                    }
+                    for (case, fail, no_bind, url_mode) in cases {
+                        let what = format!("{form} init, {case}");
+                        world.reset([&[], &[]]);
+                        let kit = local.path().join(format!("{form}-{case}.txt"));
+                        let mut cli = world.cli();
+                        if url_mode {
+                            cli.profile = None;
+                        }
+                        if fail {
+                            tests::arm_profile_write_failure();
+                        }
+                        let (code, printed) = world.init_json(
+                            &cli,
+                            if url_mode { &url } else { "" },
+                            "/v",
+                            with_header,
+                            no_bind,
+                            &kit,
+                        );
+                        assert!(!tests::take_profile_write_failure(), "{what}: armed once");
+                        assert_eq!(code, 0, "{what}: the init succeeds");
+                        assert_eq!(printed.len(), 1, "{what}: one answer");
+                        let answer = &printed[0];
+                        assert_eq!(answer["status"], "ok", "{what}");
+                        let bound = !fail && !no_bind && !url_mode;
+                        assert_eq!(answer["bound"], bound, "{what}: bound");
+                        assert_eq!(
+                            answer.get("bind_error").is_some(),
+                            fail,
+                            "{what}: the binding's error"
+                        );
+                        assert!(kit.is_file(), "{what}: the kit is written");
+                        if with_header {
+                            assert!(
+                                world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is on A"
+                            );
+                        } else {
+                            assert!(world.local_config(0).is_some(), "{what}: the config");
+                        }
+                        if bound {
+                            assert_eq!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"],
+                                "/v",
+                                "{what}: A is bound"
+                            );
+                            assert_eq!(
+                                world.binding_secret(0).as_deref(),
+                                Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        } else {
+                            assert_eq!(world.stored(0), world.profiles[0], "{what}: A's profile");
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                        }
+                        assert_eq!(world.stored(1), world.profiles[1], "{what}: B's profile");
+                        assert_eq!(world.requests(1), Vec::<String>::new(), "{what}: B");
+                    }
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_reports_a_failed_binding_as_unbound",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt init` stores its headerless config and writes its binding
+    /// only for the profile it matched and initialized (review on #1712, R10
+    /// finding 3). Another process edits A, keeping its id, after the init
+    /// matched it: it points A at B's server, or changes A's binding alone.
+    /// The init works on A as it matched it and B receives no request. A
+    /// headed init keeps its marker on A and its kit, writes no binding and
+    /// no binding password, leaves A as the other process saved it, and
+    /// answers `bound: false` with the reason and `crypt bind` as the way
+    /// on. A headerless init refuses (5) before it stores its config under
+    /// A's id, leaving no config and no kit; with the edit landing just
+    /// before the binding, after the config is stored, it keeps the config
+    /// and its kit and binds nothing. An edit of what a connect or the GUI
+    /// records (a `dav` answer, the last quota) is the positive control: the
+    /// init binds A and keeps the edit.
+    #[test]
+    fn a_crypt_init_binds_only_the_profile_it_initialized() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BINDS_WHAT_IT_INITIALIZED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let local = tempfile::tempdir().unwrap();
+                type Edit = fn(&mut serde_json::Value, &serde_json::Value);
+                let edits: [(&str, Edit); 3] = [
+                    ("A points at B's server", |a, b| {
+                        a["host"] = b["host"].clone();
+                        a["port"] = b["port"].clone();
+                    }),
+                    ("A's binding changes", |a, _| {
+                        a["aeroCryptOverlay"]["remoteScope"] = "/other".into();
+                    }),
+                    ("a dav answer and a quota are recorded", |a, _| {
+                        a[ftp_client_gui_lib::jianguoyun_dav_folder::FIELD] = "absent".into();
+                        a["lastQuota"] = serde_json::json!({"used": 1, "total": 2});
+                    }),
+                ];
+                // A's profile as saved, without the generation the partition
+                // bumps when another process moves its endpoint.
+                let saved = |mut profile: serde_json::Value| {
+                    profile
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(ftp_client_gui_lib::jianguoyun_dav_folder::GENERATION);
+                    profile
+                };
+                let forms = [
+                    ("headed", true, "crypt-raw-connect"),
+                    ("headerless", false, "crypt-raw-connect"),
+                    ("headerless", false, "profile-transaction"),
+                ];
+                for (n, (form, with_header, at)) in forms.into_iter().enumerate() {
+                    for (i, (edit_name, edit)) in edits.iter().enumerate() {
+                        let volatile = i == 2;
+                        let what = format!("{form} init, {edit_name} at {at}");
+                        world.reset([&[], &[]]);
+                        let mut edited = world.profiles[0].clone();
+                        edit(&mut edited, &world.profiles[1]);
+                        world.save_a_at(at, edited.clone());
+                        let kit = local.path().join(format!("kit-{n}-{i}.txt"));
+                        let (code, printed) =
+                            world.init_json(&world.cli(), "", "/v", with_header, false, &kit);
+                        assert_eq!(world.requests(1), Vec::<String>::new(), "{what}: B");
+                        assert!(!world.requests(0).is_empty(), "{what}: the init used A");
+                        assert_eq!(world.stored(1), world.profiles[1], "{what}: B's profile");
+                        if !with_header && at == "crypt-raw-connect" && !volatile {
+                            assert_eq!(code, 5, "{what}: refused before the config");
+                            assert!(printed.is_empty(), "{what}: no answer");
+                            assert_eq!(world.local_config(0), None, "{what}: no config");
+                            assert!(!kit.exists(), "{what}: no kit for no config");
+                            assert_eq!(
+                                saved(world.stored(0)),
+                                saved(edited.clone()),
+                                "{what}: A as edited"
+                            );
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                            continue;
+                        }
+                        assert_eq!(code, 0, "{what}: the init succeeds");
+                        assert_eq!(printed.len(), 1, "{what}: one answer");
+                        let answer = &printed[0];
+                        assert!(kit.is_file(), "{what}: the kit is kept");
+                        if with_header {
+                            assert!(
+                                world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is kept on A"
+                            );
+                        } else {
+                            assert!(world.local_config(0).is_some(), "{what}: config kept");
+                        }
+                        if volatile {
+                            assert_eq!(answer["bound"], true, "{what}: bound");
+                            let stored = world.stored(0);
+                            assert_eq!(stored["aeroCryptOverlay"]["remoteScope"], "/v", "{what}");
+                            assert_eq!(stored["lastQuota"], edited["lastQuota"], "{what}");
+                            assert_eq!(
+                                world.binding_secret(0).as_deref(),
+                                Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        } else {
+                            assert_eq!(answer["bound"], false, "{what}: not bound");
+                            let why = answer["bind_error"].as_str().unwrap_or("");
+                            assert!(
+                                why.contains("changed after crypt init read it")
+                                    && why.contains("crypt bind"),
+                                "{what}: the recovery is named: {why}"
+                            );
+                            assert_eq!(
+                                saved(world.stored(0)),
+                                saved(edited.clone()),
+                                "{what}: A as edited"
+                            );
+                            assert_eq!(world.binding_secret(0), None, "{what}: no password");
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_binds_only_the_profile_it_initialized",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `crypt init` binds only the collection and the login its raw connect
+    /// opened (review on #1712, R11 finding 4). A's options name its WebDAV
+    /// collection twice, `basePath` /B and `base_path` /A: the loader keeps
+    /// the last key, so the connect opens /A. Swapping the two values leaves
+    /// the options digest as it was (both keys are one option there) and
+    /// opens /B. Another process swaps them when the init reaches its raw
+    /// connect or its binding transaction; or it replaces A's saved
+    /// credential, Alice's login, with Bob's after the connect resolved it,
+    /// keeping the profile JSON as it was. A headerless init refuses (5)
+    /// before it stores its config when the change lands before that point;
+    /// otherwise the init keeps its marker or config and its kit on the
+    /// collection it opened, writes no binding and no binding secret, and
+    /// names the way on. /B and B receive no request, A's binding and the
+    /// credential stay as the other process left them, and no login appears
+    /// in the answer. Positive controls: A saved again with its options in
+    /// another order, and Alice's password rotated under the same login,
+    /// bind A.
+    #[test]
+    fn a_crypt_init_binds_only_the_collection_and_login_it_opened() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_CRYPT_INIT_BINDS_WHAT_IT_OPENED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::ai_core::credential_provider::profile_destination;
+                use ftp_client_gui_lib::profile_loader::profile_connection_extra;
+                let world = TwoCryptServers::new();
+                let alice = world.alice;
+                let local = tempfile::tempdir().unwrap();
+                let mut wrong: Vec<String> = Vec::new();
+                macro_rules! expect {
+                    ($ok:expr, $($what:tt)+) => {
+                        if !$ok {
+                            wrong.push(format!($($what)+));
+                        }
+                    };
+                }
+                let with_options = |options: &str| {
+                    let mut profile = world.profiles[0].clone();
+                    profile["options"] = serde_json::from_str(options).unwrap();
+                    profile
+                };
+                let a = with_options(r#"{"basePath": "/B", "base_path": "/A"}"#);
+                let swapped = with_options(r#"{"basePath": "/A", "base_path": "/B"}"#);
+                let reordered = with_options(r#"{"base_path": "/A", "basePath": "/B"}"#);
+
+                // What the connect opens for each, as the loader resolves it.
+                let opened = |profile: &serde_json::Value| {
+                    let host = profile["host"].as_str().unwrap();
+                    let (extra, host) =
+                        profile_connection_extra(profile, ProviderType::WebDav, host);
+                    let base = extra["base_path"].clone();
+                    let config = ProviderConfig {
+                        name: "a".to_string(),
+                        provider_type: ProviderType::WebDav,
+                        host,
+                        port: profile["port"].as_u64().map(|p| p as u16),
+                        username: Some("u".to_string()),
+                        password: None,
+                        initial_path: Some("/".to_string()),
+                        extra,
+                    };
+                    let url =
+                        ftp_client_gui_lib::providers::WebDavConfig::from_provider_config(&config)
+                            .unwrap()
+                            .url;
+                    (base, url)
+                };
+                let (base_a, url_a) = opened(&a);
+                let (base_swapped, url_swapped) = opened(&swapped);
+                assert_eq!(
+                    profile_destination(&a),
+                    profile_destination(&swapped),
+                    "the options digest does not see the swap"
+                );
+                assert_eq!(
+                    (base_a.as_str(), base_swapped.as_str()),
+                    ("/A", "/B"),
+                    "the loader keeps the last of the two keys"
+                );
+                assert!(
+                    url_a.trim_end_matches('/').ends_with("/A"),
+                    "A opens /A: {url_a}"
+                );
+                assert!(
+                    url_swapped.trim_end_matches('/').ends_with("/B"),
+                    "the swap opens /B: {url_swapped}"
+                );
+                expect!(
+                    crypt_init_basis(&a) != crypt_init_basis(&swapped),
+                    "the basis must tell the swapped options apart: {:?}",
+                    crypt_init_basis(&a)
+                );
+                expect!(
+                    crypt_init_basis(&a) == crypt_init_basis(&reordered),
+                    "the same options in another order are the same basis"
+                );
+
+                let credential = |user: &str, password: &str| {
+                    serde_json::json!({"username": user, "password": password}).to_string()
+                };
+                let alice_login = credential("alice-login", "pw-alice");
+                let bob_login = credential("bob-login", "pw-bob");
+                let alice_rotated = credential("alice-login", "pw-alice-rotated");
+                let set_credential = move |secret: &str| {
+                    let store = open_vault(&test_cli()).unwrap();
+                    dual_store_server_cred_checked(&store, Some(alice), "server_crypt_a", secret)
+                        .unwrap();
+                };
+                let a_credential = || read_server_cred(&world.store, Some(alice), "server_crypt_a");
+                // A's profile as saved, without the generation the partition
+                // bumps when another process moves its endpoint and without
+                // the binding, checked on its own.
+                let saved = |mut profile: serde_json::Value| {
+                    let fields = profile.as_object_mut().unwrap();
+                    fields.remove(ftp_client_gui_lib::jianguoyun_dav_folder::GENERATION);
+                    fields.remove("aeroCryptOverlay");
+                    profile
+                };
+
+                #[derive(Clone, Copy, Debug, PartialEq)]
+                enum Change {
+                    /// The two spellings of the base path swap their values.
+                    Swap,
+                    /// A is saved again, its options in another order.
+                    Reorder,
+                    /// A's saved credential becomes Bob's login.
+                    Login,
+                    /// Alice's password changes, her login stays.
+                    Rotate,
+                }
+                let cases = [
+                    (Change::Swap, "crypt-raw-connect"),
+                    (Change::Swap, "profile-transaction"),
+                    (Change::Reorder, "profile-transaction"),
+                    (Change::Login, "crypt-init-connected"),
+                    (Change::Login, "profile-transaction"),
+                    (Change::Rotate, "crypt-init-connected"),
+                    (Change::Rotate, "profile-transaction"),
+                ];
+                let mut n = 0;
+                for (form, with_header) in [("headed", true), ("headerless", false)] {
+                    for (change, at) in cases {
+                        n += 1;
+                        let what = format!("{form} init, {change:?} at {at}");
+                        world.reset([&[], &[]]);
+                        for dir in ["A", "B"] {
+                            std::fs::create_dir(world.folders[0].path().join(dir)).unwrap();
+                        }
+                        ftp_client_gui_lib::user_partitions::cli_replace_server_profiles_for_user(
+                            &world.store,
+                            alice,
+                            &[a.clone(), world.profiles[1].clone()],
+                        )
+                        .unwrap();
+                        set_credential(&alice_login);
+                        let (expected_a, expected_credential) = match change {
+                            Change::Swap => (swapped.clone(), alice_login.clone()),
+                            Change::Reorder => (reordered.clone(), alice_login.clone()),
+                            Change::Login => (a.clone(), bob_login.clone()),
+                            Change::Rotate => (a.clone(), alice_rotated.clone()),
+                        };
+                        match change {
+                            Change::Swap | Change::Reorder => {
+                                world.save_a_at(at, expected_a.clone())
+                            }
+                            Change::Login | Change::Rotate => {
+                                let secret = expected_credential.clone();
+                                tests::on_step(move |step| {
+                                    if step == at {
+                                        set_credential(&secret);
+                                    }
+                                });
+                            }
+                        }
+                        let kit = local.path().join(format!("kit-{n}.txt"));
+                        let (code, printed) =
+                            world.init_json(&world.cli(), "", "/v", with_header, false, &kit);
+
+                        let on_b_collection: Vec<String> = world
+                            .requests(0)
+                            .into_iter()
+                            .filter(|r| r.split(' ').nth(1).is_some_and(|p| p.starts_with("/B")))
+                            .collect();
+                        expect!(
+                            on_b_collection.is_empty(),
+                            "{what}: requests on /B: {on_b_collection:?}"
+                        );
+                        expect!(world.requests(1).is_empty(), "{what}: requests on B");
+                        expect!(world.stored(1) == world.profiles[1], "{what}: B's profile");
+                        expect!(
+                            saved(world.stored(0)) == saved(expected_a.clone()),
+                            "{what}: A as the other process left it: {} vs {}",
+                            world.stored(0),
+                            expected_a
+                        );
+                        expect!(
+                            a_credential().as_deref() == Some(expected_credential.as_str()),
+                            "{what}: A's credential as the other process left it"
+                        );
+                        let refused = matches!(change, Change::Swap | Change::Login);
+                        if refused && !with_header && at != "profile-transaction" {
+                            expect!(code == 5, "{what}: refused before the config, exit {code}");
+                            expect!(printed.is_empty(), "{what}: no answer");
+                            expect!(world.local_config(0).is_none(), "{what}: no config");
+                            expect!(!kit.exists(), "{what}: no kit for no config");
+                            expect!(world.binding_secret(0).is_none(), "{what}: no password");
+                            continue;
+                        }
+                        expect!(code == 0, "{what}: the init succeeds, exit {code}");
+                        expect!(printed.len() == 1, "{what}: one answer");
+                        let answer = printed.first().cloned().unwrap_or_default();
+                        expect!(kit.is_file(), "{what}: the kit is kept");
+                        if with_header {
+                            expect!(
+                                world.folders[0].path().join("A/v/.aerocrypt.tsv").is_file(),
+                                "{what}: the marker is on the collection the init opened"
+                            );
+                        } else {
+                            expect!(world.local_config(0).is_some(), "{what}: config kept");
+                        }
+                        let text = answer.to_string();
+                        expect!(
+                            !text.contains("alice-login") && !text.contains("bob-login"),
+                            "{what}: no login in the answer: {text}"
+                        );
+                        if refused {
+                            expect!(answer["bound"] == false, "{what}: not bound");
+                            let why = answer["bind_error"].as_str().unwrap_or("");
+                            expect!(
+                                why.contains("changed after crypt init read it")
+                                    && why.contains("crypt bind"),
+                                "{what}: the recovery is named: {why}"
+                            );
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]
+                                    == world.profiles[0]["aeroCryptOverlay"],
+                                "{what}: A's binding is unchanged"
+                            );
+                            expect!(world.binding_secret(0).is_none(), "{what}: no password");
+                        } else {
+                            expect!(answer["bound"] == true, "{what}: bound");
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"] == "/v",
+                                "{what}: A is bound"
+                            );
+                            expect!(
+                                world.binding_secret(0).as_deref() == Some(TWO_SERVERS_PASSWORD),
+                                "{what}: the binding's password"
+                            );
+                        }
+                    }
+                }
+                assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_crypt_init_binds_only_the_collection_and_login_it_opened",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A binding whose secret the keystore did not store says so (review on
+    /// #1712, R11 finding 5). The binding lands, then the write of its
+    /// overlay password, or of its keyfile path, fails once: in a headed and
+    /// a headerless `crypt init` and in `crypt bind`, as JSON and as text.
+    /// The command still succeeds and the profile is bound (`bound: true`),
+    /// the marker or config and the kit are kept, the other secret is
+    /// stored, and the JSON answer carries a `bind_warning` naming the secret
+    /// to store again, also printed on stderr in both formats; the text
+    /// output no longer promises a transparent decrypt. Neither the password
+    /// nor the keyfile path appears in any output. With no failure the same
+    /// runs bind, store both secrets, carry no warning and print the
+    /// confirmation.
+    #[test]
+    fn a_binding_whose_secret_was_not_stored_says_so() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_BINDING_SECRET_NOT_STORED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                let world = TwoCryptServers::new();
+                let alice = world.alice;
+                let local = tempfile::tempdir().unwrap();
+                let keyfile = local.path().join("vault-keyfile.bin");
+                let keyfile = keyfile.to_str().unwrap().to_string();
+                let mut wrong: Vec<String> = Vec::new();
+                macro_rules! expect {
+                    ($ok:expr, $($what:tt)+) => {
+                        if !$ok {
+                            wrong.push(format!($($what)+));
+                        }
+                    };
+                }
+                let keyfile_secret = || {
+                    read_server_cred(
+                        &world.store,
+                        Some(alice),
+                        "aerocrypt_overlay_keyfile_path_crypt_a",
+                    )
+                };
+                let failures: [(Option<&str>, &str); 3] = [
+                    (None, ""),
+                    (Some("aerocrypt_overlay_pw_"), "overlay password"),
+                    (Some("aerocrypt_overlay_keyfile_path_"), "keyfile path"),
+                ];
+                let mut n = 0;
+                for (failing, factor) in failures {
+                    for form in ["headed init", "headerless init", "crypt bind"] {
+                        for format in [OutputFormat::Json, OutputFormat::Text] {
+                            n += 1;
+                            let what = format!("{form}, {format:?}, failing {failing:?}");
+                            world.reset([&[], &[]]);
+                            let mut cli = world.cli();
+                            cli.quiet = false;
+                            let kit = local.path().join(format!("kit-{n}.txt"));
+                            if let Some(prefix) = failing {
+                                tests::arm_binding_secret_failure(prefix);
+                            }
+                            let ((code, printed), lines) = if form == "crypt bind" {
+                                tests::collect_printed_lines(|| {
+                                    tests::collect_printed_json(|| {
+                                        world.rt.block_on(cmd_crypt_bind(
+                                            "/v",
+                                            TWO_SERVERS_PASSWORD,
+                                            Some(&keyfile),
+                                            false,
+                                            &cli,
+                                            format,
+                                        ))
+                                    })
+                                })
+                            } else {
+                                world.init_as(
+                                    &cli,
+                                    "",
+                                    "/v",
+                                    form == "headed init",
+                                    false,
+                                    Some(&keyfile),
+                                    format,
+                                    &kit,
+                                )
+                            };
+                            if let Some(prefix) = failing {
+                                expect!(
+                                    !tests::take_binding_secret_failure(prefix),
+                                    "{what}: the failure fired"
+                                );
+                            }
+                            expect!(code == 0, "{what}: the command succeeds, exit {code}");
+                            expect!(
+                                world.stored(0)["aeroCryptOverlay"]["remoteScope"] == "/v",
+                                "{what}: the profile is bound"
+                            );
+                            let pw_failed = failing == Some("aerocrypt_overlay_pw_");
+                            let keyfile_failed = failing == Some("aerocrypt_overlay_keyfile_path_");
+                            expect!(
+                                world.binding_secret(0).is_none() == pw_failed,
+                                "{what}: the overlay password is stored unless its write failed"
+                            );
+                            expect!(
+                                keyfile_secret().is_none() == keyfile_failed,
+                                "{what}: the keyfile path is stored unless its write failed"
+                            );
+                            if form != "crypt bind" {
+                                expect!(kit.is_file(), "{what}: the kit is kept");
+                                if form == "headed init" {
+                                    expect!(
+                                        world.folders[0].path().join("v/.aerocrypt.tsv").is_file(),
+                                        "{what}: the marker is kept"
+                                    );
+                                } else {
+                                    expect!(world.local_config(0).is_some(), "{what}: config kept");
+                                }
+                            }
+                            let warnings: Vec<&String> =
+                                lines.iter().filter(|l| l.starts_with("stderr: ")).collect();
+                            let promise = lines.iter().any(|l| {
+                                l.starts_with("stdout: ") && l.contains("transparent decrypt")
+                            });
+                            if failing.is_some() {
+                                expect!(
+                                    warnings.len() == 1
+                                        && warnings[0].contains(factor)
+                                        && warnings[0].contains("crypt bind"),
+                                    "{what}: one warning naming the {factor}: {warnings:?}"
+                                );
+                                expect!(!promise, "{what}: no transparent decrypt promised");
+                            } else {
+                                expect!(warnings.is_empty(), "{what}: no warning: {warnings:?}");
+                                expect!(
+                                    promise == matches!(format, OutputFormat::Text),
+                                    "{what}: the confirmation is printed in text"
+                                );
+                            }
+                            if matches!(format, OutputFormat::Json) {
+                                expect!(printed.len() == 1, "{what}: one answer");
+                                let answer = printed.first().cloned().unwrap_or_default();
+                                expect!(answer["bound"] == true, "{what}: bound");
+                                let warning = answer["bind_warning"].as_str();
+                                match failing {
+                                    Some(_) => expect!(
+                                        warning.is_some_and(
+                                            |w| w.contains(factor) && w.contains("crypt bind")
+                                        ),
+                                        "{what}: the answer names the {factor}: {warning:?}"
+                                    ),
+                                    None => {
+                                        expect!(
+                                            warning.is_none(),
+                                            "{what}: no warning: {warning:?}"
+                                        )
+                                    }
+                                }
+                            }
+                            let output = format!("{printed:?} {lines:?}");
+                            expect!(
+                                !output.contains(TWO_SERVERS_PASSWORD)
+                                    && !output.contains(&keyfile),
+                                "{what}: no secret in the output: {output}"
+                            );
+                        }
+                    }
+                }
+                assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_binding_whose_secret_was_not_stored_says_so",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The direct resolution keeps the UX-002 refusal (review on #1712, R10
+    /// finding 6): `cryptcheck` resolves its target there, with no connect
+    /// before it. The refusal reads `--profile` as typed, so it holds with
+    /// no profile override (where the URL would otherwise resolve); the URL
+    /// alone resolves to its server.
+    #[test]
+    fn the_direct_resolution_refuses_a_url_beside_profile() {
+        let url = "sftp://u@example.test/";
+        let mut cli = test_cli();
+        cli.profile = Some("any".to_string());
+        assert_eq!(
+            resolve_url_or_profile_with(url, &cli, None, OutputFormat::Text).err(),
+            Some(5)
+        );
+        cli.profile = None;
+        let (config, _) = resolve_url_or_profile_with(url, &cli, None, OutputFormat::Text)
+            .expect("the URL alone resolves");
+        assert_eq!(config.host, "example.test");
+    }
+
+    /// A URL beside `--profile` is refused (5) before an MTP profile opens
+    /// its device or an OAuth profile builds its token scope, in the
+    /// ordinary connect and in the verified one a `crypt` command uses
+    /// (review on #1712, R10 finding 6): the direct resolution that refused
+    /// it ran after both had returned. Nothing is opened, the URL's server
+    /// receives no request, and a headed `crypt init` writes no marker and no
+    /// kit. The positive controls: the profile alone, or with the `_`
+    /// placeholder, reaches the device open or the OAuth scope, and the URL
+    /// alone is connected.
+    #[test]
+    fn a_url_beside_an_mtp_or_oauth_profile_is_refused_before_it_opens() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_URL_BESIDE_DEVICE_OR_OAUTH_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let profiles = [
+                    serde_json::json!({
+                        "id": "mtp_x", "name": "mtp_x", "protocol": "mtp",
+                        "host": "Phone", "initialPath": "/",
+                    }),
+                    serde_json::json!({
+                        "id": "gh_x", "name": "gh_x", "protocol": "github",
+                        "host": "octo/repo", "username": "",
+                        "options": {"githubAuthMode": "authorize"},
+                    }),
+                ];
+                up::cli_replace_server_profiles_for_user(&store, alice, &profiles).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let folder = tempfile::tempdir().unwrap();
+                let requests: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+                let addr = rt.block_on(serve_recorded_dav_folder(folder.path(), requests.clone()));
+                let url = format!("http://{addr}/");
+                let opens = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                {
+                    let opens = opens.clone();
+                    tests::on_step(move |step| {
+                        if step == "mtp-device-open" {
+                            opens.fetch_add(1, SeqCst);
+                        }
+                    });
+                }
+                // How far the profile's connect went: its device open or its
+                // OAuth scope.
+                let reached = || opens.load(SeqCst) + tests::OAUTH_SCOPES.lock().unwrap().len();
+                let clear = || {
+                    opens.store(0, SeqCst);
+                    tests::OAUTH_SCOPES.lock().unwrap().clear();
+                    requests.lock().unwrap().clear();
+                };
+                let local = tempfile::tempdir().unwrap();
+                for profile in &profiles {
+                    let id = profile["id"].as_str().unwrap();
+                    let mut cli = test_cli();
+                    cli.profile = Some(id.to_string());
+                    cli.quiet = true;
+                    for (case, given, refused) in [
+                        ("URL", url.as_str(), true),
+                        ("profile only", "", false),
+                        ("placeholder", "_", false),
+                    ] {
+                        let what = format!("{id}, {case}");
+
+                        // The ordinary connect.
+                        clear();
+                        let code = rt
+                            .block_on(connect_with_base_path(
+                                given,
+                                &cli,
+                                Some(id),
+                                OutputFormat::Text,
+                                false,
+                                None,
+                            ))
+                            .err();
+                        if refused {
+                            assert_eq!(code, Some(5), "{what}: refused");
+                            assert_eq!(reached(), 0, "{what}: nothing opened");
+                        } else {
+                            assert!(code.is_some(), "{what}: no device and no token");
+                            assert_eq!(reached(), 1, "{what}: the profile's connect ran");
+                        }
+                        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "{what}");
+
+                        // The verified connect of a headed init binding the
+                        // profile.
+                        clear();
+                        let kit = local.path().join(format!("{id}-{case}.txt"));
+                        let code = rt.block_on(cmd_crypt_init(
+                            given,
+                            "/v",
+                            "pw-url-beside-profile",
+                            None,
+                            None,
+                            true,
+                            false,
+                            emergency_kit_destination(
+                                Some(kit.to_str().unwrap()),
+                                None,
+                                OutputFormat::Text,
+                            )
+                            .unwrap(),
+                            false,
+                            None,
+                            false,
+                            "128",
+                            false,
+                            &cli,
+                            OutputFormat::Text,
+                        ));
+                        if refused {
+                            assert_eq!(code, 5, "{what}: init refused");
+                            assert_eq!(reached(), 0, "{what}: init opened nothing");
+                        } else {
+                            assert_ne!(code, 0, "{what}: no device and no token");
+                            assert_eq!(reached(), 1, "{what}: the init's connect ran");
+                        }
+                        assert!(!kit.exists(), "{what}: no kit");
+                        assert!(
+                            std::fs::read_dir(folder.path()).unwrap().next().is_none(),
+                            "{what}: no marker"
+                        );
+                        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new(), "{what}");
+                    }
+                }
+
+                // The URL alone is connected.
+                clear();
+                let mut url_only = test_cli();
+                url_only.quiet = true;
+                let connected = rt.block_on(connect_with_base_path(
+                    &url,
+                    &url_only,
+                    None,
+                    OutputFormat::Text,
+                    false,
+                    None,
+                ));
+                assert!(connected.is_ok(), "the URL alone connects");
+                assert!(
+                    !requests.lock().unwrap().is_empty(),
+                    "the URL's server is used"
+                );
+                assert_eq!(reached(), 0, "no profile is opened");
+                tests::clear_step_hook();
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_url_beside_an_mtp_or_oauth_profile_is_refused_before_it_opens",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// MAY-01 regression: a failed user resolution between profile creation
+    /// and Filen API key seeding must propagate the error and never fall back
+    /// to writing the key into the legacy owner's shared vault.
+    #[test]
+    fn cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error() {
+        const CHILD: &str = "AEROFTP_TEST_MAY01_FILEN_SEED";
+        if std::env::var_os(CHILD).is_some() {
+            ftp_client_gui_lib::credential_store::CredentialStore::clear_cache();
+            ftp_client_gui_lib::credential_store::CredentialStore::bootstrap_master_password(
+                "may01-master",
+            )
+            .unwrap();
+            ftp_client_gui_lib::credential_store::CredentialStore::unlock_with_master(
+                "may01-master",
+                None,
+            )
+            .unwrap();
+            let store =
+                ftp_client_gui_lib::credential_store::CredentialStore::from_cache().unwrap();
+            ftp_client_gui_lib::user_partitions::init_or_migrate_cli(&store).unwrap();
+            let bob = ftp_client_gui_lib::user_partitions::cli_create_user(
+                &store, "bob", None, None, None,
+            )
+            .unwrap()
+            .id;
+
+            // 1. A lookup error must abort without touching the shared vault.
+            let err = super::store_profile_secret_for_resolved_user(
+                &store,
+                Err("user lookup failed".to_string()),
+                "filen_api_key_srv_fail",
+                "SECRET-MUST-NOT-LEAK",
+            )
+            .unwrap_err();
+            assert!(err.contains("user lookup failed"), "{err}");
+            assert!(
+                store.get("filen_api_key_srv_fail").is_err(),
+                "failed user lookup must never fall back to writing the shared vault"
+            );
+
+            // 2. A resolved non-owner UID writes strictly into bob's partition.
+            super::store_profile_secret_for_resolved_user(
+                &store,
+                Ok(bob),
+                "filen_api_key_srv_bob_cli",
+                "BOB-CLI-FILEN-KEY",
+            )
+            .unwrap();
+            assert!(
+                store.get("filen_api_key_srv_bob_cli").is_err(),
+                "non-owner CLI seed must not write into the shared vault"
+            );
+            assert_eq!(
+                ftp_client_gui_lib::user_partitions::resolve_credential_for_user_owner_aware(
+                    &store,
+                    bob,
+                    "filen_api_key_srv_bob_cli",
+                )
+                .unwrap()
+                .map(|v| v.to_string()),
+                Some("BOB-CLI-FILEN-KEY".to_string())
+            );
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::cli_filen_api_key_seed_never_falls_back_to_shared_vault_on_user_lookup_error",
+            &[(CHILD, "1")],
+        );
+    }
+
+    /// CodeRabbit r4931246040: `profile add --user` hands the account that
+    /// `persist_new_profile_entry` resolved to the seeding of the Filen API
+    /// key. A later lookup of the same `--user` that fails must change
+    /// nothing: the profile and its key are both Bob's, and the key never
+    /// reaches the shared vault. Red if the seeding looked the account up
+    /// again.
+    #[test]
+    fn a_cli_profile_add_seeds_the_filen_key_under_the_user_it_resolved_once() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_PROFILE_ADD_USER_RESOLVED_ONCE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                cli.user = Some("Bob".to_string());
+
+                arm_user_lookup_failure_after(1);
+                let exit = cmd_profile_add(
+                    &cli,
+                    OutputFormat::Json,
+                    "bob filen",
+                    "filen",
+                    None,
+                    None,
+                    Some("bob@example.invalid"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                    Some("BOB-ADDED-FILEN-KEY"),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                disarm_user_lookup_failure();
+                assert_eq!(exit, 0, "profile add");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                let id = saved
+                    .iter()
+                    .find(|p| p["name"] == "bob filen")
+                    .and_then(|p| p["id"].as_str())
+                    .expect("the profile is saved in Bob's list")
+                    .to_string();
+                let key = format!("filen_api_key_{id}");
+                assert!(
+                    store.get(&key).is_err(),
+                    "the seeded key reached the shared vault"
+                );
+                assert_eq!(
+                    up::resolve_credential_for_user_owner_aware(&store, bob, &key)
+                        .unwrap()
+                        .map(|v| v.to_string())
+                        .as_deref(),
+                    Some("BOB-ADDED-FILEN-KEY")
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_profile_add_seeds_the_filen_key_under_the_user_it_resolved_once",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// CodeRabbit r4931246070: a pre-4.2.9 Filen key of an account other than
+    /// the legacy owner waits in the shared vault while profile tags are
+    /// pending, and Bob's owner-aware read finds nothing. `profile duplicate`
+    /// fails and leaves no copy, instead of saving one without the key that
+    /// no later alignment would give it. Red if the duplicate is saved.
+    #[test]
+    fn a_cli_duplicate_of_a_filen_key_awaiting_alignment_is_refused() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DUPLICATE_FILEN_AWAITS_ALIGNMENT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let owner = up::cli_get_active_user(&store).unwrap().expect("owner").id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                let source = serde_json::json!({
+                    "id": "srv_pre", "name": "pre", "protocol": "filen",
+                    "username": "bob@example.invalid",
+                });
+                up::cli_replace_server_profiles_for_user(
+                    &store,
+                    bob,
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                // As a build before 4.2.9 left it: the shared vault alone.
+                store
+                    .store("filen_api_key_srv_pre", "BOB-PRE-UPGRADE-KEY")
+                    .unwrap();
+                up::open_or_init_cli()
+                    .unwrap()
+                    .execute_batch(&format!(
+                        "DELETE FROM global_state WHERE key = 'filen_api_keys_aligned_{bob}';
+                         INSERT INTO global_state(key, value, updated_at)
+                         VALUES ('profile_tags_pending_{owner}', '1', 0);"
+                    ))
+                    .unwrap();
+                cli.user = Some("Bob".to_string());
+
+                let exit = cmd_profile_duplicate(
+                    &cli,
+                    OutputFormat::Json,
+                    "srv_pre",
+                    Some("pending copy"),
+                    None,
+                );
+                assert_ne!(exit, 0, "the duplicate must not be reported complete");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                assert_eq!(saved.len(), 1, "no copy is left in Bob's list: {saved:?}");
+                assert_eq!(
+                    store.get("filen_api_key_srv_pre").ok().as_deref(),
+                    Some("BOB-PRE-UPGRADE-KEY"),
+                    "the source key stays for its alignment"
+                );
+                let duplicated = duplicate_profile_in_vault(&cli, &store, "srv_pre", None);
+                let refused = duplicated.err().unwrap_or_default();
+                assert!(
+                    refused.ends_with(
+                        ftp_client_gui_lib::profile_secret_copy::FILEN_KEY_AWAITS_ALIGNMENT
+                    ),
+                    "the shell's copy is refused too: {refused}"
+                );
+                assert_eq!(
+                    up::cli_list_server_profiles_for_user(&store, bob)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_duplicate_of_a_filen_key_awaiting_alignment_is_refused",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// MAY-08 regression: both CLI duplicate paths (`profile duplicate` and
+    /// the interactive shell's copy) resolve the `--user` account once and
+    /// copy the secrets under it. A later lookup of the same `--user` that
+    /// fails must not turn the copy into a shared-vault one: Bob's Filen key is
+    /// copied into Bob's partition, never the other account's key stored in
+    /// the shared vault under the same profile id, and nothing new reaches the
+    /// shared vault.
+    #[test]
+    fn a_cli_duplicate_copies_secrets_under_the_user_it_resolved_once() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DUPLICATE_USER_RESOLVED_ONCE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                let source = serde_json::json!({
+                    "id": "srv_filen", "name": "filen", "protocol": "filen",
+                    "username": "bob@example.invalid",
+                });
+                up::cli_replace_server_profiles_for_user(
+                    &store,
+                    bob,
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                up::store_signed_in_credential_for_user_typed_dual(
+                    &store,
+                    bob,
+                    "filen_api_key_srv_filen",
+                    "filen_api_key",
+                    "BOB-FILEN-KEY",
+                )
+                .unwrap();
+                // Another account's key under the same profile id, in the
+                // shared vault.
+                store
+                    .store("filen_api_key_srv_filen", "OTHER-ACCOUNT-KEY")
+                    .unwrap();
+                cli.user = Some("Bob".to_string());
+
+                let copied = |new_id: &str| {
+                    let key = format!("filen_api_key_{new_id}");
+                    assert!(
+                        store.get(&key).is_err(),
+                        "the copy reached the shared vault: {key}"
+                    );
+                    up::resolve_credential_for_user_owner_aware(&store, bob, &key)
+                        .unwrap()
+                        .map(|v| v.to_string())
+                };
+
+                // `profile duplicate`: the lookup after the one that resolved
+                // the account fails.
+                arm_user_lookup_failure_after(1);
+                let exit = cmd_profile_duplicate(
+                    &cli,
+                    OutputFormat::Json,
+                    "srv_filen",
+                    Some("via command"),
+                    None,
+                );
+                disarm_user_lookup_failure();
+                assert_eq!(exit, 0, "profile duplicate");
+                let saved = up::cli_list_server_profiles_for_user(&store, bob).unwrap();
+                let first = saved
+                    .iter()
+                    .find(|p| p["name"] == "via command")
+                    .and_then(|p| p["id"].as_str())
+                    .expect("the copy is saved in Bob's list")
+                    .to_string();
+                assert_eq!(copied(&first).as_deref(), Some("BOB-FILEN-KEY"));
+
+                // The interactive shell's copy, same failure.
+                arm_user_lookup_failure_after(1);
+                let duplicated = duplicate_profile_in_vault(&cli, &store, "srv_filen", None);
+                disarm_user_lookup_failure();
+                let (second, _, _) = duplicated.expect("shell duplicate");
+                assert_eq!(copied(&second).as_deref(), Some("BOB-FILEN-KEY"));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_duplicate_copies_secrets_under_the_user_it_resolved_once",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A fake S3 endpoint whose bucket holds `key` (`size` bytes): every
+    /// listing returns it, every other request is answered 200. Records the
+    /// method and target of every request.
+    async fn serve_s3_bucket_holding(
+        key: &'static str,
+        size: u64,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let requests = requests.clone();
+                async move {
+                    requests.lock().unwrap().push(format!("{method} {uri}"));
+                    let query = uri.query().unwrap_or("");
+                    let listing = method == axum::http::Method::GET
+                        && ["list-type", "delimiter", "prefix"]
+                            .iter()
+                            .any(|k| query.contains(k));
+                    if listing {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/xml")],
+                            format!(
+                                "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                                 <Contents><Key>{key}</Key><Size>{size}</Size>\
+                                 <LastModified>2020-01-01T00:00:00.000Z</LastModified>\
+                                 </Contents></ListBucketResult>"
+                            ),
+                        )
+                            .into_response()
+                    } else {
+                        axum::http::StatusCode::OK.into_response()
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// `sync-doctor --profile` checks and lists one profile (review on
+    /// #1712, R9 finding 3). A and B are S3 profiles with distinct endpoints
+    /// and regions, each a bucket holding one file of its own; `--profile 1`
+    /// selects A, and another process puts B first in the list just before
+    /// the connect. The report's S3 resolution check names A's endpoint and
+    /// region, the remote it counted is A's file, and B receives no request.
+    /// The same run without the reorder is the positive control.
+    #[test]
+    fn the_sync_doctor_checks_and_lists_one_profile() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_SYNC_DOCTOR_ONE_PROFILE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let requests: [std::sync::Arc<std::sync::Mutex<Vec<String>>>; 2] =
+                    Default::default();
+                let held = [("a-only.txt", 3u64), ("b-only.txt", 7u64)];
+                let addrs = [0, 1].map(|i| {
+                    rt.block_on(serve_s3_bucket_holding(
+                        held[i].0,
+                        held[i].1,
+                        requests[i].clone(),
+                    ))
+                });
+                let ids = ["doctor_a", "doctor_b"];
+                let regions = ["eu-a-1", "eu-b-1"];
+                let profiles = [0, 1].map(|i| {
+                    serde_json::json!({
+                        "id": ids[i], "name": ids[i], "protocol": "s3",
+                        "host": format!("http://{}", addrs[i]), "port": addrs[i].port(),
+                        "username": "AKIDDOCTOR",
+                        "options": {"bucket": "b", "region": regions[i], "pathStyle": true},
+                    })
+                });
+                for id in ids {
+                    up::store_credential_for_user(
+                        &store,
+                        alice,
+                        &format!("server_{id}"),
+                        "server",
+                        "doctor-secret",
+                    )
+                    .unwrap();
+                }
+                let local = tempfile::tempdir().unwrap();
+                let mut cli = test_cli();
+                cli.profile = Some("1".to_string());
+                cli.quiet = true;
+                for reorder in [true, false] {
+                    let case = if reorder {
+                        "B put first before the connect"
+                    } else {
+                        "no reorder"
+                    };
+                    up::cli_replace_server_profiles_for_user(&store, alice, &profiles).unwrap();
+                    for log in &requests {
+                        log.lock().unwrap().clear();
+                    }
+                    if reorder {
+                        let reordered = vec![profiles[1].clone(), profiles[0].clone()];
+                        tests::on_step(move |step| {
+                            if step == "doctor-connect" {
+                                let store = open_vault(&test_cli()).unwrap();
+                                up::cli_replace_server_profiles_for_user(&store, alice, &reordered)
+                                    .unwrap();
+                            }
+                        });
+                    }
+                    let report = rt.block_on(sync_doctor_report(
+                        "",
+                        local.path().to_str().unwrap(),
+                        "/",
+                        "both",
+                        false,
+                        &[],
+                        None,
+                        0,
+                        false,
+                        "newer",
+                        false,
+                        false,
+                        &cli,
+                        OutputFormat::Json,
+                    ));
+                    tests::clear_step_hook();
+                    let report =
+                        report.unwrap_or_else(|code| panic!("sync-doctor ({case}): exit {code}"));
+                    let s3 = report
+                        .checks
+                        .iter()
+                        .find(|check| check["name"] == "remote_s3_resolution")
+                        .unwrap_or_else(|| panic!("an S3 resolution check ({case})"));
+                    assert_eq!(s3["region"], regions[0], "A's region ({case})");
+                    assert!(
+                        s3["endpoint"]
+                            .as_str()
+                            .unwrap_or("")
+                            .contains(&addrs[0].to_string()),
+                        "A's endpoint ({case}): {}",
+                        s3["endpoint"]
+                    );
+                    assert_eq!(
+                        report.summary["remote_files"], 1,
+                        "one remote file ({case})"
+                    );
+                    assert_eq!(
+                        report.summary["remote_bytes"], held[0].1,
+                        "the remote counted is A's file ({case})"
+                    );
+                    assert_eq!(
+                        requests[1].lock().unwrap().clone(),
+                        Vec::<String>::new(),
+                        "requests on B ({case})"
+                    );
+                    assert!(
+                        !requests[0].lock().unwrap().is_empty(),
+                        "the doctor talked to A ({case})"
+                    );
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_sync_doctor_checks_and_lists_one_profile",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The S3 session token of every request the server receives (empty
+    /// when a request carries none), each answered 200.
+    async fn serve_recording_s3_session_tokens(
+        tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |headers: axum::http::HeaderMap| {
+                let tokens = tokens.clone();
+                async move {
+                    tokens.lock().unwrap().push(
+                        headers
+                            .get("x-amz-security-token")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string(),
+                    );
+                    axum::http::StatusCode::OK
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// The agent pre-connect (`agent --connect <saved server>`) captures the
+    /// active account once (review on #1712, R8 finding 3). Alice and Bob
+    /// hold profiles with the same ids on distinct local servers; the legacy
+    /// blob holds Bob's. A failed read of Alice's partition is refused with
+    /// [`PROFILE_SOURCE_UNVERIFIED`] before any request, with no overlay
+    /// cache written. On a valid read, with Bob made active by another
+    /// process just before the password read, or just before the overlay
+    /// wrap: the WebDAV login carries Alice's password only, the overlay
+    /// opens with Alice's secret and caches under Alice, and the S3 connect
+    /// sends Alice's session token only.
+    #[test]
+    fn the_agent_pre_connect_stays_on_the_account_it_captured() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_AGENT_PRE_CONNECT_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::aerocrypt::overlay;
+                use ftp_client_gui_lib::user_partitions as up;
+                use std::sync::atomic::Ordering::SeqCst;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let salt = [8u8; 32];
+                let master = overlay::derive_master_key(
+                    &overlay::OverlayConfig::v3_bootstrap(salt),
+                    "overlay-alice",
+                )
+                .unwrap();
+                let marker = overlay::init_config_v3_with_vault_id(
+                    &salt,
+                    &master,
+                    &[3u8; overlay::VAULT_ID_SIZE],
+                    overlay::SaltMode::PerVault,
+                )
+                .unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let foreign = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let alices_dav =
+                        serve_dav_with_an_aerocrypt_marker(marker, "pw-alice", foreign.clone())
+                            .await;
+                    let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let alices_s3 = serve_recording_s3_session_tokens(tokens.clone()).await;
+                    let bobs_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let bobs = serve_counting_every_request(bobs_hits.clone()).await;
+                    let list = |dav: std::net::SocketAddr, s3: std::net::SocketAddr| {
+                        vec![
+                            serde_json::json!({
+                                "id": "dav_x", "name": "dav_x", "protocol": "webdav",
+                                "host": format!("http://{dav}/dav"), "port": dav.port(),
+                                "username": "u", "initialPath": "/",
+                                "aeroCryptOverlay": {
+                                    "enabled": true, "kind": "aerocrypt",
+                                    "remoteScope": "/Vault", "withHeader": true
+                                },
+                            }),
+                            serde_json::json!({
+                                "id": "s3_x", "name": "s3_x", "protocol": "s3",
+                                "host": format!("http://{s3}"), "port": s3.port(),
+                                "username": "AKIDX", "hasStoredSessionToken": true,
+                                "options": {"bucket": "b", "region": "us-east-1"},
+                            }),
+                        ]
+                    };
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        &list(alices_dav, alices_s3),
+                    )
+                    .unwrap();
+                    let bobs_list = list(bobs, bobs);
+                    up::cli_replace_server_profiles_for_user(&store, bob, &bobs_list).unwrap();
+                    store
+                        .store(
+                            "config_server_profiles",
+                            &serde_json::to_string(&bobs_list).unwrap(),
+                        )
+                        .unwrap();
+                    for (account, tag) in [(alice, "alice"), (bob, "bob")] {
+                        for (key, kind, value) in [
+                            ("server_dav_x", "server", format!("pw-{tag}")),
+                            (
+                                "aerocrypt_overlay_pw_dav_x",
+                                "crypt",
+                                format!("overlay-{tag}"),
+                            ),
+                            ("server_s3_x", "server", format!("sk-{tag}")),
+                            (
+                                "aws_session_token_s3_x",
+                                "aws_session_token",
+                                format!("sts-{tag}"),
+                            ),
+                        ] {
+                            up::store_credential_for_user(&store, account, key, kind, &value)
+                                .unwrap();
+                        }
+                    }
+                    // Bob's last mirror in the shared copies.
+                    store.store("server_dav_x", "pw-bob").unwrap();
+                    store
+                        .store("aerocrypt_overlay_pw_dav_x", "overlay-bob")
+                        .unwrap();
+                    let cached = |account: i64, key: &str| {
+                        up::cli_read_credential_with_fallback(
+                            &store,
+                            account,
+                            &format!("aerocrypt_overlay_{key}_dav_x"),
+                        )
+                        .unwrap()
+                        .is_some()
+                    };
+                    let no_cache = || {
+                        ["config", "salt"].iter().all(|key| {
+                            !cached(alice, key)
+                                && !cached(bob, key)
+                                && store
+                                    .get(&format!("aerocrypt_overlay_{key}_dav_x"))
+                                    .is_err()
+                        })
+                    };
+
+                    // A failed read of Alice's partition: refused, no request.
+                    for server in ["dav_x", "s3_x", "1"] {
+                        tests::arm_profile_list_failure(0);
+                        let refused = create_and_connect_for_agent(server).await.err();
+                        assert_eq!(
+                            refused.as_deref(),
+                            Some(PROFILE_SOURCE_UNVERIFIED),
+                            "{server}"
+                        );
+                    }
+                    tests::disarm_profile_list_failure();
+                    assert_eq!(bobs_hits.load(SeqCst), 0, "no request reached Bob's host");
+                    assert_eq!(foreign.load(SeqCst), 0, "no foreign login");
+                    assert!(tokens.lock().unwrap().is_empty(), "no S3 request");
+                    assert!(no_cache(), "no overlay cache was written");
+
+                    // A valid read, then Bob made active before the password
+                    // read, or before the overlay wrap.
+                    for switch_at in ["agent-password", "agent-overlay"] {
+                        up::cli_set_active_user(&store, alice).unwrap();
+                        let switch = switch_at.to_string();
+                        tests::on_step(move |step| {
+                            if step == switch {
+                                let store = open_vault(&test_cli()).unwrap();
+                                up::cli_set_active_user(&store, bob).unwrap();
+                            }
+                        });
+                        let (mut wrapped, _) = create_and_connect_for_agent("dav_x")
+                            .await
+                            .unwrap_or_else(|e| panic!("dav_x ({switch_at}): {e}"));
+                        assert!(
+                            ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                wrapped.as_mut()
+                            ),
+                            "the overlay is on ({switch_at})"
+                        );
+                        for key in ["config", "salt"] {
+                            assert!(cached(alice, key), "Alice caches the {key} ({switch_at})");
+                            assert!(!cached(bob, key), "Bob's {key} cache ({switch_at})");
+                        }
+                        up::cli_set_active_user(&store, alice).unwrap();
+                        let _ = create_and_connect_for_agent("s3_x").await;
+                        tests::clear_step_hook();
+                    }
+                    assert_eq!(foreign.load(SeqCst), 0, "no login with Bob's password");
+                    assert_eq!(bobs_hits.load(SeqCst), 0, "no request reached Bob's host");
+                    let sent = tokens.lock().unwrap().clone();
+                    assert!(!sent.is_empty(), "the S3 connect sent a request");
+                    assert!(
+                        sent.iter().all(|token| token == "sts-alice"),
+                        "only Alice's session token: {}",
+                        sent.iter().filter(|t| *t != "sts-alice").count()
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_agent_pre_connect_stays_on_the_account_it_captured",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A genuine no-account context (review on #1712). `profile_target`
+    /// never yields one, so only a synthesized profile resolved while no
+    /// account is active reaches it: its secrets come from the verified
+    /// legacy-only read, the legacy owner's own row, never a shared vault
+    /// copy that another account's row says is that account's. An unknown
+    /// `--user` is an error, not a fall back to the vault.
+    #[test]
+    fn a_no_account_profile_reads_only_the_verified_legacy_copies() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_NO_ACCOUNT_VERIFIED_LEGACY_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let mut cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let owner = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::store_credential_for_user(&store, owner, "server_own", "server", "pw-owner")
+                    .unwrap();
+                up::store_credential_for_user(
+                    &store,
+                    owner,
+                    "aws_session_token_own_s3",
+                    "aws_session_token",
+                    "sts-owner",
+                )
+                .unwrap();
+                // A private token reaches the vault from the legacy owner
+                // alone: the vault key is the owner's own copy.
+                store
+                    .store("aws_session_token_own_s3", "sts-owner")
+                    .unwrap();
+                // Bob's secret, with the shared copy his last mirror.
+                up::store_credential_for_user(&store, bob, "server_bobs", "server", "pw-bob")
+                    .unwrap();
+                store.store("server_bobs", "pw-bob").unwrap();
+                // No account active, and none resolved by this thread.
+                up::open_or_init_cli()
+                    .unwrap()
+                    .execute("DELETE FROM global_state WHERE key = 'active_user_id'", [])
+                    .unwrap();
+                unpin_profile_account();
+                assert!(up::cli_get_active_user(&store).unwrap().is_none());
+                assert_eq!(
+                    ProfileSecrets::Resolve.identity(&cli, &store),
+                    Ok(CredentialIdentity::NoAccount)
+                );
+                let synth = |id: &str, protocol: &str| {
+                    serde_json::json!({
+                        "id": id, "name": id, "protocol": protocol,
+                        "host": "http://127.0.0.1:9/dav", "port": 9, "username": "u",
+                        "hasStoredSessionToken": protocol == "s3",
+                        "options": {"bucket": "b", "region": "us-east-1"},
+                    })
+                };
+                let build = |cli: &Cli, profile: &serde_json::Value| {
+                    profile_value_to_provider_config(
+                        profile,
+                        ProfileSecrets::Resolve,
+                        &store,
+                        cli,
+                        OutputFormat::Text,
+                    )
+                    .map(|(config, _)| config)
+                };
+                let own = build(&cli, &synth("own", "webdav")).unwrap();
+                assert_eq!(own.password.as_deref(), Some("pw-owner"));
+                let bobs = build(&cli, &synth("bobs", "webdav")).unwrap();
+                assert_eq!(
+                    bobs.password.as_deref(),
+                    Some(""),
+                    "Bob's shared copy is not the legacy owner's"
+                );
+                let s3 = build(&cli, &synth("own_s3", "s3")).unwrap();
+                assert_eq!(
+                    s3.extra.get("session_token").map(String::as_str),
+                    Some("sts-owner")
+                );
+                cli.user = Some("Nobody".to_string());
+                assert_eq!(build(&cli, &synth("own", "webdav")).err(), Some(5));
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_no_account_profile_reads_only_the_verified_legacy_copies",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A held profile list never holds the CLI connect (review on #1712): the
+    /// probe's answer waits for the list lock on its own thread for at most
+    /// `RECORD_WAIT` before the connect goes on, far below the lock's own
+    /// minute; the answer lands once the lock is released.
+    #[test]
+    fn a_held_profile_list_never_holds_the_cli_connect() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_HELD_LIST_CONNECT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        alice,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, alice, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let held =
+                        up::ProfileListLock::acquire_for_path(&up::cli_db_path().unwrap()).unwrap();
+                    let started = std::time::Instant::now();
+                    connect_with_base_path("", &cli, Some("dav"), OutputFormat::Text, false, None)
+                        .await
+                        .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    let waited = started.elapsed();
+                    assert!(
+                        waited
+                            < ftp_client_gui_lib::jianguoyun_dav_folder::RECORD_WAIT
+                                + std::time::Duration::from_secs(8),
+                        "the connect waited {waited:?} on a held profile list"
+                    );
+                    let field = || {
+                        up::cli_list_server_profiles_for_user(&store, alice).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(
+                        field(),
+                        "present",
+                        "nothing is written while the lock is held"
+                    );
+                    drop(held);
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while field() != "absent" {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the answer never landed"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_held_profile_list_never_holds_the_cli_connect",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The probe's answer goes to the account the profile was read under:
+    /// another process switches the active account from Alice to Bob after
+    /// this command resolved its account, and the answer still lands in
+    /// Alice's profile only; Bob's profile with the same id keeps its own
+    /// (review on #1712).
+    #[test]
+    fn a_cli_dav_answer_lands_in_the_account_its_profile_was_read_from() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_ANSWER_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let bob = up::cli_create_user(&store, "Bob", None, None, None)
+                    .unwrap()
+                    .id;
+                up::cli_set_active_user(&store, alice).unwrap();
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        "jianguoyunDavFolder": "present",
+                    });
+                    for account in [alice, bob] {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            account,
+                            std::slice::from_ref(&profile),
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            account,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                    }
+                    // This command resolves its account (Alice), then another
+                    // process makes Bob active.
+                    assert_eq!(profile_target(&cli, &store).unwrap().id, alice);
+                    up::cli_set_active_user(&store, bob).unwrap();
+                    connect_with_base_path("", &cli, Some("dav"), OutputFormat::Text, false, None)
+                        .await
+                        .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    let field = |account| {
+                        up::cli_list_server_profiles_for_user(&store, account).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+                    assert_eq!(
+                        field(alice),
+                        "absent",
+                        "the answer lands in Alice's profile"
+                    );
+                    assert_eq!(field(bob), "present", "Bob's profile is left as it was");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_dav_answer_lands_in_the_account_its_profile_was_read_from",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV endpoint whose root is `base` and whose account has a real
+    /// `dav` folder: `base` and `base/dav` are collections in both stat
+    /// forms, every other path answers 404. Each listing names its own child,
+    /// so a test can tell which of the two folders the provider is rooted at.
+    async fn serve_dav_with_a_dav_folder(base: &'static str) -> std::net::SocketAddr {
+        serve_dav_with_a_dav_folder_holding_the_probe(base, None).await
+    }
+
+    /// What another process does while the Jianguoyun probe is in flight.
+    type WhileProbed = Box<dyn FnOnce() + Send>;
+
+    /// [`serve_dav_with_a_dav_folder`] that holds the answer to the first
+    /// request for `base/dav` (the probe's stat, sent before the connection
+    /// itself exists) until `while_probed` has run on a blocking thread: what
+    /// it does happens while that request is pending.
+    async fn serve_dav_with_a_dav_folder_holding_the_probe(
+        base: &'static str,
+        while_probed: Option<WhileProbed>,
+    ) -> std::net::SocketAddr {
+        let while_probed = std::sync::Arc::new(std::sync::Mutex::new(while_probed));
+        let collection = |href: &str, child: Option<&str>| {
+            let mut doc = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+            );
+            if let Some(child) = child {
+                doc.push_str(&format!(
+                    r#"<d:response><d:href>{href}{child}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                ));
+            }
+            doc.push_str("</d:multistatus>");
+            doc
+        };
+        let mut script = std::collections::HashMap::new();
+        for path in [
+            base.to_string(),
+            format!("{base}/"),
+            format!("{base}/dav"),
+            format!("{base}/dav/"),
+        ] {
+            let folder = if path.ends_with('/') {
+                path.clone()
+            } else {
+                format!("{path}/")
+            };
+            script.insert((path.clone(), "0".to_string()), collection(&path, None));
+            // The account root holds `account-root.txt`, the settled `dav`
+            // folder holds `dav-folder.txt`: a provider left on the account
+            // root when discovery learns "present" lists the wrong one.
+            let child = if path.trim_end_matches('/') == base.trim_end_matches('/') {
+                "account-root.txt"
+            } else {
+                "dav-folder.txt"
+            };
+            script.insert(
+                (path.clone(), "1".to_string()),
+                collection(&folder, Some(child)),
+            );
+        }
+        let script = std::sync::Arc::new(script);
+        let probe_path = format!("{}/dav", base.trim_end_matches('/'));
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                let while_probed = while_probed.clone();
+                let probe_path = probe_path.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if uri.path().trim_end_matches('/') == probe_path {
+                        let pending = while_probed.lock().unwrap().take();
+                        if let Some(meanwhile) = pending {
+                            tokio::task::spawn_blocking(meanwhile).await.unwrap();
+                        }
+                    }
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// M04 (review on #1712): a saved profile whose server URL holds the
+    /// `{username}` template is probed on the address it expands to. Through
+    /// the saved CLI connect, the template and the expanded address are one
+    /// endpoint: the probe runs, finds the real `dav` folder, opens it as the
+    /// base and records "present". A connection whose expansion names
+    /// another user's address is another endpoint and is not probed.
+    #[test]
+    fn a_username_template_host_is_probed_on_its_expanded_address() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_TEMPLATE_HOST_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::jianguoyun_dav_folder;
+                use ftp_client_gui_lib::providers::{ProviderConfig, ProviderType};
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_with_a_dav_folder("/alice/dav").await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/{{username}}/dav"),
+                        "port": addr.port(), "username": "alice", "initialPath": "/dav/",
+                    });
+                    assert!(jianguoyun_dav_folder::needs_probe(&profile));
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+                    let (mut provider, base, _, _) = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("dav"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap_or_else(|code| panic!("connect failed with exit code {code}"));
+                    assert_eq!(base, "/dav/", "the real dav folder is the base");
+                    // The listing must be the one the settled `dav` folder
+                    // answers, not the account root of the same endpoint: a
+                    // regression that moves the base and leaves the provider
+                    // rooted at "/" shows `account-root.txt` here.
+                    let names: Vec<String> = provider
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(
+                        names,
+                        ["dav-folder.txt"],
+                        "the listing comes from /alice/dav/dav/"
+                    );
+                    let field = up::cli_list_server_profiles_for_user(&store, user).unwrap()[0]
+                        ["jianguoyunDavFolder"]
+                        .clone();
+                    assert_eq!(field, "present", "the answer is recorded");
+
+                    // Another user's expansion is another address: no probe.
+                    let config = ProviderConfig {
+                        name: "dav".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: format!("http://{addr}/bob/dav"),
+                        port: Some(addr.port()),
+                        username: Some("alice".into()),
+                        password: Some("pw".into()),
+                        initial_path: Some("/".into()),
+                        extra: Default::default(),
+                    };
+                    let mut other =
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0].clone();
+                    let settled = jianguoyun_dav_folder::settle_before_connect(
+                        &config,
+                        &store,
+                        Some(user),
+                        &mut other,
+                    )
+                    .await;
+                    assert!(!settled.probed, "{settled:?}");
+                    assert!(settled.ignored_foreign_answer, "{settled:?}");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_username_template_host_is_probed_on_its_expanded_address",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712: the agent pre-connect opens, and reports, the
+    /// settled Jianguoyun `dav` folder. A saved profile with no answer yet,
+    /// on a server that has a real `dav` folder, reports `/dav/` and lists
+    /// that folder; on a server without one (control) it reports `/`.
+    #[test]
+    fn the_agent_pre_connect_opens_the_settled_dav_folder() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_AGENT_SETTLED_DAV_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    for (with_folder, expected, answer) in
+                        [(true, "/dav/", "present"), (false, "/", "absent")]
+                    {
+                        let addr = if with_folder {
+                            serve_dav_with_a_dav_folder("/dav").await
+                        } else {
+                            serve_dav_without_a_dav_folder().await
+                        };
+                        let profile = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        assert!(ftp_client_gui_lib::jianguoyun_dav_folder::needs_probe(
+                            &profile
+                        ));
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            std::slice::from_ref(&profile),
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            user,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let (mut provider, path) = create_and_connect_for_agent("dav")
+                            .await
+                            .unwrap_or_else(|e| panic!("agent connect ({answer}): {e}"));
+                        assert_eq!(path, expected, "the reported start folder ({answer})");
+                        if with_folder {
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(
+                                names,
+                                ["dav-folder.txt"],
+                                "the provider is rooted at the real dav folder"
+                            );
+                        }
+                        let _ = provider.disconnect().await;
+                        let stored = up::cli_list_server_profiles_for_user(&store, user).unwrap();
+                        assert_eq!(stored[0]["jianguoyunDavFolder"], answer);
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::the_agent_pre_connect_opens_the_settled_dav_folder",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712: a refreshed overlay binding is accepted only for the
+    /// destination the connection opened. While the Jianguoyun probe is
+    /// pending, another process re-saves the profile (same id) either with
+    /// the host moved to another folder and an overlay bound (the connection
+    /// keeps the opened profile: no overlay, listing of the opened folder)
+    /// or with the overlay bound on the same destination (control: the new
+    /// binding is read, and with no stored password the connect is refused
+    /// with exit code 5).
+    #[test]
+    fn a_refreshed_overlay_binding_is_refused_for_another_destination() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_DESTINATION_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let profile = |addr: std::net::SocketAddr, folder: &str, bound: bool| {
+                        let mut p = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/{folder}"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        if bound {
+                            p["aeroCryptOverlay"] = serde_json::json!({
+                                "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                            });
+                        }
+                        p
+                    };
+                    for (moved, case) in [(true, "host moved"), (false, "binding only")] {
+                        let edit_store = open_vault(&cli).expect("open CLI test vault");
+                        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+                        let while_probed: WhileProbed = Box::new(move || {
+                            let addr = addr_rx.recv().unwrap();
+                            let folder = if moved { "elsewhere" } else { "dav" };
+                            up::cli_replace_server_profiles_for_user(
+                                &edit_store,
+                                alice,
+                                &[profile(addr, folder, true)],
+                            )
+                            .unwrap();
+                        });
+                        let addr = serve_dav_with_a_dav_folder_holding_the_probe(
+                            "/dav",
+                            Some(while_probed),
+                        )
+                        .await;
+                        addr_tx.send(addr).unwrap();
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            alice,
+                            &[profile(addr, "dav", false)],
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            alice,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let connected = connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("1"),
+                            OutputFormat::Text,
+                            true,
+                            None,
+                        )
+                        .await;
+                        if moved {
+                            let (mut provider, _, _, _) = connected.unwrap_or_else(|code| {
+                                panic!("{case}: the opened profile failed with exit code {code}")
+                            });
+                            assert!(
+                                !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                    provider.as_mut()
+                                ),
+                                "{case}: the other destination's binding is not applied"
+                            );
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(names, ["dav-folder.txt"], "{case}: the opened folder");
+                        } else {
+                            assert!(
+                                matches!(connected, Err(5)),
+                                "{case}: the refreshed binding of the same destination is read"
+                            );
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_refreshed_overlay_binding_is_refused_for_another_destination",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712: a transfer worker refuses a connection that opens
+    /// another root than the one the scan planned its paths on. The server
+    /// has a real `dav` folder, so the worker's connect settles to the
+    /// `dav` folder; a plan made on the account root is refused, a plan made
+    /// on that same connection's base is accepted (control).
+    #[test]
+    fn a_transfer_worker_refuses_a_root_other_than_the_planned_one() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_ROOT_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("dav".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_with_a_dav_folder("/dav").await;
+                    let profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                        "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&profile),
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_dav", "server", "pw")
+                        .unwrap();
+
+                    // The scan had learned "absent": its base is the account root.
+                    let account_root = CliBase::with_start_folder("/", None);
+                    let refused = connect_transfer_worker_on_base(
+                        "",
+                        &cli,
+                        OutputFormat::Text,
+                        &account_root,
+                    )
+                    .await;
+                    let message = refused.err().expect("a worker on another root is refused");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: the base a connection of this profile opens now.
+                    let (mut scan, planned) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("scan connect failed: {code}"));
+                    let _ = scan.disconnect().await;
+                    let mut worker =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await
+                            .unwrap_or_else(|e| panic!("the unchanged root is accepted: {e}"));
+                    let names: Vec<String> = worker
+                        .list("/")
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .map(|entry| entry.name)
+                        .collect();
+                    assert_eq!(names, ["dav-folder.txt"]);
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_transfer_worker_refuses_a_root_other_than_the_planned_one",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV host with no path of its own that serves each of
+    /// `collections` as `(path, child)`: the path and its trailing-slash form
+    /// answer PROPFIND at both depths, and the listing names its own child, so
+    /// a test can tell which collection a connection is rooted at.
+    async fn serve_dav_collections(
+        collections: &'static [(&'static str, &'static str)],
+    ) -> std::net::SocketAddr {
+        let mut script = std::collections::HashMap::new();
+        for (path, child) in collections {
+            for key in [path.to_string(), format!("{path}/")] {
+                let folder = format!("{}/", key.trim_end_matches('/'));
+                let doc = |with_child: bool| {
+                    let mut doc = format!(
+                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{folder}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                    );
+                    if with_child {
+                        doc.push_str(&format!(
+                            r#"<d:response><d:href>{folder}{child}</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                        ));
+                    }
+                    doc.push_str("</d:multistatus>");
+                    doc
+                };
+                script.insert((key.clone(), "0".to_string()), doc(false));
+                script.insert((key.clone(), "1".to_string()), doc(true));
+            }
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// Review on #1712 (CR13 round 2, #21): two readings of one profile (same
+    /// id, same base `/`) that open two collections of a host with no path
+    /// of its own, by changing its `base_path`, are two destinations. A scan
+    /// that opened A is followed by a connection that opens B: the shared
+    /// connection's base and a transfer worker both refuse it, though their
+    /// base paths read the same (the connection really lists B's file). The
+    /// stable profile (control) is accepted by both.
+    #[test]
+    fn a_worker_refuses_another_collection_of_the_same_base() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_COLLECTION_CHANGED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("two".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_collections(&[("/A", "a.txt"), ("/B", "b.txt")]).await;
+                    up::store_credential_for_user(&store, user, "server_srv_two", "server", "pw")
+                        .unwrap();
+                    let save = |collection: &str| {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            &[serde_json::json!({
+                                "id": "srv_two", "name": "two", "protocol": "webdav",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "options": {"base_path": collection},
+                            })],
+                        )
+                        .unwrap();
+                    };
+                    let names = |entries: Vec<RemoteEntry>| -> Vec<String> {
+                        entries.into_iter().map(|entry| entry.name).collect()
+                    };
+
+                    // The scan opens collection A.
+                    save("/A");
+                    let (mut scan, planned) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("scan connect failed: {code}"));
+                    assert_eq!(names(scan.list("/").await.unwrap()), ["a.txt"]);
+                    let _ = scan.disconnect().await;
+
+                    // The profile is saved again, as B; the base path is the same.
+                    save("/B");
+                    let (mut other, opened) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("second connect failed: {code}"));
+                    assert_eq!(names(other.list("/").await.unwrap()), ["b.txt"]);
+                    let _ = other.disconnect().await;
+                    assert_eq!(opened.path, planned.path, "the base path reads the same");
+                    assert_ne!(opened, planned, "the shared connection's base");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await;
+                    let message = refused.err().expect("a worker on another collection");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: the profile as the scan read it is accepted.
+                    save("/A");
+                    let mut worker =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                            .await
+                            .unwrap_or_else(|e| panic!("the same collection is accepted: {e}"));
+                    assert_eq!(names(worker.list("/").await.unwrap()), ["a.txt"]);
+                    let (mut again, stable) = create_and_connect("", &cli, OutputFormat::Text)
+                        .await
+                        .unwrap_or_else(|code| panic!("third connect failed: {code}"));
+                    let _ = again.disconnect().await;
+                    assert_eq!(stable, planned, "the stable profile is one base");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_worker_refuses_another_collection_of_the_same_base",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712 (CR13 round 2, #14): a refreshed overlay binding is
+    /// read only when both readings of the profile resolve, through the CLI's
+    /// own configuration resolution, to one destination. On the Filen Desktop
+    /// preset a port left 0 is the preset's 1900, not 443: 0 against 443 are
+    /// two destinations, 0 against 1900 are one (control), a binding-only edit
+    /// is still one (control), and two readings that do not resolve are never
+    /// equal, even identical.
+    #[test]
+    fn an_overlay_rebinding_reads_the_destination_the_cli_resolves() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_REBINDING_DESTINATION_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let secrets = ProfileSecrets::Captured(user);
+                let filen = |port: u64| {
+                    serde_json::json!({
+                        "id": "srv_f", "name": "Filen", "protocol": "webdav",
+                        "providerId": "filen-desktop-webdav",
+                        "host": "local.webdav.filen.io", "port": port,
+                        "username": "admin", "initialPath": "/",
+                    })
+                };
+                // The opened side is what the connection dialled: the
+                // configuration `b` resolves to, as the connect captures it.
+                let same = |a: &serde_json::Value, b: &serde_json::Value| {
+                    let dialled = profile_config_resolution(
+                        b,
+                        secrets,
+                        &store,
+                        &cli,
+                        OutputFormat::Text,
+                        false,
+                    )
+                    .ok()
+                    .and_then(|(config, _)| config.destination_parts(None));
+                    same_opened_destination(a, b, dialled.as_ref(), secrets, &store, &cli)
+                };
+                // With no dialled identity (an OAuth connection) the login it
+                // holds cannot be shown: a refreshed reading is never adopted,
+                // even an identical one.
+                assert!(!same_opened_destination(
+                    &filen(443),
+                    &filen(443),
+                    None,
+                    secrets,
+                    &store,
+                    &cli
+                ));
+                assert!(!same(&filen(0), &filen(443)), "0 is 1900 here, not 443");
+                assert!(!same(&filen(443), &filen(0)), "and the other way round");
+                assert!(
+                    same(&filen(0), &filen(1900)),
+                    "control: 0 is the preset's 1900"
+                );
+                assert!(same(&filen(443), &filen(443)), "control: one port");
+                // Control: a binding-only edit is the same destination.
+                let mut bound = filen(0);
+                bound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                assert!(same(&filen(0), &bound), "a binding-only edit");
+                // Another server, another login, another start folder.
+                let mut moved = filen(0);
+                moved["host"] = serde_json::json!("other.webdav.filen.io");
+                assert!(!same(&filen(0), &moved), "another server");
+                let mut other_user = filen(0);
+                other_user["username"] = serde_json::json!("someone");
+                assert!(!same(&filen(0), &other_user), "another login");
+                let mut other_start = filen(0);
+                other_start["initialPath"] = serde_json::json!("/sub");
+                assert!(!same(&filen(0), &other_start), "another start folder");
+                // An MTP device resolves to no configuration, so it is
+                // compared by its identity (decision 4): the same device with
+                // a binding added is the same destination (control); another
+                // fingerprint or start folder, and a device with no
+                // fingerprint at all, are not; nor is a device against a
+                // configured profile.
+                let device = |fingerprint: &str, start: &str| {
+                    serde_json::json!({
+                        "id": "srv_m", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                        "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+                    })
+                };
+                assert!(same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:1:2:S", "/DCIM")
+                ));
+                let mut rebound = device("usb:1:2:S", "/DCIM");
+                rebound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                assert!(
+                    same(&device("usb:1:2:S", "/DCIM"), &rebound),
+                    "a binding-only edit"
+                );
+                assert!(!same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:9:9:T", "/DCIM")
+                ));
+                assert!(!same(
+                    &device("usb:1:2:S", "/DCIM"),
+                    &device("usb:1:2:S", "/Music")
+                ));
+                let nameless = serde_json::json!({
+                    "id": "srv_m", "name": "Phone", "protocol": "mtp", "host": "", "initialPath": "/",
+                });
+                assert!(!same(&nameless, &nameless), "a device with no fingerprint");
+                assert!(
+                    !same(&device("usb:1:2:S", "/DCIM"), &filen(0)),
+                    "another kind"
+                );
+                let unknown = serde_json::json!({
+                    "id": "srv_u", "name": "U", "protocol": "no-such-protocol", "host": "h",
+                });
+                assert!(!same(&unknown, &unknown), "an unknown protocol");
+                assert!(!same(&unknown, &filen(0)), "one failure is no match either");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::an_overlay_rebinding_reads_the_destination_the_cli_resolves",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// A WebDAV host with no path of its own that serves a file at `/item`, a
+    /// folder at `/item/` (the slash decides, as on a bridge of one file) and
+    /// two folders `/dir` and `/dir/`: the probe of the URL as written finds
+    /// the file at `/item`, the folder form answers at both depths.
+    async fn serve_dav_file_and_folder() -> std::net::SocketAddr {
+        let collection = |folder: &str, child: bool| {
+            let mut doc = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{folder}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+            );
+            if child {
+                doc.push_str(&format!(
+                    r#"<d:response><d:href>{folder}child.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>1</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                ));
+            }
+            doc.push_str("</d:multistatus>");
+            doc
+        };
+        let file = r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/item</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>5</d:getcontentlength><d:getlastmodified>Mon, 27 May 2026 08:50:22 GMT</d:getlastmodified><d:getcontenttype>text/plain</d:getcontenttype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_string();
+        let mut script = std::collections::HashMap::new();
+        for depth in ["0", "1"] {
+            script.insert(("/item".to_string(), depth.to_string()), file.clone());
+        }
+        for key in ["/item/", "/dir", "/dir/"] {
+            let folder = format!("{}/", key.trim_end_matches('/'));
+            script.insert(
+                (key.to_string(), "0".to_string()),
+                collection(&folder, false),
+            );
+            script.insert(
+                (key.to_string(), "1".to_string()),
+                collection(&folder, true),
+            );
+        }
+        let script = std::sync::Arc::new(script);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |uri: axum::http::Uri, headers: axum::http::HeaderMap| {
+                let script = script.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    let depth = headers
+                        .get("depth")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    match script.get(&(uri.path().to_string(), depth)) {
+                        Some(body) => {
+                            (axum::http::StatusCode::MULTI_STATUS, body.clone()).into_response()
+                        }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        addr
+    }
+
+    /// Review on #1712 (CR13 round 2, second report A): a refreshed overlay
+    /// binding is read only when the saved profile still names the login the
+    /// connection dialled, as its factory configuration held it. While the
+    /// Jianguoyun probe is pending, another process re-saves the profile (same
+    /// id, host and start folder) with a binding and replaces its structured
+    /// credential. Another login keeps the opened profile (no overlay, the
+    /// opened folder lists); the same login written as a structured record, or
+    /// the binding alone, is read (the connect is refused with exit code 5 for
+    /// want of the overlay password). Resolving the opened profile again read
+    /// the new credential for both sides and adopted the other login's binding.
+    #[test]
+    fn a_refreshed_overlay_binding_follows_the_login_the_connection_dialled() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_OVERLAY_LOGIN_SWAPPED_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let alice = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                assert!(std::env::var("AEROFTP_CRYPT_OVERLAY_PASSWORD").is_err());
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let profile = |addr: std::net::SocketAddr, bound: bool| {
+                        let mut p = serde_json::json!({
+                            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                            "protocol": "webdav", "host": format!("http://{addr}/dav"),
+                            "port": addr.port(), "username": "a@b.c", "initialPath": "/dav/",
+                        });
+                        if bound {
+                            p["aeroCryptOverlay"] = serde_json::json!({
+                                "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                            });
+                        }
+                        p
+                    };
+                    for (saved_meanwhile, other_login, case) in [
+                        (
+                            r#"{"username":"bob@b.c","password":"pw"}"#,
+                            true,
+                            "another login",
+                        ),
+                        (
+                            r#"{"username":"a@b.c","password":"pw"}"#,
+                            false,
+                            "the same login, as a structured record",
+                        ),
+                        ("pw", false, "binding only"),
+                    ] {
+                        let edit_store = open_vault(&cli).expect("open CLI test vault");
+                        let (addr_tx, addr_rx) = std::sync::mpsc::channel::<std::net::SocketAddr>();
+                        let while_probed: WhileProbed = Box::new(move || {
+                            let addr = addr_rx.recv().unwrap();
+                            up::cli_replace_server_profiles_for_user(
+                                &edit_store,
+                                alice,
+                                &[profile(addr, true)],
+                            )
+                            .unwrap();
+                            up::store_credential_for_user(
+                                &edit_store,
+                                alice,
+                                "server_srv_dav",
+                                "server",
+                                saved_meanwhile,
+                            )
+                            .unwrap();
+                        });
+                        let addr = serve_dav_with_a_dav_folder_holding_the_probe(
+                            "/dav",
+                            Some(while_probed),
+                        )
+                        .await;
+                        addr_tx.send(addr).unwrap();
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            alice,
+                            &[profile(addr, false)],
+                        )
+                        .unwrap();
+                        up::store_credential_for_user(
+                            &store,
+                            alice,
+                            "server_srv_dav",
+                            "server",
+                            "pw",
+                        )
+                        .unwrap();
+                        let connected = connect_with_base_path(
+                            "",
+                            &cli,
+                            Some("1"),
+                            OutputFormat::Text,
+                            true,
+                            None,
+                        )
+                        .await;
+                        if other_login {
+                            let (mut provider, _, _, _) = connected.unwrap_or_else(|code| {
+                                panic!("{case}: the opened profile failed with exit code {code}")
+                            });
+                            assert!(
+                                !ftp_client_gui_lib::crypt_overlay_provider::is_crypt_overlay_provider(
+                                    provider.as_mut()
+                                ),
+                                "{case}: the other login's binding is not applied"
+                            );
+                            let names: Vec<String> = provider
+                                .list("/")
+                                .await
+                                .unwrap()
+                                .into_iter()
+                                .map(|entry| entry.name)
+                                .collect();
+                            assert_eq!(names, ["dav-folder.txt"], "{case}: the opened folder");
+                        } else {
+                            assert!(
+                                matches!(connected, Err(5)),
+                                "{case}: the refreshed binding of the same login is read"
+                            );
+                        }
+                    }
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_refreshed_overlay_binding_follows_the_login_the_connection_dialled",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The comparison under that test, without a connection: the opened side
+    /// is the identity the connection dialled (`dialled`), never a second
+    /// resolution of the profile. With the saved credential replaced after the
+    /// connection, the profile as saved names Bob while the connection dialled
+    /// Alice: not the same destination (negative); it is, against what Bob's
+    /// connection dialled, and against Alice's after the credential is
+    /// restored (controls); another host is not, whoever dialled it.
+    #[test]
+    fn a_reread_is_compared_with_the_login_the_connection_dialled() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_REREAD_DIALLED_LOGIN_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let secrets = ProfileSecrets::Captured(user);
+                let filen = serde_json::json!({
+                    "id": "srv_f", "name": "Filen", "protocol": "webdav",
+                    "providerId": "filen-desktop-webdav",
+                    "host": "local.webdav.filen.io", "port": 0,
+                    "username": "admin", "initialPath": "/",
+                });
+                let save = |credential: &str| {
+                    up::store_credential_for_user(
+                        &store,
+                        user,
+                        "server_srv_f",
+                        "server",
+                        credential,
+                    )
+                    .unwrap();
+                };
+                let dial = |profile: &serde_json::Value| {
+                    profile_config_resolution(
+                        profile,
+                        secrets,
+                        &store,
+                        &cli,
+                        OutputFormat::Text,
+                        false,
+                    )
+                    .expect("the profile resolves")
+                    .0
+                    .destination_parts(None)
+                    .expect("it opens something")
+                };
+                let alice_credential = r#"{"username":"alice","password":"pw"}"#;
+                save(alice_credential);
+                let alice = dial(&filen);
+                // Another process replaces the credential while the connect runs.
+                save(r#"{"username":"bob","password":"pw"}"#);
+                let bob = dial(&filen);
+                assert_ne!(alice, bob, "the credential names the login");
+                let mut bound = filen.clone();
+                bound["aeroCryptOverlay"] = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                let same = |dialled: &serde_json::Value, saved: &serde_json::Value| {
+                    same_opened_destination(saved, &filen, Some(dialled), secrets, &store, &cli)
+                };
+                assert!(
+                    !same(&alice, &bound),
+                    "Alice dialled, the profile names Bob"
+                );
+                assert!(same(&bob, &bound), "control: Bob dialled");
+                save(alice_credential);
+                assert!(same(&alice, &bound), "control: the login restored");
+                let mut moved = bound.clone();
+                moved["host"] = serde_json::json!("other.webdav.filen.io");
+                assert!(!same(&alice, &moved), "another host");
+                let mut other_start = bound.clone();
+                other_start["initialPath"] = serde_json::json!("/sub");
+                assert!(!same(&alice, &other_start), "another start folder");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_reread_is_compared_with_the_login_the_connection_dialled",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B1): two S3 gateways one
+    /// path case apart (`/Team`, `/team`; same bucket, login, port and base)
+    /// open two destinations, by the real opened digest. A worker on the other
+    /// gateway is refused (`CliBase` differs), a bisync history of one is not
+    /// read for the other: no deletion is inferred and the file removed
+    /// locally is recovered. The same gateway spelled with another DNS case is
+    /// the same destination, and propagates the deletion (control).
+    #[test]
+    fn two_s3_gateways_one_path_case_apart_are_two_destinations_for_workers_and_history() {
+        let gateway = |host: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::S3,
+            host: host.to_string(),
+            port: Some(443),
+            username: Some("key".to_string()),
+            password: Some("secret".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: HashMap::from([("bucket".to_string(), "archive".to_string())]),
+        };
+        let opened =
+            |host: &str| opened_destination(&gateway(host), None, false).expect("a digest");
+        let team = opened("https://gateway.example/Team");
+        let lower = opened("https://gateway.example/team");
+        let same_gateway = opened("https://GATEWAY.example/Team");
+        assert_ne!(team, lower, "the path case");
+        assert_eq!(team, same_gateway, "the DNS case");
+        let base = |digest: &str| {
+            CliBase::with_start_folder("/", None).with_destination(Some(digest.to_string()))
+        };
+        assert_ne!(base(&team), base(&lower), "a worker on the other gateway");
+        assert_eq!(base(&team), base(&same_gateway), "control");
+        assert_ne!(
+            bisync_destination(&base(&team), "/root/one"),
+            bisync_destination(&base(&lower), "/root/one")
+        );
+
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        let leak =
+            |digest: &str| -> &'static str { Box::leak(digest.to_string().into_boxed_str()) };
+        for (case, second, deletes) in [
+            ("the same gateway", same_gateway.clone(), true),
+            ("another path case", lower.clone(), false),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            let first = bisync_at(tree(), &local, "/root/one", leak(&team), false, &cli);
+            assert_eq!(first.exit_code, 0, "{case}: the first run");
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let run = bisync_at(tree(), &local, "/root/one", leak(&second), true, &cli);
+            assert_eq!(run.exit_code, 0, "{case}: the second run");
+            let expected = if deletes { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (run.deleted, run.downloaded),
+                expected,
+                "{case}: (deleted, downloaded)"
+            );
+        }
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B2), the digest: a WebDAV
+    /// address serving a file and the address serving a folder are two opened
+    /// destinations, the same URL in another mode too; two folders one slash
+    /// apart are one. The mode is the connected provider's own answer.
+    #[test]
+    fn a_webdav_file_and_a_folder_are_two_opened_destinations() {
+        let config = |base: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: "http://127.0.0.1".to_string(),
+            port: Some(8080),
+            username: Some("alice".to_string()),
+            password: Some("pw".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: HashMap::from([("base_path".to_string(), base.to_string())]),
+        };
+        let opened = |base: &str, file: bool| opened_destination(&config(base), None, file);
+        assert!(opened("/item", false).is_some());
+        assert_eq!(
+            opened("/item", false),
+            opened("/item/", false),
+            "folder, folder"
+        );
+        assert_ne!(
+            opened("/item", true),
+            opened("/item/", false),
+            "file, then folder"
+        );
+        assert_ne!(
+            opened("/item/", false),
+            opened("/item", true),
+            "folder, then file"
+        );
+        assert_ne!(
+            opened("/item", true),
+            opened("/item", false),
+            "one URL, two modes"
+        );
+        assert_ne!(opened("/item", true), opened("/item/", true), "file, file");
+        assert_eq!(opened("/item", true), opened("/item", true), "control");
+        let base =
+            |digest: Option<String>| CliBase::with_start_folder("/", None).with_destination(digest);
+        assert_ne!(base(opened("/item", true)), base(opened("/item/", false)));
+        assert_eq!(base(opened("/dir", false)), base(opened("/dir/", false)));
+    }
+
+    /// Review on #1712 (CR13 round 2, second report B2), through the real
+    /// connect: the server serves a file at `/item` and a folder at `/item/`.
+    /// A scan that opened one and a connection that opens the other, with the
+    /// same start and remote, are two bases in both directions: the shared
+    /// connection's base differs and a transfer worker refuses it. Two folders
+    /// one slash apart (control) and two connections to the file are one base.
+    #[test]
+    fn a_worker_refuses_a_webdav_address_that_serves_another_kind_of_resource() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_WORKER_FILE_VS_FOLDER_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = Cli {
+                    profile: Some("item".to_string()),
+                    ..test_cli()
+                };
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_file_and_folder().await;
+                    up::store_credential_for_user(&store, user, "server_srv_item", "server", "pw")
+                        .unwrap();
+                    let save = |address: &str| {
+                        up::cli_replace_server_profiles_for_user(
+                            &store,
+                            user,
+                            &[serde_json::json!({
+                                "id": "srv_item", "name": "item", "protocol": "webdav",
+                                "host": format!("http://{addr}"), "port": addr.port(),
+                                "username": "u", "initialPath": "/",
+                                "options": {"base_path": address},
+                            })],
+                        )
+                        .unwrap();
+                    };
+                    let open = |label: &'static str| {
+                        let cli = &cli;
+                        async move {
+                            let (mut provider, base) =
+                                create_and_connect("", cli, OutputFormat::Text)
+                                    .await
+                                    .unwrap_or_else(|code| {
+                                        panic!("{label}: the connect failed: {code}")
+                                    });
+                            let served_file = provider.serves_single_file();
+                            let _ = provider.disconnect().await;
+                            (base, served_file)
+                        }
+                    };
+
+                    // The scan opened the folder `/item/`, the profile now
+                    // spells `/item`, which serves a file.
+                    save("/item/");
+                    let (folder, served_file) = open("folder").await;
+                    assert!(!served_file, "/item/ is a folder");
+                    save("/item");
+                    let (file, served_file) = open("file").await;
+                    assert!(served_file, "/item is a file");
+                    assert_ne!(file, folder, "the shared connection's base");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &folder)
+                            .await;
+                    let message = refused
+                        .err()
+                        .expect("a worker on a file, planned on a folder");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // The other direction.
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &file).await;
+                    assert!(refused.is_ok(), "control: the file as the scan read it");
+                    drop(refused);
+                    save("/item/");
+                    let refused =
+                        connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &file).await;
+                    let message = refused
+                        .err()
+                        .expect("a worker on a folder, planned on a file");
+                    assert!(message.contains("changed"), "{message}");
+
+                    // Control: two folders one slash apart are one base.
+                    save("/dir/");
+                    let (planned, _) = open("dir").await;
+                    save("/dir");
+                    let (again, _) = open("dir without the slash").await;
+                    assert_eq!(again, planned, "folder, folder");
+                    connect_transfer_worker_on_base("", &cli, OutputFormat::Text, &planned)
+                        .await
+                        .unwrap_or_else(|e| panic!("the same folder is accepted: {e}"));
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_worker_refuses_a_webdav_address_that_serves_another_kind_of_resource",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// The connect reads the mode from the provider it dialled, before the
+    /// overlay wraps it in a decorator that does not carry the answer, and the
+    /// digest takes it; the re-read of a binding is given the configuration's
+    /// own destination. Source guard of the order.
+    #[test]
+    fn the_single_file_mode_is_read_before_the_overlay_wraps_the_provider() {
+        let source = include_str!("aeroftp_cli.rs");
+        let read = [
+            "let serves_single_file = ",
+            "provider.serves_single_file();",
+        ]
+        .concat();
+        let wrap = ["let (mut provider, overlay) = ", "if apply_overlay {"].concat();
+        let digest = [
+            "opened_destination(&config, overlay.as_ref(), ",
+            "serves_single_file)",
+        ]
+        .concat();
+        let dialled = ["let dialled = ", "config.destination_parts(None);"].concat();
+        let once = |needle: &str| {
+            let at: Vec<usize> = source.match_indices(needle).map(|(at, _)| at).collect();
+            assert_eq!(at.len(), 1, "{needle}");
+            at[0]
+        };
+        assert!(
+            once(&read) < once(&wrap),
+            "the mode is read from the bare provider"
+        );
+        assert!(
+            once(&dialled) < once(&wrap),
+            "the dialled identity is taken before the wrap"
+        );
+        assert!(
+            once(&wrap) < once(&digest),
+            "the digest takes the mode read before the wrap"
+        );
+    }
+
+    /// Owner decision 4 (review thread #14): a profile that opens with no
+    /// configuration is compared by its identity. A binding-only edit is the
+    /// same destination for an MTP device and for a peer drive; another device,
+    /// drive, record, start folder, kind or a missing identity is not, and no
+    /// profile equals another kind of destination.
+    #[test]
+    fn a_device_or_peer_profile_is_compared_by_its_identity() {
+        let device = |fingerprint: &str, start: &str, host: &str| {
+            serde_json::json!({
+                "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": host,
+                "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+            })
+        };
+        let peer = |ticket: &str, id: &str| {
+            serde_json::json!({
+                "id": id, "name": "Drive", "protocol": "peer", "host": "", "initialPath": "/",
+                "options": {"peerTicket": ticket},
+            })
+        };
+        let binding = serde_json::json!({
+            "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+        });
+        assert!(profile_opens_without_provider_config(&device("f", "/", "")));
+        assert!(profile_opens_without_provider_config(
+            &serde_json::json!({"protocol": "MTP"})
+        ));
+        assert!(profile_opens_without_provider_config(&peer("t", "a")));
+        assert!(!profile_opens_without_provider_config(
+            &serde_json::json!({"protocol": "webdav"})
+        ));
+        assert!(!profile_opens_without_provider_config(&serde_json::json!(
+            {}
+        )));
+
+        // Positive controls.
+        let same = same_configless_destination;
+        assert!(same(
+            &device("f", "/DCIM", "Pixel"),
+            &device("f", "/DCIM/", "Pixel")
+        ));
+        assert!(
+            same(
+                &device("f", "/DCIM", "Pixel"),
+                &device("f", "/DCIM", "Pixel 8")
+            ),
+            "a label"
+        );
+        let mut bound = device("f", "/DCIM", "Pixel");
+        bound["aeroCryptOverlay"] = binding.clone();
+        assert!(
+            same(&device("f", "/DCIM", "Pixel"), &bound),
+            "device, binding-only edit"
+        );
+        assert!(
+            same(&bound, &device("f", "/DCIM", "Pixel")),
+            "device, binding removed"
+        );
+        let mut bound_peer = peer("t1", "a");
+        bound_peer["aeroCryptOverlay"] = binding.clone();
+        bound_peer["options"]["rcloneCryptRemote"] = serde_json::json!("crypt:");
+        assert!(
+            same(&peer("t1", "a"), &bound_peer),
+            "peer, binding-only edit"
+        );
+
+        // Negative: another destination is never adopted.
+        assert!(
+            !same(&device("f", "/DCIM", ""), &device("g", "/DCIM", "")),
+            "another device"
+        );
+        assert!(
+            !same(&device("f", "/DCIM", ""), &device("f", "/Music", "")),
+            "another folder"
+        );
+        assert!(!same(&peer("t1", "a"), &peer("t2", "a")), "another drive");
+        assert!(!same(&peer("t1", "a"), &peer("t1", "b")), "another record");
+        assert!(
+            !same(&device("f", "/", ""), &peer("f", "srv_dev")),
+            "another kind"
+        );
+        let nameless = device("  ", "/", "");
+        assert!(
+            !same(&nameless, &nameless),
+            "no fingerprint, no destination"
+        );
+    }
+
+    /// Owner decision 4 through the real re-read: after a connection to an MTP
+    /// device or a peer drive opened, the saved profile of the same id is read
+    /// again, and its binding is current when the destination is the same
+    /// (positive) and ignored, the opened profile kept, when it names another
+    /// device, folder, drive or kind (negative).
+    #[test]
+    fn a_device_or_peer_profile_rereads_its_binding_on_the_same_destination_only() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DEVICE_REBINDING_READ_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let binding = serde_json::json!({
+                    "enabled": true, "kind": "rclone-crypt", "remoteScope": "/enc"
+                });
+                let device = |fingerprint: &str, start: &str, bound: bool| {
+                    let mut p = serde_json::json!({
+                        "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                        "initialPath": start, "deviceFingerprint": {"canonical": fingerprint},
+                    });
+                    if bound {
+                        p["aeroCryptOverlay"] = binding.clone();
+                    }
+                    p
+                };
+                let peer = |ticket: &str, bound: bool| {
+                    let mut p = serde_json::json!({
+                        "id": "srv_dev", "name": "Drive", "protocol": "peer", "host": "",
+                        "initialPath": "/", "options": {"peerTicket": ticket},
+                    });
+                    if bound {
+                        p["aeroCryptOverlay"] = binding.clone();
+                    }
+                    p
+                };
+                let reread = |opened: &serde_json::Value, saved: serde_json::Value| {
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&saved),
+                    )
+                    .unwrap();
+                    opened_overlay_profile(&store, &cli, (opened, Some(user)), None)
+                };
+                let scope = |p: &serde_json::Value| {
+                    p.pointer("/aeroCryptOverlay/remoteScope")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                };
+
+                let opened = device("usb:1:2:S", "/DCIM", false);
+                let got = reread(&opened, device("usb:1:2:S", "/DCIM", true));
+                assert_eq!(
+                    scope(&got),
+                    Some("/enc".to_string()),
+                    "device, binding-only edit"
+                );
+                for (case, saved) in [
+                    ("another device", device("usb:9:9:T", "/DCIM", true)),
+                    ("another start folder", device("usb:1:2:S", "/Music", true)),
+                    ("a peer drive under the same id", peer("t1", true)),
+                ] {
+                    let got = reread(&opened, saved);
+                    assert_eq!(scope(&got), None, "{case}: the binding is not adopted");
+                    assert_eq!(got, opened, "{case}: the opened profile stays");
+                }
+
+                let opened = peer("t1", false);
+                let got = reread(&opened, peer("t1", true));
+                assert_eq!(
+                    scope(&got),
+                    Some("/enc".to_string()),
+                    "peer, binding-only edit"
+                );
+                for (case, saved) in [
+                    ("another drive", peer("t2", true)),
+                    ("a device under the same id", device("usb:1:2:S", "/", true)),
+                ] {
+                    let got = reread(&opened, saved);
+                    assert_eq!(scope(&got), None, "{case}: the binding is not adopted");
+                    assert_eq!(got, opened, "{case}: the opened profile stays");
+                }
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_device_or_peer_profile_rereads_its_binding_on_the_same_destination_only",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// Owner decision 4, workers: a connection to a device or a peer drive is
+    /// on the scan's base only when it opens the identity the scan approved,
+    /// the binding it applies included. The same profile and base is accepted
+    /// (control); a binding edited between the scan and the worker, another
+    /// device or drive, and another base are refused, as `CliBase` equality is
+    /// what every worker and shared connection compares.
+    #[test]
+    fn a_worker_must_open_the_identity_the_scan_approved_for_a_device_or_peer() {
+        let device = |fingerprint: &str| {
+            serde_json::json!({
+                "id": "srv_dev", "name": "Phone", "protocol": "mtp", "host": "Pixel",
+                "deviceFingerprint": {"canonical": fingerprint},
+            })
+        };
+        let peer = |ticket: &str| {
+            serde_json::json!({
+                "id": "srv_peer", "name": "Drive", "protocol": "peer", "host": "",
+                "options": {"peerTicket": ticket},
+            })
+        };
+        let overlay = |scope: &str| serde_json::json!({"kind": "rclone-crypt", "scope": scope});
+        let base = |profile: &serde_json::Value, path: &str, o: Option<&serde_json::Value>| {
+            CliBase::with_start_folder(path, None)
+                .with_destination(Some(opened_profile_destination(profile, path, o)))
+        };
+        for (kind, scan, other) in [
+            ("device", device("usb:1:2:S"), device("usb:9:9:T")),
+            ("peer", peer("t1"), peer("t2")),
+        ] {
+            let (approved, enc) = (overlay("/enc"), overlay("/other"));
+            let planned = base(&scan, "/DCIM", Some(&approved));
+            assert_eq!(
+                planned,
+                base(&scan, "/DCIM", Some(&approved)),
+                "{kind}: control"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/DCIM", None),
+                "{kind}: the binding removed"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/DCIM", Some(&enc)),
+                "{kind}: the binding edited"
+            );
+            assert_ne!(
+                planned,
+                base(&other, "/DCIM", Some(&approved)),
+                "{kind}: another one"
+            );
+            assert_ne!(
+                planned,
+                base(&scan, "/Music", Some(&approved)),
+                "{kind}: another base"
+            );
+        }
+    }
+
+    /// Owner decision 1: a history that cannot be used for this destination
+    /// (an older CLI wrote it with no destination, another destination, or
+    /// unreadable) is announced, in words that say a fresh baseline starts and
+    /// no deletion is inferred; a usable history, no history, and `--quiet`
+    /// say nothing.
+    #[test]
+    fn a_bisync_history_that_cannot_be_used_is_announced() {
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let local = dir.path().to_string_lossy().into_owned();
+        let write = |text: &str| {
+            std::fs::write(dir.path().join(BISYNC_SNAPSHOT_FILE), text).expect("write")
+        };
+        let warn = |quiet| bisync_history_warning(&local, Some("d1:one"), quiet);
+        assert_eq!(warn(false), None, "no history file");
+
+        let recorded = |destination: Option<&str>| {
+            serde_json::to_string(&BisyncSnapshot {
+                synced_at: "2020-01-01T00:00:00Z".to_string(),
+                destination: destination.map(str::to_string),
+                files: HashMap::new(),
+            })
+            .expect("serialize")
+        };
+        write(&recorded(Some("d1:one")));
+        assert_eq!(warn(false), None, "a usable history says nothing");
+
+        for (case, text, reason) in [
+            (
+                "legacy, no destination",
+                r#"{"synced_at":"2020-01-01T00:00:00Z","files":{}}"#.to_string(),
+                "no verifiable destination",
+            ),
+            (
+                "legacy with a root",
+                r#"{"synced_at":"2020-01-01T00:00:00Z","files":{},"root":"/dav"}"#.to_string(),
+                "no verifiable destination",
+            ),
+            (
+                "another destination",
+                recorded(Some("d1:two")),
+                "another remote destination",
+            ),
+            ("unreadable", "{not json".to_string(), "could not be read"),
+        ] {
+            write(&text);
+            let warning = warn(false).unwrap_or_else(|| panic!("{case}: no warning"));
+            for needle in [
+                reason,
+                "fresh baseline",
+                "no deletion is inferred",
+                "the next run",
+            ] {
+                assert!(
+                    warning.contains(needle),
+                    "{case}: {needle} missing in {warning}"
+                );
+            }
+            assert_eq!(warn(true), None, "{case}: --quiet silences it");
+        }
+        // The caller prints it on stderr unless `--quiet`, in JSON mode too.
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let call = format!(
+            "{}{}",
+            "bisync_history_warning(local, destination.as_deref(), ", "cli.quiet)"
+        );
+        assert_eq!(SOURCE.matches(&call).count(), 1);
+    }
+
+    /// Owner decision 1, through the real `cmd_sync`: after a history an older
+    /// CLI wrote (in both shapes) the first run starts a fresh baseline and
+    /// saves a history that now carries the destination; a file removed
+    /// locally after that is a legitimate deletion, and the second run
+    /// propagates it (one remote delete, no download), where the first run
+    /// inferred none.
+    #[test]
+    fn the_second_sync_after_a_fresh_baseline_applies_a_legitimate_deletion() {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        for legacy in [
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}}}}"#
+            ),
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}},"root":"/root/one"}}"#
+            ),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            std::fs::write(Path::new(&local).join(BISYNC_SNAPSHOT_FILE), &legacy)
+                .expect("write the legacy snapshot");
+            // The fresh baseline: a real run, nothing deleted, history saved
+            // with the destination it was recorded for.
+            let first = bisync_at(tree(), &local, "/root/one", "d1:one", false, &cli);
+            assert_eq!(first.exit_code, 0, "{legacy}: the baseline run");
+            assert_eq!(first.deleted, 0, "{legacy}: no deletion inferred");
+            let history = load_bisync_snapshot(&local).expect("the baseline run saves");
+            // The history is bound to what the run opened and the folder it
+            // resolved, as `bisync_destination` names them.
+            let opened =
+                CliBase::with_start_folder("/", None).with_destination(Some("d1:one".to_string()));
+            assert_eq!(
+                history.destination,
+                bisync_destination(&opened, "/root/one"),
+                "{legacy}"
+            );
+            assert!(history.files.contains_key("x.txt"), "{legacy}");
+            // A legitimate deletion afterwards is propagated.
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let second = bisync_at(tree(), &local, "/root/one", "d1:one", true, &cli);
+            assert_eq!(second.exit_code, 0, "{legacy}: the second run");
+            assert_eq!(
+                (second.deleted, second.downloaded),
+                (1, 0),
+                "{legacy}: the deletion is applied now that history carries the destination"
+            );
+        }
+    }
+
+    /// Review on #1712 (CR13 round 2, #21): a worker of a command that
+    /// planned its paths on a scan connection dials only through
+    /// `connect_transfer_worker_on_base`. The variant that took no planned
+    /// base is gone, and the sync, `get` (recursive and glob) and `put`
+    /// (recursive and glob) workers each pass their base. A source check, as
+    /// the five commands cannot all be driven against a live server here.
+    #[test]
+    fn every_transfer_worker_dials_with_its_planned_base() {
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let unplanned_fn = format!("{}{}", "fn connect_transfer_", "worker(");
+        let unplanned_call = format!("{}{}", "|| connect_transfer_", "worker(");
+        let planned_call = format!(
+            "{}{}",
+            "connect_transfer_worker_on_base(url, cli, format, ", "&initial_path)"
+        );
+        assert!(
+            !SOURCE.contains(&unplanned_fn),
+            "the unplanned dial is back"
+        );
+        assert!(
+            !SOURCE.contains(&unplanned_call),
+            "a worker dials unplanned"
+        );
+        assert!(
+            SOURCE.matches(&planned_call).count() >= 7,
+            "sync (3), get recursive, get glob, put recursive, put glob"
+        );
+    }
+
+    /// N1 (review on #1712): `profile duplicate` saves a copy that keeps the
+    /// source's Jianguoyun `dav` answer under a new id, read back from the
+    /// account list it was written to.
+    #[test]
+    fn a_cli_duplicate_keeps_the_dav_answer_under_a_new_id() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_DUPLICATE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let source = serde_json::json!({
+                    "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                    "protocol": "webdav", "host": "https://dav.jianguoyun.com/dav",
+                    "username": "a@b.c", "initialPath": "/dav/",
+                    "jianguoyunDavFolder": "present",
+                });
+                up::cli_replace_server_profiles_for_user(
+                    &store,
+                    user,
+                    std::slice::from_ref(&source),
+                )
+                .unwrap();
+                let (new_id, _, _) =
+                    duplicate_profile_in_vault(&cli, &store, "srv_dav", None).expect("duplicate");
+                assert_ne!(new_id, "srv_dav");
+                let saved = up::cli_list_server_profiles_for_user(&store, user).unwrap();
+                let copy = saved
+                    .iter()
+                    .find(|p| p["id"] == new_id.as_str())
+                    .expect("the copy is saved");
+                assert_eq!(copy["jianguoyunDavFolder"], "present");
+                let original = saved.iter().find(|p| p["id"] == "srv_dav").unwrap();
+                assert_eq!(original["jianguoyunDavFolder"], "present");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_duplicate_keeps_the_dav_answer_under_a_new_id",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// M13 (review on #1712): a profile the legacy blob served (its account
+    /// unknown) is never probed or written, but its saved answer is still
+    /// checked against the connection: a schemeless https profile with
+    /// "present", connected over http by a `--tls` override, drops the
+    /// answer from the connection's copy and opens the account root, as the
+    /// same profile read from an account does. The profile's own endpoint
+    /// keeps the answer. Nothing is written either way.
+    #[test]
+    fn a_legacy_profile_answer_is_checked_against_the_connection() {
+        let profile = serde_json::json!({
+            "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+            "protocol": "webdav", "host": "dav.example.test/dav", "port": 443,
+            "username": "a@b.c", "initialPath": "/dav/",
+            "options": { "webdavScheme": "https" },
+            "jianguoyunDavFolder": "present",
+        });
+        use ftp_client_gui_lib::providers::{ProviderConfig, ProviderType};
+        let config = |tls: &str| ProviderConfig {
+            name: "dav".into(),
+            provider_type: ProviderType::WebDav,
+            host: "dav.example.test/dav".into(),
+            port: Some(443),
+            username: Some("a@b.c".into()),
+            password: Some("pw".into()),
+            initial_path: Some("/".into()),
+            extra: [("tls_mode".to_string(), tls.to_string())]
+                .into_iter()
+                .collect(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut over = profile.clone();
+            let settled = cli_settle(&config("http"), None, &mut over).await;
+            assert!(settled.ignored_foreign_answer, "{settled:?}");
+            assert!(!settled.probed, "{settled:?}");
+            assert!(over.get("jianguoyunDavFolder").is_none());
+            assert_eq!(profile_connect_start(&over).unwrap(), "/");
+            let mut own = profile.clone();
+            let settled = cli_settle(&config("https"), None, &mut own).await;
+            assert_eq!(settled, Default::default());
+            assert_eq!(own, profile);
+            assert_eq!(profile_connect_start(&own).unwrap(), "/dav/");
+        });
+    }
+
+    /// A `--tls` override that moves the connect to another endpoint records
+    /// no `dav` answer on the saved profile (review on #1712): a schemeless
+    /// saved host whose options pick https, connected over http by the
+    /// override, is not probed at all; a connect on the profile's own
+    /// endpoint is probed and its certain answer is recorded.
+    #[test]
+    fn a_tls_override_to_another_endpoint_records_no_dav_answer() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_DAV_TLS_OVERRIDE_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::jianguoyun_dav_folder::{self, Settled};
+                use ftp_client_gui_lib::providers::{ProviderConfig, ProviderType};
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let addr = serve_dav_without_a_dav_folder().await;
+                    // Schemeless host, the port in its own field, as a saved
+                    // profile spells it: `WebDavConfig` would spell a port
+                    // already inside the host twice.
+                    let host = "127.0.0.1/dav".to_string();
+                    let config = |tls: Option<&str>| ProviderConfig {
+                        name: "dav".into(),
+                        provider_type: ProviderType::WebDav,
+                        host: host.clone(),
+                        port: Some(addr.port()),
+                        username: Some("a@b.c".into()),
+                        password: Some("pw".into()),
+                        initial_path: Some("/".into()),
+                        extra: tls
+                            .map(|t| {
+                                [("tls_mode".to_string(), t.to_string())]
+                                    .into_iter()
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    };
+                    let field = |account| {
+                        up::cli_list_server_profiles_for_user(&store, account).unwrap()[0]
+                            ["jianguoyunDavFolder"]
+                            .clone()
+                    };
+
+                    // The saved profile picks https (`webdavScheme`); the
+                    // `--tls http` override opens the http endpoint instead:
+                    // the probe does not run and nothing is recorded.
+                    let https_profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": host.as_str(), "port": addr.port(),
+                        "username": "a@b.c", "initialPath": "/dav/",
+                        "options": { "webdavScheme": "https" },
+                        "jianguoyunDavFolder": "absent",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&https_profile),
+                    )
+                    .unwrap();
+                    let mut over = https_profile.clone();
+                    let settled = jianguoyun_dav_folder::settle_before_connect(
+                        &config(Some("http")),
+                        &store,
+                        Some(user),
+                        &mut over,
+                    )
+                    .await;
+                    assert_eq!(settled, Settled::default());
+                    assert_eq!(over, https_profile);
+                    assert_eq!(field(user), "absent", "the http answer is not saved");
+
+                    // Control: the same schemeless profile without the
+                    // scheme option resolves the same endpoint with and
+                    // without the override-free config, so it is probed and
+                    // the certain "absent" answer is recorded.
+                    let auto_profile = serde_json::json!({
+                        "id": "srv_dav", "name": "dav", "providerId": "jianguoyun",
+                        "protocol": "webdav", "host": host.as_str(), "port": addr.port(),
+                        "username": "a@b.c", "initialPath": "/dav/",
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        std::slice::from_ref(&auto_profile),
+                    )
+                    .unwrap();
+                    // The in-memory profile a connect hands the settle is the
+                    // stored record, generation counter included: a bare copy
+                    // of the JSON reads as stale and the answer is superseded.
+                    let mut own =
+                        up::cli_list_server_profiles_for_user(&store, user).unwrap()[0].clone();
+                    let settled = jianguoyun_dav_folder::settle_before_connect(
+                        &config(None),
+                        &store,
+                        Some(user),
+                        &mut own,
+                    )
+                    .await;
+                    assert!(settled.probed, "{settled:?}");
+                    assert_eq!(settled.answer, Some(false), "{settled:?}");
+                    assert_eq!(own["jianguoyunDavFolder"], serde_json::json!("absent"));
+                    assert_eq!(field(user), "absent", "the answer is recorded");
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_tls_override_to_another_endpoint_records_no_dav_answer",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `--profile 0` names no profile (the index is 1-based): the connect
+    /// refuses it instead of opening the first saved server, which a
+    /// saturating index lookup did on the snapshot path (Greptile on #1712).
+    /// The first profile points at a live WebDAV server, so a connect that
+    /// picked it would succeed; the request counter proves it was never
+    /// contacted.
+    #[test]
+    fn a_cli_connect_of_profile_zero_opens_no_server() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_PROFILE_ZERO_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::user_partitions as up;
+                let cli = test_cli();
+                let store = open_vault(&cli).expect("open CLI test vault");
+                let user = up::cli_get_active_user(&store)
+                    .unwrap()
+                    .expect("the migration makes an account")
+                    .id;
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let counter = hits.clone();
+                    let app = axum::Router::new().fallback(axum::routing::any(
+                        move |uri: axum::http::Uri| {
+                            let counter = counter.clone();
+                            async move {
+                                use axum::response::IntoResponse;
+                                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let href = uri.path().to_string();
+                                (
+                                    axum::http::StatusCode::MULTI_STATUS,
+                                    format!(
+                                        r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+                                    ),
+                                )
+                                    .into_response()
+                            }
+                        },
+                    ));
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    tokio::spawn(async move {
+                        axum::serve(listener, app).await.ok();
+                    });
+                    up::cli_replace_server_profiles_for_user(
+                        &store,
+                        user,
+                        &[serde_json::json!({
+                            "id": "srv_first", "name": "first", "protocol": "webdav",
+                            "host": format!("http://{addr}/remote"), "port": addr.port(),
+                            "username": "u", "initialPath": "/",
+                        })],
+                    )
+                    .unwrap();
+                    up::store_credential_for_user(&store, user, "server_srv_first", "server", "pw")
+                        .unwrap();
+
+                    // Control: the first profile is reachable by its index.
+                    let opened = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("1"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert!(opened.is_ok(), "profile 1 connects");
+                    let control_hits = hits.load(std::sync::atomic::Ordering::SeqCst);
+                    assert!(control_hits > 0, "the control reached the server");
+
+                    let refused = connect_with_base_path(
+                        "",
+                        &cli,
+                        Some("0"),
+                        OutputFormat::Text,
+                        false,
+                        None,
+                    )
+                    .await;
+                    assert!(refused.is_err(), "profile 0 names no profile");
+                    assert_eq!(
+                        hits.load(std::sync::atomic::Ordering::SeqCst),
+                        control_hits,
+                        "profile 0 contacted no server"
+                    );
+                });
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::a_cli_connect_of_profile_zero_opens_no_server",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
     /// The same profile id saved under two accounts holds different
     /// credentials in each: an export scoped to `--user Bob` while Alice is
     /// active must read Bob's password AND Bob's AWS session token through the
@@ -89718,7 +99148,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         };
         drop(open_stdin);
-        assert!(status.success(), "{test_name} child failed: {status}");
+        if !status.success() {
+            let mut stderr = String::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
+            }
+            panic!("{test_name} child failed: {status}\n{stderr}");
+        }
+    }
+
+    /// The child launcher drops a developer's overlay password from the
+    /// child environment (review on #1712): the children below assert it is
+    /// unset, so an exported value must not reach them.
+    #[test]
+    fn the_child_launcher_drops_the_overlay_password() {
+        let root = crate::isolated_cli::root();
+        let cmd = crate::isolated_cli::command(&std::env::current_exe().unwrap(), root.path());
+        let removed = cmd.get_envs().any(|(key, value)| {
+            key.to_str() == Some("AEROFTP_CRYPT_OVERLAY_PASSWORD") && value.is_none()
+        });
+        assert!(
+            removed,
+            "the launcher must env_remove AEROFTP_CRYPT_OVERLAY_PASSWORD"
+        );
+        // Control: the launcher still sets the private data root variables.
+        assert!(cmd.get_envs().any(
+            |(key, value)| key.to_str() == Some("AEROFTP_MASTER_PASSWORD") && value.is_some()
+        ));
     }
 
     /// Set by the child runner to the child's private root.
@@ -90536,6 +99992,7 @@ mod tests {
         assert!(current(Some(T0), Some("Sep 24 19:41"), w, None));
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([("a.txt".to_string(), (12, T0_PLUS_60.to_string()))]),
         };
         assert!(
@@ -90596,6 +100053,7 @@ mod tests {
             HashMap::from([("a.txt".to_string(), (5120, Some(T0_PLUS_60.to_string())))]);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([("a.txt".to_string(), (5120, T0.to_string()))]),
         };
         let estimate = |snapshot| {
@@ -91798,6 +101256,25 @@ mod tests {
             url_to_provider_config("webdavs://user:test@cloud.example.com/dav", &cli).unwrap();
         assert_eq!(config.provider_type, ProviderType::WebDav);
         assert!(config.host.starts_with("https://"));
+        // The dav/davs aliases ride the same launch table and land on the
+        // same http/https WebDAV arms.
+        for scheme in ["dav", "webdav", "http"] {
+            let (config, _path) =
+                url_to_provider_config(&format!("{scheme}://cloud.example.com/dav"), &cli).unwrap();
+            assert_eq!(config.provider_type, ProviderType::WebDav);
+            assert!(config.host.starts_with("http://"), "{scheme}");
+        }
+        for scheme in ["davs", "webdavs", "https"] {
+            let (config, _path) =
+                url_to_provider_config(&format!("{scheme}://cloud.example.com/dav"), &cli).unwrap();
+            assert_eq!(config.provider_type, ProviderType::WebDav);
+            assert!(config.host.starts_with("https://"), "{scheme}");
+        }
+        // https on a nonstandard port keeps the port in the base URL.
+        let (config, _path) =
+            url_to_provider_config("davs://cloud.example.com:8443/dav/", &cli).unwrap();
+        assert_eq!(config.provider_type, ProviderType::WebDav);
+        assert_eq!(config.host, "https://cloud.example.com:8443/dav/");
     }
 
     #[test]
@@ -91944,6 +101421,8 @@ mod tests {
                 host: "nas.example.net".to_string(),
                 port: 2200,
                 username: "nasuser".to_string(),
+                profile_login: None,
+                destination: None,
             }
         );
     }
@@ -92022,6 +101501,8 @@ mod tests {
                 host: "sftp.example.com".to_string(),
                 port: 22022,
                 username: "alice".to_string(),
+                profile_login: None,
+                destination: None,
             }
         );
     }
@@ -96312,6 +105793,16 @@ mod tests {
         /// relative path is listed under it, as FTP, SFTP and the cloud
         /// providers that keep a current folder resolve one.
         cwd: Option<String>,
+        /// Unfinished uploads `list_abandoned_uploads` answers with: `None`
+        /// is the trait default (no such concept), `Some(Err)` a refused
+        /// listing.
+        abandoned: Option<Result<Vec<ftp_client_gui_lib::providers::AbandonedUpload>, String>>,
+        /// Upload ids whose cancel is refused.
+        abandoned_cancel_refused: std::collections::HashSet<String>,
+        /// Every upload id `cancel_abandoned_upload` was called with.
+        abandoned_cancel_attempts: Arc<Mutex<Vec<String>>>,
+        /// Every folder `list_abandoned_uploads` was asked for.
+        abandoned_listed: Arc<Mutex<Vec<String>>>,
     }
 
     impl MemTreeProvider {
@@ -96357,6 +105848,28 @@ mod tests {
     impl StorageProvider for MemTreeProvider {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+        async fn list_abandoned_uploads(
+            &mut self,
+            path: &str,
+        ) -> Result<Option<Vec<ftp_client_gui_lib::providers::AbandonedUpload>>, ProviderError>
+        {
+            self.abandoned_listed.lock().unwrap().push(path.to_string());
+            match &self.abandoned {
+                None => Ok(None),
+                Some(Ok(list)) => Ok(Some(list.clone())),
+                Some(Err(e)) => Err(ProviderError::PermissionDenied(e.clone())),
+            }
+        }
+        async fn cancel_abandoned_upload(&mut self, id: &str) -> Result<(), ProviderError> {
+            self.abandoned_cancel_attempts
+                .lock()
+                .unwrap()
+                .push(id.to_string());
+            if self.abandoned_cancel_refused.contains(id) {
+                return Err(ProviderError::PermissionDenied(id.to_string()));
+            }
+            Ok(())
         }
         fn provider_type(&self) -> ProviderType {
             self.kind.unwrap_or(ProviderType::Sftp)
@@ -96928,6 +106441,7 @@ mod tests {
                 captured
                     .scope(pget_segmented_download(
                         "memory://",
+                        &planned_root(),
                         "/f.bin",
                         &target,
                         4,
@@ -97414,6 +106928,7 @@ mod tests {
                     .expect("test runtime")
                     .block_on(warnings.scope(pget_segmented_download(
                         "s3://test-bucket",
+                        &planned_root(),
                         "/file.bin",
                         &target,
                         4,
@@ -97430,6 +106945,153 @@ mod tests {
         tokio::task::spawn_blocking(move || run.join().expect("pget thread"))
             .await
             .expect("join the pget thread")
+    }
+
+    /// The base a scan connection of the test seam opens: the root, and no
+    /// destination digest.
+    fn planned_root() -> CliBase {
+        CliBase::with_start_folder("/", None)
+    }
+
+    /// [`pget_against`] with the scan having opened `planned` and every
+    /// connection the pget dials, numbered from 0, reporting the destination
+    /// `destination_of(n)`.
+    async fn pget_against_planned(
+        provider: ftp_client_gui_lib::providers::s3::S3Provider,
+        size: u64,
+        target: String,
+        planned: CliBase,
+        destination_of: fn(usize) -> Option<String>,
+    ) -> i32 {
+        let run = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(move || {
+                TEST_PROVIDER_FACTORY.with(|slot| {
+                    let dialled = std::cell::Cell::new(0usize);
+                    *slot.borrow_mut() = Some(std::rc::Rc::new(move || {
+                        let n = dialled.get();
+                        dialled.set(n + 1);
+                        TEST_CONNECT_DESTINATION
+                            .with(|slot| *slot.borrow_mut() = destination_of(n));
+                        Box::new(provider.clone()) as Box<dyn StorageProvider>
+                    }));
+                });
+                let cli = quiet_cli();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(pget_segmented_download(
+                        "s3://test-bucket",
+                        &planned,
+                        "/file.bin",
+                        &target,
+                        4,
+                        size,
+                        &cli,
+                        OutputFormat::Text,
+                        Arc::new(AtomicBool::new(false)),
+                        None,
+                        Some(LISTED_TIME),
+                    ))
+            })
+            .expect("spawn the pget thread");
+        tokio::task::spawn_blocking(move || run.join().expect("pget thread"))
+            .await
+            .expect("join the pget thread")
+    }
+
+    /// Owner decision 4: every connection a segmented download opens is on the
+    /// destination the scan approved. Control: connections that open it
+    /// download the file. Against a destination that is another one from the
+    /// first connection (the source check, then every window), nothing is read
+    /// and nothing is published. When the scan's destination holds for the
+    /// source check and the four windows and changes for the connections that
+    /// come after (the second reading, the single-stream fallback), the
+    /// windows' file is not published either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pget_opens_every_connection_on_the_planned_destination() {
+        let size = 8 * 1024 * 1024 + 31;
+        let planned = || planned_root().with_destination(Some("d1:planned".to_string()));
+        // Control: every connection opens the planned destination.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |_| Some("d1:planned".to_string()),
+        )
+        .await;
+        assert_eq!(code, 0, "the planned destination downloads");
+        assert_eq!(std::fs::read(&out).unwrap(), fixture.body);
+
+        // Another destination from the first connection on.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |_| Some("d1:other".to_string()),
+        )
+        .await;
+        assert_eq!(
+            code, 4,
+            "refused, not downloaded from the other destination"
+        );
+        assert!(!out.exists(), "nothing is published");
+        assert_eq!(fixture.heads.load(Ordering::SeqCst), 0, "nothing was read");
+        assert_eq!(fixture.whole_gets.load(Ordering::SeqCst), 0);
+
+        // The destination changes after the check and the four windows.
+        let fixture = super::hashsum_digest_tests::range_hash_fixture(size, 0, 4).await;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("f.bin");
+        let code = pget_against_planned(
+            fixture.provider.clone(),
+            size as u64,
+            out.to_string_lossy().into_owned(),
+            planned(),
+            |n| Some(if n < 5 { "d1:planned" } else { "d1:other" }.to_string()),
+        )
+        .await;
+        assert_ne!(code, 0, "the later connections are refused");
+        assert!(
+            !out.exists(),
+            "a file read for the other destination is not published"
+        );
+    }
+
+    /// The class, by source: no connection of a segmented download dials
+    /// without the base the scan opened.
+    #[test]
+    fn no_pget_connection_dials_without_the_planned_base() {
+        const SOURCE: &str = include_str!("aeroftp_cli.rs");
+        let start = SOURCE
+            .find("async fn pget_segmented_download(")
+            .expect("pget_segmented_download");
+        let single = start
+            + SOURCE[start..]
+                .find("async fn pget_fallback_single(")
+                .expect("pget_fallback_single");
+        let end = single
+            + SOURCE[single..]
+                .find("\n}\n")
+                .expect("the end of the fallback");
+        let pget = &SOURCE[start..end];
+        let bare = format!("{}{}", "create_and_connect(", "url, cli, format)");
+        assert!(!pget.contains(&bare), "a pget connection dials unplanned");
+        assert_eq!(
+            pget.matches("create_and_connect_on_base(url, cli, format, planned)")
+                .count(),
+            5,
+            "source check, windows, content check, second reading, single stream"
+        );
     }
 
     /// pget against a server that refuses If-Match on an object that did not
@@ -97993,6 +107655,7 @@ mod tests {
         let code = interrupted_after_a_moment(|cancelled| async move {
             pget_fallback_single(
                 "memory://",
+                &planned_root(),
                 "/f.bin",
                 local.as_str(),
                 &cli,
@@ -98135,6 +107798,7 @@ mod tests {
                 let never = AtomicBool::new(false);
                 pget_fallback_single(
                     "memory://",
+                    &planned_root(),
                     "/f.bin",
                     local.as_str(),
                     &cli,
@@ -101688,6 +111352,37 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(st.dials, 2, "two attempts: {:?}", st.served);
     }
 
+    /// A recursive put queues the local tree in path order, whatever order the
+    /// filesystem lists the directory in, so the retry tests above see the
+    /// same queue on every machine. With one worker the queue is the upload
+    /// order. On a filesystem that already lists f1 to f5 in order this test
+    /// passes without the sort: the order it pins is the product's, not proof
+    /// that every host shuffles.
+    #[test]
+    fn put_recursive_uploads_in_name_order() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, cli) = local_batch(&dir, 1);
+        let state = WorkerFake::state();
+        let code = run_on_fake(&state, || async {
+            cmd_put_recursive(
+                "memory://",
+                &local_dir,
+                Some("/root"),
+                false,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        });
+        let st = state.lock().unwrap();
+        assert_eq!(code, 0);
+        let order: Vec<&str> = st.served.iter().map(|(_, path)| path.as_str()).collect();
+        let expected: Vec<String> = (1..=5).map(|i| format!("/root/f{i}.txt")).collect();
+        assert_eq!(order, expected);
+    }
+
     /// Under `--immutable` a remote file of 0 bytes on a provider whose sizes
     /// are exact (here SFTP) is refused like any other size: it is what an
     /// upload cut between its create and its first write leaves. On a
@@ -103964,6 +113659,520 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// A remote with an empty `/root` and three unfinished uploads: one two
+    /// days old, one started a minute ago, one with no known start.
+    fn remote_with_abandoned_uploads() -> MemTreeProvider {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![
+            AbandonedUpload {
+                id: "old".to_string(),
+                path: "/root/old.bin".to_string(),
+                started_at_millis: Some(now - 48 * 3600 * 1000),
+            },
+            AbandonedUpload {
+                id: "recent".to_string(),
+                path: "/root/recent.bin".to_string(),
+                started_at_millis: Some(now - 60 * 1000),
+            },
+            AbandonedUpload {
+                id: "unknown".to_string(),
+                path: "/root/unknown.bin".to_string(),
+                started_at_millis: None,
+            },
+        ]));
+        remote
+    }
+
+    /// The refusal names the flags as the parser knows them: it said
+    /// `--exclude` for the global exclude, whose flag is `--exclude-global`.
+    #[test]
+    fn cleanup_refusal_names_flags_the_parser_knows() {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cmd = Cli::command();
+                for flag in CLEANUP_REFUSED_FLAGS {
+                    let long = flag.strip_prefix("--").expect("a long flag");
+                    let arg = cmd
+                        .get_arguments()
+                        .find(|a| a.get_long() == Some(long))
+                        .unwrap_or_else(|| panic!("{flag} is not a flag"));
+                    assert!(arg.is_global_set(), "{flag} is not global");
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `--include-from` / `--exclude-from` are read once, when the command
+    /// line is parsed, and the check and every reader use those lines. A
+    /// second read drained a pipe on the first, so the include list came back
+    /// empty and `rm -r --include-from /proc/self/fd/0` selected every file.
+    /// The files are deleted right after parsing, as a pipe is drained.
+    #[test]
+    fn a_pattern_file_is_read_once_when_the_command_line_is_parsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let include = dir.path().join("include.txt");
+        let exclude = dir.path().join("exclude.txt");
+        std::fs::write(&include, "*.log\n").unwrap();
+        std::fs::write(&exclude, "skip.log\n").unwrap();
+        let (include, exclude) = (
+            include.to_string_lossy().into_owned(),
+            exclude.to_string_lossy().into_owned(),
+        );
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn({
+                let (include, exclude) = (include.clone(), exclude.clone());
+                move || {
+                    Cli::try_parse_from([
+                        "aeroftp",
+                        "ls",
+                        "/x",
+                        "--include-from",
+                        &include,
+                        "--exclude-from",
+                        &exclude,
+                    ])
+                    .expect("parses")
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        std::fs::remove_file(&include).unwrap();
+        std::fs::remove_file(&exclude).unwrap();
+
+        assert_eq!(invalid_global_filter(&cli), None);
+        let filter = build_filter(&cli);
+        assert!(filter("a.log", 1, None));
+        assert!(!filter("a.txt", 1, None));
+        assert!(!filter("skip.log", 1, None));
+        let excludes =
+            sync_effective_exclude_patterns(&cli, &[], false, OutputFormat::Text).unwrap();
+        assert_eq!(excludes, vec!["skip.log".to_string()]);
+
+        // Read now that the file is gone: the error is kept for the check.
+        let unreadable = Cli {
+            include_from: Some(PatternFile::read(&include)),
+            ..quiet_cli()
+        };
+        let error = invalid_global_filter(&unreadable).expect("refused");
+        assert!(error.starts_with("invalid --include-from: "), "{error}");
+    }
+
+    /// The case the second read broke: `--include-from` naming a pipe. The
+    /// writer writes once; a second read of the FIFO finds no writer and
+    /// blocks, which the bounded wait below turns into a failure. The piped
+    /// list is followed down to the `rm -r` plan: what it deletes.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_list_from_a_pipe_keeps_its_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("patterns");
+        // The mkfifo tool, not libc::mkfifo: no unsafe block in a test.
+        let made = std::process::Command::new("mkfifo")
+            .arg("-m")
+            .arg("600")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo failed: {made}");
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || std::fs::write(fifo, "*.log\n").unwrap())
+        };
+        let path = fifo.to_string_lossy().into_owned();
+        let cli = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                Cli::try_parse_from(["aeroftp", "ls", "/x", "--include-from", &path])
+                    .expect("parses")
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        writer.join().unwrap();
+
+        // A reader that opens the FIFO again blocks: give it a bounded wait
+        // and a clear failure instead of a hung test.
+        let (done, verdict) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let filter = build_filter(&cli);
+            // The plan `rm -r --include-from <pipe>` deletes from: the files
+            // the piped list names, and nothing it leaves out.
+            let remote = MemTreeProvider {
+                stat_listed: true,
+                mutable: true,
+                ..MemTreeProvider::tree(&[("a.log", 1), ("a.txt", 1), ("sub/b.log", 1)])
+            };
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let mut provider: Box<dyn StorageProvider> = Box::new(remote);
+            let rm_filter = RmFilter::new(&cli, "/root");
+            let code = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_filtered_rm(
+                    &mut provider,
+                    "/root",
+                    true,
+                    false,
+                    &rm_filter,
+                    &cli,
+                    OutputFormat::Json,
+                ));
+            let mut deleted = deletes.lock().unwrap().clone();
+            deleted.sort();
+            let _ = done.send((
+                invalid_global_filter(&cli),
+                filter("a.log", 1, None),
+                filter("a.txt", 1, None),
+                code,
+                deleted,
+            ));
+        });
+        let (check, log_passes, txt_passes, code, deleted) = verdict
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a reader opened the pipe a second time and blocked");
+        assert_eq!(check, None);
+        assert!(log_passes);
+        assert!(!txt_passes);
+        assert_eq!(deleted, vec!["/root/a.log", "/root/sub/b.log"]);
+        assert_eq!(code, 0, "{deleted:?}");
+    }
+
+    /// `cleanup --min-age` is cleanup's own orphan threshold; clap copies it
+    /// into the global age filter too, so the refusal of global selection
+    /// flags must not fire on it.
+    #[test]
+    fn cleanup_min_age_is_its_own_flag_not_the_global_filter() {
+        // Clap builds the whole command tree: run it on a large stack, like
+        // the other parse tests.
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                let cli = Cli::try_parse_from([
+                    "aeroftp",
+                    "cleanup",
+                    "--profile",
+                    "P",
+                    "/x",
+                    "--min-age",
+                    "2h",
+                ])
+                .expect("parses");
+                // Clap fills the global `--min-age` with the same value, so
+                // the refusal below must not count it.
+                assert_eq!(cli.min_age.as_deref(), Some("2h"));
+                assert!(!cleanup_selection_flags(&cli));
+                match &cli.command {
+                    Commands::Cleanup { min_age, .. } => assert_eq!(min_age, "2h"),
+                    _ => panic!("cleanup did not parse as Cleanup"),
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `cleanup` refuses the global selection flags it never applied, before
+    /// it lists or cancels anything: an `--exclude` meant to protect a folder
+    /// protected nothing.
+    #[test]
+    fn cleanup_refuses_global_filters_and_cancels_nothing() {
+        let refused = [
+            Cli {
+                exclude_global: vec!["keep*".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                include: vec!["*.bin".to_string()],
+                ..quiet_cli()
+            },
+            Cli {
+                max_size: Some("1G".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                files_from: Some("/nonexistent/list.txt".to_string()),
+                ..quiet_cli()
+            },
+            Cli {
+                max_depth: Some(1),
+                ..quiet_cli()
+            },
+        ];
+        for cli in refused {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            let code = run_against_remote(remote, || async move {
+                cmd_cleanup(
+                    "memory://",
+                    "/root",
+                    true,
+                    "1h",
+                    "24h",
+                    &cli,
+                    OutputFormat::Json,
+                )
+                .await
+            });
+            assert_eq!(code, 5);
+            assert!(cancels.lock().unwrap().is_empty());
+        }
+    }
+
+    fn run_cleanup(remote: MemTreeProvider, force: bool, unfinished_min_age: &str) -> i32 {
+        let unfinished_min_age = unfinished_min_age.to_string();
+        run_against_remote(remote, || async move {
+            cmd_cleanup(
+                "memory://",
+                "/root",
+                force,
+                "1h",
+                &unfinished_min_age,
+                &quiet_cli(),
+                OutputFormat::Json,
+            )
+            .await
+        })
+    }
+
+    /// A dry run reports unfinished uploads and cancels none of them, even
+    /// with no `.aerotmp` orphan to report.
+    #[test]
+    fn cleanup_dry_run_cancels_no_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, false, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// With `--force` and no `.aerotmp` orphan, only the upload proven at least
+    /// `--unfinished-min-age` old is cancelled: the recent one and the one
+    /// with no start time may be transfers still running elsewhere.
+    #[test]
+    fn cleanup_force_cancels_only_the_stale_unfinished_upload() {
+        let remote = remote_with_abandoned_uploads();
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        let listed = Arc::clone(&remote.abandoned_listed);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert_eq!(*cancels.lock().unwrap(), ["old"]);
+        // The folder the user named is the one listed, not the root.
+        assert_eq!(*listed.lock().unwrap(), ["/root"]);
+    }
+
+    /// A fractional `--unfinished-min-age` rounds up: `0.9s` is one second, so
+    /// an upload that has just started is kept. Rounded down it was zero, and
+    /// `cleanup --force` cancelled the upload as soon as it began.
+    #[test]
+    fn cleanup_force_keeps_an_upload_younger_than_a_fractional_threshold() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(vec![AbandonedUpload {
+            id: "just-started".to_string(),
+            path: "/root/just-started.bin".to_string(),
+            started_at_millis: Some(now),
+        }]));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "0.9s"), 0);
+        let cancelled = cancels.lock().unwrap().clone();
+        assert!(cancelled.is_empty(), "cancelled {cancelled:?}");
+    }
+
+    /// A refused cancel makes the run partial, and the other eligible uploads
+    /// are still cancelled.
+    #[test]
+    fn cleanup_a_refused_cancel_makes_the_run_partial_and_the_rest_still_runs() {
+        let mut remote = remote_with_abandoned_uploads();
+        remote.abandoned_cancel_refused.insert("old".to_string());
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        // A one-second threshold makes "recent" eligible too.
+        assert_eq!(run_cleanup(remote, true, "1s"), 4);
+        assert_eq!(*cancels.lock().unwrap(), ["old", "recent"]);
+    }
+
+    /// A refused listing of unfinished uploads counts as a scan error: the
+    /// run is partial and nothing is cancelled.
+    #[test]
+    fn cleanup_a_refused_unfinished_listing_makes_the_run_partial() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Err("denied".to_string()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 4);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// A provider that lists no unfinished upload ends like one without the
+    /// concept: clean exit, nothing cancelled.
+    #[test]
+    fn cleanup_with_no_unfinished_upload_exits_clean() {
+        let mut remote = listed_remote(&[("/root", &[])], &[]);
+        remote.abandoned = Some(Ok(Vec::new()));
+        let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+        assert_eq!(run_cleanup(remote, true, "24h"), 0);
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    /// An invalid `--unfinished-min-age` (negative, infinite, not a number)
+    /// used to saturate to zero and make every upload eligible. It is now
+    /// refused before any remote call, so nothing is cancelled.
+    #[test]
+    fn cleanup_refuses_an_invalid_unfinished_min_age_and_cancels_nothing() {
+        for age in ["-1h", "inf", "NaN", "abc", "1e300y"] {
+            let remote = remote_with_abandoned_uploads();
+            let cancels = Arc::clone(&remote.abandoned_cancel_attempts);
+            assert_eq!(run_cleanup(remote, true, age), 5, "{age}");
+            assert!(cancels.lock().unwrap().is_empty(), "{age}");
+        }
+    }
+
+    /// A global filter that does not parse is refused before any command
+    /// runs: `build_filter` would drop it and widen what the command touches.
+    #[test]
+    fn an_invalid_global_filter_is_refused_not_dropped() {
+        assert_eq!(invalid_global_filter(&test_cli()), None);
+        let valid = Cli {
+            min_age: Some("1h".to_string()),
+            max_age: Some("7d".to_string()),
+            min_size: Some("1K".to_string()),
+            exclude_global: vec!["*.tmp".to_string()],
+            ..test_cli()
+        };
+        assert_eq!(invalid_global_filter(&valid), None);
+        let refused = [
+            Cli {
+                max_age: Some("-1d".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                min_age: Some("abc".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                max_size: Some("lots".to_string()),
+                ..test_cli()
+            },
+            Cli {
+                exclude_global: vec!["[".to_string()],
+                ..test_cli()
+            },
+            Cli {
+                include: vec!["a[".to_string()],
+                ..test_cli()
+            },
+        ];
+        for cli in &refused {
+            assert!(invalid_global_filter(cli).is_some());
+        }
+
+        // Pattern files: a readable file of valid globs passes; a bad line
+        // or an unreadable file is refused, never skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let good = file("good.txt", "# keep\n*.log\n\nbackup/**\n");
+        let bad = file("bad.txt", "*.log\nbackup[\n");
+        let empty = file("empty.txt", "# nothing here\n\n");
+        let missing = dir.path().join("missing.txt").to_str().unwrap().to_string();
+        let with_files = |include_from: Option<&str>, exclude_from: Option<&str>| Cli {
+            include_from: include_from.map(PatternFile::read),
+            exclude_from: exclude_from.map(PatternFile::read),
+            ..test_cli()
+        };
+        assert_eq!(
+            invalid_global_filter(&with_files(Some(&good), Some(&good))),
+            None
+        );
+        // An empty exclude list excludes nothing, which is safe.
+        assert_eq!(invalid_global_filter(&with_files(None, Some(&empty))), None);
+        for cli in [
+            with_files(None, Some(&bad)),
+            with_files(Some(&bad), None),
+            with_files(None, Some(&missing)),
+            with_files(Some(&missing), None),
+            with_files(Some(&empty), None),
+        ] {
+            assert!(
+                invalid_global_filter(&cli).is_some(),
+                "{:?} {:?}",
+                cli.include_from,
+                cli.exclude_from
+            );
+        }
+    }
+
+    /// `rm -rf --max-age=-1d` used to reach `build_filter`, where `.ok()`
+    /// dropped the age and the command deleted every older file. The command
+    /// stops first: exit 5, and the tree is not touched.
+    #[test]
+    fn rm_rf_with_an_invalid_max_age_deletes_nothing() {
+        let remote = MemTreeProvider {
+            mutable: true,
+            stat_listed: true,
+            ..MemTreeProvider::tree(&[("old.log", 4)])
+        };
+        let deletes = Arc::clone(&remote.delete_attempts);
+        let code = run_against_remote(remote, || async {
+            let cli = Cli::try_parse_from([
+                "aeroftp",
+                "rm",
+                "-rf",
+                "--max-age=-1d",
+                "memory://bucket",
+                "/root",
+            ])
+            .expect("rm -rf --max-age=-1d parses");
+            assert_eq!(cli.max_age.as_deref(), Some("-1d"));
+            let (url, path, recursive, force, dry_run) = match &cli.command {
+                Commands::Rm {
+                    url,
+                    path,
+                    recursive,
+                    force,
+                    dry_run,
+                } => (url.clone(), path.clone(), *recursive, *force, *dry_run),
+                _ => panic!("rm -rf did not parse as rm"),
+            };
+            assert!(recursive && force && !dry_run);
+            cmd_rm(
+                &url,
+                &path,
+                recursive,
+                force,
+                dry_run,
+                &cli,
+                OutputFormat::Json,
+            )
+            .await
+        });
+        let deleted = deletes.lock().expect("delete log").clone();
+        assert_eq!(code, 5, "{deleted:?}");
+        assert!(deleted.is_empty(), "{deleted:?}");
+    }
+
+    /// `parse_age_filter` refuses what used to saturate silently.
+    #[test]
+    fn parse_age_filter_refuses_negative_non_finite_and_oversized_ages() {
+        assert_eq!(parse_age_filter("2h"), Ok(7200));
+        assert_eq!(parse_age_filter("0"), Ok(0));
+        // A fractional age rounds up, never down to a smaller threshold.
+        assert_eq!(parse_age_filter("0.5s"), Ok(1));
+        assert_eq!(parse_age_filter("0.0001h"), Ok(1));
+        assert_eq!(parse_age_filter("1.5s"), Ok(2));
+        for bad in ["-1h", "-0.5d", "inf", "NaN", "1e300y"] {
+            assert!(parse_age_filter(bad).is_err(), "{bad}");
+        }
+    }
+
     /// `cleanup` walked the same root twice on the same listings and deleted
     /// each orphan once per pass; it deletes it once now.
     #[test]
@@ -103994,6 +114203,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root/",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104043,6 +114253,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104081,6 +114292,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "/root",
                 true,
                 "1h",
+                "24h",
                 &quiet_cli(),
                 OutputFormat::Json,
             )
@@ -104088,6 +114300,70 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         });
         assert_eq!(*deletes.lock().unwrap(), ["/root/x.aerotmp"]);
         assert_eq!(code, 4, "the orphan it refused makes the run partial");
+    }
+
+    /// The cleanup report's age label: the largest whole unit for a known
+    /// start, "unknown age" when the provider did not say.
+    #[test]
+    fn abandoned_upload_age_label_formats_known_and_unknown_ages() {
+        let now = 1_800_000_000_000i64;
+        assert_eq!(abandoned_upload_age_label(None, now), "unknown age");
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - (3 * 86_400 + 5 * 3_600) * 1000), now),
+            "3d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 26 * 3_600_000), now),
+            "1d"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 20 * 3_600_000), now),
+            "20h"
+        );
+        assert_eq!(
+            abandoned_upload_age_label(Some(now - 45 * 60_000), now),
+            "45m"
+        );
+        assert_eq!(abandoned_upload_age_label(Some(now - 12_000), now), "12s");
+        // A start in the future clamps to zero rather than going negative.
+        assert_eq!(abandoned_upload_age_label(Some(now + 60_000), now), "0s");
+    }
+
+    /// The `abandoned_*` JSON fragment counts every upload and the eligible
+    /// ones, lists one entry per upload, and carries the cancel tallies only
+    /// on a real run.
+    #[test]
+    fn abandoned_uploads_json_reports_counts_entries_and_cancel_tallies() {
+        use ftp_client_gui_lib::providers::AbandonedUpload;
+        let entries = vec![
+            (
+                AbandonedUpload {
+                    id: "a".into(),
+                    path: "/x".into(),
+                    started_at_millis: Some(1),
+                },
+                true,
+            ),
+            (
+                AbandonedUpload {
+                    id: "b".into(),
+                    path: "/y".into(),
+                    started_at_millis: None,
+                },
+                false,
+            ),
+        ];
+        let dry = abandoned_uploads_json(&entries, 86_400, None);
+        assert_eq!(dry["abandoned_uploads"], 2);
+        assert_eq!(dry["abandoned_stale"], 1);
+        assert_eq!(dry["abandoned_min_age_secs"], 86_400);
+        assert_eq!(dry["abandoned_files"][0]["path"], "/x");
+        assert_eq!(dry["abandoned_files"][0]["eligible"], true);
+        assert_eq!(dry["abandoned_files"][1]["eligible"], false);
+        assert!(dry.get("abandoned_cancelled").is_none());
+        let real = abandoned_uploads_json(&entries, 86_400, Some((1, 1)));
+        assert_eq!(real["abandoned_cancelled"], 1);
+        assert_eq!(real["abandoned_cancel_errors"], 1);
     }
 
     /// `rmdirs` followed a folder spelled `/` out of its root, then removed an
@@ -107764,6 +118040,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         fixture.local_file("b.txt", 1);
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -107931,6 +118208,312 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         }
     }
 
+    /// Review on #1712 (CR13 round 2, #22): bisync history belongs to the
+    /// destination that recorded it. History recorded for another destination
+    /// is no history here, and neither is a snapshot with no recorded
+    /// destination (an older CLI wrote it, `dav` folder or not): no name of a
+    /// folder is read. The same destination keeps its history (control), and
+    /// a run at another one does not carry the old entries into its snapshot.
+    #[test]
+    fn bisync_history_of_another_destination_is_not_history() {
+        let fixture = FilesFromFixture::new();
+        let local = fixture.local();
+        let x = vec![(
+            "x.txt".to_string(),
+            3,
+            Some("2021-06-01T12:00:00".to_string()),
+        )];
+        save_bisync_snapshot_at_destination(
+            &local,
+            &x,
+            &x,
+            &settled_all(&x),
+            None,
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("d1:one"),
+        );
+        // Control: the same destination keeps its history.
+        let same = load_bisync_snapshot_for_destination(&local, Some("d1:one")).expect("same");
+        assert!(same.files.contains_key("x.txt"));
+        // Another destination, and a run that recorded none: no history.
+        assert!(load_bisync_snapshot_for_destination(&local, Some("d1:two")).is_none());
+        assert!(load_bisync_snapshot_for_destination(&local, None).is_none());
+        // A run at the other destination, listing only y.txt, does not keep
+        // x.txt (an unlisted entry of the first destination).
+        let y = vec![(
+            "y.txt".to_string(),
+            4,
+            Some("2021-06-02T12:00:00".to_string()),
+        )];
+        let listed = std::collections::HashSet::from(["y.txt".to_string()]);
+        save_bisync_snapshot_at_destination(
+            &local,
+            &y,
+            &y,
+            &settled_all(&y),
+            Some(&listed),
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("d1:two"),
+        );
+        let saved = load_bisync_snapshot(&local).expect("the snapshot is saved");
+        assert_eq!(saved.destination.as_deref(), Some("d1:two"));
+        assert!(
+            !saved.files.contains_key("x.txt"),
+            "the old destination's entry"
+        );
+        assert!(saved.files.contains_key("y.txt"));
+        // A snapshot with no recorded destination, in either shape an older
+        // CLI wrote (with and without its folder), is history for none, a
+        // `dav` folder or not.
+        let path = Path::new(&local).join(BISYNC_SNAPSHOT_FILE);
+        for legacy in [
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]}}"#,
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]},"root":"/dav/"}"#,
+            r#"{"synced_at":"2020-01-01T00:00:00Z","files":{"z.txt":[1,""]},"root":"/"}"#,
+        ] {
+            std::fs::write(&path, legacy).expect("write the snapshot");
+            for destination in ["d1:one", "d1:two"] {
+                assert!(
+                    load_bisync_snapshot_for_destination(&local, Some(destination)).is_none(),
+                    "{legacy} read as history for {destination}"
+                );
+            }
+        }
+        // The merge of a save validates it too: the legacy entry z.txt is not
+        // carried into the snapshot of a run at any destination.
+        let listed = std::collections::HashSet::from(["y.txt".to_string()]);
+        save_bisync_snapshot_at_destination(
+            &local,
+            &y,
+            &y,
+            &settled_all(&y),
+            Some(&listed),
+            &ftp_client_gui_lib::sync_core::ScanBound::default(),
+            &[],
+            Some("d1:one"),
+        );
+        let saved = load_bisync_snapshot(&local).expect("the snapshot is saved");
+        assert!(!saved.files.contains_key("z.txt"));
+    }
+
+    /// The destination of a run is the opened one and the resolved remote
+    /// folder: another remote folder, another opened destination and a
+    /// connection with no digest are told apart, and a trailing slash is not
+    /// a folder. The digest carries neither the folder nor the opened value.
+    #[test]
+    fn bisync_destination_names_the_opened_destination_and_the_resolved_remote() {
+        let opened = |digest: &str| {
+            CliBase::with_start_folder("/", None).with_destination(Some(digest.to_string()))
+        };
+        let at = |digest: &str, remote: &str| bisync_destination(&opened(digest), remote);
+        let one = at("d1:a", "/srv/one").expect("a digest");
+        assert!(one.starts_with("d1:"), "{one}");
+        assert!(!one.contains("srv") && !one.contains("d1:a"), "{one}");
+        assert_eq!(Some(one.clone()), at("d1:a", "/srv/one/"));
+        assert_ne!(Some(one.clone()), at("d1:a", "/srv/two"));
+        assert_ne!(Some(one.clone()), at("d1:b", "/srv/one"));
+        assert_eq!(at("d1:a", "/"), at("d1:a", ""));
+        assert_eq!(
+            bisync_destination(&CliBase::with_start_folder("/", None), "/srv/one"),
+            None
+        );
+    }
+
+    /// What a connection opened is part of its base: two with the same path
+    /// and another destination are two bases (CR13 round 2, #21).
+    #[test]
+    fn a_cli_base_with_another_destination_is_another_base() {
+        let base = |digest: Option<&str>| {
+            CliBase::with_start_folder("/", None).with_destination(digest.map(str::to_string))
+        };
+        assert_eq!(base(Some("d1:a")), base(Some("d1:a")));
+        assert_ne!(base(Some("d1:a")), base(Some("d1:b")));
+        assert_ne!(base(Some("d1:a")), base(None));
+        assert_eq!(base(None), base(None));
+    }
+
+    /// The destination a connection opened is its configuration, the settled
+    /// base and the overlay applied: another collection of one host, another
+    /// base, another overlay each change it; a password, a trailing slash and
+    /// a secret option do not; nothing of the configuration shows in it.
+    #[test]
+    fn an_opened_destination_names_collection_base_and_overlay() {
+        let config = |collection: &str, base: &str| ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: "http://127.0.0.1".to_string(),
+            port: Some(8080),
+            username: Some("alice".to_string()),
+            password: Some("pw-one".to_string()),
+            initial_path: Some(base.to_string()),
+            extra: HashMap::from([("base_path".to_string(), collection.to_string())]),
+        };
+        let overlay = |scope: &str| serde_json::json!({"kind": "rclone-crypt", "scope": scope});
+        let of =
+            |c: &ProviderConfig, o: Option<&serde_json::Value>| opened_destination(c, o, false);
+        let first = of(&config("/A", "/"), None).expect("a digest");
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/B", "/"), None),
+            "collection"
+        );
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/A", "/dav/"), None),
+            "base"
+        );
+        assert_eq!(
+            of(&config("/A", "/dav"), None),
+            of(&config("/A", "/dav/"), None),
+            "a trailing slash of the base"
+        );
+        let (one, two) = (overlay("/enc"), overlay("/other"));
+        assert_ne!(
+            Some(first.clone()),
+            of(&config("/A", "/"), Some(&one)),
+            "overlay"
+        );
+        assert_ne!(
+            of(&config("/A", "/"), Some(&one)),
+            of(&config("/A", "/"), Some(&two)),
+            "overlay scope"
+        );
+        let mut other_password = config("/A", "/");
+        other_password.password = Some("pw-two".to_string());
+        assert_eq!(Some(first.clone()), of(&other_password, None), "a password");
+        for leak in ["127.0.0.1", "alice", "pw-one", "/A"] {
+            assert!(!first.contains(leak), "{leak} shows in {first}");
+        }
+        // A configuration that opens nothing names no destination.
+        let mut none = config("/A", "/");
+        none.host = "2001:db8::1".to_string();
+        assert_eq!(of(&none, None), None);
+    }
+
+    /// `sync --direction both --delete` against `remote` (a tree under
+    /// `/root`), on a connection the test seam reports as opening
+    /// `destination`, for the remote folder `remote_path`.
+    fn bisync_at(
+        remote: MemTreeProvider,
+        local: &str,
+        remote_path: &'static str,
+        destination: &'static str,
+        dry_run: bool,
+        cli: &Cli,
+    ) -> SyncCycleStats {
+        run_against_remote(remote, move || {
+            TEST_CONNECT_DESTINATION
+                .with(|slot| *slot.borrow_mut() = Some(destination.to_string()));
+            cmd_sync(
+                "memory://",
+                local,
+                remote_path,
+                "both",
+                dry_run,
+                true,
+                &[],
+                None,
+                0,
+                false,
+                Some("1000"),
+                None,
+                "",
+                false,
+                None,
+                None,
+                None,
+                NEWER_WINS,
+                false,
+                cli,
+                OutputFormat::Json,
+                Arc::new(AtomicBool::new(false)),
+                None,
+                false,
+            )
+        })
+    }
+
+    /// Review on #1712 (CR13 round 2, #22), through the real `cmd_sync`: a
+    /// first run records x.txt as synced, x.txt is removed locally, and a
+    /// second run with `--delete` finds it only on the remote. On the same
+    /// destination and remote folder the removal is propagated (control: one
+    /// remote delete); on another destination of the same base, another
+    /// remote folder of the same destination, or after a history an older CLI
+    /// wrote, the run initializes its baseline and recovers the file (one
+    /// download, no delete).
+    #[test]
+    fn bisync_deletes_only_on_the_destination_that_recorded_the_history() {
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+        let tree = || {
+            let mut remote = MemTreeProvider::tree(&[("one/x.txt", 3), ("two/x.txt", 3)]);
+            remote.precision = Some(None);
+            remote
+        };
+        // (case, second run's destination, second run's remote folder,
+        // whether the history is the one the first run recorded)
+        let cases: [(&str, &'static str, &'static str, bool); 3] = [
+            ("same destination and folder", "d1:one", "/root/one", true),
+            (
+                "another collection, same base",
+                "d1:two",
+                "/root/one",
+                false,
+            ),
+            (
+                "another folder, same destination",
+                "d1:one",
+                "/root/two",
+                false,
+            ),
+        ];
+        for (case, destination, folder, deletes) in cases {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            fixture.local_file("x.txt", 3);
+            let first = bisync_at(tree(), &local, "/root/one", "d1:one", false, &cli);
+            assert_eq!(first.exit_code, 0, "{case}: the first run");
+            let history = load_bisync_snapshot(&local).expect("the first run saves");
+            assert!(history.files.contains_key("x.txt"), "{case}");
+            assert!(history.destination.is_some(), "{case}");
+            std::fs::remove_file(Path::new(&local).join("x.txt")).expect("remove locally");
+            let second = bisync_at(tree(), &local, folder, destination, true, &cli);
+            assert_eq!(second.exit_code, 0, "{case}: the second run");
+            let expected = if deletes { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (second.deleted, second.downloaded),
+                expected,
+                "{case}: (deleted, downloaded)"
+            );
+        }
+        // A history an older CLI wrote, in the two shapes it wrote: the same
+        // destination as far as anyone can tell, and still no proof of one.
+        for legacy in [
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}}}}"#
+            ),
+            format!(
+                r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"x.txt":[3,"{FIXTURE_MTIME}"]}},"root":"/root/one"}}"#
+            ),
+        ] {
+            let fixture = FilesFromFixture::new();
+            let local = fixture.local();
+            std::fs::write(Path::new(&local).join(BISYNC_SNAPSHOT_FILE), &legacy)
+                .expect("write the snapshot");
+            let stats = bisync_at(tree(), &local, "/root/one", "d1:one", true, &cli);
+            assert_eq!(stats.exit_code, 0, "{legacy}");
+            assert_eq!(
+                (stats.deleted, stats.downloaded),
+                (0, 1),
+                "{legacy}: the legacy history is recovered, not read as a deletion"
+            );
+        }
+    }
+
     /// A `--files-from` run of `--direction both` saw only the listed paths,
     /// so the snapshot it saves rewrites only those and keeps the previous
     /// entries for every other path. A run without a list still replaces the
@@ -107941,6 +118524,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = fixture.local();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("b.txt".to_string(), (2, FIXTURE_MTIME.to_string())),
@@ -108004,6 +118588,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -108063,6 +118648,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -108170,6 +118756,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("gone.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("old.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -108221,6 +118808,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let local = dir.path().to_string_lossy().into_owned();
         let previous = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([("open.txt".to_string(), (1, FIXTURE_MTIME.to_string()))]),
         };
         let scanned = vec![("open.txt".to_string(), 2, Some(FIXTURE_MTIME.to_string()))];
@@ -110001,6 +120589,7 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         let fixture = fixture_with_a_real_link_dir();
         let snapshot = BisyncSnapshot {
             synced_at: "2020-01-01T00:00:00Z".to_string(),
+            destination: None,
             files: HashMap::from([
                 ("a.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
                 ("link/x.txt".to_string(), (1, FIXTURE_MTIME.to_string())),
@@ -112390,5 +122979,31 @@ mod get_slash_key_tests {
         let mut user_buf = Vec::new();
         write_windows_mapped_share_channel(&mut user_buf, "Z:", "127.0.0.1:54321", false);
         assert!(user_buf.is_empty());
+    }
+
+    #[test]
+    fn interrupted_upload_message_preserves_unconfirmed_finish_guidance() {
+        let fallback = "the upload did not finish; the remote file may be incomplete";
+        let unconfirmed = ProviderError::TransferFailed(format!(
+            "{} the finish was in flight when the transfer stopped: refresh the destination and check whether the file exists before trying again",
+            ftp_client_gui_lib::providers::APPLIED_UNCONFIRMED
+        ));
+        let kept = super::interrupted_upload_message(&unconfirmed, false, fallback);
+        assert!(
+            kept.contains("refresh the destination and check whether the file exists"),
+            "{kept}"
+        );
+        assert_ne!(kept, fallback);
+
+        let before_finish = interrupted_by_user();
+        let direct_in_flight = super::interrupted_upload_message(&before_finish, true, fallback);
+        assert!(
+            direct_in_flight.contains("refresh the destination and check whether the file exists"),
+            "{direct_in_flight}"
+        );
+        assert_ne!(direct_in_flight, fallback);
+
+        let generic = super::interrupted_upload_message(&before_finish, false, fallback);
+        assert_eq!(generic, fallback);
     }
 }

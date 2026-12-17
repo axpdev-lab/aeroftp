@@ -33,6 +33,24 @@ $view.Execute()
 $product = $view.Fetch().StringData(1)
 $view.Close()
 $catalog = Get-Content -Raw (Join-Path $PSScriptRoot '..\src-tauri\installer\association-registry.json') | ConvertFrom-Json
+$urlSchemes = Get-Content -Raw (Join-Path $PSScriptRoot '..\src-tauri\installer\url-schemes.json') | ConvertFrom-Json
+# URL registration is unconditional (HKLM, per the MSI generator contract):
+# present even when both file features are off, removed at uninstall.
+$urlExe = Join-Path $installDir 'aeroftp.exe'
+$urlCommand = '"' + $urlExe + '" --url-handler "%1"'
+$urlValues = @(
+    @{ Key = 'Software\Classes\AeroFTP.Url'; Name = ''; Value = 'AeroFTP URL Handler' },
+    @{ Key = 'Software\Classes\AeroFTP.Url'; Name = 'URL Protocol'; Value = '' },
+    @{ Key = 'Software\Classes\AeroFTP.Url\DefaultIcon'; Name = ''; Value = '"' + $urlExe + '",0' },
+    @{ Key = 'Software\Classes\AeroFTP.Url\shell\open'; Name = ''; Value = 'Open with AeroFTP' },
+    @{ Key = 'Software\Classes\AeroFTP.Url\shell\open\command'; Name = ''; Value = $urlCommand },
+    @{ Key = 'Software\AeroFTP\UrlCapabilities'; Name = 'ApplicationName'; Value = 'AeroFTP Links' },
+    @{ Key = 'Software\AeroFTP\UrlCapabilities'; Name = 'ApplicationDescription'; Value = 'Open remote file transfer links in AeroFTP.' },
+    @{ Key = 'Software\RegisteredApplications'; Name = 'AeroFTP Links'; Value = 'Software\AeroFTP\UrlCapabilities' }
+)
+foreach ($scheme in $urlSchemes) {
+    $urlValues += @{ Key = 'Software\AeroFTP\UrlCapabilities\URLAssociations'; Name = [string]$scheme; Value = 'AeroFTP.Url' }
+}
 $ownedFeature = 'AeroFTPOwnedAssociations'
 $archiveFeature = 'AeroFTPArchiveAssociations'
 # Same-hive foreign fixture, never a default or a protected UserChoice.
@@ -74,16 +92,69 @@ function Assert-State([string]$Label, [bool]$Owned, [bool]$Archives) {
             } elseif ($null -ne $actual) { throw "$Label retained disabled catalog value: $($value.key) [$($value.name)]" }
         } finally { if ($key) { $key.Dispose() } }
     }
+    Assert-UrlRegistration $Label
+    Assert-SchemeCommandsUnchanged $Label
     Assert-Foreign
-    [pscustomobject]@{ Label = $Label; Product = $product; InstallDir = $installDir; Owned = $ownedState; Archives = $archiveState } |
+    [pscustomobject]@{ Label = $Label; Product = $product; InstallDir = $installDir; Owned = $ownedState; Archives = $archiveState; UrlSchemes = @($urlSchemes) } |
         ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence ($Label + '.json'))
-    Write-Output "PASS $Label (owned=$ownedState archives=$archiveState, full catalog, mandatory binaries, space path)"
+    Write-Output "PASS $Label (owned=$ownedState archives=$archiveState, full catalog, URL registration, mandatory binaries, space path)"
 }
 function Assert-Foreign {
     $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($foreignPath)
     try { if (-not $key -or $key.GetValue($foreignName) -ne 'keep') { throw 'MSI removed a foreign shared value.' } }
     finally { if ($key) { $key.Dispose() } }
 }
+function Get-RegistryValueInfo($BaseKey, [string]$KeyPath, [string]$Name) {
+    # Read-only lookup: the subkey is opened without write access.
+    $key = $BaseKey.OpenSubKey($KeyPath, $false)
+    try {
+        if (-not $key) { return [pscustomobject]@{ Exists = $false; Value = $null } }
+        try { $null = $key.GetValueKind($Name) } catch { return [pscustomobject]@{ Exists = $false; Value = $null } }
+        return [pscustomobject]@{ Exists = $true; Value = $key.GetValue($Name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) }
+    } finally { if ($key) { $key.Dispose() } }
+}
+function Assert-UrlRegistration([string]$Label) {
+    foreach ($value in $urlValues) {
+        $info = Get-RegistryValueInfo ([Microsoft.Win32.Registry]::LocalMachine) $value.Key $value.Name
+        if (-not $info.Exists -or $info.Value -cne $value.Value) { throw "$Label missing/wrong URL registration value: $($value.Key) [$($value.Name)]" }
+    }
+}
+function Assert-UrlRegistrationRemoved {
+    foreach ($value in $urlValues) {
+        $info = Get-RegistryValueInfo ([Microsoft.Win32.Registry]::LocalMachine) $value.Key $value.Name
+        if ($info.Exists) { throw "Uninstall retained URL registration value: $($value.Key) [$($value.Name)]" }
+    }
+}
+function Get-SchemeCommandSnapshot {
+    # Read-only before/after snapshot of existing scheme open commands and
+    # user defaults. The installer must add its own ProgID only and never
+    # modify these.
+    $snapshot = @()
+    foreach ($scheme in $urlSchemes) {
+        $targets = @(
+            @{ Hive = 'HKLM'; Base = [Microsoft.Win32.Registry]::LocalMachine; Key = "Software\Classes\$scheme\shell\open\command"; Name = '' },
+            @{ Hive = 'HKCU'; Base = [Microsoft.Win32.Registry]::CurrentUser; Key = "Software\Classes\$scheme\shell\open\command"; Name = '' },
+            @{ Hive = 'HKCU'; Base = [Microsoft.Win32.Registry]::CurrentUser; Key = "Software\Microsoft\Windows\Shell\Associations\UrlAssociations\$scheme\UserChoice"; Name = 'ProgId' }
+        )
+        foreach ($target in $targets) {
+            $info = Get-RegistryValueInfo $target.Base $target.Key $target.Name
+            $snapshot += [pscustomobject]@{ Hive = $target.Hive; Key = $target.Key; Name = $target.Name; Exists = $info.Exists; Value = $info.Value }
+        }
+    }
+    return $snapshot
+}
+function Assert-SchemeCommandsUnchanged([string]$Label) {
+    $after = Get-SchemeCommandSnapshot
+    if ($after.Count -ne $schemeCommandsBefore.Count) { throw "$Label changed the scheme command snapshot size" }
+    for ($i = 0; $i -lt $after.Count; $i++) {
+        $before = $schemeCommandsBefore[$i]
+        $current = $after[$i]
+        if ($before.Exists -ne $current.Exists -or $before.Value -cne $current.Value) {
+            throw "$Label changed an existing scheme open command or user default: $($current.Hive) $($current.Key) [$($current.Name)]"
+        }
+    }
+}
+$schemeCommandsBefore = Get-SchemeCommandSnapshot
 try {
     Invoke-Msi 'fresh-noassoc' ('/i "' + $MsiPath + '" AEROFTP_NOASSOC=1 INSTALLDIR="' + $installDir + '"')
     Assert-State 'fresh-noassoc' $false $false
@@ -105,6 +176,8 @@ try {
     try {
         if ($installer.ProductState($product) -eq 5) {
             Invoke-Msi 'uninstall' ('/x ' + $product)
+            Assert-UrlRegistrationRemoved
+            Assert-SchemeCommandsUnchanged 'uninstall'
             Assert-Foreign
             if (Test-Path -LiteralPath (Join-Path $installDir 'aeroftp.exe')) { throw 'MSI uninstall retained the application.' }
         }
@@ -113,4 +186,4 @@ try {
         if ($key) { $key.DeleteValue($foreignName, $false); $key.Dispose() }
     }
 }
-Write-Output 'PASS native MSI NOASSOC, independent maintenance, common component lifetime and uninstall'
+Write-Output 'PASS native MSI NOASSOC, independent maintenance, common component lifetime, URL registration with both file features off, and uninstall'

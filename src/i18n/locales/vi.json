@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} cần thông tin đăng nhập đã lưu",
             "signInNeedsProfile": "{provider} đăng nhập bằng cơ chế ủy quyền riêng trên trình duyệt, mà liên kết không thể mang theo. Hãy thêm và ủy quyền tài khoản trong Máy chủ của tôi, rồi mở {scheme}://<tên hồ sơ>/thư mục/.",
             "signInNameTheProfile": "Có nhiều tài khoản {provider} đã được lưu. Hãy nêu tên tài khoản cần mở: {scheme}://<tên hồ sơ>/thư mục/."
+        },
+        "urlHandlers": {
+            "title": "Liên kết giao thức",
+            "confirm": "Một ứng dụng khác muốn mở liên kết này",
+            "insecure": "Kết nối này có thể không được mã hóa",
+            "enabled": "Chấp nhận liên kết",
+            "saved": "Sử dụng thông tin đăng nhập đã lưu",
+            "makeDefault": "Đặt làm mặc định",
+            "enableFirst": "Hãy bật \"Chấp nhận liên kết\" trước để đặt AeroFTP làm mặc định",
+            "regionConflict": "Máy chủ ở vùng {hostRegion}, nhưng liên kết yêu cầu vùng {region}"
         }
     }
 }

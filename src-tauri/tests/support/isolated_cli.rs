@@ -62,6 +62,10 @@ pub fn command(source: &Path, root: &Path) -> Command {
     command
         .env("AEROFTP_MASTER_PASSWORD", "isolated CLI test vault")
         .env_remove("AEROFTP_MACHINE")
+        // A developer's overlay password must not reach a test child: the
+        // children assert the variable is unset, and a test that needs the
+        // fallback sets it explicitly after this launcher.
+        .env_remove("AEROFTP_CRYPT_OVERLAY_PASSWORD")
         .env_remove("RUST_LOG");
     command
 }

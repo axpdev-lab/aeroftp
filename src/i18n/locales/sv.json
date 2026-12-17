@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} behöver sin sparade inloggning",
             "signInNeedsProfile": "{provider} loggar in via sin egen webbläsarbehörighet, som en länk inte kan bära. Lägg till och auktorisera kontot i Mina servrar och öppna sedan {scheme}://<profilnamn>/mapp/.",
             "signInNameTheProfile": "Flera {provider}-konton är sparade. Ange vilket som ska öppnas: {scheme}://<profilnamn>/mapp/."
+        },
+        "urlHandlers": {
+            "title": "Protokolllänkar",
+            "confirm": "En annan app vill öppna den här länken",
+            "insecure": "Den här anslutningen är kanske inte krypterad",
+            "enabled": "Acceptera länkar",
+            "saved": "Använd sparade inloggningsuppgifter",
+            "makeDefault": "Gör till standard",
+            "enableFirst": "Aktivera \"Acceptera länkar\" först för att göra AeroFTP till standard",
+            "regionConflict": "Värden finns i regionen {hostRegion}, men länken begär regionen {region}"
         }
     }
 }

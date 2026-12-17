@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} memerlukan log masuk yang disimpan",
             "signInNeedsProfile": "{provider} log masuk melalui kebenaran pelayarnya sendiri, yang tidak boleh dibawa oleh pautan. Tambah dan benarkan akaun dalam Pelayan Saya, kemudian buka {scheme}://<nama profil>/folder/.",
             "signInNameTheProfile": "Beberapa akaun {provider} disimpan. Namakan yang hendak dibuka: {scheme}://<nama profil>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Pautan protokol",
+            "confirm": "Aplikasi lain ingin membuka pautan ini",
+            "insecure": "Sambungan ini mungkin tidak disulitkan",
+            "enabled": "Terima pautan",
+            "saved": "Gunakan kelayakan yang disimpan",
+            "makeDefault": "Tetapkan sebagai lalai",
+            "enableFirst": "Hidupkan \"Terima pautan\" terlebih dahulu untuk menetapkan AeroFTP sebagai lalai",
+            "regionConflict": "Hos berada di rantau {hostRegion}, tetapi pautan meminta rantau {region}"
         }
     }
 }

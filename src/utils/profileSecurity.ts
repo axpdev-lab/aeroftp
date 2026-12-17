@@ -11,6 +11,7 @@
 
 import table from '../shared/profile-security-relaxations.json';
 import { connectionManifest, connectionProtocol, getConnectionPreset } from '../providers/connectionManifest';
+import { rustTrim } from './rustText';
 
 interface RelaxationRule {
     key: string;
@@ -90,6 +91,46 @@ const endpointHost = (endpoint: string): string | undefined => {
     } catch {
         return undefined;
     }
+};
+
+/**
+ * Whether `value` for option `key` is one the table calls relaxed, the test a
+ * preset default has to pass before it is applied off the preset's address.
+ * Mirrors the Rust `profile_security::is_relaxed_value`.
+ */
+export const isRelaxedValue = (key: string, value: unknown): boolean =>
+    rules.some(rule => spellings(rule).includes(key) && rule.unsafe.some(u => matches(value, u)));
+
+/**
+ * Whether a saved profile's preset defaults may be applied when its
+ * connection is built (`profile_connection_extra`): the profile names no
+ * preset of its protocol, or every address it names (its host and its
+ * `options.endpoint`) stays on this machine or is the preset's own host (its
+ * `server` or `endpoint` default). Mirrors the Rust
+ * `profile_security::preset_owns_profile_address`.
+ */
+export const presetOwnsProfileAddress = (profile: {
+    protocol?: string | null;
+    providerId?: string | null;
+    host?: string | null;
+    options?: object | null;
+}): boolean => {
+    const preset = profile.providerId ? getConnectionPreset(profile.providerId) : undefined;
+    const token = profile.protocol ? (connectionProtocol(profile.protocol)?.token ?? profile.protocol) : undefined;
+    if (!preset || (token !== undefined && preset.protocol !== token)) return true;
+    const defaults = preset.defaults as Record<string, unknown>;
+    const own = ['server', 'endpoint']
+        .map(key => defaults[key])
+        .filter((value): value is string => typeof value === 'string')
+        .map(endpointHost)
+        .filter((host): host is string => host !== undefined);
+    const options = (profile.options ?? {}) as Record<string, unknown>;
+    return [profile.host, typeof options.endpoint === 'string' ? options.endpoint : undefined]
+        .filter((address): address is string => typeof address === 'string')
+        // `str::trim`, as the Rust `profile_addresses` reads them.
+        .map(address => rustTrim(address))
+        .filter(address => address !== '')
+        .every(address => endpointStaysOnThisMachine(address) || own.includes(endpointHost(address) ?? '\0'));
 };
 
 /**

@@ -2154,7 +2154,7 @@
             "discover4shared": "15 GB मुफ्त स्टोरेज के साथ फ़ाइल होस्टिंग (OAuth 1.0)",
             "discoverCloudMe": "WebDAV के साथ स्वीडिश क्लाउड स्टोरेज (3 GB मुफ्त)",
             "discoverDriveHQ": "एंटरप्राइज़ क्लाउड स्टोरेज और फ़ाइल शेयरिंग",
-            "discoverFelicloud": "Felicloud (10 GB मुफ्त, Nextcloud-आधारित, EU/GDPR)",
+            "discoverFelicloud": "Felicloud (10 GB मुफ़्त, Nextcloud-आधारित, EU/GDPR)",
             "discoverJianguoyun": "WebDAV के साथ लोकप्रिय चीनी क्लाउड स्टोरेज (3 GB मुफ्त)",
             "discoverInfiniCloud": "WebDAV के साथ जापानी क्लाउड स्टोरेज (25 GB मुफ्त)",
             "discoverSeafile": "WebDAV के साथ ओपन-सोर्स स्व-होस्टेड क्लाउड स्टोरेज",
@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} को अपना सहेजा हुआ साइन-इन चाहिए",
             "signInNeedsProfile": "{provider} अपने ब्राउज़र प्राधिकरण के ज़रिए साइन इन करता है, जिसे लिंक साथ नहीं ले जा सकता। मेरे सर्वर में खाता जोड़ें और अधिकृत करें, फिर {scheme}://<प्रोफ़ाइल नाम>/फ़ोल्डर/ खोलें।",
             "signInNameTheProfile": "{provider} के कई खाते सहेजे गए हैं। जिसे खोलना है उसका नाम बताएँ: {scheme}://<प्रोफ़ाइल नाम>/फ़ोल्डर/।"
+        },
+        "urlHandlers": {
+            "title": "प्रोटोकॉल लिंक",
+            "confirm": "कोई अन्य ऐप इस लिंक को खोलना चाहता है",
+            "insecure": "यह कनेक्शन संभवतः एन्क्रिप्टेड नहीं है",
+            "enabled": "लिंक स्वीकार करें",
+            "saved": "सहेजे गए क्रेडेंशियल उपयोग करें",
+            "makeDefault": "डिफ़ॉल्ट बनाएं",
+            "enableFirst": "AeroFTP को डिफ़ॉल्ट बनाने के लिए पहले \"लिंक स्वीकार करें\" चालू करें",
+            "regionConflict": "होस्ट {hostRegion} क्षेत्र में है, लेकिन लिंक {region} क्षेत्र मांग रहा है"
         }
     }
 }
