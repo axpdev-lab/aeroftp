@@ -5,6 +5,115 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.2.9] - 2026-12-17
+
+### Open Links from Your System, Large kDrive Uploads and Stronger Account Isolation
+
+AeroFTP 4.2.9 lets your operating system hand `ftp`, `sftp`, `scp`, WebDAV and `s3` links straight to AeroFTP, adds File > Connect to URL, uploads large files to kDrive in verified chunks, and copies whole folders on S3, pCloud and every other provider. Under the hood each account on a shared computer now keeps its own tokens and keys, the AeroAgent Git tools no longer let a repository's own configuration run commands, SSH negotiates post-quantum key exchange with more servers, and eleven translations were reviewed entry by entry.
+
+The complete change record, one row per change with its pull request, is in the [4.2.9 release tracker](https://github.com/axpdev-lab/aeroftp/discussions/1626).
+
+#### What changes for you
+
+**In the app**
+
+- **Links open in AeroFTP.** Settings > File associations lists `ftp`, `ftps`, `sftp`, `scp`, `webdav`, `dav` and `s3` with their current handler and a Make default action. A link clicked in a browser or another app shows where it will connect and which saved profile it matches, and connects only after you confirm (@Cruaier, #1738).
+- **File > Connect to URL (`Ctrl+L`)** opens any supported URL with scheme suggestions, and can save it to My Servers. A new link button in My Servers does the same. An AWS S3 URL is matched to the saved profile it belongs to (@kazucata, @Cruaier, #1629).
+- **Folders copy where they used to fail.** S3 copies a folder server-side instead of answering "Path not found", pCloud copies by folder id and publishes the copy only when complete, and providers with no native folder copy copy file by file (@Cruaier, #1633).
+- **kDrive uploads files over 64 MiB in chunks,** each checked against kDrive's own hash, and kDrive profiles move to and from rclone 1.76.0 or newer.
+- **New and improved services:** a Coritan S3 preset, a Murena WebDAV preset, OpenStack Swift listed in Add Service with its own icon, Puter sign-in with an account name and an API token, and Jianguoyun opening its real top-level `dav` folder. Cloudflare R2 Fetch buckets tells you when the Account ID is missing or the token is limited to one bucket, and Tigris warns when its encryption setting is not applied.
+- **WebDAV connects to the port you typed** (`https://host:8443` no longer goes to 443), and an upload that hits a plan limit stops at once with a clear message instead of retrying.
+- **Share links carry the password and expiry you asked for,** or no link is issued. Nextcloud now sends the chosen password.
+- **The lock screen keeps the keyboard.** Escape and Tab stay inside it, and wrong master passwords share one throttle across the app, the CLI and the MCP server, with a countdown (@ChronoNova5678, #1683).
+- **File > Quit and the tray Quit really exit,** even with close-to-tray on, after waiting for unsaved edits and active transfers.
+- **Encrypted folders tell you when an entry cannot be decrypted** instead of hiding it, and the AeroShare Inbox has a header button.
+- **My Servers refreshes as soon as an import finishes** and shows how many profiles were imported. Imports from FileZilla 3.72, WinSCP, PuTTY, Cyberduck, s3cmd and rclone keep more settings and say what they cannot keep.
+- **One error line per failed transfer, naming the real destination,** and the GUI log now keeps its history in rotated files instead of clearing itself at 40 KB.
+- **Translations:** eleven languages (Armenian, Georgian, Bengali, Hindi, Swahili, Serbian, Welsh, Lithuanian, Icelandic, Basque and Croatian) were reviewed entry by entry, with 4037 corrections, and eleven Add Service cards are no longer shown in English.
+
+**On the command line and for AI agents**
+
+- **On Backblaze B2, `cleanup --force` now also cancels unfinished large-file uploads** under the path that are at least `--unfinished-min-age` old (24 hours by default), from the CLI and the MCP server. An upload still running from another tool for longer than that would be cancelled too: raise the threshold for such buckets. When B2 refuses to list unfinished uploads, the run reports a partial result (exit code 4).
+- **A filter the CLI cannot read stops the command with exit code 5,** instead of widening what `rm` or `purge` would touch.
+- **`sync` and `bisync` stay on the destination they scanned,** and a bisync history from another destination starts a fresh baseline that deletes nothing.
+- **MCP `aeroftp_sync_tree` applies only what its preview showed,** and refuses an apply when the folder, server, login or encrypted-folder binding changed since the dry run.
+- **`put -r` uploads in path order** on every machine, and `crypt` commands act only on the profile they matched.
+- **Profile import warnings go to stderr,** keeping stdout clean for scripts, and a kDrive rclone export reports the remotes it skipped.
+- **`serve ftp` refuses a `PORT` to another host or below 1024,** and `SIZE` on a folder answers `550`.
+
+#### Added
+
+- **System link handler for `ftp`, `ftps`, `ftpes`, `sftp`, `scp`, `webdav`, `webdavs`, `dav`, `davs` and `s3`** on Linux (desktop entry, AppImage, deb, rpm, snap, Flatpak), Windows (NSIS, MSI, portable) and macOS. Links from the system go through a confirmation dialog that shows the destination, matched profile, start folder, endpoint and S3 region, and the connect fails closed if the profile changes, the app locks or a newer connect supersedes it (@Cruaier, #1738, #1739).
+- **File > Connect to URL** with scheme autocomplete, Save to My Servers, a draggable dialog and a My Servers shortcut; provider logos stay legible in light and dark themes (@kazucata, @Cruaier, #1629, #1735).
+- **kDrive chunked upload sessions** for files over 64 MiB, with each chunk and the finished file verified against kDrive's XXH3 (#1717), and **kDrive import and export with rclone 1.76.0+** (#1716).
+- **Coritan S3 and Murena WebDAV presets** (#1627, #1628).
+- **`cleanup --force` cancels unfinished Backblaze B2 large-file uploads**, never one with no start time (#1699).
+- **Encrypted folders report entries that do not decrypt:** a notice in the app, one warning per profile per run in the CLI, and `crypt_notice` in MCP (#1628).
+- **Connection forms can reset an edited endpoint** and show a wrong value while you type; a blank S3 endpoint shows the host a connect will use (#1639).
+- **Microsoft Store packaging groundwork:** package identity detection, AppData kept out of write virtualization, StartupTask autostart and Store-gated file associations. The Store package is not part of this release's downloads (#1652, #1674, #1679, #1686).
+
+#### Fixed
+
+- **S3 folders copy server-side** instead of failing with "Path not found" (@Cruaier, #1633, #1635), **folders copy file by file** where a provider has no native folder copy (#1640), and **pCloud copies folders by folder id** with an atomic staged publish (#1642).
+- **openSUSE is offered the `.rpm` update,** and the Linux update scripts work on minimal installs without `cmp` or `awk` (@Cruaier, #1632, #1634).
+- **WebDAV opens the port named in the server field** in the app, CLI, MCP, AeroCloud and AeroAgent, and storage totals count a WebDAV server once per port (#1712, #1718).
+- **WebDAV plan limits** (413, 507, and 403 with a size limit) stop the upload with a typed error instead of a retry loop (#1637).
+- **A live tab is reused only for the same server and login,** two S3 gateways on one host stay two servers, and quota and used-space scans describe the tab you are on (#1712).
+- **WebDAV single-file URLs are detected only from a complete answer,** so a folder is never opened as a single file (#1712).
+- **Jianguoyun opens a real top-level `dav` folder as the start folder,** and old Jianguoyun profiles open the account root (#1712, #1628).
+- **Puter signs in with the account name and an API token** and shows the 200 MB free plan. A Puter profile saved in 4.2.8 with the account password is refused by Puter: open it, paste an API token from Puter Settings > Account > API Token into the API token field, and save. The sign-in error says so. Profiles that already used a token keep working (#1639).
+- **Self-hosted GitLab named by localhost, an IP address or a port is reached,** instead of being read as a gitlab.com owner (#1607).
+- **Ranged reads on Azure Blob, Cloudinary and ImageKit stay bounded** when a server answers a range with the whole object (#1604).
+- **A version purge whose listing is denied deletes nothing,** and a Nextcloud chunked upload is bound to its destination (#1603).
+- **A multipart finish that may already have been sent is never aborted or retried blindly,** for every multipart provider, and a file replaced during a multipart upload is never committed (#1717, #1723).
+- **The rclone export keeps the stored S3 addressing style** for MinIO, Coritan and generic S3 (#1627).
+- **My Servers refreshes at once after an import** and shows the imported counts before the dialog closes (#1641).
+- **FileZilla 3.72 connection settings survive import and export,** and WinSCP, Dreamweaver, PuTTY, s3cmd, Cyberduck and rclone imports warn about proxy, active FTP and tunnel settings they cannot keep (#1612).
+- **AWS profile import and export stay bound to one account,** and STS session tokens survive discovery, import and Fetch buckets on an edited profile (#1613).
+- **Cloudflare R2 Fetch buckets** refuses an empty Account ID before any request and explains a bucket-scoped token's 403 (#1736).
+- **Escape and Tab stay inside the master-password lock screen,** and Escape closes only the topmost dialog (#1698, #1711, #1715).
+- **File and tray Quit exit** with close-to-tray on, wait for unsaved edits and transfers, and retry a stuck mount teardown; AeroCloud keeps KeepBoth copies when stopped mid-cycle (#1685).
+- **The AeroShare Inbox opens from a header button,** and AeroVault overlay sessions hold their busy lock through extract, add and copy (#1698).
+- **One failure line per transfer, naming the real destination,** with signed-URL credentials redacted in the log, queue and notifications (#1643).
+- **The GUI log rotates at 5 MiB into three dated archives** instead of deleting itself at 40 KB (#1684).
+- **Cloud Filter no longer breaks the AeroCloud folder on Windows;** only AeroFTP's own orphaned roots are healed (#1681).
+- **`notify` 9.0:** AeroCloud and `sync --watch` keep close-after-write events and handle a watcher that fails to start (#1668).
+- **SFTP moves to russh-sftp 4.0** with unchanged behavior: uploads to slow servers no longer time out and a capped download respects its cap (#1690).
+- **CLI `sync`, `bisync`, `get`, `put`, `pget` and `crypt` stay on the destination and profile they matched,** and `put -r` queues files in path order (#1712, #1737).
+- **Generic S3 and WebDAV icons match between My Servers and Add Service,** and OpenStack Swift has its own class, logo and catalog entry (#1649).
+- **Translations:** 4037 values corrected in eleven locales, three stale strings fixed in the other 35, Nextcloud provider descriptions aligned in seven, and eleven Add Service cards translated (#1677, #1678, #1694, #1707).
+
+#### Security
+
+- **Pre-tag commit audit: PASS.** The 83 commits since v4.2.8 were reviewed before this tag in five independent lanes. Four findings were fixed in this release: Ctrl+L on the lock screen could open Connect to URL behind it (`6a913aedf`), the GitHub local push refused ordinary repositories with per-repo commit signing, aliases or a shared include (`2c88b313a`, which also refuses config-based hooks), a Puter profile saved with a password got no hint about the API token (`8741af5b6`), and a CLI bisync repeated without a transport flag restarted its history (`e12cd8c35`). The full local pre-push gate passed after the fixes.
+- **AeroAgent Git tools and the GitHub local push no longer run code from a repository's own configuration.** Hooks, filters, external diff and textconv helpers, fsmonitor, lazy promisor fetches and alias or protocol overrides are disabled; staging refuses files with an active filter; the push target is resolved as Git resolves it and cannot be redirected by a config edit; push failures report fixed categories with no raw transport output. Global identity, SSH and credential settings keep working (#1719).
+- **Each account on a shared computer keeps its own secrets.** OAuth tokens, saved profiles, keystore backups, bridge imports and exports and Filen API keys are bound to the account that owns them, and copies left in the shared vault by older versions move to their account on update (#1575, #1722).
+- **Saved profiles connect without their password reaching the page.** Rust reads the saved password, a connect never reads another account's password, and a password being saved stays hidden until its publish finishes (#1705, #1706).
+- **Launch URL saves never redirect an existing profile;** target, start folder, branch and S3 region mismatches create a new profile instead (#1720).
+- **Post-quantum SSH key exchange with more servers:** `sntrup761x25519-sha512` is offered after ML-KEM, so servers that offer it but not ML-KEM (OpenSSH 9.0 to 9.8 by default) negotiate a post-quantum hybrid instead of plain curve25519; servers that offer neither keep curve25519, ML-DSA hybrid host keys are accepted, and AeroRsync pins the same host key as the SFTP session (#1702).
+- **AeroRsync delta downloads are bounded and verified:** an unverified trailer or skip is an error and the SSH exit status is checked (#1667).
+- **Share links never drop a requested password or expiry,** and share URLs stay out of the log (#1644).
+- **Exported lftp, restic and Duplicacy scripts are quoted safely,** SSH config imports validate jump hosts, ports and `Include`, and profile imports never echo a credential (#1612, #1638).
+- **Process signals cannot reach a process group,** a half-written vault lock is not taken over, and every `unsafe` block is documented, with three unsound spots fixed (`daemon stop`, the Linux MTP upload and a Windows rename buffer) (#1703, #1724).
+- **Terminal scrollback is no longer stored in plain text** in local storage (#1698).
+- **Released `.rpm` packages are signed with the project's OpenPGP key,** and the update helper imports the key before installing (#1647). Fedora 45 refuses a signed package whose key it does not have, and the 4.2.8 updater does not import it: on Fedora 45, run `sudo rpm --import https://raw.githubusercontent.com/axpdev-lab/aeroftp/main/src-tauri/resources/RPM-GPG-KEY-aeroftp.asc` once before Install & Restart, or install the 4.2.9 `.rpm` by hand. Later updates import the key themselves. AppImage bundled libraries are verified through signed Ubuntu indexes (#1714).
+- **Advisory updates in this release:** russh 0.66.1 (GHSA-x27v-4rm5-89m6, GHSA-x28r-6p66-v6mv), serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650), p521 0.14.1 (RUSTSEC-2026-0662), curve25519-dalek 5.1.0 (RUSTSEC-2026-0620), `url` 2.5.9 in peer-l0 (RUSTSEC-2026-0592), `cross-spawn` 7.1.2 in the build tooling, and `pin-project-lite` 0.2.19 replacing a yanked release (#1630, #1650, #1665, #1680, #1687, #1692, #1710).
+- **Further compatible dependency updates** across Rust, npm and Actions, including rustls 0.23.48, libunftp 0.27, vite, jsdom and react-virtuoso (#1664, #1676, #1687, #1733).
+
+#### Changed
+
+- **Unreachable code removed:** about 700 lines of Rust, unused frontend modules and exports, 460 unused translation keys, `react-window` and five unused images, with no change to what a user runs (#1693, #1694, #1695).
+- **Vulnerability reports earn advisory credit, not payment,** as `SECURITY.md` now states (#1682).
+- **Build and CI:** AppImage source archiving survives Launchpad outages, CI lints the Linux MTP backend, i18n and license scripts run on native Node, and tests isolate their data folder on every OS (#1697, #1700, #1708, #1709, #1713, #1721, #1734).
+
+#### Thank you
+
+Thank you to everyone who uses AeroFTP, at home or at work, and to the people who reported problems, proposed features and tested fixes for this release. Your reports decide what gets fixed next.
+
+#### Contributors
+
+[<img src="https://github.com/Cruaier.png?size=48" width="48" height="48" alt="@Cruaier" />](https://github.com/Cruaier) [<img src="https://github.com/kazucata.png?size=48" width="48" height="48" alt="@kazucata" />](https://github.com/kazucata) [<img src="https://github.com/ChronoNova5678.png?size=48" width="48" height="48" alt="@ChronoNova5678" />](https://github.com/ChronoNova5678)
+
 ## [4.2.8] - 2026-11-24
 
 ### Direct Launch Links, New Cloud Presets, File Versions and Safer Sessions
