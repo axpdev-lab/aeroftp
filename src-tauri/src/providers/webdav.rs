@@ -6658,7 +6658,8 @@ impl StorageProvider for WebDavProvider {
                             );
                             self.digest_auth = None;
                             Err(ProviderError::AuthenticationFailed(
-                                "Invalid credentials".to_string(),
+                                rejected_credentials_message(self.config.provider_id.as_deref())
+                                    .to_string(),
                             ))
                         }
                         status => {
@@ -6671,12 +6672,13 @@ impl StorageProvider for WebDavProvider {
                     }
                 } else {
                     Err(ProviderError::AuthenticationFailed(
-                        "Invalid credentials".to_string(),
+                        rejected_credentials_message(self.config.provider_id.as_deref())
+                            .to_string(),
                     ))
                 }
             }
             StatusCode::FORBIDDEN => Err(ProviderError::AuthenticationFailed(
-                "Invalid credentials".to_string(),
+                rejected_credentials_message(self.config.provider_id.as_deref()).to_string(),
             )),
             StatusCode::METHOD_NOT_ALLOWED => {
                 tracing::debug!("[WebDAV] PROPFIND / returned 405, trying well-known WebDAV paths");
@@ -8960,8 +8962,34 @@ fn reason_says_storage_full(reason: &str) -> bool {
 /// valid for both also drops the PROPFIND that picked between them.
 const MOVE_DEPTH: &str = "infinity";
 
+/// What a connect says when the server refuses the credentials. Puter takes
+/// an API token only since 4.2.9, while the 4.2.8 form asked for the account
+/// password: a profile saved then is refused with a plain 401, so the message
+/// names the token and where to create it instead of "Invalid credentials".
+fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
+    if provider_id == Some("puter-webdav") {
+        "Puter refused the sign-in. Puter now signs in with an API token, not your password: create one in Puter under Settings > Account > API Token and paste it into the API token field"
+    } else {
+        "Invalid credentials"
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn puter_rejected_credentials_name_the_api_token() {
+        let puter = super::rejected_credentials_message(Some("puter-webdav"));
+        assert!(puter.contains("API token") && puter.contains("Settings > Account > API Token"));
+        assert_eq!(
+            super::rejected_credentials_message(Some("nextcloud")),
+            "Invalid credentials"
+        );
+        assert_eq!(
+            super::rejected_credentials_message(None),
+            "Invalid credentials"
+        );
+    }
     #[tokio::test]
     async fn probe_contract_webdav_does_not_erase_an_auth_failure() {
         const UNAUTHORIZED: &str =
