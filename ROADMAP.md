@@ -78,6 +78,8 @@ Every roadmap item at a glance; the lanes below carry the full detail.
 
 ### 🟢 Just Shipped
 
+- **Open links from your system, Connect to URL and post-quantum SSH** (v4.2.9). The operating system can hand `ftp`, `sftp`, `scp`, WebDAV and `s3` links to AeroFTP, which connects only after a confirmation; File > Connect to URL (`Ctrl+L`) opens any supported address and can save it to My Servers; SFTP negotiates a post-quantum key exchange with OpenSSH 9.x and 10.x; Coritan and Murena join Add Service and OpenStack Swift gets its own card; kDrive uploads large files in verified chunks and works with the rclone bridge; each account on a shared computer keeps its secrets in its own partition; `.rpm` packages are signed. See [CHANGELOG.md](CHANGELOG.md).
+- **v4.2.5 through v4.2.8** brought safer sync and faster Proton transfers, SCP support, network trust and object integrity, direct launch links, the Puter, LifetimeCloud and Neon presets, and file versions on Nextcloud and MEGA. See [CHANGELOG.md](CHANGELOG.md).
 - **Native Proton Drive, headless profiles and bounded CLI bulk** (v4.2.4). The native browser-authenticated provider and official CLI mode are distinct paths. Profile authorization is available to CLI/MCP clients; bulk support is explicit and preserves per-file outcomes. See [the CLI guide](docs/CLI-GUIDE.md), [bulk-transfer contract](docs/PROVIDER-BULK-TRANSFERS.md) and [CHANGELOG](CHANGELOG.md).
 - **v4.2.1 through v4.2.3** brought Twake Drive and new presets, the AeroAgent 1.5/1.6/1.7 foundations, MCP client and read-only workers, checked writes, resumable ranges and FTP SITE commands. The [AeroAgent roadmap](docs/AEROAGENT-ROADMAP.md) separates delivered work from remaining 2.0 proposals.
 

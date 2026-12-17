@@ -335,4 +335,4 @@ snapcraft release aeroftp <revision> stable
 
 ---
 
-*Last updated: 2026-10-26; release reference v4.2.5*
+*Last updated: 2026-12-17; release reference v4.2.9*
