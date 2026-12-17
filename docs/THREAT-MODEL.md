@@ -3,7 +3,7 @@
 > _Last updated: 2026-12-17_
 >
 > Documentation reference: AeroFTP v4.2.9
-> Reviewed: 2026-10-26 (source inspection, not a new penetration test); the v4.2.9 boundaries (OS links, Git repository configuration) added 2026-12-17
+> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test)
 > Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
 > Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
@@ -132,6 +132,7 @@ working.
 | S-02 | Rogue MCP client | External process connects to MCP server | MCP server accepts only stdin/stdout (no network). Rate limiting per category (1200/400/100 req/min, ReadOnly/Mutative/Destructive) | MCP trusts any process that can write to stdin |
 | S-03 | SFTP host key spoofing | MITM on first connection | TOFU dialog with SHA-256 fingerprint display. Known hosts persistence | First-connection trust (TOFU model) |
 | S-04 | OAuth token replay | Stolen access token reused | Tokens wrapped in SecretString, vault-encrypted. Refresh tokens rotated | Token valid until expiry |
+| S-05 | Recorded SSH session decrypted later | Traffic captured today, broken by a future quantum computer | Post-quantum hybrid key exchange: `mlkem768x25519-sha256` (OpenSSH 9.9 and later, the default since 10.0) and, from v4.2.9, sntrup761 as `sntrup761x25519-sha512` (OpenSSH 9.9 and later) and `sntrup761x25519-sha512@openssh.com` (the name earlier OpenSSH releases use, their default from 9.0 to 9.8). Hybrid ML-DSA host keys accepted. This covers SFTP, SCP and the AeroRsync delta login over russh | A server that offers no hybrid negotiates a classical exchange (Curve25519, or NIST ECDH when that is all it offers). A single delta transfer for a key-file profile runs over libssh2, with libssh2's own key exchange list and Ed25519, ECDSA and RSA SHA-2 host keys only |
 
 ### T - Tampering
 
@@ -143,6 +144,8 @@ working.
 | T-04 | Plugin tampering | Modified plugin script between install and execution | SHA-256 hash at install, verified before every execution. Env isolation | Plugin scripts have full shell access within user context |
 | T-05 | Sync journal tampering | Modified journal to skip/repeat files | HMAC-SHA512 journal integrity verification | Journal file writable by same user |
 | T-06 | Download file replacement | Interrupted download leaves partial file | Default downloads stage through `.aerotmp` and rename on completion; CLI `--inplace` writes directly to the final path | Temp file visible during transfer; interrupted `--inplace` downloads can leave the final file partial |
+| T-07 | Local file replaced during a multipart upload | A file swapped mid-upload for another of the same size and time | Every part is read from the file observed at the start; a swapped file is never committed. On providers that flag a finish as sent, a finish that may already have reached the server is reported as unconfirmed, never aborted or retried blindly (v4.2.9) | A change made before the upload starts is uploaded as the source. A rewrite in place that keeps both size and modification time is not detected, so parts may mix bytes of two versions. A resumed upload whose checkpoint was written by an earlier version, before checkpoints recorded the file identity, takes the current file's identity on resume, so a swap to a file of the same size and time across that upgrade is not detected either. On S3 a Complete reply lost after the request was sent is reported as a network failure, not as an unconfirmed finish: the batch path then attempts to abort the multipart upload, although the upload may already exist on the server |
+| T-08 | Command injection through an exported script | A profile name, host or path crafted to break out of an lftp, restic or Duplicacy export | Exports quote every value; SSH config imports validate jump hosts, ports and `Include` (v4.2.9) | A user who edits the exported script by hand takes over its quoting |
 
 ### R - Repudiation
 
@@ -161,6 +164,9 @@ working.
 | I-04 | Data exfiltration via JSON output | AI reads sensitive file, outputs via structured response | File content only accessible through approved tool calls. 512KB output limit per shell command. 256MB cap on `cat` | Approved tool calls can read any user-accessible file |
 | I-05 | MCP path traversal | MCP client requests files outside allowed scope | `validate_mcp_path()`: same validation as AI tools. Asset scope limited to `$HOME/**`, `$APPDATA/**`, `$TEMP/**` | Scope is still broad (entire home directory) |
 | I-06 | Credential leak via export | Server profile export includes passwords | Export warns about credential inclusion. Vault-encrypted backup format | User may export unencrypted JSON |
+| I-07 | Another account's token on a shared computer | An account with no token of its own falls back to a shared-vault token of the same name | From v4.2.9 private tokens (OAuth, Jottacloud chains, profile authorization state) of every account other than the first admin live in that account's partition only. On update, older tokens move there when no other account holds the same profile or the same token key; a key that waits for token tags (an account locked behind its passphrase) moves on a later pass. See [MULTI-USER.md](MULTI-USER.md) | The first admin keeps the pre-partition vault and its fallback. A token that was not moved stays in the shared vault, where the fallback still applies |
+| I-08 | Saved password exposed to the interface | A saved password passed to the web view to connect | From v4.2.9, for password profiles of the API providers that support it, the Rust side reads the saved password for a connect; the queue tells logins apart with a stamp that holds no secret, and a password being saved stays hidden until it is stored | A password typed into a connection form is entered in the interface. Saved SSH (SFTP, SCP) and InfiniCloud profiles, and protocols outside that set, still pass the saved password through the interface to connect |
+| I-09 | Share link weaker than requested | A provider drops a password or expiry silently | From v4.2.9 the providers covered by [#1644](https://github.com/axpdev-lab/aeroftp/pull/1644) issue a link with the requested restrictions or not at all, and keep share link URLs and sent values out of their logs | Drime receives the requested password and expiry but AeroFTP does not read back what Drime applied, and Drime writes the full share URL to the app log file (and to CLI output when verbose logging is on). Enforcement after issue is the provider's |
 
 ### D - Denial of Service
 
@@ -171,6 +177,8 @@ working.
 | D-03 | OOM via large file read | `cat` or `head` on multi-GB file | 256MB cap on `cat`, configurable `head -n N` | 256MB still large for memory |
 | D-04 | MCP rate flooding | Rapid MCP requests exhaust provider API limits | Token bucket rate limiter: 1200 read-only/400 mutative/100 destructive per minute | Limits are per-category, not per-provider |
 | D-05 | Fork bomb via shell_execute | AI sends `:(){ :\|:& };:` | Blocked by denylist pattern. 30s default timeout on shell_execute (capped at 120s). 512KB output limit | Timeout still allows 30s of resource consumption |
+| D-06 | Delete widened by an unreadable filter | A bad age, size, glob or filter file read as "no filter" by `rm` or `purge` | From v4.2.9 the CLI stops with exit code 5 before any effect | None known |
+| D-07 | Master password guessing through another path | Wrong guesses sent through the CLI, MCP or Settings instead of the lock screen | From v4.2.9 every master password check in an AeroFTP process (lock screen, Settings, CLI, MCP server) shares one throttle per vault: five wrong passwords, then a wait that starts at 30 seconds and doubles up to 15 minutes | The count lives in memory, so a new CLI process starts at zero; an offline attack on a copied `vault.key` is bounded by Argon2id only |
 
 ### E - Elevation of Privilege
 
@@ -309,4 +317,4 @@ AeroFTP's full audit history (every release round: auditors, methodology, grades
 
 ---
 
-*This threat model covers AeroFTP v4.2.5, including the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*
+*This threat model covers AeroFTP v4.2.9, including per-account token partitions, saved-profile connects resolved in Rust, the post-quantum SSH key exchange, the `aeroftp-cli vault` subcommand (v1/v2/v3), the `aeroftp-cli archive` plaintext `.aerozip` lane, the `aeroftp crypt` transparent overlay (AECR v3), the recursive used-storage scan (`df --scan`), and the AeroRsync operator environment overrides. Update when new attack surfaces are added (new providers, new AI tools, new CLI commands).*

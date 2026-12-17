@@ -243,4 +243,4 @@ way: an importer reads whatever connection types it recognizes in the file.)
 ---
 
 *This matrix tracks the shipped bridge code and is updated on every bridge change.
-Last reviewed for v4.2.5 (26 October 2026).*
+Last reviewed for v4.2.9 (17 December 2026).*

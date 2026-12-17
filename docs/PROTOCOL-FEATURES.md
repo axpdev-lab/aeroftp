@@ -159,6 +159,12 @@ WinSCP sessions map as WinSCP defines them: 0 is SCP, 1 is SFTP with the fallbac
 | **GitHub** | HTTPS | PAT / Device Flow (PEM keys vaulted, AES-256-GCM) | Universal Vault | TLS Certificate |
 | **Immich** | HTTPS | API Key (`x-api-key` header) | Universal Vault | TLS Certificate |
 
+#### SSH key exchange and host keys
+
+SFTP, SCP and the AeroRsync delta login over russh share one SSH algorithm policy. Key exchange prefers the post-quantum hybrids: `mlkem768x25519-sha256` first (OpenSSH 9.9 and later, the default since 10.0), then sntrup761 under both of its names, `sntrup761x25519-sha512` (offered by OpenSSH 9.9 and later) and `sntrup761x25519-sha512@openssh.com` (the name earlier OpenSSH releases use, and their default from 9.0 to 9.8), from v4.2.9; then classical Curve25519, then NIST ECDH (P-256, P-384 and P-521) for servers such as IBM Sterling File Gateway. A server that offers no hybrid connects over Curve25519 when it offers Curve25519, and over NIST ECDH when that is all it offers. A single delta transfer for a profile that signs in with a key file runs over libssh2 instead: it uses the same host-key preference as the russh path but libssh2's own key exchange list, so the hybrid preference above does not apply to it.
+
+The hybrid ML-DSA host and user keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384` are accepted from v4.2.9 on the russh paths, and `ssh-rsa` is offered last. The AeroRsync delta login offers a prefix of the SFTP host-key list, so it negotiates the host key the session already pinned, or finds no common algorithm and falls back to the classic transfer path. The libssh2 single-transfer leg offers Ed25519, ECDSA and RSA SHA-2 host keys only, so it never negotiates an ML-DSA host key.
+
 ### Security Features by Protocol
 
 > Tables below group OAuth providers (Google Drive · Dropbox · OneDrive · Box · pCloud · Zoho WorkDrive · Koofr · Jottacloud · Yandex Disk) under a single "OAuth Providers" column when the security semantics are identical. Protocols with distinctive semantics (E2E encryption, OAuth 1.0, etc.) keep dedicated columns.
@@ -808,6 +814,8 @@ All non-FTP providers receive periodic keep-alive pings to prevent connection ti
 - Swiss-hosted cloud storage (GDPR + FADP compliant)
 - Auth: Bearer API Token (generated from Infomaniak dashboard)
 - ID-based file system, cursor-based pagination, server-side copy
+- Files above 64 MiB upload through kDrive upload sessions (v4.2.9): numbered chunks, each receipt checked against kDrive's XXH3. A hash mismatch always fails the transfer. When kDrive's finish answer carries the mismatching hash, AeroFTP asks kDrive to move the file to the trash: a confirmed move trashes it with its earlier versions; if kDrive refuses, the file stays in the destination folder; if the outcome cannot be confirmed, the file may stay there too, and the error asks the user to check both the destination folder and the kDrive trash. When the finish answer carries no hash and the hash read afterwards does not match, the file is left in place with no trash request, because that hash may belong to a later version
+- Profiles import from and export to rclone 1.76.0 or newer (v4.2.9), see [BRIDGE-COMPATIBILITY.md](BRIDGE-COMPATIBILITY.md)
 - API: `https://api.infomaniak.com/`
 
 ### Koofr (v2.8.0)
@@ -934,9 +942,9 @@ and the model registry for current transport/model boundaries.
 | GPU Monitoring | N/A | N/A | N/A | N/A | N/A | **Yes** | N/A | N/A | N/A | N/A |
 | Model Family Templates | N/A | N/A | N/A | N/A | N/A | **8 families** | N/A | N/A | N/A | N/A |
 
-### AeroAgent tool surfaces (v4.2.5)
+### AeroAgent tool surfaces (v4.2.9)
 
-The GUI has 86 built-in tools (31 safe, 42 medium, 13 high), plus discovered
+The GUI has 86 built-in tools (30 safe, 43 medium, 13 high), plus discovered
 MCP/plugin/macro tools. The CLI agent has 39 tools. The native MCP server has
 78 callable names: 40 primary tools and 38 compatibility aliases. These are
 separate catalogs; a shared provider backend does not make them interchangeable.

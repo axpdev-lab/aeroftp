@@ -1,7 +1,7 @@
 # AeroFTP CLI - User Guide
 
 > **Binary**: `aeroftp-cli` (ships alongside the GUI)
-> **Version reference**: v4.2.5 - reviewed against the release preparation snapshot on 26 October 2026
+> **Version reference**: v4.2.9 - reviewed against the release snapshot on 17 December 2026
 > **License**: GPL-3.0
 
 ---
@@ -1170,7 +1170,7 @@ for tiny files, where fixed parity-shard floors dominate the nominal overhead.
 The sync-doctor estimate uses the same windowed geometry without generating
 parity and reports skipped-large and skipped-low-benefit candidates.
 
-In v4.2.5, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
+As of v4.2.9, CLI `sync --ec` generates sidecars after successful uploads; it does not automatically verify or repair downloaded files. The separate desktop sync repair path requires an expected SHA-256 from the scanned item and skips repair when that hash is unavailable; an S3 MD5 is not a SHA-256 authenticity anchor.
 
 For explicit recovery, download the damaged file and its `.aerocorrect` sidecar, then use a SHA-256 of the known-good content obtained independently from a trusted source:
 
