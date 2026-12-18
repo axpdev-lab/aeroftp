@@ -2682,7 +2682,8 @@ enum Commands {
         #[arg(long, value_name = "SECS")]
         profile_timeout: Option<u64>,
         /// Custom remote prefix for the scratch tree (default: provider initial
-        /// path joined with `aeroftp-bench`). Use this to redirect the bench
+        /// path joined with `aeroftp-bench` on FTP, FTPS and SFTP, and with a
+        /// run folder of its own, `aeroftp-bench-<id>`, elsewhere). Use this to redirect the bench
         /// payloads under a writable sub-path on providers that refuse
         /// operations on `/` (kDrive, SeaFile WebDAV).
         #[arg(long, value_name = "PATH")]

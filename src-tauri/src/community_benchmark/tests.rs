@@ -700,6 +700,8 @@ mod engine_runs {
         fail_mkdir_of: Option<String>,
         /// Creating a folder inside this one never answers.
         hang_mkdir_under: Option<String>,
+        /// A mkdir of a path starting with this finds a folder already there.
+        collide_mkdir_prefix: Option<String>,
         /// The mkdir of this folder makes it on the server and then never
         /// answers, as a reply lost after the server acted.
         commit_then_hang_mkdir: Option<String>,
@@ -904,6 +906,16 @@ mod engine_runs {
                 Some("target") => return Err(ProviderError::TargetChanged),
                 Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
                 None => {}
+            }
+            if self
+                .0
+                .lock()
+                .unwrap()
+                .collide_mkdir_prefix
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                return Err(ProviderError::AlreadyExists(p.into()));
             }
             let committed = {
                 let mut r = self.0.lock().unwrap();
@@ -1182,45 +1194,168 @@ mod engine_runs {
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
-    /// CodeRabbit on #1745: a refused scratch folder leaves the shared
-    /// `aeroftp-bench` base alone where removal lists and then deletes: the
-    /// base may predate the run, and a file written there after the check
-    /// would go with it. Where the server refuses a folder that is not
-    /// empty, the empty base goes.
+    /// CodeRabbit and Onda on #1745: on a backend whose folder removal
+    /// lists and then deletes, a run without a prefix works in one folder of
+    /// its own directly in the start folder and removes only that: an older
+    /// `aeroftp-bench` with a file in it is never listed, removed or purged.
+    /// Where the server refuses a folder that is not empty, the shared base
+    /// stays the layout, and an empty one goes at the end.
     #[tokio::test]
-    async fn a_refused_scratch_folder_leaves_the_shared_base_where_removal_lists_first() {
+    async fn a_run_where_removal_lists_first_works_in_a_folder_of_its_own() {
         for lists_first in [true, false] {
             let (state, provider) = remote();
             {
                 let mut r = state.lock().unwrap();
-                r.refuse_deep_mkdir = true;
                 r.rmdir_lists_first = lists_first;
-                r.dirs.insert("/data/aeroftp-bench".into());
+                if lists_first {
+                    r.dirs.insert("/data/aeroftp-bench".into());
+                    r.files
+                        .insert("/data/aeroftp-bench/theirs.txt".into(), b"keep".to_vec());
+                }
             }
             let opts = options(BenchmarkLevel::Quick, "1K", None);
-            assert!(run(provider, "/data", opts, &Silent).await.is_err());
-            let r = state.lock().unwrap();
-            assert_eq!(
-                r.dirs.contains("/data/aeroftp-bench"),
-                lists_first,
+            let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+            assert!(
+                outcome.report.summary.errors.is_empty(),
                 "{lists_first}: {:?}",
-                r.dirs
+                outcome.report.summary.errors
             );
+            let r = state.lock().unwrap();
             if lists_first {
+                let made: Vec<&String> = r.mkdirs.iter().collect();
                 assert!(
-                    !r.ops
-                        .iter()
-                        .any(|op| op.starts_with("rmdir /data/aeroftp-bench")),
+                    made.len() == 1 && made[0].starts_with("/data/aeroftp-bench-"),
+                    "{made:?}"
+                );
+                assert!(!r.dirs.contains(made[0].as_str()), "{:?}", r.dirs);
+                // The folder's identity is read before its removal, for the
+                // purge to take that folder only.
+                let at = |op: String| r.ops.iter().position(|o| *o == op);
+                assert!(
+                    matches!(
+                        (at(format!("capture {}", made[0])), at(format!("rmdir_recursive {}", made[0]))),
+                        (Some(c), Some(d)) if c < d
+                    ),
                     "{:?}",
                     r.ops
                 );
+                assert!(r.dirs.contains("/data/aeroftp-bench"));
+                assert!(r.files.contains_key("/data/aeroftp-bench/theirs.txt"));
                 assert!(
-                    r.recursive_removals.is_empty(),
+                    !r.ops.iter().any(|op| op.ends_with(" /data/aeroftp-bench")
+                        || op.contains(" /data/aeroftp-bench/")),
                     "{:?}",
-                    r.recursive_removals
+                    r.ops
                 );
+                assert!(!r.purges.iter().any(|p| p == "/data/aeroftp-bench"));
+            } else {
+                assert!(
+                    r.mkdirs.iter().any(|d| d == "/data/aeroftp-bench"),
+                    "{:?}",
+                    r.mkdirs
+                );
+                assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
             }
         }
+    }
+
+    /// Two runs at once on a backend whose removal lists first: each works
+    /// in its own folder, and neither removes the other's.
+    #[tokio::test]
+    async fn two_concurrent_runs_never_remove_each_others_folder() {
+        let (state, first) = remote();
+        state.lock().unwrap().rmdir_lists_first = true;
+        let second: Box<dyn StorageProvider> = Box::new(MemRemote(state.clone()));
+        let (a, b) = tokio::join!(
+            run(
+                first,
+                "/data",
+                options(BenchmarkLevel::Quick, "1K", None),
+                &Silent
+            ),
+            run(
+                second,
+                "/data",
+                options(BenchmarkLevel::Quick, "1K", None),
+                &Silent
+            ),
+        );
+        for outcome in [a.unwrap(), b.unwrap()] {
+            assert!(
+                outcome.report.summary.errors.is_empty(),
+                "{:?}",
+                outcome.report.summary.errors
+            );
+        }
+        let r = state.lock().unwrap();
+        let made: BTreeSet<&String> = r.mkdirs.iter().collect();
+        assert_eq!(made.len(), 2, "{made:?}");
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+        assert!(
+            r.recursive_removals.iter().all(|d| made.contains(d)),
+            "{:?}",
+            r.recursive_removals
+        );
+    }
+
+    /// A folder of the run's own unique name that is already there is not
+    /// this run's: the run stops, and neither uses nor removes it.
+    #[tokio::test]
+    async fn a_work_folder_already_there_is_neither_used_nor_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.collide_mkdir_prefix = Some("/data/aeroftp-bench-".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/data", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run used a folder it did not make"),
+        };
+        assert!(error.contains("already existed on the server"), "{error}");
+        let r = state.lock().unwrap();
+        assert!(
+            !r.ops.iter().any(|op| op.starts_with("rmdir")
+                || op.starts_with("delete")
+                || op.starts_with("purge")
+                || op.starts_with("upload")),
+            "{:?}",
+            r.ops
+        );
+    }
+
+    /// CodeRabbit on #1745: a run that reaches the benchmark's deadline while
+    /// creating its folder in an existing start folder, on a backend whose
+    /// removal lists first, names the folder that may have been left and
+    /// sends no removal or purge.
+    #[tokio::test]
+    async fn a_deadline_before_the_run_names_the_folder_that_may_remain() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.hang_mkdir_under = Some("/data".into());
+        }
+        let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+        opts.profile_timeout_secs = 1;
+        let error = match run(provider, "/data", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the mkdir never answered"),
+        };
+        assert!(
+            error.contains("the benchmark folder /data/aeroftp-bench-")
+                && error.contains("may have been left on the server"),
+            "{error}"
+        );
+        let r = state.lock().unwrap();
+        assert!(
+            !r.ops.iter().any(|op| op.starts_with("rmdir")
+                || op.starts_with("delete")
+                || op.starts_with("purge")),
+            "{:?}",
+            r.ops
+        );
     }
 
     /// A refused scratch folder under a relative start folder names that
@@ -1693,7 +1828,7 @@ mod engine_runs {
         let run_folder = r
             .mkdirs
             .iter()
-            .find(|dir| dir.starts_with("/data/aeroftp-bench/"))
+            .find(|dir| dir.starts_with("/data/aeroftp-bench-"))
             .expect("the run made its folder")
             .clone();
         assert!(r.purges.contains(&run_folder), "{:?}", r.purges);

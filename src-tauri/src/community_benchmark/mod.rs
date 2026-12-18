@@ -778,6 +778,21 @@ pub fn benchmark_remote_roots(initial_path: &str, report_id: &str) -> (String, S
     (bench_base, test_root)
 }
 
+/// Where a run without `--test-root-prefix` writes on a backend whose
+/// folder removal the server does not refuse for a folder that holds
+/// anything: one folder of the run's own, unique to it, directly in the
+/// profile's start path. No shared `aeroftp-bench` base is made or removed
+/// there: removing a shared folder that another run or client may be
+/// writing into is not safe on such a backend (CodeRabbit on #1745).
+pub fn benchmark_flat_root(initial_path: &str, report_id: &str) -> String {
+    let base = initial_path.trim_end_matches('/');
+    if base.is_empty() {
+        format!("aeroftp-bench-{report_id}")
+    } else {
+        format!("{base}/aeroftp-bench-{report_id}")
+    }
+}
+
 /// The `--test-root-prefix` a run uses on `provider`, whose session starts
 /// in `start_folder`. On Proton Drive a relative or empty prefix lands there
 /// (My Files in CLI mode), as a relative path of any other command does,

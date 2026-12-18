@@ -152,6 +152,16 @@ base path:
 aeroftp-bench/<random-report-id>/
 ```
 
+That layout is used on FTP, FTPS and SFTP, where the server itself refuses to
+remove a folder that is not empty. On every other provider (WebDAV, the cloud
+APIs, MEGA, the encrypted and compressed overlays) the run works in one folder
+of its own instead, directly under the base path, and never touches a shared
+`aeroftp-bench` folder:
+
+```text
+aeroftp-bench-<random-report-id>/
+```
+
 It uploads test payloads, downloads them back, measures metadata operations when
 enabled, and then removes the temporary benchmark directory.
 
@@ -454,9 +464,11 @@ That gate prevents us from maintaining empty infrastructure.
 If the command says the report failed sanitization, do not bypass it. Open a bug
 report and include the error message. The sweep is intentionally strict.
 
-If cleanup fails, delete the leftover folder manually before running another
-benchmark: `aeroftp-bench/` under the profile's base path, or the run folder
-under your `--test-root-prefix`. The report names it in its warnings.
+If cleanup fails, delete the leftover run folder the report names in its
+warnings before running another benchmark: `aeroftp-bench/<id>/` or
+`aeroftp-bench-<id>/` under the profile's base path, or the run folder under
+your `--test-root-prefix`. Remove the shared `aeroftp-bench/` folder itself
+only when it is empty: other run folders may still be in it.
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:
