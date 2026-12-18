@@ -262,7 +262,9 @@ const PERMANENT_DELETE_SCOPE_REFUSED: &str = "Dropbox refused to delete it perma
      files.permanent_delete permission. If you manage that app, check on its \
      Permissions tab in the Dropbox App Console whether the permission can be \
      enabled, then reconnect the profile; otherwise ask whoever manages the app. \
-     Until then you can delete the item from the Dropbox trash on dropbox.com";
+     Until then the item stays in the Dropbox trash: it can be deleted from \
+     Deleted files on dropbox.com if the account allows permanent deletion, \
+     otherwise ask the team admin";
 
 /// #397: retries of one throttled trash request (a revision probe, or the
 /// restore call) before its throttle error is returned as it came.
@@ -3557,6 +3559,9 @@ mod tests {
             r#"{"error_summary":"missing_scope/..","error":{".tag":"missing_scope","required_scope":"files.permanent_delete"}}"#
         ));
         assert!(!PERMANENT_DELETE_SCOPE_REFUSED.contains("1234567"));
+        // A team admin can disable permanent deletion on dropbox.com too.
+        assert!(PERMANENT_DELETE_SCOPE_REFUSED
+            .contains("if the account allows permanent deletion, otherwise ask the team admin"));
     }
 
     #[test]
