@@ -1579,6 +1579,20 @@ mod engine_runs {
         }
     }
 
+    /// One setup step of the transport-error matrix: where the run starts,
+    /// the explicit prefix if any, the path whose request fails, how many
+    /// earlier matching mkdirs are let through, the mkdirs expected in the
+    /// log, and the folders the error must name as possibly left.
+    struct SetupCase {
+        step: &'static str,
+        start: &'static str,
+        prefix: Option<&'static str>,
+        path: &'static str,
+        skip: usize,
+        mkdirs: Vec<&'static str>,
+        named: Vec<&'static str>,
+    }
+
     /// Onda R4 on #1745: a connection failure, a provider timeout or a
     /// changed destination on any later step of the setup stops it too: the
     /// mkdir of the start folder, the retry of the base, the base mkdir
@@ -1596,59 +1610,74 @@ mod engine_runs {
                 _ => ProviderError::TargetChanged,
             }
             .to_string();
-            // (step, start folder, prefix, path, matching mkdirs let through,
-            // expected mkdirs, folders named as possibly left)
-            let cases: [(&str, &str, Option<&str>, &str, usize, Vec<&str>, Vec<&str>); 6] = [
-                (
-                    "start folder",
-                    "Enc",
-                    None,
-                    "Enc",
-                    0,
-                    vec![base, "Enc"],
-                    vec!["Enc"],
-                ),
-                (
-                    "base retry",
-                    "Enc",
-                    None,
-                    base,
-                    1,
-                    vec![base, "Enc", base],
-                    vec!["Enc", base],
-                ),
-                (
-                    "scratch base",
-                    "Enc",
-                    None,
-                    base,
-                    2,
-                    vec![base, "Enc", base, base],
-                    vec!["Enc", base],
-                ),
-                ("check", "Enc", None, "Enc", 0, vec![base], vec![]),
-                (
-                    "prefix",
-                    "/data",
-                    Some("/data/live-tests"),
-                    "/data/live-tests",
-                    0,
-                    vec!["/data", "/data/live-tests"],
-                    vec!["/data/live-tests"],
-                ),
+            let cases = [
+                SetupCase {
+                    step: "start folder",
+                    start: "Enc",
+                    prefix: None,
+                    path: "Enc",
+                    skip: 0,
+                    mkdirs: vec![base, "Enc"],
+                    named: vec!["Enc"],
+                },
+                SetupCase {
+                    step: "base retry",
+                    start: "Enc",
+                    prefix: None,
+                    path: base,
+                    skip: 1,
+                    mkdirs: vec![base, "Enc", base],
+                    named: vec!["Enc", base],
+                },
+                SetupCase {
+                    step: "scratch base",
+                    start: "Enc",
+                    prefix: None,
+                    path: base,
+                    skip: 2,
+                    mkdirs: vec![base, "Enc", base, base],
+                    named: vec!["Enc", base],
+                },
+                SetupCase {
+                    step: "check",
+                    start: "Enc",
+                    prefix: None,
+                    path: "Enc",
+                    skip: 0,
+                    mkdirs: vec![base],
+                    named: vec![],
+                },
+                SetupCase {
+                    step: "prefix",
+                    start: "/data",
+                    prefix: Some("/data/live-tests"),
+                    path: "/data/live-tests",
+                    skip: 0,
+                    mkdirs: vec!["/data", "/data/live-tests"],
+                    named: vec!["/data/live-tests"],
+                },
                 // `/data` was there before: a failed mkdir of it made
                 // nothing, and it is never offered for removal.
-                (
-                    "existing prefix",
-                    "/data",
-                    Some("/data/live-tests"),
-                    "/data",
-                    0,
-                    vec!["/data"],
-                    vec![],
-                ),
+                SetupCase {
+                    step: "existing prefix",
+                    start: "/data",
+                    prefix: Some("/data/live-tests"),
+                    path: "/data",
+                    skip: 0,
+                    mkdirs: vec!["/data"],
+                    named: vec![],
+                },
             ];
-            for (step, start, prefix, path, skip, mkdirs, named) in cases {
+            for SetupCase {
+                step,
+                start,
+                prefix,
+                path,
+                skip,
+                mkdirs,
+                named,
+            } in cases
+            {
                 let (state, provider) = remote();
                 {
                     let mut r = state.lock().unwrap();
