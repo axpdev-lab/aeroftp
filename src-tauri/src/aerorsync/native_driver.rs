@@ -71,9 +71,9 @@ use crate::aerorsync::real_wire::{
     DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar, DeltaStreamReport, DeltaStreamState,
     FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry, MuxHeader,
     MuxPoll, MuxStreamReader, MuxTag, NdxState, PreambleCompression, RealWireError, SumBlock,
-    SumHead, SummaryFrame, ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_SAFE_FLIST,
-    CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF,
-    TOKEN_END_FLAG,
+    SumHead, SummaryFrame, XattrWireEntry, ZstdLiteralStreamEncoder, ZstdSessionDecoder,
+    CF_SAFE_FLIST, CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE,
+    NDX_FLIST_EOF, TOKEN_END_FLAG,
 };
 use crate::aerorsync::remote_command::{
     always_checksum_from_args, metadata_flags_from_args, preamble_compression_from_args,
@@ -2016,6 +2016,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                  use drive_upload_through_delta* for regular files",
             ));
         }
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         self.session_role = Some(SessionRole::Sender);
         self.remote_command_flavor = command_spec.flavor;
         self.open_and_negotiate(&command_spec).await?;
@@ -2108,6 +2109,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
         self.reject_symlink_entry_on_regular_upload(&source_entry)?;
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         crate::aerorsync::acl_fs::validate_outgoing_acls(command_spec.preserve_acls, &source_entry)
             .map_err(|err| match err {
                 crate::aerorsync::acl_fs::AclFsError::Unsupported => {
@@ -2150,6 +2152,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         R: AsyncRead + AsyncSeek + Unpin + Send,
     {
         self.reject_symlink_entry_on_regular_upload(&source_entry)?;
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         crate::aerorsync::acl_fs::validate_outgoing_acls(command_spec.preserve_acls, &source_entry)
             .map_err(|err| match err {
                 crate::aerorsync::acl_fs::AclFsError::Unsupported => {
@@ -2210,6 +2213,26 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 "regular upload entry points cannot carry an S_IFLNK entry; \
                  use drive_upload_symlink (symlinks have no delta phase)",
             ));
+        }
+        Ok(())
+    }
+
+    /// A single-file upload sends one entry, so an xattr set reference
+    /// (`XattrWireEntry::Reference`) has no earlier set in the session to
+    /// point at: a receiver resolving it by the same-session index rule
+    /// would fail after the list crossed the wire. Refused before the
+    /// stream opens, as an unresolved ACL reference is.
+    fn reject_outgoing_xattr_reference(
+        preserve_xattrs: bool,
+        source_entry: &FileListEntry,
+    ) -> Result<(), AerorsyncError> {
+        if let (true, Some(XattrWireEntry::Reference(index))) =
+            (preserve_xattrs, source_entry.xattrs.as_ref())
+        {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "a single-file upload cannot send xattr set reference {index}: \
+                 no earlier entry in the session defines it; pass the set as a literal"
+            )));
         }
         Ok(())
     }
@@ -2732,6 +2755,21 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                                 "a single-file download received more than one file-list entry",
                             ));
                         }
+                        // Same principle as the non-UTF-8 refusal below:
+                        // refuse before any commit, with the error the codec
+                        // itself used to raise on this shape, so the verdict
+                        // (hard error, no fallback) is unchanged. The codec
+                        // has already advanced flist_state by the time it
+                        // returns Ok, but this error closes the session,
+                        // exactly like the non-UTF-8 one.
+                        if let Some(XattrWireEntry::Reference(i)) = entry.xattrs.as_ref() {
+                            return Err(map_realwire_error(
+                                RealWireError::XattrAbbrevUnsupported {
+                                    reference: *i as i64 + 1,
+                                },
+                                "file list entry",
+                            ));
+                        }
                         // A name that is not UTF-8 never gets here: the
                         // options ask the codec to refuse it at the field
                         // (`require_utf8_names`), before commit, as a hard
@@ -2778,8 +2816,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     // X.2a / ACL B1: this list is a contract the xattr and
                     // ACL codecs are written against. A blob that straddles
                     // a frame boundary is `TruncatedBuffer` so it lands
-                    // here; `InvalidXattrField`, `XattrAbbrevUnsupported`
-                    // and `InvalidAclField` abort. Widening this arm to
+                    // here; `InvalidXattrField` and `InvalidAclField` abort.
+                    // An xattr back-reference no longer errors in the codec
+                    // (it decodes as `XattrWireEntry::Reference`); the Entry
+                    // arm above re-raises it as `XattrAbbrevUnsupported`,
+                    // which also aborts here. Widening this arm to
                     // swallow those would turn a hostile blob into an
                     // unbounded frame-pull loop.
                     // Retrying is safe because decoding restarts from the
@@ -3181,11 +3222,21 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 // Resolve them into the file-list entry before the filesystem
                 // layer sees it; leaving Deferred values until finalize makes
                 // every >32-byte attribute fail closed as "unresolved".
-                let original_pairs = self
-                    .file_list
-                    .first()
-                    .and_then(|entry| entry.xattrs.clone())
-                    .unwrap_or_default();
+                let original_pairs = match self.file_list.first().and_then(|e| e.xattrs.as_ref()) {
+                    Some(XattrWireEntry::Literal(pairs)) => pairs.clone(),
+                    // Refused at decode time with XattrAbbrevUnsupported, so
+                    // a reference cannot be in the list; keep the same
+                    // verdict if one ever is.
+                    Some(XattrWireEntry::Reference(i)) => {
+                        return Err(map_realwire_error(
+                            RealWireError::XattrAbbrevUnsupported {
+                                reference: *i as i64 + 1,
+                            },
+                            "file list entry",
+                        ));
+                    }
+                    None => Vec::new(),
+                };
                 loop {
                     self.check_cancel("read_signature_header xattr_datum_section")?;
                     // Resolution mutates records as it goes. Retry from the
@@ -3196,7 +3247,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         Ok(consumed) => {
                             buf.drain(..consumed);
                             if let Some(entry) = self.file_list.first_mut() {
-                                entry.xattrs = Some(candidate);
+                                entry.xattrs = Some(XattrWireEntry::Literal(candidate));
                             }
                             break;
                         }
@@ -3569,11 +3620,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         if !self.negotiated_xattrs || self.last_iflags & ITEM_REPORT_XATTR == 0 {
             return Vec::new();
         }
-        let pairs = self
-            .file_list
-            .first()
-            .and_then(|e| e.xattrs.as_deref())
-            .unwrap_or(&[]);
+        // A back-reference carries no inline values (its set lives in a
+        // session table), so only a literal contributes to the section.
+        let pairs = match self.file_list.first().and_then(|e| e.xattrs.as_ref()) {
+            Some(XattrWireEntry::Literal(pairs)) => pairs.as_slice(),
+            _ => &[],
+        };
         encode_xattr_datum_section(pairs)
     }
 
@@ -5459,7 +5511,7 @@ mod tests {
     ) -> AerorsyncDriver<MockRemoteShellTransport> {
         let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
         let mut entry = sample_file_list_entry("upload.bin");
-        entry.xattrs = xattrs;
+        entry.xattrs = xattrs.map(XattrWireEntry::Literal);
         d.file_list.push(entry);
         d.last_iflags = iflags;
         d.negotiated_xattrs = negotiated_xattrs;
@@ -5590,7 +5642,7 @@ mod tests {
         let transport = mock_transport_with_raw_inbound(inbound);
         let mut d = make_driver(transport);
         let mut entry = sample_file_list_entry("download.bin");
-        entry.xattrs = Some(deferred);
+        entry.xattrs = Some(XattrWireEntry::Literal(deferred));
         d.file_list.push(entry);
         d.session_role = Some(SessionRole::Receiver);
         d.open_raw_stream_internal(
@@ -5604,7 +5656,10 @@ mod tests {
             .await
             .expect("split datum section must resolve before sum_head");
         assert!(matches!(parsed, SignatureHeader::Transfer { head: h, .. } if h == head));
-        assert_eq!(d.file_list[0].xattrs.as_ref(), Some(&originals));
+        assert_eq!(
+            d.file_list[0].xattrs.as_ref(),
+            Some(&XattrWireEntry::Literal(originals.clone()))
+        );
     }
 
     #[tokio::test]
@@ -5640,10 +5695,9 @@ mod tests {
 
             // 3. the out-of-band section on the sender path
             let mut entry = sample_file_list_entry("upload.bin");
-            entry.xattrs = Some(vec![crate::aerorsync::real_wire::XattrPair::inline(
-                "user.big",
-                vec![b'B'; 64],
-            )]);
+            entry.xattrs = Some(XattrWireEntry::Literal(vec![
+                crate::aerorsync::real_wire::XattrPair::inline("user.big", vec![b'B'; 64]),
+            ]));
             d.file_list.push(entry);
             d.last_iflags = A2_2_DOWNLOAD_IFLAGS | ITEM_REPORT_XATTR;
             assert_eq!(
@@ -5744,6 +5798,80 @@ mod tests {
         assert!(
             d.stream.is_none(),
             "the remote stream must not open after an unresolved ACL reference"
+        );
+    }
+
+    /// CodeRabbit on #1646: a single-file upload sends one entry, so an
+    /// xattr set reference has nothing to resolve against on the peer. The
+    /// regular, streaming and symlink upload paths all refuse it before the
+    /// stream opens, and a literal set still goes out.
+    #[tokio::test]
+    async fn xattr_set_reference_is_rejected_before_wire_open_on_every_upload_path() {
+        let spec = || RemoteCommandSpec::capture_upload("/remote/target.bin").with_xattrs(true);
+        let with_reference = |mut entry: FileListEntry| {
+            entry.xattrs = Some(XattrWireEntry::Reference(0));
+            entry
+        };
+        let check =
+            |err: AerorsyncError, d: &AerorsyncDriver<MockRemoteShellTransport>, path: &str| {
+                assert_eq!(
+                    err.kind,
+                    AerorsyncErrorKind::InvalidFrame,
+                    "{path}: {err:?}"
+                );
+                assert!(
+                    err.detail.contains("xattr set reference 0"),
+                    "{path}: {err:?}"
+                );
+                assert!(d.stream.is_none(), "{path}: the stream must not open");
+            };
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_through_delta(
+                spec(),
+                with_reference(sample_file_list_entry("upload.bin")),
+                b"payload-bytes",
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("regular upload");
+        check(err, &d, "regular");
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_through_delta_streaming(
+                spec(),
+                with_reference(sample_file_list_entry("upload.bin")),
+                tokio::io::empty(),
+                0,
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("streaming upload");
+        check(err, &d, "streaming");
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_symlink(
+                spec(),
+                with_reference(symlink_file_list_entry("link.lnk", "target.bin")),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("symlink upload");
+        check(err, &d, "symlink");
+
+        let mut literal = sample_file_list_entry("upload.bin");
+        literal.xattrs = Some(XattrWireEntry::Literal(Vec::new()));
+        assert!(
+            AerorsyncDriver::<MockRemoteShellTransport>::reject_outgoing_xattr_reference(
+                true, &literal
+            )
+            .is_ok(),
+            "a literal set is not refused"
         );
     }
 
@@ -6183,9 +6311,10 @@ mod tests {
     /// the unit suite could not catch this. Production uploads use
     /// `build_source_entry` and were never affected.
     ///
-    /// Flags mirror `build_source_entry` minus the USER/GROUP_NAME_FOLLOWS
-    /// pair: explicit mtime (+nsec) and mode on the wire, numeric
-    /// uid/gid varints (the harness user is uid 1000).
+    /// Flags and fields mirror `build_source_entry` for the product upload
+    /// session (`RemoteCommandSpec::upload`, no `-o`/`-g`): explicit mtime
+    /// (+nsec) and mode on the wire, no uid or gid, which that session
+    /// does not send and the encoder refuses to drop in silence.
     fn live_file_list_entry(path: &str) -> FileListEntry {
         const XMIT_MOD_NSEC: u32 = 1 << 13;
         let mtime = std::time::SystemTime::now()
@@ -6199,9 +6328,9 @@ mod tests {
             mtime,
             mtime_nsec: Some(0),
             mode: 0o100_644,
-            uid: Some(1000),
+            uid: None,
             uid_name: None,
-            gid: Some(1000),
+            gid: None,
             gid_name: None,
             checksum: vec![0xAA; 16],
             symlink_target: None,
@@ -8163,6 +8292,63 @@ mod tests {
         }
     }
 
+    /// B2: an xattr back-reference in the file list is refused by the
+    /// product driver before any commit, with the same typed error the
+    /// codec used to raise on that shape, so single-file behaviour and the
+    /// fallback verdict are unchanged. The codec now decodes the reference
+    /// unresolved (`XattrWireEntry::Reference`); resolving it is the
+    /// session table's job (B2/B3), not the codec's.
+    #[tokio::test]
+    async fn driver_download_refuses_an_xattr_back_reference_before_commit() {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: true,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
+        };
+        let entry = FileListEntry {
+            xattrs: Some(XattrWireEntry::Reference(2)),
+            ..sample_file_list_entry("target.bin")
+        };
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+        let mut inbound = canonical_server_preamble_bytes();
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+        inbound.extend_from_slice(&mux_frame(
+            MuxTag::Data,
+            &encode_file_list_terminator(&opts),
+        ));
+        let transport = mock_transport_with_raw_inbound(inbound);
+        let mut d = make_driver(transport);
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download(
+                RemoteCommandSpec::capture_download("/remote/target.bin").with_xattrs(true),
+                &[],
+                &MockSigAdapter::default(),
+                &mut sink,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+        assert!(err.detail.contains("abbreviated back-reference"), "{err:?}");
+        assert!(d.file_list().is_empty());
+        assert!(!d.committed());
+        assert_eq!(
+            classify_fallback(&err, d.committed()),
+            FallbackVerdict::HardError
+        );
+    }
+
     /// CodeRabbit on #1645 (a5a42577e): the refusal of a non-UTF-8 name must
     /// not depend on the rest of the entry arriving. The stream stops right
     /// after the field (a regular file's path, before its size; a symlink's
@@ -8182,7 +8368,7 @@ mod tests {
             mode: 0o120_777,
             checksum: Vec::new(),
             symlink_target: Some(target.to_vec()),
-            xattrs: Some(Vec::new()),
+            xattrs: Some(XattrWireEntry::Literal(Vec::new())),
             ..sample_file_list_entry("unused")
         };
         let cases = [

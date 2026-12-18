@@ -23,14 +23,19 @@ use crate::aerorsync::real_wire::{
     decode_file_list_entry, decode_id_list, decode_ndx, decode_varint, encode_file_list_entry,
     encode_file_list_terminator, encode_file_list_terminator_with_io_error, encode_id_list,
     encode_varint, encode_varlong, incomplete_entry_needs, is_directory_mode, is_incomplete_entry,
-    reassemble_msg_data, take_parse_work, AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls,
-    FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry,
-    FileListStreamDecoder, IdNameList, MuxPoll, MuxStreamReader, NdxState, Rdev, RealWireError,
-    RsyncAcl, XattrPair, CF_SAFE_FLIST, MAXPATHLEN, MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN,
-    MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM, MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF,
-    NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS, XMIT_GROUP_NAME_FOLLOWS, XMIT_HLINKED, XMIT_HLINK_FIRST,
-    XMIT_LONG_NAME, XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE, XMIT_SAME_NAME,
-    XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME, XMIT_SAME_UID, XMIT_TOP_DIR, XMIT_USER_NAME_FOLLOWS,
+    reassemble_msg_data, take_parse_work, try_encode_file_list_entry, AclNamedEntry, AclPrincipal,
+    AclWireEntry, FileListAcls, FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome,
+    FileListEntry, FileListStreamDecoder, IdNameList, MuxPoll, MuxStreamReader, NdxState, Rdev,
+    RealWireError, RsyncAcl, XattrPair, XattrWireEntry, CF_SAFE_FLIST, MAXPATHLEN,
+    MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM,
+    MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS,
+    XMIT_GROUP_NAME_FOLLOWS, XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_LONG_NAME, XMIT_MOD_NSEC,
+    XMIT_SAME_GID, XMIT_SAME_MODE, XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME,
+    XMIT_SAME_UID, XMIT_TOP_DIR, XMIT_USER_NAME_FOLLOWS,
+};
+use crate::aerorsync::session_state::{
+    AclTable, SessionTable, SessionTableError, SessionTables, MAX_SESSION_ACLS,
+    MAX_SESSION_ID_NAMES, MAX_SESSION_XATTR_SETS,
 };
 
 const B0C0_REL: &str = "src/aerorsync/capture/artifacts_real/frozen/b0c0";
@@ -495,12 +500,12 @@ fn check_point2(run: &str, owner: &str) {
     let (gids, gid_len) = decode_id_list(&app[gid_at..], true).expect("gid list");
     assert_eq!(gids, expected, "{run}: gid list");
     assert_eq!(
-        encode_id_list(&uids, true),
+        encode_id_list(&uids, true).expect("uid list encodes"),
         app[list.end..gid_at],
         "{run}: uid list re-encodes"
     );
     assert_eq!(
-        encode_id_list(&gids, true),
+        encode_id_list(&gids, true).expect("gid list encodes"),
         app[gid_at..gid_at + gid_len],
         "{run}: gid list re-encodes"
     );
@@ -890,7 +895,7 @@ fn b1_constructed_entries_round_trip_in_both_flag_encodings() {
 /// A directory never carries the `-c` checksum; handing one to the
 /// encoder would silently drop it, so it panics instead.
 #[test]
-#[should_panic(expected = "carries a checksum that rsync never puts on the wire")]
+#[should_panic(expected = "carries a checksum the session does not put on the wire")]
 fn b1_encoder_refuses_a_checksum_on_a_directory() {
     let entry = FileListEntry {
         checksum: vec![0; 16],
@@ -1308,7 +1313,7 @@ fn b1_classic_and_varint_flags_decode_to_the_same_list() {
 /// the B1 addendum (`b1-*`, devices, specials, links without `-l`,
 /// LONG_NAME, non-UTF-8 names, io_error, and a 3.1.3 server's classic
 /// flags).
-const DECODABLE: [&str; 44] = [
+const DECODABLE: [&str; 46] = [
     "b1-313-dev-dl",
     "b1-313-ioerr-dl",
     "b1-313-long-dl",
@@ -1339,6 +1344,8 @@ const DECODABLE: [&str; 44] = [
     "p1c-dl",
     "p2-dl-noinc",
     "p2-up-noinc",
+    "p3-dl",
+    "p3-up",
     "p4-dl",
     "p4-up",
     "p5-dl",
@@ -1398,8 +1405,6 @@ fn b1_every_decodable_capture_round_trips_and_streams_byte_by_byte() {
 #[test]
 fn b1_captures_beyond_b1_are_refused_by_name() {
     for (run, expected) in [
-        ("p3-dl", "xattr"),
-        ("p3-up", "xattr"),
         ("p6-dl", "hardlink"),
         ("p6-up", "hardlink"),
         ("p6-dl-noinc", "hardlink"),
@@ -1431,8 +1436,7 @@ fn b1_captures_beyond_b1_are_refused_by_name() {
             cursor += n;
         };
         match (expected, &err) {
-            ("xattr", RealWireError::XattrAbbrevUnsupported { .. })
-            | ("hardlink", RealWireError::HardlinkUnsupported { .. }) => {}
+            ("hardlink", RealWireError::HardlinkUnsupported { .. }) => {}
             _ => panic!("{run}: expected a {expected} refusal, got {err:?}"),
         }
     }
@@ -1497,7 +1501,7 @@ fn largest_legal_entry() -> (FileListEntry, FileListDecodeOptions) {
         checksum: Vec::new(),
         symlink_target: None,
         rdev: None,
-        xattrs: Some(xattrs),
+        xattrs: Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(xattrs)),
         acls: Some(FileListAcls {
             access: full_acl(),
             default: Some(full_acl()),
@@ -1711,7 +1715,7 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
         ],
         id0_name: None,
     };
-    let bytes = encode_id_list(&list, false);
+    let bytes = encode_id_list(&list, false).expect("list encodes");
     let mut expected = encode_varint(i32::MIN);
     expected.extend_from_slice(&[3, b'b', b'i', b'g']);
     expected.extend_from_slice(&encode_varint(-1));
@@ -1736,58 +1740,82 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
     assert_eq!(dec, enc);
 }
 
-/// CodeRabbit CLI on #1645: an entry with `-o` and no uid sends 0, and 0 is
-/// what the next entry inherits; the encoder used to keep the uid before it,
-/// so a later XMIT_SAME_UID entry carrying that uid passed its check while
-/// the peer inherited 0. Both ends now hold the same state after every
-/// entry. Same for the gid.
+/// CodeRabbit CLI on #1645: an entry with `-o` and no uid used to send 0
+/// while the encoder kept the uid before it, so the two ends inherited
+/// different ids. Independent review of #1646: a missing uid or gid now goes
+/// out as nothing at all, never as 0 (root): the entry is refused before a
+/// byte is written, both ends keep the state they had, and a later
+/// XMIT_SAME_UID / XMIT_SAME_GID entry inherits the id the peer saw last.
 #[test]
-fn b1_an_explicit_missing_id_is_the_one_inherited_next() {
+fn b1_an_explicit_missing_id_is_refused_and_the_previous_one_is_inherited() {
     let opts = options(true, false);
-    let entries = [
-        FileListEntry {
-            path: b"a".to_vec(),
-            uid: Some(1000),
-            gid: Some(1000),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
-        },
-        FileListEntry {
-            path: b"b".to_vec(),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
-        },
-        FileListEntry {
-            path: b"c".to_vec(),
-            ..regular_entry(
-                FILE_MODE,
-                MTIME,
-                XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
-            )
-        },
-    ];
+    let first = FileListEntry {
+        path: b"a".to_vec(),
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     let mut enc = FileListCodecState::new();
     let mut dec = FileListCodecState::new();
+    let mut wire = encode_file_list_entry(&first, &opts, &mut enc);
+    let (_, consumed) = decode_file_list_entry(&wire, &opts, &mut dec).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(
+        dec, enc,
+        "both ends hold the same state after the first entry"
+    );
+    let mut dec = FileListCodecState::new();
+    for (id, missing) in [
+        (
+            "uid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                gid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+        (
+            "gid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                uid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+    ] {
+        let before = enc.clone();
+        match try_encode_file_list_entry(&missing, &opts, &mut enc) {
+            Err(RealWireError::FileListEntryRejected { reason }) => assert!(
+                reason.contains(&format!("carries no {id},")),
+                "{id}: {reason}"
+            ),
+            other => panic!("{id}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(enc, before, "{id}: state moved on a refused entry");
+    }
+    let same = FileListEntry {
+        path: b"c".to_vec(),
+        ..regular_entry(
+            FILE_MODE,
+            MTIME,
+            XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
+        )
+    };
+    wire.extend(encode_file_list_entry(&same, &opts, &mut enc));
     let mut inherited = Vec::new();
-    for entry in &entries {
-        let bytes = encode_file_list_entry(entry, &opts, &mut enc);
-        let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+    let mut at = 0;
+    while at < wire.len() {
+        let (outcome, consumed) = decode_file_list_entry(&wire[at..], &opts, &mut dec).unwrap();
+        at += consumed;
         let FileListDecodeOutcome::Entry(decoded) = outcome else {
             panic!("an entry");
         };
         inherited.push((decoded.uid, decoded.gid));
-        assert_eq!(
-            dec,
-            enc,
-            "{:?}: both ends hold the same state",
-            entry.path_lossy()
-        );
     }
+    assert_eq!(dec, enc, "both ends hold the same state");
     assert_eq!(
         inherited,
-        vec![
-            (Some(1000), Some(1000)),
-            (Some(0), Some(0)),
-            (Some(0), Some(0))
-        ]
+        vec![(Some(1000), Some(1000)), (Some(1000), Some(1000))]
     );
 }
 
@@ -2110,7 +2138,11 @@ fn b1_encoder_refuses_an_rdev_without_devices() {
 #[test]
 #[should_panic(expected = "negotiated -D but carries no device number")]
 fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
-    let entry = regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS);
+    let entry = FileListEntry {
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     encode_file_list_entry(
         &entry,
         &options(true, false),
@@ -2123,6 +2155,8 @@ fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
 fn b1_encoder_refuses_a_same_rdev_major_flag_that_lies() {
     let entry = FileListEntry {
         rdev: Some(Rdev { major: 1, minor: 3 }),
+        uid: Some(1000),
+        gid: Some(1000),
         ..regular_entry(0o020_666, MTIME, XMIT_SAME_RDEV_MAJOR)
     };
     encode_file_list_entry(
@@ -2130,6 +2164,257 @@ fn b1_encoder_refuses_a_same_rdev_major_flag_that_lies() {
         &options(true, false),
         &mut FileListCodecState::new(),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Point 3, 4, 5: session tables (12-multi-entry-wire-evidence.md §4, §5, §6)
+// ---------------------------------------------------------------------------
+
+/// Decode one capture's whole session into owned lists plus the app
+/// stream they came from, so re-encode comparisons can slice it.
+fn decode_capture_session(run: &str) -> (Vec<u8>, FileListDecodeOptions, Vec<DecodedList>) {
+    let full = sender_app_stream(run);
+    let start = file_list_start(run, &full);
+    let app = full[start..].to_vec();
+    let (opts, inc) = options_from_capture(run);
+    let lists = decode_session(&app, &opts, inc);
+    (app, opts, lists)
+}
+
+/// Every entry of every list of a session, in wire order.
+fn wire_order_entries(lists: &[DecodedList]) -> Vec<&FileListEntry> {
+    lists.iter().flat_map(|l| l.entries.iter()).collect()
+}
+
+/// One named ACL entry as the captures carry it: numeric id, user
+/// principal, no inline name (ACL_NAME_FOLLOWS not set in these wires).
+fn named_acl_entry(id: u32, access: u8) -> AclNamedEntry {
+    AclNamedEntry {
+        id,
+        principal: AclPrincipal::User,
+        access,
+        name: None,
+    }
+}
+
+/// §4: xattr sets resolve in wire order on `p3-up` and `p3-dl`: set 0 is
+/// the empty set of the directory, set 1 `user.color=red`, set 2
+/// `user.color=blue` + `user.tag=x`, and the last entry is a reference to
+/// set 2 that resolves equal to it.
+#[test]
+fn b2_point3_xattr_sets_resolve_in_wire_order() {
+    let red = vec![XattrPair::inline("user.color", "red".as_bytes())];
+    let blue_tag = vec![
+        XattrPair::inline("user.color", "blue".as_bytes()),
+        XattrPair::inline("user.tag", "x".as_bytes()),
+    ];
+    for run in ["p3-up", "p3-dl"] {
+        let (_app, _opts, lists) = decode_capture_session(run);
+        let entries = wire_order_entries(&lists);
+        assert_eq!(entries.len(), 4, "{run}");
+        assert_eq!(entries[0].path, b"xa".as_slice(), "{run}");
+        assert_eq!(entries[1].path, b"xa/f3".as_slice(), "{run}");
+        assert_eq!(entries[2].path, b"xa/f1".as_slice(), "{run}");
+        assert_eq!(entries[3].path, b"xa/f2".as_slice(), "{run}");
+        // wire shapes: the directory is literal set 0 (empty), the last
+        // entry is the only reference
+        assert_eq!(entries[0].xattrs, Some(XattrWireEntry::Literal(vec![])));
+        assert_eq!(entries[3].xattrs, Some(XattrWireEntry::Reference(2)));
+
+        let mut tables = SessionTables::new();
+        let resolved: Vec<_> = entries
+            .iter()
+            .map(|e| tables.resolve_entry(e).expect("{run}: resolve"))
+            .collect();
+        assert_eq!(resolved[0].xattrs, Some(vec![]), "{run}: set 0");
+        assert_eq!(resolved[1].xattrs, Some(red.clone()), "{run}: set 1");
+        assert_eq!(resolved[2].xattrs, Some(blue_tag.clone()), "{run}: set 2");
+        assert_eq!(
+            resolved[3].xattrs,
+            Some(blue_tag.clone()),
+            "{run}: reference to set 2 resolves equal to set 2"
+        );
+    }
+}
+
+/// §5: ACL references resolve in wire order on `p4-up` and `p4-dl` (same
+/// shape, verified): `u:12345:rw-` plus the mask-covered group bits on
+/// f3, `u:12345:r--` on f1, and f2's reference to access index 2 resolves
+/// equal to f1's ACL.
+#[test]
+fn b2_point4_acl_references_resolve_in_wire_order() {
+    let f3_acl = RsyncAcl {
+        group_obj: Some(4),
+        names: vec![named_acl_entry(12345, 6)],
+        ..RsyncAcl::default()
+    };
+    let f1_acl = RsyncAcl {
+        names: vec![named_acl_entry(12345, 4)],
+        ..RsyncAcl::default()
+    };
+    for run in ["p4-up", "p4-dl"] {
+        let (_app, _opts, lists) = decode_capture_session(run);
+        let entries = wire_order_entries(&lists);
+        assert_eq!(entries.len(), 4, "{run}");
+        assert_eq!(entries[0].path, b"ac".as_slice(), "{run}");
+        assert_eq!(entries[1].path, b"ac/f3".as_slice(), "{run}");
+        assert_eq!(entries[2].path, b"ac/f1".as_slice(), "{run}");
+        assert_eq!(entries[3].path, b"ac/f2".as_slice(), "{run}");
+        assert_eq!(
+            entries[3].acls.as_ref().expect("-A session").access,
+            AclWireEntry::Reference(2),
+            "{run}: f2 is the only access reference"
+        );
+
+        let mut tables = SessionTables::new();
+        let resolved: Vec<_> = entries
+            .iter()
+            .map(|e| tables.resolve_entry(e).expect("{run}: resolve"))
+            .collect();
+        assert_eq!(
+            resolved[0].acl_access,
+            Some(RsyncAcl::empty()),
+            "{run}: ac access"
+        );
+        assert_eq!(
+            resolved[0].acl_default,
+            Some(RsyncAcl::empty()),
+            "{run}: ac default"
+        );
+        assert_eq!(resolved[1].acl_access, Some(f3_acl.clone()), "{run}: f3");
+        assert_eq!(resolved[2].acl_access, Some(f1_acl.clone()), "{run}: f1");
+        assert_eq!(
+            resolved[3].acl_access,
+            Some(f1_acl.clone()),
+            "{run}: f2 via the reference to index 2"
+        );
+        assert_eq!(
+            resolved[1].acl_default, None,
+            "{run}: files carry no default ACL"
+        );
+    }
+}
+
+/// §6: `da/sub` resolves DEFAULT 0 after two access literals on `p5-up`
+/// and `p5-dl`: access and default have separate index spaces.
+#[test]
+fn b2_point5_default_acl_has_its_own_index_space() {
+    let da_default = RsyncAcl {
+        user_obj: Some(7),
+        group_obj: Some(7),
+        mask_obj: Some(7),
+        other_obj: Some(5),
+        names: vec![named_acl_entry(12345, 7)],
+    };
+    let sub_access = RsyncAcl {
+        names: vec![named_acl_entry(12345, 7)],
+        ..RsyncAcl::default()
+    };
+    let f_access = RsyncAcl {
+        group_obj: Some(7),
+        names: vec![named_acl_entry(12345, 7)],
+        ..RsyncAcl::default()
+    };
+    for run in ["p5-up", "p5-dl"] {
+        let (_app, _opts, lists) = decode_capture_session(run);
+        let entries = wire_order_entries(&lists);
+        assert_eq!(entries.len(), 3, "{run}");
+        assert_eq!(entries[0].path, b"da".as_slice(), "{run}");
+        assert_eq!(entries[1].path, b"da/sub".as_slice(), "{run}");
+        assert_eq!(entries[2].path, b"da/f".as_slice(), "{run}");
+        assert_eq!(
+            entries[1].acls.as_ref().expect("-A session").default,
+            Some(AclWireEntry::Reference(0)),
+            "{run}: da/sub default is a reference to default 0"
+        );
+
+        let mut tables = SessionTables::new();
+        let resolved: Vec<_> = entries
+            .iter()
+            .map(|e| tables.resolve_entry(e).expect("{run}: resolve"))
+            .collect();
+        // two access literals were emitted (da, da/sub) before the
+        // default reference: with one shared table, index 0 would resolve
+        // to da's EMPTY access ACL instead of da's default
+        assert_eq!(
+            resolved[0].acl_access,
+            Some(RsyncAcl::empty()),
+            "{run}: da access"
+        );
+        assert_eq!(
+            resolved[0].acl_default,
+            Some(da_default.clone()),
+            "{run}: da default"
+        );
+        assert_eq!(
+            resolved[1].acl_access,
+            Some(sub_access.clone()),
+            "{run}: da/sub access"
+        );
+        assert_eq!(
+            resolved[1].acl_default,
+            Some(da_default.clone()),
+            "{run}: da/sub default 0 in its own space"
+        );
+        assert_eq!(
+            resolved[2].acl_access,
+            Some(f_access.clone()),
+            "{run}: da/f access"
+        );
+        assert_eq!(resolved[2].acl_default, None, "{run}: da/f has no default");
+    }
+}
+
+/// The strong oracle: for every p3/p4/p5 capture, resolve each entry with
+/// one receiving `SessionTables`, rebuild the wire entries from the
+/// resolved metadata with `intern_acl`/`intern_xattrs` on a FRESH sending
+/// `SessionTables`, and re-encode: the bytes must equal the capture. This
+/// proves wire order, the two ACL index spaces and first-equal interning
+/// together.
+#[test]
+fn b2_session_tables_reencode_every_capture_byte_for_byte() {
+    for run in ["p3-dl", "p3-up", "p4-dl", "p4-up", "p5-dl", "p5-up"] {
+        let (app, opts, lists) = decode_capture_session(run);
+        let mut receive = SessionTables::new();
+        let mut send = SessionTables::new();
+        let mut state = FileListCodecState::new();
+        for (i, list) in lists.iter().enumerate() {
+            let mut bytes = Vec::new();
+            for entry in &list.entries {
+                let resolved = receive.resolve_entry(entry).expect("{run}: resolve");
+                let mut rebuilt = entry.clone();
+                if entry.acls.is_some() {
+                    let access = send
+                        .intern_acl(
+                            AclTable::Access,
+                            resolved.acl_access.clone().expect("access"),
+                        )
+                        .expect("{run}: intern access");
+                    let default = resolved.acl_default.clone().map(|d| {
+                        send.intern_acl(AclTable::Default, d)
+                            .expect("{run}: intern default")
+                    });
+                    rebuilt.acls = Some(FileListAcls { access, default });
+                }
+                if entry.xattrs.is_some() {
+                    rebuilt.xattrs = Some(
+                        send.intern_xattrs(resolved.xattrs.clone().expect("xattrs"))
+                            .expect("{run}: intern xattrs"),
+                    );
+                }
+                bytes.extend_from_slice(&encode_file_list_entry(&rebuilt, &opts, &mut state));
+            }
+            bytes.extend_from_slice(
+                &encode_file_list_terminator_with_io_error(&opts, list.io_error)
+                    .expect("a captured end marker is valid for its own session"),
+            );
+            assert_eq!(
+                bytes,
+                app[list.start..list.end],
+                "{run}: list {i} rebuilt from resolved metadata must re-encode byte for byte"
+            );
+        }
+    }
 }
 
 /// CodeRabbit on a5a42577e: an incomplete entry whose fields read so far
@@ -2216,6 +2501,209 @@ fn b1_an_entry_exactly_at_the_ceiling_decodes_in_selected_chunk_sizes() {
     }
 }
 
+/// A reference past the end of the access ACL table, empty and non-empty.
+#[test]
+fn b2_acl_access_reference_out_of_range() {
+    let mut tables = SessionTables::new();
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Reference(0),
+        default: None,
+    });
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::AclAccess,
+            index: 0,
+            len: 0,
+        })
+    );
+    // non-empty table: one literal (index 0), then Reference(1) is one
+    // past the end; a "return the last element" bug would resolve it
+    let mut tables = SessionTables::new();
+    let mut literal_entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    literal_entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Literal(RsyncAcl::empty()),
+        default: None,
+    });
+    tables
+        .resolve_entry(&literal_entry)
+        .expect("the literal fills the table");
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Reference(1),
+        default: None,
+    });
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::AclAccess,
+            index: 1,
+            len: 1,
+        })
+    );
+}
+
+/// A reference past the end of the DEFAULT ACL table, with the access
+/// table non-empty: the two spaces are separate.
+#[test]
+fn b2_acl_default_reference_out_of_range_in_its_own_space() {
+    let mut tables = SessionTables::new();
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Literal(RsyncAcl::empty()),
+        default: Some(AclWireEntry::Reference(0)),
+    });
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::AclDefault,
+            index: 0,
+            len: 0,
+        })
+    );
+    // non-empty default table: access literal + default literal, then an
+    // entry with access Reference(0) (valid) and default Reference(1)
+    let mut tables = SessionTables::new();
+    let mut both_literal = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    both_literal.acls = Some(FileListAcls {
+        access: AclWireEntry::Literal(RsyncAcl::empty()),
+        default: Some(AclWireEntry::Literal(RsyncAcl::empty())),
+    });
+    tables
+        .resolve_entry(&both_literal)
+        .expect("both literals fill their tables");
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Reference(0),
+        default: Some(AclWireEntry::Reference(1)),
+    });
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::AclDefault,
+            index: 1,
+            len: 1,
+        })
+    );
+}
+
+/// A reference past the end of the xattr set table, empty and non-empty.
+#[test]
+fn b2_xattr_reference_out_of_range() {
+    let mut tables = SessionTables::new();
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.xattrs = Some(XattrWireEntry::Reference(5));
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::XattrSet,
+            index: 5,
+            len: 0,
+        })
+    );
+    // non-empty table: one literal set (index 0), then Reference(1) is one
+    // past the end; a "return the last element" bug would resolve it
+    let mut tables = SessionTables::new();
+    let mut literal_entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    literal_entry.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+        "user.color",
+        "red".as_bytes(),
+    )]));
+    tables
+        .resolve_entry(&literal_entry)
+        .expect("the literal fills the table");
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.xattrs = Some(XattrWireEntry::Reference(1));
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::ReferenceOutOfRange {
+            table: SessionTable::XattrSet,
+            index: 1,
+            len: 1,
+        })
+    );
+}
+
+/// The ACL table refuses the literal past its cap (`TableFull`).
+#[test]
+fn b2_acl_table_full_at_cap() {
+    let mut tables = SessionTables::new();
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.acls = Some(FileListAcls {
+        access: AclWireEntry::Literal(RsyncAcl::empty()),
+        default: None,
+    });
+    for _ in 0..MAX_SESSION_ACLS {
+        tables.resolve_entry(&entry).expect("under the cap");
+    }
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::TableFull {
+            table: SessionTable::AclAccess,
+            cap: MAX_SESSION_ACLS,
+        })
+    );
+}
+
+/// The xattr table refuses the set past its cap (`TableFull`).
+#[test]
+fn b2_xattr_table_full_at_cap() {
+    let mut tables = SessionTables::new();
+    let mut entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    entry.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+        "user.color",
+        "red".as_bytes(),
+    )]));
+    for _ in 0..MAX_SESSION_XATTR_SETS {
+        tables.resolve_entry(&entry).expect("under the cap");
+    }
+    assert_eq!(
+        tables.resolve_entry(&entry),
+        Err(SessionTableError::TableFull {
+            table: SessionTable::XattrSet,
+            cap: MAX_SESSION_XATTR_SETS,
+        })
+    );
+}
+
+/// The id-name map refuses a new key past its cap (`TableFull`); an
+/// existing id is overwritten without counting against the cap.
+#[test]
+fn b2_id_names_table_full_at_cap() {
+    let mut tables = SessionTables::new();
+    let big = IdNameList {
+        names: (1..=MAX_SESSION_ID_NAMES as i64)
+            .map(|id| (id, format!("u{id}")))
+            .collect(),
+        id0_name: None,
+    };
+    tables
+        .record_id_names(&big, &IdNameList::default())
+        .expect("at the cap");
+    assert_eq!(tables.uid_name(MAX_SESSION_ID_NAMES as i64), Some("u50000"));
+    let one_more = IdNameList {
+        names: vec![(999_999, "one-more".to_string())],
+        id0_name: None,
+    };
+    assert_eq!(
+        tables.record_id_names(&one_more, &IdNameList::default()),
+        Err(SessionTableError::TableFull {
+            table: SessionTable::IdNames,
+            cap: MAX_SESSION_ID_NAMES,
+        })
+    );
+    // re-recording an existing id is an overwrite, not a new key
+    let again = IdNameList {
+        names: vec![(1, "renamed".to_string())],
+        id0_name: None,
+    };
+    tables
+        .record_id_names(&again, &IdNameList::default())
+        .expect("overwrite under the cap");
+    assert_eq!(tables.uid_name(1), Some("renamed"));
+}
+
 /// CodeRabbit on a5a42577e: with `require_utf8_names` (the product's
 /// options) a path or a symlink target that is not UTF-8 is refused as
 /// soon as the field is complete, before the rest of the entry arrives.
@@ -2229,14 +2717,14 @@ fn b1_a_required_utf8_name_is_refused_at_the_field() {
     strict.require_utf8_names = true;
     let regular = |path: &[u8]| FileListEntry {
         path: path.to_vec(),
-        xattrs: Some(Vec::new()),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
         ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
     };
     let symlink = |target: &[u8]| FileListEntry {
         path: b"link".to_vec(),
         mode: 0o120_777,
         symlink_target: Some(target.to_vec()),
-        xattrs: Some(Vec::new()),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
         ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
     };
     let cases = [
@@ -2288,13 +2776,16 @@ fn b1_a_required_utf8_name_is_refused_at_the_field() {
     }
 }
 
-/// CodeRabbit on a5a42577e and 8d80d4001: rsync writes a nonzero I/O error
-/// into the end marker only in a session with a safe file list, which it
-/// sets from CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
-/// `compat.c`), and a receiver without one exits on the extended marker. The
-/// encoder refuses the error only at protocol 30 without the bit; at
-/// protocol 31 with the bit clear it round-trips in both flag encodings. A
-/// list without an error ends the same way in every case.
+/// CodeRabbit on a5a42577e and 8d80d4001: rsync's receiver exits on the
+/// classic extended marker (`XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`)
+/// unless the session has a safe file list, which it sets from
+/// CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
+/// `compat.c`). CodeRabbit on #1646 (7f65fda77): with varint flags the
+/// receiver reads the error after the zero flags in any session
+/// (`flist.c::recv_file_list`), so only the classic marker needs it. The
+/// encoder refuses the error only with classic flags at protocol 30 without
+/// the bit; every other case round-trips. A list without an error ends the
+/// same way in every case.
 #[test]
 fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
     for protocol in [30, 31] {
@@ -2311,7 +2802,7 @@ fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
                     "{case}"
                 );
                 let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
-                if bit || protocol >= 31 {
+                if varint || bit || protocol >= 31 {
                     let marker = with_error
                         .unwrap_or_else(|e| panic!("{case}: a safe list carries the error: {e}"));
                     let decoded =

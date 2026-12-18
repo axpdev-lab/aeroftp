@@ -1451,11 +1451,23 @@ where
 
     // B3 / X.4: xattrs must land on the temp file before rename so a
     // kill-9 never leaves a visible target without its metadata.
-    let apply_xattrs = remote_entry
-        .as_ref()
-        .and_then(|e| e.xattrs.as_ref())
-        .filter(|_| preserve_xattrs)
-        .cloned();
+    let apply_xattrs = match remote_entry.as_ref().and_then(|e| e.xattrs.as_ref()) {
+        Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(pairs)) if preserve_xattrs => {
+            Some(pairs.clone())
+        }
+        // A back-reference is refused by the driver at decode time with
+        // the same XattrAbbrevUnsupported as before this change, so it
+        // cannot reach the commit path; keep that verdict if one ever does.
+        Some(crate::aerorsync::real_wire::XattrWireEntry::Reference(i)) => {
+            return Err(TransferError::Hard {
+                detail: format!(
+                    "xattr back-reference {} reached the commit path",
+                    *i as i64 + 1
+                ),
+            });
+        }
+        _ => None,
+    };
     let apply_acls = if preserve_acls {
         let entry = remote_entry.as_ref().ok_or_else(|| TransferError::Hard {
             detail: "session negotiated -A but the download finished without a file-list entry"
@@ -1816,7 +1828,9 @@ impl AerorsyncBatch {
 /// limits: the classic path would drop the attributes the user asked to
 /// keep.
 fn check_source_xattrs(local_path: &Path, entry: &FileListEntry) -> Result<(), TransferError> {
-    if let Some(pairs) = entry.xattrs.as_deref() {
+    // A back reference points at a set already sent, so only a literal
+    // list carries pairs to check.
+    if let Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(pairs)) = &entry.xattrs {
         crate::aerorsync::xattr_fs::check_xattrs_for_send(pairs).map_err(|e| {
             TransferError::Hard {
                 detail: format!(
@@ -1926,7 +1940,7 @@ fn build_source_entry(
         checksum: file_checksum,
         symlink_target: symlink_target.map(String::into_bytes),
         rdev: None,
-        xattrs,
+        xattrs: xattrs.map(crate::aerorsync::real_wire::XattrWireEntry::Literal),
         acls,
     }
 }
@@ -3336,11 +3350,11 @@ mod tests {
         assert_eq!(base.xattrs, None);
         assert!(check_source_xattrs(&path, &base).is_ok());
         let entry = |n: usize| FileListEntry {
-            xattrs: Some(
+            xattrs: Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(
                 (0..n)
                     .map(|i| XattrPair::inline(format!("user.{i}"), vec![1u8]))
                     .collect(),
-            ),
+            )),
             ..base.clone()
         };
         assert!(check_source_xattrs(&path, &entry(MAX_XATTR_PAIRS)).is_ok());
@@ -3997,9 +4011,11 @@ mod tests {
             mtime: 1_750_000_000,
             mtime_nsec: Some(0),
             mode: 0o120_777,
-            uid: Some(1000),
+            // The session preserves neither owner nor group, so no id
+            // travels and the encoder refuses one.
+            uid: None,
             uid_name: None,
-            gid: Some(1000),
+            gid: None,
             gid_name: None,
             checksum: vec![],
             symlink_target: Some(target.as_bytes().to_vec()),
