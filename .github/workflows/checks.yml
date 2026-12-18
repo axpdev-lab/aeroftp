@@ -106,6 +106,9 @@ jobs:
       - name: Workflow cache policy enforces quota limits
         run: python3 -m unittest discover -s .github/scripts -p test_workflow_cache_policy.py -v
 
+      - name: Coverage resource guard reports only a kill that happened
+        run: python3 -m unittest discover -s .github/scripts -p test_ci_resource_guard.py -v
+
       # The snap gate's two passes, with stub snapcraft and unsquashfs: a gpu:
       # finding fails it, and a linter that never ran is UNVERIFIED, never OK.
       # The snap and AppImage gates below read text from tools this repo does
@@ -241,6 +244,14 @@ jobs:
       # the same verdict, and that a report the gate cannot read still fails.
       - name: AppStream gate self-test
         run: node --test .github/scripts/test-check-appstream.mjs
+
+      # One URL scheme catalog feeds the Linux desktop entries and their
+      # build-time rewrites, the macOS Info.plist, the NSIS and MSI
+      # registrations and the MSIX manifest fragment. This fails when a
+      # surface loses a scheme, a generated registration goes stale, or a
+      # surface starts claiming a default handler or writing UserChoice.
+      - name: URL scheme catalog parity
+        run: node scripts/check-url-schemes.mjs
 
       # `cargo install cargo-audit --locked` compiled the tool from source on
       # every run: measured at 2m58s, for an audit that then takes about five

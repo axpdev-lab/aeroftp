@@ -327,7 +327,7 @@ describe('crypt overlay deferred connect unlock', () => {
 describe('new overlay connection replaces stale frontend vault mirrors', () => {
     const starts = [
         ['Quick Connect OAuth', "const overlayAnchor = overlayHint.anchor || oauthResponse?.current_path || '/';", 'overlaySavedId'],
-        ['Quick Connect provider', 'const overlayHint = overlaySavedId ? await getProfileOverlayHint(overlaySavedId, startFolder) : null;', 'overlaySavedId'],
+        ['Quick Connect provider', 'const { folder: startFolder, hint: overlayHint, listed: response } = opening.listed;', 'overlaySavedId'],
         ['saved OAuth', "const savedOverlayAnchor = savedOverlayHint.anchor || savedOauthResp?.current_path || '/';", 'savedOverlaySavedId'],
         ['saved provider', 'const overlayHint = await connectScope.step(() => getProfileOverlayHint(overlaySavedId, startFolder));', 'overlaySavedId'],
     ] as const;
@@ -336,7 +336,7 @@ describe('new overlay connection replaces stale frontend vault mirrors', () => {
         for (const previousKind of ['aerocrypt', 'rclone-crypt']) {
             it(`${label} clears a previous ${previousKind} mirror before arming the new owner`, async () => {
                 const first = app.indexOf(marker);
-                const start = index === 1 || index === 3
+                const start = index === 1 || index === 3 || label === 'Quick Connect provider'
                     ? app.indexOf('if (overlayHint && overlaySavedId) {', first)
                     : first;
                 const end = app.indexOf('markSessionOverlayKind(', start);
@@ -389,11 +389,13 @@ describe('outside-scope provider landing survives Refresh', () => {
     for (const saved of [false, true]) {
         for (const hint of [{ opensOutside: true }, { opensOutside: false }, null]) {
             it(`${saved ? 'saved' : 'Quick Connect'} ${hint === null ? 'plain' : hint.opensOutside ? 'outside-scope' : 'in-scope'} listing keeps its directory contract`, async () => {
+                // Quick Connect lists through `openFolder`, the one listing its
+                // launch fallback reuses (review 6405880415).
                 const marker = saved
                     ? "const response = await connectScope.step(() => withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>"
-                    : "logger.debug('[connectToFtp] Calling provider_list_files for:', protocol);";
+                    : 'const openFolder = async (folder: string | null';
                 const start = app.indexOf(marker);
-                const end = app.indexOf('const files = response.files.map', start);
+                const end = saved ? app.indexOf('const files = response.files.map', start) : app.indexOf("const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;", start);
                 if (start < 0 || end < 0) throw new Error('provider landing listing block missing');
                 // Filen list(path) can read a folder without moving its cwd.
                 // Refresh uses path:null and therefore reads that stored cwd.
@@ -413,7 +415,9 @@ describe('outside-scope provider landing survives Refresh', () => {
                     logger: { debug: vi.fn() },
                     protocol: 'filen',
                     invoke,
-                }, 'return response;');
+                    overlaySavedId: 'p1',
+                    getProfileOverlayHint: async () => hint,
+                }, saved ? 'return response;' : 'return (await openFolder(startFolder)).listed;');
                 expect(response.current_path).toBe('/Parent');
                 if (hint?.opensOutside) {
                     expect(invoke).toHaveBeenCalledWith('provider_change_dir', { path: '/Parent' });
@@ -437,11 +441,18 @@ describe('a relative start folder is listed once', () => {
             const raw = saved ? 'resolvedSavedInitialPath' : 'resolvedRemoteDir';
             const placed = saved
                 ? 'const startFolder = await connectScope.step(() => placeStartFolder(resolvedSavedInitialPath));'
-                : 'const startFolder = await placeStartFolder(resolvedRemoteDir);';
+                : 'const placedStart = await placeStartFolder(resolvedRemoteDir);';
             const at = app.indexOf(placed);
             expect(at).toBeGreaterThan(0);
             const listing = app.slice(at + placed.length, app.indexOf('const files = response.files.map', at));
-            expect(listing).toContain("path: overlayHint?.opensOutside ? startFolder || '/' : startFolder || null");
+            if (saved) expect(listing).toContain("path: overlayHint?.opensOutside ? startFolder || '/' : startFolder || null");
+            else {
+                // Quick Connect lists the placed folder through `openFolder`,
+                // directly or as the launch folder of the fallback.
+                expect(listing).toContain("path: hint?.opensOutside ? folder || '/' : folder || null");
+                expect(listing).toContain('const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;');
+                expect(listing).toContain(': { listed: await openFolder(placedStart), fellBack: false };');
+            }
             expect(listing).not.toContain(raw);
         });
     }

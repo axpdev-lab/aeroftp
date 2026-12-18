@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Ce champ attend l'adresse e-mail de votre compte",
             "fieldNotEmail": "Mettez votre nom d'utilisateur ici, pas votre e-mail",
             "fieldAwsAccessKeyId": "Un access key ID AWS commence par AKIA ou ASIA et fait 20 caractères",
-            "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux"
+            "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux",
+            "launchFolderUnavailable": "Le dossier du lien {folder} n'a pas pu être ouvert, {shown} est donc affiché à la place."
         },
         "connectUrl": {
             "title": "Se connecter à une URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} nécessite sa connexion enregistrée",
             "signInNeedsProfile": "{provider} utilise sa propre autorisation dans le navigateur, qu'un lien ne peut pas transporter. Ajoutez et autorisez le compte dans Mes serveurs, puis ouvrez {scheme}://<nom du profil>/dossier/.",
             "signInNameTheProfile": "Plusieurs comptes {provider} sont enregistrés. Indiquez celui à ouvrir : {scheme}://<nom du profil>/dossier/."
+        },
+        "urlHandlers": {
+            "title": "Liens de protocole",
+            "confirm": "Une autre application souhaite ouvrir ce lien",
+            "insecure": "Cette connexion n'est peut-être pas chiffrée",
+            "enabled": "Accepter les liens",
+            "saved": "Utiliser les identifiants enregistrés",
+            "makeDefault": "Définir par défaut",
+            "enableFirst": "Activez d'abord « Accepter les liens » pour définir AeroFTP par défaut",
+            "regionConflict": "L'hôte se trouve dans la région {hostRegion}, mais le lien demande la région {region}"
         }
     }
 }

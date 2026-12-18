@@ -181,6 +181,20 @@ pub trait TransferExecutor {
         Err(unsupported_multipart_failure())
     }
 
+    /// Like [`multipart_complete`](Self::multipart_complete), but receives a
+    /// flag the executor sets only at the moment a finish whose post-dispatch
+    /// abort is unsafe (e.g. kDrive) is actually dispatched under the provider
+    /// lock. Default delegates to `multipart_complete` without setting it.
+    async fn multipart_complete_tracked(
+        &self,
+        entry: &TransferEntry,
+        handle: MultipartHandle,
+        parts: Vec<UploadedPart>,
+        _finish_dispatched: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), TransferFailure> {
+        self.multipart_complete(entry, handle, parts).await
+    }
+
     /// Best-effort abort of a leftover multipart session (diagnostic errors).
     async fn multipart_abort(&self, _entry: &TransferEntry, _handle: MultipartHandle) {
         // Default: no-op. Production executors perform provider abort.

@@ -10,12 +10,16 @@
  * - Windows: opens Default apps; never writes protected UserChoice.
  * - macOS: best-effort (no live Mac validation on this host).
  *
+ * A separate Protocol links (URL handlers) section below the file types covers
+ * the OS protocol-handler catalog (src-tauri/installer/url-schemes.json) on
+ * every platform, macOS included: `url_handlers_status` / `url_handlers_apply`.
+ *
  * Defaults come from the OS; Windows registration choices come from the installer.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Archive, FileCheck } from 'lucide-react';
+import { RefreshCw, CheckCircle2, AlertCircle, ExternalLink, Archive, FileCheck, Link2 } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 
 interface FileAssociationItem {
@@ -51,6 +55,18 @@ interface ApplyResult {
   error?: string | null;
 }
 
+/** One row of the OS protocol-handler catalog (the schemes in
+ *  src-tauri/installer/url-schemes.json), as `url_handlers_status` and
+ *  `url_handlers_apply` report it. */
+interface UrlHandlerStatus {
+  scheme: string;
+  enabled: boolean;
+  currentHandler: string | null;
+  isDefault: boolean;
+  managedBy: string;
+  canMakeDefault: boolean;
+}
+
 interface FileAssociationsPanelProps {
   compact?: boolean;
 }
@@ -64,6 +80,28 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
   const [savingIntegration, setSavingIntegration] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // Protocol links (URL handlers): a separate OS catalog from file
+  // associations, shown on every platform, macOS included.
+  const [urlHandlers, setUrlHandlers] = useState<UrlHandlerStatus[] | null>(null);
+  // Two error slots: a failed status read, owned by the reads, and a failed
+  // apply, owned by the applies. A read never clears the apply failure.
+  const [urlHandlersStatusError, setUrlHandlersStatusError] = useState<string | null>(null);
+  const [urlHandlersApplyError, setUrlHandlersApplyError] = useState<string | null>(null);
+  const [applyingUrlScheme, setApplyingUrlScheme] = useState<string | null>(null);
+  // Sequence of the URL handler catalog: every status read takes the next
+  // number, and an apply advances it when it starts and again when it
+  // settles. A read lands (result and error alike) only while it still holds
+  // the latest number, so neither an older read nor a read that began before
+  // an apply ever overwrites a newer state.
+  const urlHandlersSeq = useRef(0);
+  // True from the start of an apply until its failure is reported, the
+  // recovery read included: a Refresh started meanwhile does not clear it.
+  const urlHandlerApplyPending = useRef(false);
+  // True from an apply failure until a status read lands as the latest one:
+  // the rows shown until then may not be the OS state (the recovery read, or
+  // a Refresh that superseded it, is still running), so no row is actionable.
+  const [urlHandlersAwaitingRead, setUrlHandlersAwaitingRead] = useState(false);
+  const urlHandlerIdBase = useId();
 
   const loadStatus = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
@@ -79,13 +117,62 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
     }
   }, [t]);
 
+  const loadUrlHandlers = useCallback(async () => {
+    const seq = ++urlHandlersSeq.current;
+    try {
+      const list = await invoke<UrlHandlerStatus[]>('url_handlers_status');
+      if (seq !== urlHandlersSeq.current) return;
+      setUrlHandlers(Array.isArray(list) ? list : []);
+      setUrlHandlersStatusError(null);
+      setUrlHandlersAwaitingRead(false);
+    } catch (e: any) {
+      if (seq !== urlHandlersSeq.current) return;
+      setUrlHandlers([]);
+      setUrlHandlersStatusError(String(e?.message || e || 'Failed to load protocol link status'));
+      setUrlHandlersAwaitingRead(false);
+    }
+  }, []);
+
   useEffect(() => {
     loadStatus(false);
-  }, [loadStatus]);
+    void loadUrlHandlers();
+  }, [loadStatus, loadUrlHandlers]);
 
   const refresh = useCallback(() => {
+    // An explicit Refresh after an apply settled retires its failure; one
+    // started while the apply or its recovery runs leaves it to be reported.
+    if (!urlHandlerApplyPending.current) setUrlHandlersApplyError(null);
     void loadStatus(true);
-  }, [loadStatus]);
+    void loadUrlHandlers();
+  }, [loadStatus, loadUrlHandlers]);
+
+  // Toggle "accept links" and "make default" are separate actions:
+  // `enabled` accepts links in the app, `makeDefault` asks the OS to hand
+  // the scheme to AeroFTP. Both return the whole catalog, applied here.
+  const applyUrlHandler = useCallback(async (scheme: string, enabled: boolean, makeDefault: boolean) => {
+    urlHandlersSeq.current += 1;
+    urlHandlerApplyPending.current = true;
+    setApplyingUrlScheme(`${scheme}:${makeDefault ? 'default' : 'toggle'}`);
+    setUrlHandlersApplyError(null);
+    try {
+      const list = await invoke<UrlHandlerStatus[]>('url_handlers_apply', { scheme, enabled, makeDefault });
+      // Any status read still in flight began before this result.
+      urlHandlersSeq.current += 1;
+      setUrlHandlers(Array.isArray(list) ? list : []);
+      setUrlHandlersStatusError(null);
+      setUrlHandlersAwaitingRead(false);
+    } catch (e: any) {
+      urlHandlersSeq.current += 1;
+      setUrlHandlersAwaitingRead(true);
+      // Show the real OS state with the failure: the recovery read has its
+      // own slot, so it never clears the failure reported here.
+      await loadUrlHandlers();
+      setUrlHandlersApplyError(String(e?.message || e || 'Failed to apply protocol link setting'));
+    } finally {
+      urlHandlerApplyPending.current = false;
+      setApplyingUrlScheme(null);
+    }
+  }, [loadUrlHandlers]);
 
   const makeDefault = useCallback(async (key: string) => {
     setApplyingKey(key);
@@ -249,6 +336,73 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
     );
   };
 
+  const renderUrlHandlerRow = (row: UrlHandlerStatus) => {
+    // Disable every URL action while one apply is pending, so two
+    // url_handlers_apply calls cannot race each other, and after a failed
+    // apply until the read that wins (recovery or a later Refresh) lands.
+    const busy = applyingUrlScheme !== null || urlHandlersAwaitingRead;
+    // The backend refuses to make a scheme default while AeroFTP does not
+    // accept its links, so the action waits for Accept links.
+    const showMakeDefault = row.canMakeDefault && !row.isDefault;
+    const needsEnabled = showMakeDefault && !row.enabled;
+    // Accessible names carry the row's scheme (the visible text stays the
+    // same), so each row's controls are distinct for assistive technology.
+    const schemeId = `${urlHandlerIdBase}url-handler-scheme-${row.scheme}`;
+    const enabledLabelId = `${urlHandlerIdBase}url-handler-enabled-${row.scheme}`;
+    const makeDefaultId = `${urlHandlerIdBase}url-handler-make-default-${row.scheme}`;
+    const enableFirstId = `${urlHandlerIdBase}url-handler-enable-first-${row.scheme}`;
+    return (
+      <div key={row.scheme} data-url-handler-row className="flex items-center justify-between gap-3 px-3 py-2 border-b border-gray-100 dark:border-gray-800 last:border-b-0 text-sm">
+        <div className="min-w-0 flex-1">
+          <div className="font-medium text-gray-800 dark:text-gray-100 flex items-center gap-2">
+            <Link2 size={14} className="text-gray-400 shrink-0" />
+            <span id={schemeId} className="font-mono">{row.scheme}://</span>
+            {row.isDefault && (
+              <span className="text-xs text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                <CheckCircle2 size={14} /> {t('settings.fileAssociationDefault') || 'Default'}
+              </span>
+            )}
+          </div>
+          {row.currentHandler && (
+            <div className="text-[10px] text-gray-400 mt-0.5 truncate" title={row.currentHandler}>
+              {t('settings.fileAssociationCurrentHandler') || 'Current handler'}: {row.currentHandler}
+            </div>
+          )}
+          {needsEnabled && (
+            <div id={enableFirstId} className="text-[10px] text-gray-500 dark:text-gray-400 mt-0.5">
+              {t('urlHandlers.enableFirst')}
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <label className="flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-200">
+            <input
+              type="checkbox"
+              checked={row.enabled}
+              disabled={busy}
+              aria-labelledby={`${enabledLabelId} ${schemeId}`}
+              onChange={event => void applyUrlHandler(row.scheme, event.target.checked, false)}
+            />
+            <span id={enabledLabelId}>{t('urlHandlers.enabled')}</span>
+          </label>
+          {showMakeDefault && (
+            <button
+              id={makeDefaultId}
+              onClick={() => { if (row.enabled) void applyUrlHandler(row.scheme, true, true); }}
+              disabled={busy || needsEnabled}
+              aria-labelledby={`${makeDefaultId} ${schemeId}`}
+              aria-describedby={needsEnabled ? enableFirstId : undefined}
+              title={needsEnabled ? t('urlHandlers.enableFirst') : undefined}
+              className="text-xs px-2 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-800 disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {t('urlHandlers.makeDefault')}
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const displayedError = error || status?.windowsIntegrationError;
 
   return (
@@ -334,6 +488,27 @@ export const FileAssociationsPanel: React.FC<FileAssociationsPanelProps> = ({ co
         <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden bg-white dark:bg-gray-900">
           {archiveItems.length > 0 ? archiveItems.map(renderRow) : (
             <div className="p-2 text-xs text-gray-400">-</div>
+          )}
+        </div>
+      </div>
+
+      {/* Protocol links (URL handlers): every platform, macOS included; a
+          separate catalog from the file associations above. */}
+      <div>
+        <div className="text-xs uppercase tracking-wide text-gray-500 dark:text-gray-400 mb-1">
+          {t('urlHandlers.title')}
+        </div>
+        <div className="border border-gray-200 dark:border-gray-700 rounded-lg overflow-hidden bg-white dark:bg-gray-900">
+          {[urlHandlersApplyError, urlHandlersStatusError].map((message, index) => message && (
+            <div key={index} data-url-handlers-error={index === 0 ? 'apply' : 'status'} className="flex items-start gap-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/30 p-2 m-2 rounded">
+              <AlertCircle size={14} className="mt-0.5 shrink-0" />
+              <span>{message}</span>
+            </div>
+          ))}
+          {urlHandlers === null ? (
+            <div className="p-2 text-xs text-gray-400">{t('settings.loading')}</div>
+          ) : urlHandlers.length > 0 ? urlHandlers.map(renderUrlHandlerRow) : (
+            !urlHandlersStatusError && !urlHandlersApplyError && <div className="p-2 text-xs text-gray-400">-</div>
           )}
         </div>
       </div>

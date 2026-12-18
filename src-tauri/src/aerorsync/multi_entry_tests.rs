@@ -1,12 +1,15 @@
-//! B1 oracles: multi-entry file lists decoded and re-encoded against the
-//! B0 wire captures (`capture/artifacts_real/frozen/b0c0/`).
+//! B1 oracles: multi-entry file lists decoded, and re-encoded, against the
+//! versioned wire captures of B0 (`capture/artifacts_real/frozen/b0c0/`)
+//! and of the B1 addendum (`capture/artifacts_real/frozen/b1/`, `b1-*`).
 //!
 //! The captures are versioned, so a missing one fails the test instead of
-//! skipping it. The reference for every expected value below is the byte
-//! listing in `12-multi-entry-wire-evidence.md`, produced by
-//! `capture/decode_rsync_wire.py` from the same files; the source of truth
-//! is the capture itself, which is why every oracle ends in a byte-exact
-//! re-encode of the list it decoded.
+//! skipping it. For a test that reads a capture, the reference for its
+//! expected values is the byte listing `capture/decode_rsync_wire.py`
+//! prints for that capture, and the source of truth is the capture itself:
+//! where such a test re-encodes what it decoded, it compares the result
+//! with the capture byte for byte. The other tests (limits, ceilings,
+//! refusals, encoder preconditions) build their input in code: they have
+//! no listing, and what they expect is the property each one names.
 
 // SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -18,16 +21,17 @@ use std::path::PathBuf;
 
 use crate::aerorsync::real_wire::{
     decode_delta_stream, decode_file_list_entry, decode_id_list, decode_ndx, decode_varint,
-    encode_file_list_entry, encode_file_list_terminator, encode_id_list, encode_varint,
-    encode_varlong, is_directory_mode, is_regular_mode, reassemble_msg_data, AclNamedEntry,
+    encode_file_list_entry, encode_file_list_terminator, encode_file_list_terminator_with_io_error,
+    encode_id_list, encode_varint, encode_varlong, incomplete_entry_needs, is_directory_mode,
+    is_incomplete_entry, is_regular_mode, reassemble_msg_data, take_parse_work, AclNamedEntry,
     AclPrincipal, AclWireEntry, FileListAcls, FileListCodecState, FileListDecodeOptions,
     FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList, MuxPoll,
     MuxStreamReader, NdxState, Rdev, RealWireError, RsyncAcl, XattrPair, XattrWireEntry,
-    MAXPATHLEN, MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM,
-    MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS,
-    XMIT_GROUP_NAME_FOLLOWS, XMIT_LONG_NAME, XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE,
-    XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME, XMIT_SAME_UID, XMIT_TOP_DIR,
-    XMIT_USER_NAME_FOLLOWS,
+    CF_SAFE_FLIST, MAXPATHLEN, MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES,
+    MAX_FULL_DATUM, MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    XMIT_EXTENDED_FLAGS, XMIT_GROUP_NAME_FOLLOWS, XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_LONG_NAME,
+    XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE, XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR,
+    XMIT_SAME_TIME, XMIT_SAME_UID, XMIT_TOP_DIR, XMIT_USER_NAME_FOLLOWS,
 };
 use crate::aerorsync::session_state::{
     AclTable, SessionTable, SessionTableError, SessionTables, MAX_SESSION_ACLS,
@@ -152,6 +156,8 @@ fn options(full: bool, checksum: bool) -> FileListDecodeOptions {
         preserve_links: true,
         preserve_devices: full,
         preserve_specials: full,
+        safe_file_list: true,
+        require_utf8_names: false,
     }
 }
 
@@ -179,6 +185,8 @@ fn options_from_capture(run: &str) -> (FileListDecodeOptions, bool) {
         preserve_links: has('l'),
         preserve_devices: has('D'),
         preserve_specials: has('D'),
+        safe_file_list: server_compat(run).0 & i64::from(CF_SAFE_FLIST) != 0,
+        require_utf8_names: false,
     };
     (options, caps.contains('i'))
 }
@@ -341,7 +349,10 @@ fn assert_lists_reencode(app: &[u8], lists: &[DecodedList], opts: &FileListDecod
         for entry in &list.entries {
             bytes.extend_from_slice(&encode_file_list_entry(entry, opts, &mut state));
         }
-        bytes.extend_from_slice(&encode_file_list_terminator(opts, list.io_error));
+        bytes.extend_from_slice(
+            &encode_file_list_terminator_with_io_error(opts, list.io_error)
+                .expect("a captured session that ends a list with an I/O error negotiated it"),
+        );
         let original = &app[list.start..list.end];
         let divergence = bytes.iter().zip(original).position(|(a, b)| a != b);
         assert!(
@@ -380,7 +391,7 @@ fn assert_entry(
 }
 
 // ---------------------------------------------------------------------------
-// Point 1: directory with two files, incremental recursion (§2)
+// Point 1: directory with two files, incremental recursion
 // ---------------------------------------------------------------------------
 
 /// The same session in both directions and with `-c`: a top directory in
@@ -454,7 +465,7 @@ fn b1_point1_checksum_rides_on_regular_files_only() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 2: three-level tree without incremental recursion, id lists (§3, §8)
+// Point 2: three-level tree without incremental recursion, id lists
 // ---------------------------------------------------------------------------
 
 const P2_WIRE_ORDER: [(&str, u32, i64); 9] = [
@@ -484,7 +495,10 @@ fn check_point2(run: &str, owner: &str) {
     }
     assert_lists_reencode(&app, std::slice::from_ref(&list), &opts);
 
-    assert_eq!(list.end, 0x73, "{run}: the id lists start where §8 says");
+    assert_eq!(
+        list.end, 0x73,
+        "{run}: the id lists start where the capture puts them"
+    );
     let expected = IdNameList {
         names: vec![(1002, owner.to_string())],
         id0_name: Some("root".to_string()),
@@ -517,7 +531,7 @@ fn b1_point2_upload_noinc_single_list_and_id_lists() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 7: uid/gid follow the flag string, never the bits (§8)
+// Point 7: uid/gid follow the flag string, never the bits
 // ---------------------------------------------------------------------------
 
 /// Full profile (`-og`) and product profile (`-ltp`) of the same tree. In
@@ -578,7 +592,7 @@ fn b1_point7_download_ids_follow_the_flag_string_not_the_bits() {
 }
 
 // ---------------------------------------------------------------------------
-// Points 4 and 5: directories under `-A` carry a second (default) ACL (§5, §6)
+// Points 4 and 5: directories under `-A` carry a second (default) ACL
 // ---------------------------------------------------------------------------
 
 /// Which ACL a decoded entry carries: `None` for "no default slot", else
@@ -904,7 +918,7 @@ fn b1_encoder_refuses_a_checksum_on_a_directory() {
 }
 
 // ---------------------------------------------------------------------------
-// Point 6: a hard-link follower is a typed refusal, not a misparse (§7)
+// Point 6: a hard-link follower is a typed refusal, not a misparse
 // ---------------------------------------------------------------------------
 
 /// Segment "h" of `p6-dl` sends `c` (group leader), `sub`, `b` (leader),
@@ -951,27 +965,91 @@ fn b1_point6_hardlink_follower_is_refused_by_name() {
     );
 }
 
+/// The encoding side of point 6. The entries of segment "h" up to `z`,
+/// two group leaders among them, re-encode byte for byte (leaders are full
+/// entries); a follower built from `z` panics before any byte is written,
+/// and the codec state is the one it had before the call.
+#[test]
+fn b1_point6_encoder_refuses_a_hardlink_follower_and_keeps_leaders() {
+    let app = sender_app_stream("p6-dl");
+    let opts = options(true, false);
+    let mut state = FileListCodecState::new();
+    let initial = decode_list(&app, 0, &opts, &mut state);
+    let mut ndx_state = NdxState::new();
+    let (_, consumed) = decode_ndx(&app[initial.end..], &mut ndx_state).unwrap();
+    let start = initial.end + consumed;
+    let start_state = state.clone();
+
+    let mut cursor = start;
+    let mut entries = Vec::new();
+    while let Ok((FileListDecodeOutcome::Entry(entry), n)) =
+        decode_file_list_entry(&app[cursor..], &opts, &mut state)
+    {
+        entries.push(entry);
+        cursor += n;
+    }
+    let leaders = entries
+        .iter()
+        .filter(|e| e.flags & XMIT_HLINK_FIRST != 0)
+        .count();
+    assert_eq!(leaders, 2, "segment \"h\" carries the two group leaders");
+
+    let mut enc_state = start_state;
+    let mut encoded = Vec::new();
+    for entry in &entries {
+        encoded.extend(encode_file_list_entry(entry, &opts, &mut enc_state));
+    }
+    assert_eq!(
+        encoded,
+        app[start..cursor],
+        "the leaders re-encode byte for byte"
+    );
+
+    let last = entries.last().expect("entries before the follower");
+    let follower = FileListEntry {
+        flags: (last.flags | XMIT_HLINKED) & !XMIT_HLINK_FIRST,
+        path: b"h/a".to_vec(),
+        ..last.clone()
+    };
+    let before = enc_state.clone();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        encode_file_list_entry(&follower, &opts, &mut enc_state)
+    }));
+    let message = refused.expect_err("a follower must not encode");
+    let message = message
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(message.contains("hard-link follower"), "{message}");
+    assert_eq!(
+        enc_state, before,
+        "a refused follower leaves the state untouched"
+    );
+}
+
 // ---------------------------------------------------------------------------
-// Point 8: 50,000 entries in one segment, decoded in streaming (§9)
+// Point 8: 50,000 entries in one segment, decoded in streaming
 // ---------------------------------------------------------------------------
 
 const P8_ENTRIES: usize = 50_000;
-/// End of the 50,000-entry segment in the sender stream (§9).
+/// End of the 50,000-entry segment in the sender stream.
 const P8_LIST_END: usize = 0x26dbff;
-/// Largest `MSG_DATA` payload of `p8-dl` (§9).
+/// Largest `MSG_DATA` payload of `p8-dl`.
 const P8_MAX_FRAME: usize = 65_532;
 
 /// Feed `p8-dl` through the multiplex reader in 4 KiB network reads, and
 /// the `MSG_DATA` payloads through the streaming decoder as they come out,
 /// keeping nothing but a count. The segment is 2.5 MB; the decoder never
-/// holds more than one frame plus one unfinished entry. The initial
+/// holds more than one frame plus one unfinished entry of bytes. The initial
 /// segment and the `NDX_FLIST_OFFSET` marker are consumed on the way, and
 /// the state they leave is what the big segment starts from.
 ///
-/// The bound is measured on the bytes the decoder physically holds
+/// The bound is measured on the length of the bytes the decoder holds
 /// (`retained`), right after each feed, not on the unconsumed ones: a
 /// decoder that consumed entries but never released their bytes would
-/// keep `buffered` small while holding the whole list.
+/// keep `buffered` small while holding the whole list. It is a bound on
+/// that length, which pins the compaction; the buffer's allocated capacity
+/// can be larger after a growth and is not what is asserted here.
 #[test]
 fn b1_point8_fifty_thousand_entries_stream_within_one_frame_of_memory() {
     #[derive(PartialEq)]
@@ -1209,7 +1287,7 @@ fn b1_io_error_rides_on_the_terminator_in_both_flag_encodings() {
         assert_eq!(failed[0].io_error, 1, "{run}");
         assert!(app[..failed[0].end].ends_with(terminator), "{run}");
         assert_eq!(
-            encode_file_list_terminator(&opts, 1),
+            encode_file_list_terminator_with_io_error(&opts, 1).expect("negotiated"),
             terminator,
             "{run}: the encoder writes the same terminator"
         );
@@ -1392,12 +1470,11 @@ fn b1_streaming_entry_count_ceiling_is_enforced() {
     );
 }
 
-/// The ceiling never refuses a legal entry: a directory with every field
-/// at the codec's own limits (longest path, two full ACLs of the longest
-/// names, the most xattrs with the longest names and the largest inline
-/// values) encodes under half of it, and streams through it intact.
-#[test]
-fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+/// A directory with every field at the codec's own limits: the longest
+/// path, two full ACLs of the longest names, the most xattrs with the
+/// longest names and the largest inline values. 768 ACL named entries and
+/// xattr records in all.
+fn largest_legal_entry() -> (FileListEntry, FileListDecodeOptions) {
     let named = |i: usize| AclNamedEntry {
         id: u32::MAX - i as u32,
         principal: AclPrincipal::User,
@@ -1444,6 +1521,16 @@ fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
         preserve_xattrs: true,
         ..options(true, false)
     };
+    (entry, opts)
+}
+
+/// The ceiling never refuses a legal entry: a directory with every field
+/// at the codec's own limits (longest path, two full ACLs of the longest
+/// names, the most xattrs with the longest names and the largest inline
+/// values) encodes under half of it, and streams through it intact.
+#[test]
+fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+    let (entry, opts) = largest_legal_entry();
     let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
     assert!(
         bytes.len() * 2 < MAX_FILE_LIST_ENTRY_BYTES,
@@ -1466,10 +1553,12 @@ fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
     assert_eq!(decoded, Some(FileListDecodeOutcome::Entry(entry)));
 }
 
-/// The per-entry ceiling bites on an entry that is still incomplete past
-/// it. Every field has its own bound, so no entry reaches the default
-/// ceiling; a caller-lowered one shows the mechanism on a legal entry with
-/// a 3,000-byte path, fed in small chunks.
+/// The per-entry ceiling bites on an entry that is still incomplete. Every
+/// field has its own bound, so no entry reaches the default ceiling; a
+/// caller-lowered one shows the mechanism on a legal entry with a
+/// 3,000-byte path. The declared name length is in its first 64 bytes, and
+/// it already shows the entry cannot fit: the refusal comes there, not
+/// after 1 KiB more of a name that could never be kept.
 #[test]
 fn b1_streaming_per_entry_byte_ceiling_is_enforced() {
     let entry = FileListEntry {
@@ -1480,24 +1569,16 @@ fn b1_streaming_per_entry_byte_ceiling_is_enforced() {
     let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
     let mut decoder =
         FileListStreamDecoder::new(opts, FileListCodecState::new(), 10).with_max_entry_bytes(1024);
-    let mut fed = 0;
-    for chunk in bytes.chunks(64) {
-        decoder.feed(chunk);
-        fed += chunk.len();
-        match decoder.next_outcome() {
-            Ok(None) => assert!(fed <= 1024, "waited past the ceiling ({fed} bytes)"),
-            Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
-                assert_eq!(limit, 1024);
-                assert!(buffered > 1024);
-                return;
-            }
-            other => panic!("unexpected outcome {other:?}"),
+    decoder.feed(&bytes[..64]);
+    match decoder.next_outcome() {
+        Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
+            assert_eq!((limit, buffered), (1024, 64), "refused at the first chunk");
         }
+        other => panic!(
+            "the first 64 bytes of a {}-byte entry under a 1024-byte ceiling: {other:?}",
+            bytes.len()
+        ),
     }
-    panic!(
-        "a {}-byte entry went through a 1024-byte ceiling",
-        bytes.len()
-    );
 }
 
 /// rsync's `recv_file_entry` exits on `l1 + l2 >= MAXPATHLEN` before it
@@ -1758,7 +1839,7 @@ fn b1_an_entry_over_the_count_limit_is_not_consumed() {
 
     let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
     decoder.feed(&first_bytes);
-    decoder.feed(&encode_file_list_terminator(&opts, 0));
+    decoder.feed(&encode_file_list_terminator(&opts));
     assert!(matches!(
         decoder.next_outcome(),
         Ok(Some(FileListDecodeOutcome::Entry(_)))
@@ -1771,8 +1852,10 @@ fn b1_an_entry_over_the_count_limit_is_not_consumed() {
 
 /// CodeRabbit CLI on #1645: the per-entry byte ceiling applied only to an
 /// entry still incomplete, so the same oversized entry passed when it
-/// arrived in one chunk. It is refused however the stream is split, and a
-/// chunk holding several entries within the ceiling is accepted.
+/// arrived in one chunk. It is refused however the stream is split, the
+/// refusal leaves the codec state and every byte fed where they were (the
+/// complete entry and the incomplete one alike), and a chunk holding
+/// several entries within the ceiling is accepted.
 #[test]
 fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
     let opts = options(false, false);
@@ -1785,8 +1868,10 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
         let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX)
             .with_max_entry_bytes(1024);
         let mut refused = None;
+        let mut fed = 0;
         for piece in bytes.chunks(chunk) {
             decoder.feed(piece);
+            fed += piece.len();
             match decoder.next_outcome() {
                 Ok(None) => continue,
                 Ok(Some(outcome)) => panic!("chunk {chunk}: accepted {outcome:?}"),
@@ -1804,6 +1889,13 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
             "chunk {chunk}: {refused:?}"
         );
         assert_eq!(decoder.entries_decoded(), 0, "chunk {chunk}");
+        let (state, rest) = decoder.into_parts();
+        assert_eq!(
+            state,
+            FileListCodecState::new(),
+            "chunk {chunk}: state moved"
+        );
+        assert_eq!(rest, bytes[..fed], "chunk {chunk}: fed bytes not kept");
     }
 
     let mut enc = FileListCodecState::new();
@@ -1824,6 +1916,175 @@ fn b1_the_entry_byte_ceiling_does_not_depend_on_the_chunking() {
             decoder.next_outcome(),
             Ok(Some(FileListDecodeOutcome::Entry(_)))
         ));
+    }
+}
+
+/// CodeRabbit on #1645: with a ceiling below the length of an end-of-list
+/// marker, the same marker carrying an I/O error was accepted whole and
+/// refused when split, because a partial marker was measured against the
+/// entry ceiling. Both flag encodings now give the end of the list however
+/// the marker arrives.
+#[test]
+fn b1_a_split_end_of_list_marker_passes_any_entry_ceiling() {
+    for varint in [true, false] {
+        let mut opts = options(false, false);
+        opts.xfer_flags_as_varint = varint;
+        let marker = encode_file_list_terminator_with_io_error(&opts, 300).expect("safe list");
+        assert!(marker.len() > 2, "varint {varint}: {marker:02x?}");
+        for chunk in [marker.len(), 1] {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(2);
+            let mut outcome = None;
+            for piece in marker.chunks(chunk) {
+                decoder.feed(piece);
+                outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("varint {varint}, chunk {chunk}: {e}"));
+            }
+            assert_eq!(
+                outcome,
+                Some(FileListDecodeOutcome::EndOfList { io_error: 300 }),
+                "varint {varint}, chunk {chunk}"
+            );
+        }
+    }
+}
+
+/// CodeRabbit on #1645: every poll on an incomplete entry parsed it again
+/// from its first byte, so feeding an entry one byte at a time cost work
+/// quadratic in its size. An attempt that stops short now records the
+/// bytes the entry needs at least, and the next attempt waits for them:
+/// three entries with 3,000-byte names, fed one byte at a time, take a few
+/// attempts per field instead of one per byte, and decode exactly as when
+/// fed whole.
+#[test]
+fn b1_a_stream_fed_byte_by_byte_does_not_reparse_every_byte() {
+    let opts = options(false, false);
+    let mut enc = FileListCodecState::new();
+    let mut bytes = Vec::new();
+    for name in ["a", "b", "c"] {
+        let entry = FileListEntry {
+            path: name.repeat(3000).into_bytes(),
+            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+        };
+        bytes.extend_from_slice(&encode_file_list_entry(&entry, &opts, &mut enc));
+    }
+    bytes.extend_from_slice(&encode_file_list_terminator(&opts));
+
+    let run = |chunk: usize| {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), usize::MAX);
+        let mut outcomes = Vec::new();
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            while let Some(outcome) = decoder.next_outcome().expect("decode") {
+                outcomes.push(outcome);
+            }
+        }
+        (outcomes, decoder.decode_attempts())
+    };
+    let (whole, whole_attempts) = run(bytes.len());
+    let (bytewise, bytewise_attempts) = run(1);
+    assert_eq!(bytewise, whole);
+    assert_eq!(whole_attempts, 4, "three entries and the marker");
+    assert!(
+        bytewise_attempts <= 4 * 16,
+        "{bytewise_attempts} attempts for {} bytes fed one at a time",
+        bytes.len()
+    );
+}
+
+/// CodeRabbit on #1645, after the resume bound above: an attempt still
+/// parsed the entry from its first byte, so an entry with many ACL named
+/// entries and xattr records, fed in small pieces, was parsed again from
+/// its first record at every record boundary, quadratic in the number of
+/// records. The head and every decoded record are now kept across
+/// attempts. The largest legal entry, 768 records, is fed whole, in 4 KiB
+/// chunks, in 7-byte chunks and one byte at a time: it decodes the same,
+/// its head is parsed a fixed number of times whatever the records, and
+/// each attempt starts at most one record that it does not finish, counted
+/// where the parsing starts rather than from the decoder's own
+/// bookkeeping. This entry's head has 13 fields, and an attempt can stop
+/// twice in one (the first byte of a varint, then its rest), so the head
+/// is parsed at most 2 x 13 times short, once whole, and once more when the
+/// poll after the entry starts on an empty buffer: 28. One byte at a time
+/// it is parsed 21 times.
+#[test]
+fn b1_records_decoded_by_an_attempt_are_not_parsed_again() {
+    let (entry, opts) = largest_legal_entry();
+    let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+    let records = 2 * MAX_ACL_NAMED_ENTRIES + MAX_XATTR_PAIRS;
+    for chunk in [bytes.len(), 4096, 7, 1] {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+        let mut decoded = None;
+        take_parse_work();
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            while let Some(outcome) = decoder.next_outcome().expect("a legal entry") {
+                decoded = Some(outcome);
+            }
+        }
+        let (heads, parsed) = take_parse_work();
+        let attempts = decoder.decode_attempts();
+        assert_eq!(
+            decoded,
+            Some(FileListDecodeOutcome::Entry(entry.clone())),
+            "chunk {chunk}"
+        );
+        assert!(
+            heads <= 2 * 13 + 2,
+            "chunk {chunk}: the head was parsed {heads} times in {attempts} attempts"
+        );
+        assert!(
+            parsed <= records + attempts,
+            "chunk {chunk}: {parsed} record parses for {records} records in {attempts} attempts"
+        );
+    }
+}
+
+/// The wait above is safe only if the bound it waits for never passes the
+/// end of the entry: a decoder that waited past it would sit on a complete
+/// entry while the peer waits for an answer. For every entry and marker of
+/// every decodable capture (the first 300 of each 50,000-entry list), every
+/// proper prefix stops short with a bound above the prefix and at most the
+/// entry's own length.
+#[test]
+fn b1_the_resume_bound_never_passes_the_end_of_a_real_entry() {
+    for run in DECODABLE {
+        let full = sender_app_stream(run);
+        let app = &full[file_list_start(run, &full)..];
+        let (opts, inc) = options_from_capture(run);
+        let lists = decode_session(app, &opts, inc);
+        let mut state = FileListCodecState::new();
+        for list in &lists {
+            let mut cursor = list.start;
+            for index in 0.. {
+                let (outcome, n) =
+                    decode_file_list_entry(&app[cursor..], &opts, &mut state.clone())
+                        .unwrap_or_else(|e| panic!("{run} at {cursor:#x}: {e}"));
+                if index < 300 || !run.starts_with("p8") {
+                    for k in 0..n {
+                        let err = decode_file_list_entry(
+                            &app[cursor..cursor + k],
+                            &opts,
+                            &mut state.clone(),
+                        )
+                        .expect_err("a proper prefix is incomplete");
+                        assert!(is_incomplete_entry(&err), "{run} at {cursor:#x}+{k}: {err}");
+                        let needs = incomplete_entry_needs(&err, k);
+                        assert!(
+                            k < needs && needs <= n,
+                            "{run} at {cursor:#x}: prefix {k} of {n} says {needs} ({err})"
+                        );
+                    }
+                }
+                decode_file_list_entry(&app[cursor..], &opts, &mut state).expect("decoded above");
+                cursor += n;
+                if matches!(outcome, FileListDecodeOutcome::EndOfList { .. }) {
+                    break;
+                }
+            }
+            assert_eq!(cursor, list.end, "{run}");
+        }
     }
 }
 
@@ -2122,11 +2383,98 @@ fn b2_session_tables_reencode_every_capture_byte_for_byte() {
                 }
                 bytes.extend_from_slice(&encode_file_list_entry(&rebuilt, &opts, &mut state));
             }
-            bytes.extend_from_slice(&encode_file_list_terminator(&opts, list.io_error));
+            bytes.extend_from_slice(
+                &encode_file_list_terminator_with_io_error(&opts, list.io_error)
+                    .expect("a captured end marker is valid for its own session"),
+            );
             assert_eq!(
                 bytes,
                 app[list.start..list.end],
                 "{run}: list {i} rebuilt from resolved metadata must re-encode byte for byte"
+            );
+        }
+    }
+}
+
+/// CodeRabbit on a5a42577e: an incomplete entry whose fields read so far
+/// show it needs more than the per-entry ceiling is refused at once,
+/// instead of asking the caller for bytes that could not make it fit. A
+/// regular entry of `len` bytes: its first `len - 1` bytes are refused
+/// under a ceiling of `len - 1` (the entry needs at least one more byte)
+/// and leave the decoder as it was, while under a ceiling of `len` they
+/// wait and the last byte completes the entry.
+#[test]
+fn b1_an_entry_that_cannot_fit_the_ceiling_is_refused_before_it_completes() {
+    let opts = options(false, false);
+    let entry = regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS);
+    let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+    let len = bytes.len();
+    let prefix = &bytes[..len - 1];
+
+    let mut tight = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+        .with_max_entry_bytes(len - 1);
+    tight.feed(prefix);
+    match tight.next_outcome() {
+        Err(RealWireError::FileListEntryTooLarge { limit, buffered }) => {
+            assert_eq!((limit, buffered), (len - 1, len - 1));
+        }
+        other => panic!(
+            "a {len}-byte entry waited under a {}-byte ceiling: {other:?}",
+            len - 1
+        ),
+    }
+    let (state, rest) = tight.into_parts();
+    assert_eq!(state, FileListCodecState::new(), "state moved");
+    assert_eq!(rest, prefix, "fed bytes not kept");
+
+    let mut exact =
+        FileListStreamDecoder::new(opts, FileListCodecState::new(), 1).with_max_entry_bytes(len);
+    exact.feed(prefix);
+    assert_eq!(exact.next_outcome(), Ok(None));
+    exact.feed(&bytes[len - 1..]);
+    assert_eq!(
+        exact.next_outcome(),
+        Ok(Some(FileListDecodeOutcome::Entry(entry)))
+    );
+}
+
+/// The early refusal reads a lower bound on the entry's length from the
+/// fields seen so far, and a bound that overshot would refuse a legal
+/// entry. An entry exactly as long as the ceiling decodes when fed in
+/// chunks of 1, 7 and 4096 bytes and whole: a small regular file, and the
+/// largest legal entry ([`largest_legal_entry`]). One byte at a time
+/// reaches every buffered length, so a bound that overshot at any of them
+/// fails here.
+#[test]
+fn b1_an_entry_exactly_at_the_ceiling_decodes_in_selected_chunk_sizes() {
+    let (large, large_opts) = largest_legal_entry();
+    let cases = [
+        (
+            regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS),
+            options(false, false),
+        ),
+        (large, large_opts),
+    ];
+    for (entry, opts) in cases {
+        let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+        for chunk in [1, 7, 4096, bytes.len()] {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(bytes.len());
+            let mut decoded = None;
+            for piece in bytes.chunks(chunk) {
+                decoder.feed(piece);
+                let outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("{}-byte entry, chunk {chunk}: {e}", bytes.len()));
+                if outcome.is_some() {
+                    decoded = outcome;
+                }
+            }
+            assert_eq!(
+                decoded,
+                Some(FileListDecodeOutcome::Entry(entry.clone())),
+                "{}-byte entry, chunk {chunk}",
+                bytes.len()
             );
         }
     }
@@ -4835,4 +5183,184 @@ mod b3_2_reactive {
             );
         }
     }
+}
+
+/// CodeRabbit on a5a42577e: with `require_utf8_names` (the product's
+/// options) a path or a symlink target that is not UTF-8 is refused as
+/// soon as the field is complete, before the rest of the entry arrives.
+/// The same bytes with the option off are only an incomplete entry, and a
+/// valid name cut at the same place waits for the rest, then decodes.
+#[test]
+fn b1_a_required_utf8_name_is_refused_at_the_field() {
+    let mut lax = options(false, false);
+    lax.preserve_xattrs = true;
+    let mut strict = lax;
+    strict.require_utf8_names = true;
+    let regular = |path: &[u8]| FileListEntry {
+        path: path.to_vec(),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let symlink = |target: &[u8]| FileListEntry {
+        path: b"link".to_vec(),
+        mode: 0o120_777,
+        symlink_target: Some(target.to_vec()),
+        xattrs: Some(XattrWireEntry::Literal(Vec::new())),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
+    let cases = [
+        ("path", regular(b"caf\xe9"), regular(b"cafe")),
+        ("symlink target", symlink(b"t\xff"), symlink(b"tg")),
+    ];
+    for (field, bad, good) in cases {
+        for (entry, is_bad) in [(bad, true), (good, false)] {
+            let name = entry
+                .symlink_target
+                .clone()
+                .unwrap_or_else(|| entry.path.clone());
+            let bytes = encode_file_list_entry(&entry, &lax, &mut FileListCodecState::new());
+            let cut = bytes
+                .windows(name.len())
+                .rposition(|w| w == name.as_slice())
+                .expect("the name is on the wire")
+                + name.len();
+            assert!(cut < bytes.len(), "{field}: a field follows the name");
+            let head = &bytes[..cut];
+            let required = decode_file_list_entry(head, &strict, &mut FileListCodecState::new());
+            if is_bad {
+                assert!(
+                    matches!(required, Err(RealWireError::NonUtf8Name { .. })),
+                    "{field}: {required:?}"
+                );
+                let bytes_only = decode_file_list_entry(head, &lax, &mut FileListCodecState::new());
+                assert!(
+                    matches!(&bytes_only, Err(e) if is_incomplete_entry(e)),
+                    "{field} without the option: {bytes_only:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&required, Err(e) if is_incomplete_entry(e)),
+                    "{field}: {required:?}"
+                );
+                let (outcome, consumed) =
+                    decode_file_list_entry(&bytes, &strict, &mut FileListCodecState::new())
+                        .expect("a valid name decodes");
+                assert_eq!(consumed, bytes.len(), "{field}");
+                match outcome {
+                    FileListDecodeOutcome::Entry(e) => {
+                        assert_eq!(e.symlink_target.unwrap_or(e.path), name, "{field}")
+                    }
+                    other => panic!("{field}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+/// CodeRabbit on a5a42577e and 8d80d4001: rsync writes a nonzero I/O error
+/// into the end marker only in a session with a safe file list, which it
+/// sets from CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
+/// `compat.c`), and a receiver without one exits on the extended marker. The
+/// encoder refuses the error only at protocol 30 without the bit; at
+/// protocol 31 with the bit clear it round-trips in both flag encodings. A
+/// list without an error ends the same way in every case.
+#[test]
+fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
+    for protocol in [30, 31] {
+        for varint in [true, false] {
+            for bit in [true, false] {
+                let mut opts = options(false, false);
+                opts.protocol = protocol;
+                opts.xfer_flags_as_varint = varint;
+                opts.safe_file_list = bit;
+                let case = format!("protocol {protocol}, varint {varint}, CF_SAFE_FLIST {bit}");
+                assert_eq!(
+                    encode_file_list_terminator_with_io_error(&opts, 0),
+                    Ok(encode_file_list_terminator(&opts)),
+                    "{case}"
+                );
+                let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
+                if bit || protocol >= 31 {
+                    let marker = with_error
+                        .unwrap_or_else(|e| panic!("{case}: a safe list carries the error: {e}"));
+                    let decoded =
+                        decode_file_list_entry(&marker, &opts, &mut FileListCodecState::new());
+                    assert_eq!(
+                        decoded,
+                        Ok((
+                            FileListDecodeOutcome::EndOfList { io_error: 23 },
+                            marker.len()
+                        )),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        with_error,
+                        Err(RealWireError::FileListIoErrorUnsupported { io_error: 23 }),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// CodeRabbit on 8d80d4001: `read_varint` reads `80 00` as zero just as it
+/// reads `00`, so with varint flags `80 00 00` ends a list. The check that
+/// refuses an entry which cannot fit the ceiling must see every prefix of
+/// such a marker as a possible end, or the same bytes end the list when fed
+/// whole and are refused when `80` arrives alone. Each zero width ends the
+/// list fed whole and fed in every chunk size under a one-byte ceiling,
+/// the canonical `00 00` included; a first byte with a value bit set is
+/// not a marker and is still refused at once.
+#[test]
+fn b1_an_end_marker_ends_the_list_whole_or_split() {
+    let opts = options(false, false);
+    assert!(opts.xfer_flags_as_varint);
+    let markers: [&[u8]; 5] = [
+        &[0x00, 0x00],
+        &[0x80, 0x00, 0x00],
+        &[0xC0, 0x00, 0x00, 0x00],
+        &[0xE0, 0x00, 0x00, 0x00, 0x00],
+        &[0xF7, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    for marker in markers {
+        assert_eq!(
+            decode_file_list_entry(marker, &opts, &mut FileListCodecState::new()),
+            Ok((
+                FileListDecodeOutcome::EndOfList { io_error: 0 },
+                marker.len()
+            )),
+            "marker {marker:02x?} whole"
+        );
+        for chunk in 1..=marker.len() {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(1);
+            let mut end = None;
+            for piece in marker.chunks(chunk) {
+                decoder.feed(piece);
+                let outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("marker {marker:02x?}, chunk {chunk}: {e}"));
+                if outcome.is_some() {
+                    end = outcome;
+                }
+            }
+            assert_eq!(
+                end,
+                Some(FileListDecodeOutcome::EndOfList { io_error: 0 }),
+                "marker {marker:02x?}, chunk {chunk}"
+            );
+        }
+    }
+    let mut decoder =
+        FileListStreamDecoder::new(opts, FileListCodecState::new(), 1).with_max_entry_bytes(1);
+    decoder.feed(&[0x81]);
+    assert_eq!(
+        decoder.next_outcome(),
+        Err(RealWireError::FileListEntryTooLarge {
+            limit: 1,
+            buffered: 1
+        })
+    );
 }

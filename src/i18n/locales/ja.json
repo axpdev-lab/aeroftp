@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "このフィールドにはアカウントのメールアドレスを入力してください",
             "fieldNotEmail": "ここにはメールアドレスではなくユーザー名を入力してください",
             "fieldAwsAccessKeyId": "AWS アクセスキー ID は AKIA または ASIA で始まり 20 文字です",
-            "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です"
+            "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です",
+            "launchFolderUnavailable": "リンク先のフォルダー {folder} を開けなかったため、代わりに {shown} を表示しています。"
         },
         "connectUrl": {
             "title": "URLに接続",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider}には保存済みのサインインが必要です",
             "signInNeedsProfile": "{provider}はブラウザ上の独自の認証でサインインするため、リンクでは認証情報を渡せません。「マイサーバー」でアカウントを追加して認証し、{scheme}://<プロファイル名>/フォルダ/ を開いてください。",
             "signInNameTheProfile": "{provider}のアカウントが複数保存されています。開くものを指定してください: {scheme}://<プロファイル名>/フォルダ/"
+        },
+        "urlHandlers": {
+            "title": "プロトコルリンク",
+            "confirm": "別のアプリケーションがこのリンクを開こうとしています",
+            "insecure": "この接続は暗号化されていない可能性があります",
+            "enabled": "リンクを受け付ける",
+            "saved": "保存された認証情報を使用",
+            "makeDefault": "既定に設定",
+            "enableFirst": "AeroFTP を既定にするには、先に「リンクを受け付ける」をオンにしてください",
+            "regionConflict": "ホストはリージョン {hostRegion} にありますが、リンクはリージョン {region} を要求しています"
         }
     }
 }

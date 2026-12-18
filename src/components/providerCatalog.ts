@@ -446,6 +446,16 @@ export interface ProviderGridTile {
     logoId: string;
     /** File under `public/icons/providers/grid/`. */
     icon: string;
+    /**
+     * Same folder: the file a light-theme reader sees instead of `icon`, for a
+     * logo drawn in white that would vanish on a white page.
+     */
+    iconLight?: string;
+    /**
+     * Same folder: the file a dark-theme reader sees instead of `icon`, for a
+     * logo drawn in a dark colour that would vanish on a dark page.
+     */
+    iconDark?: string;
     /** Path under `https://docs.aeroftp.app/`. */
     docsPath: string;
     /** Short tile caption; defaults to the catalog company name. */
@@ -458,9 +468,9 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'onedrive', icon: 'onedrive.png', docsPath: 'providers/onedrive', label: 'OneDrive' },
     { logoId: 'dropbox', icon: 'dropbox.png', docsPath: 'providers/dropbox' },
     { logoId: 'mega', icon: 'mega.png', docsPath: 'providers/mega' },
-    { logoId: 'box', icon: 'box.png', docsPath: 'providers/box' },
+    { logoId: 'box', icon: 'box.png', iconLight: 'box-light.png', docsPath: 'providers/box' },
     { logoId: 'pcloud', icon: 'pcloud.png', docsPath: 'providers/pcloud' },
-    { logoId: 'filen', icon: 'filen.png', docsPath: 'providers/filen' },
+    { logoId: 'filen', icon: 'filen.png', iconLight: 'filen-light.png', docsPath: 'providers/filen' },
     { logoId: 'internxt', icon: 'internxt.png', docsPath: 'providers/internxt' },
     { logoId: 'proton', icon: 'protondrive.png', docsPath: 'providers/proton-drive' },
     { logoId: 'zohoworkdrive', icon: 'ZohoWorkDrive.png', docsPath: 'providers/zoho' },
@@ -476,7 +486,7 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'backblaze', icon: 'backblaze.png', docsPath: 'providers/backblaze-b2' },
     { logoId: 'blomp', icon: 'blomp.png', docsPath: 'providers/blomp' },
     // Object storage (S3-compatible)
-    { logoId: 'amazon-s3', icon: 'Amazon_Web_Services.png', docsPath: 'providers/aws-s3', label: 'AWS S3' },
+    { logoId: 'amazon-s3', icon: 'Amazon_Web_Services.png', iconLight: 'Amazon_Web_Services-light.png', docsPath: 'providers/aws-s3', label: 'AWS S3' },
     { logoId: 'google-cloud-storage', icon: 'googlecloud.png', docsPath: 'providers/google-cloud-storage' },
     { logoId: 'azure', icon: 'azure.png', docsPath: 'protocols/azure', label: 'Azure Blob' },
     { logoId: 'wasabi', icon: 'wasabi.png', docsPath: 'providers/wasabi' },
@@ -491,21 +501,19 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'tigris', icon: 'tigris.png', docsPath: 'providers/tigris' },
     { logoId: 'fastly', icon: 'fastly.png', docsPath: 'providers/fastly-object-storage' },
     { logoId: 'neon', icon: 'neon.png', docsPath: 'providers/neon' },
-    { logoId: 'coritan', icon: 'coritan.png', docsPath: 'providers/aws-s3' },
+    { logoId: 'coritan', icon: 'coritan.png', iconDark: 'coritan-dark.png', docsPath: 'providers/coritan' },
     { logoId: 'minio', icon: 'minio.png', docsPath: 'providers/minio' },
     { logoId: 'swift', icon: 'openstack-swift.svg', docsPath: 'protocols/swift', label: 'OpenStack Swift' },
     { logoId: 'yandex-storage', icon: 'yandexcloud.png', docsPath: 'providers/yandex-object-storage' },
     { logoId: 's3drive', icon: 's3drive.png', docsPath: 'providers/s3drive' },
-    { logoId: 'quotaless-s3', icon: 'quotaless.png', docsPath: 'providers/quotaless' },
+    { logoId: 'quotaless-s3', icon: 'quotaless.png', iconLight: 'quotaless-light.png', docsPath: 'providers/quotaless' },
     { logoId: 'ibm-cos', icon: 'ibm-cloud.png', docsPath: 'providers/ibm-cloud-object-storage', label: 'IBM COS' },
     // WebDAV
     { logoId: 'nextcloud', icon: 'nextcloud.png', docsPath: 'providers/nextcloud' },
     { logoId: 'felicloud', icon: 'felicloud.png', docsPath: 'providers/felicloud' },
-    // Murena docs page pending a docs PR on the release tag: link the live
-    // Nextcloud page until it exists.
-    { logoId: 'murena', icon: 'murena.png', docsPath: 'providers/nextcloud' },
+    { logoId: 'murena', icon: 'murena.png', docsPath: 'providers/murena' },
     { logoId: 'tabdigital', icon: 'tabdigital.png', docsPath: 'providers/tabdigital' },
-    { logoId: 'cloudme', icon: 'cloudme.png', docsPath: 'providers/cloudme' },
+    { logoId: 'cloudme', icon: 'cloudme.png', iconLight: 'cloudme-light.png', docsPath: 'providers/cloudme' },
     { logoId: 'puter', icon: 'puter.png', docsPath: 'providers/puter' },
     { logoId: 'infinicloud', icon: 'infiniCloud.png', docsPath: 'providers/infinicloud' },
     { logoId: 'jianguoyun', icon: 'jianguoyun.png', docsPath: 'providers/jianguoyun' },
@@ -516,7 +524,7 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     // SFTP
     { logoId: 'hetzner-storage-box', icon: 'hetzner.png', docsPath: 'providers/hetzner-storage-box' },
     // Developer
-    { logoId: 'github', icon: 'github.png', docsPath: 'providers/github' },
+    { logoId: 'github', icon: 'github.png', iconLight: 'github-light.png', docsPath: 'providers/github' },
     { logoId: 'gitlab', icon: 'gitlab.png', docsPath: 'providers/gitlab' },
     { logoId: 'sourceforge', icon: 'sourceforge.png', docsPath: 'providers/sourceforge' },
     // Media services
@@ -545,8 +553,14 @@ export function buildProviderGridHtml(): string {
         const label = tile.label ?? company.company;
         const title = label === company.company ? '' : ` title="${company.company}"`;
         // Escape is unnecessary: catalog labels are plain company names without quotes.
+        const dir = 'public/icons/providers/grid/';
+        const img = `<img src="${dir}${tile.iconLight ?? tile.icon}" width="36" alt="${label}" />`;
+        // GitHub picks the <source> by the reader's theme; other renderers show the <img>.
+        const logo = tile.iconLight || tile.iconDark
+            ? `<picture><source media="(prefers-color-scheme: dark)" srcset="${dir}${tile.iconDark ?? tile.icon}">${img}</picture>`
+            : img;
         return `    <td align="center" width="80"><a href="https://docs.aeroftp.app/${tile.docsPath}"${title}>`
-            + `<img src="public/icons/providers/grid/${tile.icon}" width="36" alt="${label}" /></a>`
+            + `${logo}</a>`
             + `<br><sub>${label}</sub></td>`;
     });
 

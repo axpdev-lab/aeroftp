@@ -20,6 +20,11 @@ export interface QueuedTarget {
   /** The interactive OAuth logins counted when it was taken: a login since
    *  may have picked another account on the same connection. */
   oauthLogins: number;
+  /** The account stamp of the profile's last login when it was taken
+   *  (`savedAccountStamp`), `''` for a connection whose password the page
+   *  holds: a profile whose saved password was changed and that logged in
+   *  again is another account under the same profile id. */
+  accountStamp: string;
   /** The crypt overlay over the connection, as its vault, kind and scope
    *  (`null` without one): a vault id is the kind and the owner, so another
    *  vault of the same kind in the same session has the same one. */

@@ -8,8 +8,8 @@ every multiplex frame, and the application stream of each direction decoded
 field by field with its offset, so a wire-evidence document can quote bytes
 and their meaning instead of a description.
 
-Scope is the B0/C0 wire campaign (`12-multi-entry-wire-evidence.md`,
-`13-filters-and-flags-wire-evidence.md`): file-list entries, incremental
+Scope is the B0/C0 wire campaign (the captures under
+`artifacts_real/frozen/b0c0/`): file-list entries, incremental
 file-list segments, NDX values, filter lists, files-from, item flags and the
 per-file transfer framing without compression. It is an instrument, not a
 reimplementation: when it meets a byte it does not understand it stops and
@@ -350,6 +350,7 @@ def decode_entry(out: Out, r: Reader, o: Opts, st: FlistState, ndx: int) -> bool
     field_line(out, r, s, f"name suffix {suffix!r} -> full name {name!r}")
     hl_short = False
     first = None
+    entry_rdev_major = None
     if (xf & (1 << 9)) and not (xf & (1 << 12)) and o.protocol >= 30:
         s = r.pos
         fh = r.varint()
@@ -361,6 +362,12 @@ def decode_entry(out: Out, r: Reader, o: Opts, st: FlistState, ndx: int) -> bool
     if hl_short:
         mode, mtime = first["mode"], first["mtime"]
         size = first["size"]
+        # recv_file_entry reloads a device leader's number too, so the next
+        # XMIT_SAME_RDEV_MAJOR inherits the leader's major, not the major of
+        # whichever device was decoded last.
+        entry_rdev_major = first["rdev_major"]
+        if entry_rdev_major is not None:
+            st.rdev_major = entry_rdev_major
     else:
         s = r.pos
         size = r.varlong(3)
@@ -410,6 +417,8 @@ def decode_entry(out: Out, r: Reader, o: Opts, st: FlistState, ndx: int) -> bool
                 lab = f"rdev major {major}"
             minor = r.varint() & 0xFFFFFFFF
             field_line(out, r, s, f"{lab}, minor {minor}")
+            if is_device:
+                entry_rdev_major = major
         if o.has("l") and stat.S_ISLNK(mode):
             s = r.pos
             ln = r.varint()
@@ -429,7 +438,8 @@ def decode_entry(out: Out, r: Reader, o: Opts, st: FlistState, ndx: int) -> bool
         decode_xattr(out, r, st, )
     st.lastname = name
     st.mode, st.mtime = mode, mtime
-    e = {"ndx": ndx, "name": name.decode(errors="replace"), "mode": mode, "mtime": mtime, "size": size, "flags": xf}
+    e = {"ndx": ndx, "name": name.decode(errors="replace"), "mode": mode, "mtime": mtime, "size": size, "flags": xf,
+         "rdev_major": entry_rdev_major}
     st.entries.append(e)
     st.all_entries[ndx] = e
     if stat.S_ISDIR(mode):

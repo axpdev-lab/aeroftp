@@ -1,7 +1,7 @@
 {
     "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
     "productName": "AeroFTP",
-    "version": "4.2.8",
+    "version": "4.2.9",
     "identifier": "app.aeroftp.AeroFTP",
     "build": {
         "frontendDist": "../dist",
@@ -234,7 +234,7 @@
                 "template": "installer/main.wxs",
                 "bannerPath": "installer/banner.bmp",
                 "dialogImagePath": "installer/dialog.bmp",
-                "fragmentPaths": ["installer/associations.wxs"],
+                "fragmentPaths": ["installer/associations.wxs", "installer/url-handlers.wxs"],
                 "featureRefs": ["AeroFTPOwnedAssociations", "AeroFTPArchiveAssociations"]
             },
             "nsis": {

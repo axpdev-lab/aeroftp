@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Kolom ini mengharapkan alamat email akun Anda",
             "fieldNotEmail": "Gunakan nama pengguna Anda di sini, bukan email",
             "fieldAwsAccessKeyId": "AWS access key ID dimulai dengan AKIA atau ASIA dan 20 karakter",
-            "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal"
+            "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal",
+            "launchFolderUnavailable": "Folder tautan {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya."
         },
         "connectUrl": {
             "title": "Hubungkan ke URL",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "{provider} memerlukan login tersimpannya",
             "signInNeedsProfile": "{provider} masuk melalui otorisasi browser miliknya sendiri, yang tidak dapat dibawa oleh tautan. Tambahkan dan otorisasi akun di Server Saya, lalu buka {scheme}://<nama profil>/folder/.",
             "signInNameTheProfile": "Beberapa akun {provider} tersimpan. Sebutkan yang akan dibuka: {scheme}://<nama profil>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Tautan protokol",
+            "confirm": "Aplikasi lain ingin membuka tautan ini",
+            "insecure": "Koneksi ini mungkin tidak terenkripsi",
+            "enabled": "Terima tautan",
+            "saved": "Gunakan kredensial tersimpan",
+            "makeDefault": "Jadikan default",
+            "enableFirst": "Aktifkan \"Terima tautan\" terlebih dahulu untuk menjadikan AeroFTP sebagai default",
+            "regionConflict": "Host berada di wilayah {hostRegion}, tetapi tautan meminta wilayah {region}"
         }
     }
 }

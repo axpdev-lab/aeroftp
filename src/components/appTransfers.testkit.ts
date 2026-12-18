@@ -17,6 +17,7 @@ import { isCancelledTransferError } from '../utils/transferQueueJournal';
 import { isDeletionCancelled } from '../utils/localTrash';
 import { QueuedTargetChangedError, type QueuedTarget } from '../utils/queuedTarget';
 import { oauthLoginCount, oauthLoginKey } from '../utils/oauthLogins';
+import { savedAccountStamp } from '../utils/savedAccountStamps';
 import type { PreviewFile } from './DevTools/types';
 import { connectionNumberOf, isSameConnection, savedProfileIdOf } from '../utils/liveConnection';
 import type { ConnectionParams } from '../types';
@@ -138,6 +139,7 @@ export type Options = {
   vaultOverlay?: boolean;
   /** The Auto-start setting; off stages the rows for an explicit Start. */
   autoStart?: boolean;
+  githubSync?: Record<string, unknown>;
 };
 
 export function fixture(options: Options = {}) {
@@ -182,7 +184,8 @@ export function fixture(options: Options = {}) {
       if (error !== undefined) throw error;
       return { completed: 1, skipped: 0, failed: 0, cancelled: false, message: 'Done', ...options.folderOutcome?.(command, calls[command]) };
     }
-    if (command === 'github_check_local_sync') return { is_local_repo: false };
+    if (command === 'github_check_local_sync') return options.githubSync ?? { is_local_repo: false };
+    if (command === 'github_push_local') return { status: 'ok' };
     if (command === 'provider_connection_generation' || command === 'provider_gui_target_epoch') return 7;
     if (command === 'save_remote_file') {
       calls[command] = (calls[command] ?? 0) + 1;
@@ -332,7 +335,7 @@ export function fixture(options: Options = {}) {
     getActiveLocalState: (id: 'local' | 'local2' = 'local') => panels[id],
     focusedLocalPanelId: 'local',
     sessions: [{ id: 'A', connectionParams: liveConnectionParams }], activeSessionId: 'A', connectionParams: { protocol },
-    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey,
+    liveConnectionParams, aeroVaultOverlaySession: vaultSession, aeroVaultSessionRef: { current: vaultSession }, withOverlayBusyLock: async <T,>(sessionId: string, run: () => Promise<T>) => { await invoke('aerovault_overlay_busy_acquire', { sessionId }); try { return await run(); } finally { await invoke('aerovault_overlay_busy_release', { sessionId }); } }, isConnected: true, isSameConnection, isTargetChangedRefusal, savedProfileIdOf, isOAuthProvider, isFourSharedProvider, connectionNumberOf, ACCOUNT_KEY_OPTIONS, oauthLoginCount, oauthLoginKey, savedAccountStamp,
     currentRemotePath: REMOTE, currentLocalPath: LOCAL, localFiles, localFiles2, sortedLocalFiles: localFiles, sortedLocalFiles2: localFiles2, remoteFiles,
     selectedRemoteFiles: new Set<string>(), setSelectedRemoteFiles: vi.fn(),
     humanLog, pendingFileLogIds: { current: new Map() }, pendingFileTargetPaths: { current: new Map() }, batchCancelledRef, stopCountRef, deleteGesturesRef, isDeletionCancelled, cancelLevelRef,
@@ -362,7 +365,7 @@ export function fixture(options: Options = {}) {
     notify, toastError, showToastNotifications, withoutErrorTag,
     formatTransferErrorReason, redactCredentialParams, pushPendingFileEntry, removePendingFileEntry,
     refreshLocalPanelForPath, loadRemoteFiles, loadLocalFiles, crossPanelDropRef, setScanningState: vi.fn(), INITIAL_SCANNING_STATE,
-    requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn(),
+    requestGitHubBatchCommitMessage, setGitHubSyncWarning: vi.fn((warning: { resolve: (action: 'push') => void } | null) => warning?.resolve('push')),
     fileClipboardRef: { current: null as null | { files: ClipboardFiles; isRemote: boolean; sourceDir: string; operation: 'cut' | 'copy' } },
     quitPendingRef: { current: false },
     setHasClipboard: vi.fn(),
@@ -409,5 +412,5 @@ export function fixture(options: Options = {}) {
   const switchServer = (change: Partial<ConnectionParams> = { server: 'b.example' }) => {
     live.params = { ...live.params, ...change };
   };
-  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, notify, toastError, t: tMock, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), pendingFileLogIds: context.pendingFileLogIds, pendingFileTargetPaths: context.pendingFileTargetPaths, transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
+  return { hardStop, nativeCancel, switchVault, aeroVaultSessionRef: context.aeroVaultSessionRef, switchServer, liveConnectionParams, connectPhase: context.remoteConnectPhaseRef, teardowns: context.backendTeardownsRef, uncertain: context.backendUncertainRef, confirmations: context.backendConfirmationsRef, snapshotQueuedTarget: targetChecks.snapshotQueuedTarget, targetChecks, saveDevToolsFile, fileClipboardRef: context.fileClipboardRef, clipboardCopy, clipboardCut, clipboardPaste, downloadFile, uploadFile, drop, invoke, written, commits, panels, setSelectedRemoteFiles: context.setSelectedRemoteFiles, checkOverwrite, checkFolderOverwrite, requestGitHubBatchCommitMessage, setGitHubSyncWarning: context.setGitHubSyncWarning, notify, toastError, t: tMock, humanLog, activityLogEntries, errorLogEntries: () => activityLogEntries.filter(e => e.status === 'error'), pendingFileLogIds: context.pendingFileLogIds, pendingFileTargetPaths: context.pendingFileTargetPaths, transferQueue, row, batchCancelledRef, stopCountRef, deleteGesturesRef, retryCallbacksRef, retryAllFailedItems, refreshLocalPanelForPath, loadRemoteFiles };
 }

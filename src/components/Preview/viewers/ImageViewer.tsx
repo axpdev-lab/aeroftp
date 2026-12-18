@@ -32,6 +32,7 @@ import { EditHistory, applyCrop, commit, createHistory, orientedSize, redo, same
 import { copyText } from '../../../utils/clipboard';
 import { useGuardedClose } from '../../../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from '../../GuardedCloseConfirm';
+import { isLockScreenShown } from '../../../hooks/useGuardedClose';
 
 interface ImageViewerProps extends ViewerBaseProps {
     className?: string;
@@ -669,6 +670,8 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
     useEffect(() => {
         if (!editMode || saveDialogOpen) return undefined;
         const onKey = (e: KeyboardEvent) => {
+            // Keys typed on a lock screen's unlock form are not for the viewer behind it.
+            if (isLockScreenShown()) return;
             // The arrows page to the next picture: not while editing this one.
             if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !isTextField(e.target)) {
                 e.stopPropagation();

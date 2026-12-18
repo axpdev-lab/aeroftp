@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Inaasahan ng field na ito ang email ng iyong account",
             "fieldNotEmail": "Gamitin dito ang iyong username, hindi ang email",
             "fieldAwsAccessKeyId": "Ang AWS access key ID ay nagsisimula sa AKIA o ASIA at may 20 character",
-            "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character"
+            "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character",
+            "launchFolderUnavailable": "Hindi mabuksan ang folder ng link na {folder}, kaya {shown} ang ipinapakita sa halip."
         },
         "connectUrl": {
             "title": "Kumonekta sa URL",
@@ -6782,6 +6783,16 @@
             "signInNeedsProfileTitle": "Kailangan ng {provider} ang naka-save nitong sign-in",
             "signInNeedsProfile": "Nagsa-sign in ang {provider} sa sarili nitong awtorisasyon sa browser, na hindi madadala ng link. Idagdag at i-authorize ang account sa Aking mga Server, pagkatapos ay buksan ang {scheme}://<pangalan ng profile>/folder/.",
             "signInNameTheProfile": "Maraming account ng {provider} ang naka-save. Pangalanan ang bubuksan: {scheme}://<pangalan ng profile>/folder/."
+        },
+        "urlHandlers": {
+            "title": "Mga link ng protocol",
+            "confirm": "Gusto ng isa pang application na buksan ang link na ito",
+            "insecure": "Maaaring hindi naka-encrypt ang koneksyong ito",
+            "enabled": "Tanggapin ang mga link",
+            "saved": "Gamitin ang mga naka-save na credential",
+            "makeDefault": "Itakda bilang default",
+            "enableFirst": "I-on muna ang \"Tanggapin ang mga link\" para maitakda ang AeroFTP bilang default",
+            "regionConflict": "Ang host ay nasa rehiyong {hostRegion}, ngunit ang link ay humihingi ng rehiyong {region}"
         }
     }
 }

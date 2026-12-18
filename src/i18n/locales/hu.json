@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Ez a mező a fiókja e-mail-címét várja",
             "fieldNotEmail": "Itt a felhasználónevét adja meg, ne az e-mail-címét",
             "fieldAwsAccessKeyId": "Az AWS access key ID AKIA vagy ASIA prefixszel kezdődik és 20 karakter hosszú",
-            "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter"
+            "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter",
+            "launchFolderUnavailable": "A hivatkozás mappáját ({folder}) nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}."
         },
         "connectUrl": {
             "title": "Csatlakozás URL-hez",
@@ -6763,6 +6764,16 @@
             "signInNeedsProfileTitle": "A(z) {provider} a mentett bejelentkezését igényli",
             "signInNeedsProfile": "A(z) {provider} saját böngészős engedélyezéssel jelentkezik be, amit egy hivatkozás nem tud magával vinni. Adja hozzá és engedélyezze a fiókot a Saját szerverek részben, majd nyissa meg: {scheme}://<profilnév>/mappa/.",
             "signInNameTheProfile": "Több {provider}-fiók van mentve. Nevezze meg, melyiket nyissa meg: {scheme}://<profilnév>/mappa/."
+        },
+        "urlHandlers": {
+            "title": "Protokolllinkek",
+            "confirm": "Egy másik alkalmazás meg szeretné nyitni ezt a hivatkozást",
+            "insecure": "Ez a kapcsolat titkosítatlan lehet",
+            "enabled": "Hivatkozások elfogadása",
+            "saved": "Mentett hitelesítő adatok használata",
+            "makeDefault": "Alapértelmezetté tétel",
+            "enableFirst": "Előbb kapcsolja be a „Hivatkozások elfogadása” lehetőséget, hogy az AeroFTP legyen az alapértelmezett",
+            "regionConflict": "A gazdagép a(z) {hostRegion} régióban van, de a hivatkozás a(z) {region} régiót kéri"
         }
     }
 }
