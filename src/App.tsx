@@ -33,7 +33,7 @@ import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
 import { connectionProtocol, getConnectionPreset } from './providers/connectionManifest';
-import { launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
+import { launchEntryAction, launchEntryToOpen, launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
 import { protocolDisplayName } from './utils/protocolDisplayName';
 import { pickFile } from './utils/pickPath';
 import { homeDir, downloadDir } from '@tauri-apps/api/path';
@@ -20329,8 +20329,29 @@ const App: React.FC = () => {
     return latestChangeRemoteDirectory(path, protocol);
   };
 
+  // The listing the tab shows after the last commit, read once a launch's
+  // connect or navigation has settled.
+  const latestRemoteListing = useLatestCallback(() =>
+    ({ connected: isConnected, path: currentRemotePath, files: remoteFiles }));
+  // A link path without a trailing slash (`sftp://h/srv/etc`) opened its
+  // parent: enter the last segment when the listing shows it is a folder,
+  // select it when it is a file (#1534). Nothing happens when the tab is not
+  // on that parent any more (a failed connect, another tab, a navigation)
+  // or the entry is not listed: the tab stays on the parent.
+  const enterLaunchEntry = async (folder: string, entry: string, protocol: string | undefined, sessionId?: string, stillReady?: () => boolean) => {
+    const phase = remoteConnectPhaseVersionRef.current;
+    await afterCommit();
+    if (phase !== remoteConnectPhaseVersionRef.current || (sessionId !== undefined && latestActiveSessionId() !== sessionId)) return;
+    if (stillReady && !stillReady()) return;
+    const listing = latestRemoteListing();
+    if (!listing.connected) return;
+    const action = launchEntryAction(listing, folder, entry);
+    if (action === 'enter') await latestChangeRemoteDirectory(joinRemotePath(folder, entry), protocol);
+    else if (action === 'select') setSelectedRemoteFiles(new Set([entry]));
+  };
+
   // Open one saved profile: its live tab when it has one, else a connect.
-  const openSavedProfile = async (matched: ServerProfile, initialPath?: string) => {
+  const openSavedProfile = async (matched: ServerProfile, initialPath?: string, entry?: string | null) => {
     const existing = sessions.find(
       s => s.savedServerId === matched.id || s.connectionParams?.savedServerId === matched.id,
     );
@@ -20356,6 +20377,7 @@ const App: React.FC = () => {
     // is, or on the profile's start folder.
     const folder = launchFolderToOpen(initialPath);
     if (folder) await navigateAfterLaunch(folder, matched.protocol, targetSessionId);
+    if (folder && entry) await enterLaunchEntry(folder, entry, matched.protocol, targetSessionId);
   };
 
   // A sign-in provider (OAuth and the like) opens only through a saved
@@ -20381,7 +20403,7 @@ const App: React.FC = () => {
       );
       return;
     }
-    await openSavedProfile(match.profile, req.initialPath);
+    await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));
   };
 
   // The port a protocol listens on when a link names none: the manifest's
@@ -20622,6 +20644,9 @@ const App: React.FC = () => {
     // same folder when the connect below finds an open tab itself (one that
     // connected while the dialog was open).
     const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
+    // The last segment of a link path without a trailing slash, entered or
+    // selected once its parent is listed: the one the dialog showed.
+    const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);
     // An OS link keeps its readiness check through every later wait.
     const launchReady = urlHandlerAnswer ? latestOpenRequestsReady : undefined;
     // An OS link whose dialog matched no profile signs in with what was typed
@@ -20669,6 +20694,7 @@ const App: React.FC = () => {
       // readiness check through the wait.
       if (reusedTabFolder && launchReady) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id, launchReady);
       else if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
+      if (reusedTabFolder && launchEntry) await enterLaunchEntry(reusedTabFolder, launchEntry, targetProtocol, existingSession.id, launchReady);
       return;
     }
 
@@ -20684,8 +20710,9 @@ const App: React.FC = () => {
     // link re-checks readiness once more, so a lock that arrived meanwhile
     // stops it.
     if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+    const connectFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile);
     const connecting = connectToFtp(params, {
-      initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile),
+      initialRemotePath: connectFolder,
       reusedTabFolder,
       launchReady,
       reuseOpenTab,
@@ -20699,6 +20726,7 @@ const App: React.FC = () => {
     } finally {
       if (ownPhase !== null && launchConnectPhaseRef.current === ownPhase) launchConnectPhaseRef.current = null;
     }
+    if (launchEntry) await enterLaunchEntry(connectFolder, launchEntry, targetProtocol, undefined, launchReady);
   };
 
   const handleOpenRequests = async (requests: OpenRequest[]) => {

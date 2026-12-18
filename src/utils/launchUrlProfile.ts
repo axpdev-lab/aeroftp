@@ -5,7 +5,8 @@ import { connectionProtocol } from '../providers/connectionManifest';
 import { resolveProfileS3Location, s3RegionFromPresetHost } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
-import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
+import { joinRemotePath } from './transferQueueJournal';
+import type { ConnectionParams, OpenRequest, RemoteFile, ServerProfile } from '../types';
 
 /** A bare `host:port` from the connect form. A URL, a path, and an
  *  unbracketed IPv6 address stay whole: their colons are not a port. */
@@ -497,6 +498,38 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
  *  where it is, and a fresh connect keeps the profile's start folder. */
 export const launchFolderToOpen = (initialPath: string | undefined): string | null =>
   initialPath ? initialPath : null;
+
+/** The last segment of a link path that ends without a slash
+ *  (`sftp://h/usr/local/etc`). The parser cannot tell a folder from a file
+ *  there, so the launch opens the parent (`/usr/local`) and, once it is
+ *  listed, enters the entry when it is a folder or selects it when it is a
+ *  file (#1534). `null` when the link names a folder (`/usr/local/etc/`), the
+ *  root, or no path. */
+export const launchEntryToOpen = (req: Pick<OpenRequest, 'initialPath' | 'name' | 'isDir'>): string | null =>
+  req.initialPath && !req.isDir && req.name ? req.name : null;
+
+/** The path a link names, as the confirmation shows it: its folder, plus the
+ *  entry the launch enters or selects there. */
+export const launchPathShown = (folder: string, entry: string | null): string =>
+  entry ? joinRemotePath(folder, entry) : folder;
+
+const withoutTrailingSlash = (path: string): string =>
+  path.length > 1 ? path.replace(/\/+$/, '') || '/' : path;
+
+/** What a launch does with its entry once the tab lists a folder: `enter`
+ *  for a folder, `select` for a file, `null` when the tab is not on the
+ *  link's folder (a failed connect, a navigation elsewhere) or the listing
+ *  has no such entry. */
+export const launchEntryAction = (
+  listing: { path: string; files: ReadonlyArray<Pick<RemoteFile, 'name' | 'is_dir'>> },
+  folder: string,
+  entry: string,
+): 'enter' | 'select' | null => {
+  if (withoutTrailingSlash(listing.path) !== withoutTrailingSlash(folder)) return null;
+  const found = listing.files.find(f => f.name === entry);
+  if (!found) return null;
+  return found.is_dir ? 'enter' : 'select';
+};
 
 /** The folder a fresh connect from a link opens on: the link's own path,
  *  else the start folder of the saved profile it matched, else the root. */

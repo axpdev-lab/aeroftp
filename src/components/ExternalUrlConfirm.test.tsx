@@ -136,7 +136,20 @@ describe('ExternalUrlConfirm', () => {
         expect(host.textContent).not.toContain('secret-pw');
         await clickOpen();
         expect(onConfirm).toHaveBeenCalledTimes(1);
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/reports', entry: null, s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
+    });
+
+    // #1534: without a trailing slash the last segment may be a folder: the
+    // dialog shows the whole path, the connect opens its parent, and the
+    // answer carries the segment the launch enters or selects there.
+    it('a link path without a trailing slash shows the whole path and answers its last segment', async () => {
+        const { onConfirm } = await render({
+            request: sftpRequest({ path: 'sftp://alice@example.com:2222/usr/local/nagios/etc', folder: '/usr/local/nagios', name: 'etc', isDir: false, initialPath: '/usr/local/nagios' }),
+            matchedProfileName: 'Production', matchedProfileId: 'srv_1',
+        });
+        expect(host.textContent).toContain('/usr/local/nagios/etc');
+        await clickOpen();
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/usr/local/nagios', entry: 'etc', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
     });
 
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
@@ -146,7 +159,7 @@ describe('ExternalUrlConfirm', () => {
         });
         expect(host.textContent).toContain('/srv/www');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: '/srv/www', folder: '/srv/www', entry: null, s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
     });
 
     it('an unmatched link gets a real controlled masked password input; the carried secret never reaches the DOM', async () => {
@@ -161,7 +174,7 @@ describe('ExternalUrlConfirm', () => {
         setInputValue(input!, 'hunter2');
         expect(input!.value).toBe('hunter2');
         await clickOpen();
-        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', s3SigningRegion: null, profileEndpoint: null, password: 'hunter2', username: 'alice' });
+        expect(lastAnswer(onConfirm)).toEqual({ profileId: null, profileStart: null, folder: '/reports', entry: null, s3SigningRegion: null, profileEndpoint: null, password: 'hunter2', username: 'alice' });
     });
 
     it('a blank password field answers no password, never one the payload carries', async () => {

@@ -4,7 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchEntryToOpen, launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 import { connectStartFolder } from './usernameTemplate';
 import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
@@ -47,11 +47,11 @@ const req = (extra: Partial<OpenRequest> = {}): OpenRequest => ({
     origin: 'urlHandler', ...extra,
 });
 
-interface Answer { profileId: string | null; profileStart: string | null; folder: string; s3SigningRegion: string | null; profileEndpoint: string | null; password: string; username: string }
+interface Answer { profileId: string | null; profileStart: string | null; folder: string; entry: string | null; s3SigningRegion: string | null; profileEndpoint: string | null; password: string; username: string }
 // A matched profile without a start folder opens on the root; the folder the
 // dialog showed is the link's own (`req()` names /reports).
 const answer = (extra: Partial<Answer> = {}): Answer => ({
-    profileId: null, password: '', username: 'alice', folder: '/reports', s3SigningRegion: null, profileEndpoint: null,
+    profileId: null, password: '', username: 'alice', folder: '/reports', entry: null, s3SigningRegion: null, profileEndpoint: null,
     profileStart: extra.profileId ? '/' : null, ...extra,
 });
 
@@ -61,7 +61,8 @@ const baseContext = (overrides: Record<string, unknown> = {}) => ({
     manifestDefaultPort: () => 22, remoteConnectPhaseVersionRef: { current: 1 },
     loadSavedServerProfiles: async () => [], savedProfileMatchesLaunch, openSessionMatchesLaunch,
     savedPasswordStaysInRust: () => false, getCredentialWithRetry: vi.fn(async () => ''),
-    switchSession: vi.fn(async () => true), launchFolderToOpen, navigateAfterLaunch: vi.fn(),
+    switchSession: vi.fn(async () => true), launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(),
+    enterLaunchEntry: vi.fn(async () => {}),
     connectToFtp: vi.fn(async () => {}), launchStartFolder: (path?: string) => path || '/',
     openSignInUrlSession: vi.fn(async () => {}),
     enqueueExternalUrlConfirm: vi.fn(async () => answer()),
@@ -140,6 +141,51 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         await accepted(req({ password: undefined }));
         expect(switchSession).toHaveBeenCalledWith('S1', expect.any(ConnectScope));
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1', ready);
+    });
+
+    // #1534: `xdg-open sftp://alice@example.com/usr/local/nagios/etc` with a
+    // tab already open on that server. The dialog showed the whole path; the
+    // tab moves to its parent, then enters `etc` (or selects it as a file).
+    it('a link path without a trailing slash enters its last segment, in an open tab and on a fresh connect', async () => {
+        const link = req({ path: 'sftp://alice@example.com/usr/local/nagios/etc', folder: '/usr/local/nagios', name: 'etc', isDir: false, initialPath: '/usr/local/nagios', password: undefined });
+        const profile = { id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice' };
+        const tab = { id: 'S1', connectionParams: { protocol: 'sftp', server: 'example.com', port: 22, username: 'alice', savedServerId: 'p1' } };
+        const confirmed = answer({ profileId: 'p1', folder: '/usr/local/nagios', entry: 'etc' });
+        const calls: string[] = [];
+        const navigateAfterLaunch = vi.fn(async (path: string) => { calls.push(`navigate ${path}`); });
+        const enterLaunchEntry = vi.fn(async (folder: string, entry: string) => { calls.push(`enter ${folder} ${entry}`); });
+        const connectToFtp = vi.fn(async () => { calls.push('connect'); });
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+        }));
+        await open(link);
+        expect(calls).toEqual(['navigate /usr/local/nagios', 'enter /usr/local/nagios etc']);
+        expect(enterLaunchEntry).toHaveBeenCalledWith('/usr/local/nagios', 'etc', 'sftp', 'S1', expect.any(Function));
+
+        // No open tab: the connect opens the parent, then the entry follows.
+        calls.length = 0;
+        const fresh = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+        }));
+        await fresh(link);
+        expect(calls).toEqual(['connect', 'enter /usr/local/nagios etc']);
+        expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/usr/local/nagios' }));
+
+        // A trusted launch (the command line) reads the entry from the link.
+        calls.length = 0;
+        const trusted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+        }));
+        await trusted({ ...link, origin: 'commandLine' });
+        expect(calls).toEqual(['navigate /usr/local/nagios', 'enter /usr/local/nagios etc']);
+
+        // A folder link (trailing slash) enters nothing.
+        calls.length = 0;
+        await trusted({ ...link, origin: 'commandLine', name: '', isDir: true, initialPath: '/usr/local/nagios/etc/' });
+        expect(calls).toEqual(['navigate /usr/local/nagios/etc/']);
     });
 
     it('an open tab that is elsewhere moves to the folder the dialog showed, not the one it is on', async () => {
@@ -649,7 +695,7 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             remoteConnectPhaseVersionRef: { current: 7 }, latestOpenRequestsReady: () => true,
             enqueueExternalUrlConfirm: async () => context.answer,
             loadSavedServerProfiles: async () => context.profiles,
-            savedProfileMatchesLaunch, openSessionMatchesLaunch, launchStartFolder, launchFolderToOpen, launchS3Location, launchProfileEndpoint,
+            savedProfileMatchesLaunch, openSessionMatchesLaunch, launchStartFolder, launchFolderToOpen, launchEntryToOpen, launchS3Location, launchProfileEndpoint,
             savedPasswordStaysInRust: () => true, getCredentialWithRetry: vi.fn(),
             switchSession, navigateAfterLaunch, connectToFtp,
             launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() },

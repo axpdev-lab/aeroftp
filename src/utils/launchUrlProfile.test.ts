@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderMatchesProfile, launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchEntryAction, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -564,6 +564,54 @@ describe('a shared AWS region never makes two hosts one endpoint', () => {
   });
 });
 
+describe('launchEntryToOpen', () => {
+  const link = (initialPath: string | undefined, name: string, isDir: boolean) =>
+    ({ initialPath, name, isDir }) as Pick<OpenRequest, 'initialPath' | 'name' | 'isDir'>;
+
+  // #1534: `sftp://h/usr/local/nagios/etc` opened `/usr/local/nagios`.
+  it('names the last segment of a path without a trailing slash', () => {
+    expect(launchEntryToOpen(link('/usr/local/nagios', 'etc', false))).toBe('etc');
+    expect(launchEntryToOpen(link('/', 'srv', false))).toBe('srv');
+  });
+
+  it('names none for a folder link, the root or a link with no path', () => {
+    expect(launchEntryToOpen(link('/usr/local/nagios/etc/', '', true))).toBeNull();
+    expect(launchEntryToOpen(link('/', '', true))).toBeNull();
+    expect(launchEntryToOpen(link(undefined, '', true))).toBeNull();
+  });
+});
+
+describe('launchPathShown', () => {
+  it('shows the whole path the link names', () => {
+    expect(launchPathShown('/usr/local/nagios', 'etc')).toBe('/usr/local/nagios/etc');
+    expect(launchPathShown('/', 'srv')).toBe('/srv');
+    expect(launchPathShown('/reports/', null)).toBe('/reports/');
+  });
+});
+
+describe('launchEntryAction', () => {
+  const files = [
+    { name: 'etc', is_dir: true },
+    { name: 'nagios.cfg', is_dir: false },
+  ];
+
+  it('enters a folder and selects a file in the link folder', () => {
+    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'etc')).toBe('enter');
+    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'nagios.cfg')).toBe('select');
+  });
+
+  it('reads a trailing slash on either side as the same folder', () => {
+    expect(launchEntryAction({ path: '/usr/local/nagios/', files }, '/usr/local/nagios', 'etc')).toBe('enter');
+    expect(launchEntryAction({ path: '/', files }, '/', 'etc')).toBe('enter');
+  });
+
+  it('does nothing off the link folder or for an entry the listing lacks', () => {
+    expect(launchEntryAction({ path: '/home/alice', files }, '/usr/local/nagios', 'etc')).toBeNull();
+    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'missing')).toBeNull();
+    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'ETC')).toBeNull();
+  });
+});
+
 describe('launchFolderToOpen', () => {
   it('opens the root a link asks for, like any other folder', () => {
     expect(launchFolderToOpen('/')).toBe('/');
@@ -584,7 +632,7 @@ describe('launchFolderToOpen', () => {
     const saved = body('openSavedProfile');
     expect(saved).toContain('if (await activateSavedSession(matched.id) !== true) return;');
     expect(saved).toContain('profileConnector.current(matched.id, scope)');
-    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\);\s*$/);
+    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\);\s*if \(folder && entry\) await enterLaunchEntry\(folder, entry, matched\.protocol, targetSessionId\);\s*$/);
     const remote = body('openRemoteUrlSession');
     // The open tab reads the link's own path on a trusted launch: a link
     // with no folder carries none (open_request.rs) and leaves the tab where
@@ -593,7 +641,17 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
     expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/const connecting = connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    // #1534: a link path without a trailing slash opens its parent, then
+    // enters the last segment (or selects it) on every way a launch lands:
+    // the open tab, a fresh connect, and a sign-in profile.
+    expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
+    expect(remote).toContain('if (reusedTabFolder && launchEntry) await enterLaunchEntry(reusedTabFolder, launchEntry, targetProtocol, existingSession.id, launchReady);');
+    expect(remote).toMatch(/\}\s*if \(launchEntry\) await enterLaunchEntry\(connectFolder, launchEntry, targetProtocol, undefined, launchReady\);\s*$/);
+    expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
+    const enter = body('enterLaunchEntry');
+    expect(enter).toContain('const action = launchEntryAction(listing, folder, entry);');
+    expect(enter).toContain("if (action === 'enter') await latestChangeRemoteDirectory(joinRemotePath(folder, entry), protocol);");
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);
