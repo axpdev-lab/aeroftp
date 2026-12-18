@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Šiame laukelyje tikimasi paskyros el. pašto adreso",
             "fieldNotEmail": "Čia įveskite vartotojo vardą, ne el. paštą",
             "fieldAwsAccessKeyId": "AWS prieigos rakto ID prasideda AKIA arba ASIA ir turi 20 simbolių",
-            "fieldR2AccountId": "Cloudflare paskyros ID turi 32 šešioliktainius simbolius"
+            "fieldR2AccountId": "Cloudflare paskyros ID turi 32 šešioliktainius simbolius",
+            "launchFolderUnavailable": "Nuorodos aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}."
         },
         "connectUrl": {
             "title": "Prisijungti prie URL",

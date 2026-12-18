@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Toto pole očekává e-mailovou adresu vašeho účtu",
             "fieldNotEmail": "Sem zadejte uživatelské jméno, ne e-mail",
             "fieldAwsAccessKeyId": "AWS access key ID začíná AKIA nebo ASIA a má 20 znaků",
-            "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálních znaků"
+            "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálních znaků",
+            "launchFolderUnavailable": "Složku odkazu {folder} se nepodařilo otevřít, proto se zobrazuje {shown}."
         },
         "connectUrl": {
             "title": "Připojit k URL",

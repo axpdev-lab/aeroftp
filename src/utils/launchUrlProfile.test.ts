@@ -3,9 +3,11 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { transformWithOxc } from 'vite';
+import { describe, expect, it, vi } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchFolderMatchesProfile, launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchConnectFolder, launchEntryStep, launchEntryToOpen, launchFolderMatchesProfile, launchLandingOf, listLaunchFolder, sameLaunchFolder, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { connectStartFolder, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -564,12 +566,260 @@ describe('a shared AWS region never makes two hosts one endpoint', () => {
   });
 });
 
+describe('launchEntryToOpen', () => {
+  const link = (initialPath: string | undefined, name: string, isDir: boolean) =>
+    ({ initialPath, name, isDir }) as Pick<OpenRequest, 'initialPath' | 'name' | 'isDir'>;
+
+  // #1534: `sftp://h/usr/local/nagios/etc` opened `/usr/local/nagios`.
+  it('names the last segment of a path without a trailing slash', () => {
+    expect(launchEntryToOpen(link('/usr/local/nagios', 'etc', false))).toBe('etc');
+    expect(launchEntryToOpen(link('/', 'srv', false))).toBe('srv');
+  });
+
+  it('names none for a folder link, the root or a link with no path', () => {
+    expect(launchEntryToOpen(link('/usr/local/nagios/etc/', '', true))).toBeNull();
+    expect(launchEntryToOpen(link('/', '', true))).toBeNull();
+    expect(launchEntryToOpen(link(undefined, '', true))).toBeNull();
+  });
+});
+
+describe('launchPathShown', () => {
+  it('shows the whole path the link names', () => {
+    expect(launchPathShown('/usr/local/nagios', 'etc')).toBe('/usr/local/nagios/etc');
+    expect(launchPathShown('/', 'srv')).toBe('/srv');
+    expect(launchPathShown('/reports/', null)).toBe('/reports/');
+  });
+});
+
+describe('launchEntryStep', () => {
+  const dir = { name: 'etc', path: '/usr/local/nagios/etc', is_dir: true, size: null, modified: null, permissions: null };
+  const file = { name: 'nagios.cfg', path: '/usr/local/nagios/nagios.cfg', is_dir: false, size: 1, modified: null, permissions: null };
+  const wait = { entry: 'etc', phase: 4, sessionId: 'S1', landing: '/usr/local/nagios' };
+  const view = { phase: 4, activeSessionId: 'S1', connected: true, busy: false, path: '/usr/local/nagios', files: [dir, file] };
+
+  it('enters a folder and selects a file where the launch landed', () => {
+    expect(launchEntryStep(wait, view)).toEqual({ kind: 'enter', file: dir });
+    expect(launchEntryStep({ ...wait, entry: 'nagios.cfg' }, view)).toEqual({ kind: 'select', file });
+  });
+
+  it('reads a trailing slash on either side as the same folder', () => {
+    expect(launchEntryStep(wait, { ...view, path: '/usr/local/nagios/' }).kind).toBe('enter');
+    expect(launchEntryStep({ ...wait, landing: '/' }, { ...view, path: '/' }).kind).toBe('enter');
+  });
+
+  // Review r4971288062: a WebDAV root such as Nextcloud's lists `/` under
+  // its files root. The landing is the path the tab reported, so the entry
+  // is found there and entered by its listed path.
+  it('compares with the path the tab landed on, a prefixed WebDAV root included', () => {
+    const reports = { ...dir, name: 'Reports', path: '/remote.php/dav/files/u/Reports' };
+    const nextcloud = { ...view, path: '/remote.php/dav/files/u/', files: [reports] };
+    expect(launchEntryStep({ ...wait, entry: 'Reports', landing: '/remote.php/dav/files/u/' }, nextcloud)).toEqual({ kind: 'enter', file: reports });
+  });
+
+  // Review r4971288057: an overlay unlock lists nothing until its decrypted
+  // reload: the entry waits instead of being dropped on the empty list.
+  it('waits while the listing is not usable, then acts on the usable one', () => {
+    expect(launchEntryStep(wait, { ...view, busy: true, files: [] })).toEqual({ kind: 'wait' });
+    expect(launchEntryStep(wait, view).kind).toBe('enter');
+  });
+
+  // Review r4971288052 and r4971288070: another tab, a newer phase or a
+  // lost connection drops the entry, even when that listing would match.
+  it('drops on another tab, a newer phase, a lost connection, another folder or a missing entry', () => {
+    expect(launchEntryStep(wait, { ...view, activeSessionId: 'S2' })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, phase: 5 })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, connected: false })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, path: '/home/alice' })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep({ ...wait, entry: 'missing' }, view)).toEqual({ kind: 'drop' });
+    expect(launchEntryStep({ ...wait, entry: 'ETC' }, view)).toEqual({ kind: 'drop' });
+    // A drop wins over a wait: a tab that is gone waits for nothing.
+    expect(launchEntryStep(wait, { ...view, busy: true, activeSessionId: 'S2' })).toEqual({ kind: 'drop' });
+    // Review r4972415430: so does a folder left while the listing is busy,
+    // and a return to the landing folder later cannot revive the entry.
+    expect(launchEntryStep(wait, { ...view, busy: true, path: '/home/alice' })).toEqual({ kind: 'drop' });
+  });
+});
+
 describe('launchFolderToOpen', () => {
   it('opens the root a link asks for, like any other folder', () => {
     expect(launchFolderToOpen('/')).toBe('/');
     expect(launchFolderToOpen('/Photos/')).toBe('/Photos/');
     expect(launchFolderToOpen('')).toBeNull();
     expect(launchFolderToOpen(undefined)).toBeNull();
+  });
+
+  // Review 6404800188 (architecture): the folder is filled as a fresh
+  // connect fills its start folder (`connectStartFolder`); a user name that
+  // cannot fill it leaves the placeholder, which that connect refuses.
+  it('fills {username} with the link user name, as the connect does', () => {
+    expect(launchFolderToOpen('/home/{username}', 'alice')).toBe('/home/alice');
+    expect(launchFolderToOpen('/home/{username}', 'alice')).toBe(connectStartFolder('/home/{username}', 'alice'));
+    expect(launchFolderToOpen('/home/{username}', '')).toBe('/home/{username}');
+    expect(launchFolderToOpen('/srv/www', 'alice')).toBe('/srv/www');
+  });
+
+  // Review 6405880415 (architecture, Onda L1 G): a launch folder that cannot
+  // be listed once signed in falls back once to the ordinary folder of the
+  // same session, and never past a cancel, a lock or a newer connect.
+  describe('listLaunchFolder', () => {
+    const cancelled = new Error('LISTING_CANCELLED');
+    const isCancel = (e: unknown) => e === cancelled;
+    const setup = (failing: string[], ordinary: string | null | Error = '/home/u') => {
+      const list = vi.fn(async (path: string) => {
+        if (failing.includes(path)) throw new Error(`cannot list ${path}`);
+        return `listing of ${path}`;
+      });
+      const ordinaryFolder = vi.fn(async () => {
+        if (ordinary instanceof Error) throw ordinary;
+        return ordinary;
+      });
+      return { list, ordinaryFolder };
+    };
+    it('lists the launch folder and does not look further when it opens', async () => {
+      const { list, ordinaryFolder } = setup([]);
+      await expect(listLaunchFolder('/docs', ordinaryFolder, list, () => true, isCancel)).resolves.toEqual({ listed: 'listing of /docs', fellBack: false });
+      expect(ordinaryFolder).not.toHaveBeenCalled();
+    });
+    it('falls back once to the ordinary folder on the same session', async () => {
+      const { list, ordinaryFolder } = setup(['/docs']);
+      await expect(listLaunchFolder('/docs', ordinaryFolder, list, () => true, isCancel)).resolves.toEqual({ listed: 'listing of /home/u', fellBack: true });
+      expect(list.mock.calls).toEqual([['/docs'], ['/home/u']]);
+    });
+    it('reports the first error when the ordinary folder fails too, or there is none, or it is the same folder', async () => {
+      for (const [failing, ordinary] of [[['/docs', '/home/u'], '/home/u'], [['/docs'], null], [['/docs'], new Error('no login folder')], [['/docs/'], '/docs']] as const) {
+        const { list } = setup([...failing], ordinary);
+        await expect(listLaunchFolder(failing[0], async () => { if (ordinary instanceof Error) throw ordinary; return ordinary; }, list, () => true, isCancel)).rejects.toThrow(`cannot list ${failing[0]}`);
+      }
+    });
+    it('never falls back past a cancel, nor for a connect that is no longer current', async () => {
+      const ordinaryFolder = vi.fn(async () => '/home/u');
+      await expect(listLaunchFolder('/docs', ordinaryFolder, async () => { throw cancelled; }, () => true, isCancel)).rejects.toBe(cancelled);
+      const stale = setup(['/docs']);
+      await expect(listLaunchFolder('/docs', stale.ordinaryFolder, stale.list, () => false, isCancel)).rejects.toThrow('cannot list /docs');
+      expect(ordinaryFolder).not.toHaveBeenCalled();
+      expect(stale.ordinaryFolder).not.toHaveBeenCalled();
+      // A lock while the ordinary folder is read ends it before it lists.
+      let current = true;
+      const locked = setup(['/docs']);
+      locked.ordinaryFolder.mockImplementation(async () => { current = false; return '/home/u'; });
+      await expect(listLaunchFolder('/docs', locked.ordinaryFolder, locked.list, () => current, isCancel)).rejects.toThrow('cannot list /docs');
+      expect(locked.list.mock.calls).toEqual([['/docs']]);
+      // A lock while the fallback lists shows nothing of it.
+      current = true;
+      const late = setup(['/docs']);
+      late.list.mockImplementation(async (path: string) => { if (path === '/docs') throw new Error('cannot list /docs'); current = false; return 'listing'; });
+      await expect(listLaunchFolder('/docs', late.ordinaryFolder, late.list, () => current, isCancel)).resolves.toBeNull();
+    });
+  });
+
+  // CLI review of the whole PR: a switch during the overlay hint read must
+  // not list, nor move the folder of, another tab's connection.
+  it('a launch lists only while its connect is current and only on its own connection', async () => {
+    const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+    const from = app.indexOf('const openFolder = async (folder: string | null');
+    const to = app.indexOf("// A launch's own folder that cannot be listed", from);
+    expect(from).toBeGreaterThan(0);
+    const { code } = await transformWithOxc(app.slice(from, to), 'openFolder.ts');
+    const make = (hint: { opensOutside: boolean } | null, onHint: () => void, answer: (cmd: string, args: object) => unknown = () => ({ current_path: '/home/u', files: [] })) => {
+      const invoke = vi.fn(async (cmd: string, args: object) => answer(cmd, args));
+      const openFolder = new Function('overlaySavedId', 'getProfileOverlayHint', 'withRemoteListSpinner', 'invoke', 'listingReason', 'logger', 'protocol', 'LISTING_CANCELLED', `${code}\nreturn openFolder;`)(
+        'p1', async () => { onHint(); return hint; }, (op: () => Promise<unknown>) => op(), invoke, () => undefined, { debug: () => undefined }, 'webdav', 'LISTING_CANCELLED',
+      ) as (folder: string | null, pin?: { current: () => boolean; guiTarget: number | null }) => Promise<unknown>;
+      return { openFolder, invoke };
+    };
+    for (const hint of [{ opensOutside: true }, null]) {
+      // A switch during the hint read: nothing is sent, the listing ends as a cancel.
+      let current = true;
+      const switched = make(hint, () => { current = false; });
+      await expect(switched.openFolder('/home/u', { current: () => current, guiTarget: 7 })).rejects.toThrow('LISTING_CANCELLED');
+      expect(switched.invoke).not.toHaveBeenCalled();
+      // Still current: sent to the connection the connect opened.
+      const pinned = make(hint, () => {});
+      await pinned.openFolder('/home/u', { current: () => true, guiTarget: 7 });
+      expect(pinned.invoke).toHaveBeenCalledWith(hint ? 'provider_change_dir' : 'provider_list_files', { path: '/home/u', expectedGuiTarget: 7 });
+      // The backend refuses another connection: a cancel, not a failure.
+      const moved = make(hint, () => {}, () => { throw new Error('CONNECTION_CHANGED: the remote target changed; nothing was done'); });
+      await expect(moved.openFolder('/home/u', { current: () => true, guiTarget: 7 })).rejects.toThrow('LISTING_CANCELLED');
+      // A connect that is no launch lists as before, unpinned.
+      const plain = make(hint, () => { current = false; });
+      await plain.openFolder('/home/u');
+      expect(plain.invoke).toHaveBeenCalledWith(hint ? 'provider_change_dir' : 'provider_list_files', { path: '/home/u' });
+    }
+  });
+
+  it('the provider connect opens a launch folder through the fallback', () => {
+    const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+    const connect = app.slice(app.indexOf('const connectToFtpImpl = async'), app.indexOf('// FTP/FTPS/SFTP - use legacy commands'));
+    expect(connect).toContain('const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;');
+    expect(connect).toMatch(/connectStartFolder\(effectiveParams\.savedServerId \? effectiveParams\.profileStart \?\? '' : '', effectiveParams\.username\)/);
+    expect(connect).toContain("return await placeStartFolder(ordinaryStart) || await invoke<string>('provider_login_folder').catch(() => '') || '/';");
+    expect(connect).toContain('const launchCurrent = () => connectPhase === remoteConnectPhaseVersionRef.current && (!opts?.launchReady || opts.launchReady());');
+    expect(connect).toContain("? { current: launchCurrent, guiTarget: await invoke<number>('provider_gui_target_epoch').catch(() => null) }");
+    expect(connect).toMatch(/\? await listLaunchFolder\(\s*launchFolder,\s*ordinaryFolder,\s*path => openFolder\(path, launchPin\),\s*launchCurrent,\s*isListingCancelled,\s*\)\s*: \{ listed: await openFolder\(placedStart\), fellBack: false \};\s*if \(!opening\) return;/);
+    expect(connect).toContain("if (launchFellBack) notify.warning(t('connection.launchFolderUnavailable', { folder: launchFolder ?? '', shown: response.current_path }));");
+    expect(connect).toMatch(/const providerLanding = launchFellBack\s*\? null/);
+    expect(connect).toMatch(/const tabScanCapture: ScanCapture \| null = launchFellBack\s*\? \{ \.\.\.scanCaptureOf\(effectiveParams, startFolder \|\| '\/'\), start: response\.current_path \}/);
+    // The listing is opened only through openFolder, once per folder.
+    expect(connect.match(/hint\?\.opensOutside \? 'provider_change_dir' : 'provider_list_files'/g)).toHaveLength(1);
+  });
+
+  // Review 6404800188 (architecture 1, Onda L1 probe D): a listed folder is
+  // the launch's landing only when the tab shows it as the asked one.
+  it('reports a landing only on the folder that was asked', () => {
+    expect(launchLandingOf('/docs', '/docs')).toBe('/docs');
+    expect(launchLandingOf('/docs', '/docs/')).toBe('/docs/');
+    expect(launchLandingOf('/docs', '/')).toBeNull();
+    expect(launchLandingOf('/docs', '/home/u')).toBeNull();
+    expect(launchLandingOf('/docs', '/xdocs')).toBeNull();
+    // A folder that only ends like the asked one is another folder, also
+    // when the connection spells the asked one differently (CLI review).
+    expect(launchLandingOf('/docs', '/Projects/docs')).toBeNull();
+    expect(launchLandingOf('/docs', '/Projects/docs', '/remote.php/dav/files/u/docs')).toBeNull();
+    // The connection's own spelling of the asked folder is that folder.
+    expect(launchLandingOf('/docs', '/remote.php/dav/files/u/docs', '/remote.php/dav/files/u/docs')).toBe('/remote.php/dav/files/u/docs');
+    expect(launchLandingOf('/', '/remote.php/dav/files/u/', '/remote.php/dav/files/u/')).toBe('/remote.php/dav/files/u/');
+    expect(launchLandingOf('/', '/home/u', '/')).toBeNull();
+    expect(launchLandingOf(null, '/home/u')).toBe('/home/u');
+  });
+
+  it('is the landing the provider connect reports, as App computes it', async () => {
+    const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+    const from = app.indexOf('const landsOnAnchor =', app.indexOf('const connectToFtpImpl = async'));
+    const to = app.indexOf('if (landsOnAnchor)', from);
+    expect(from).toBeGreaterThan(0);
+    const { code } = await transformWithOxc(app.slice(from, to), 'landing.ts');
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    const landing = new AsyncFunction('overlayHint', 'overlaySavedId', 'startFolder', 'response', 'listedFolder', 'sameLaunchFolder', 'launchLandingOf', 'launchFellBack', 'placeRemote', `${code}\nreturn providerLanding;`);
+    // The connection spells `/x` as `/remote.php/dav/files/u/x`.
+    const placeRemote = async (path: string) => `/remote.php/dav/files/u${path}`;
+    const run = (startFolder: string | null, current_path: string, overlay: { anchor: string; opensOutside: boolean } | null = null, fellBack = false) =>
+      landing(overlay, overlay ? 'p1' : null, startFolder, { current_path }, (r: { current_path: string }) => r.current_path, sameLaunchFolder, launchLandingOf, fellBack, placeRemote);
+    expect(await run('/docs', '/')).toBeNull();
+    expect(await run('/docs', '/docs')).toBe('/docs');
+    expect(await run('/docs', '/remote.php/dav/files/u/docs')).toBe('/remote.php/dav/files/u/docs');
+    expect(await run('/docs', '/Projects/docs')).toBeNull();
+    expect(await run('/', '/remote.php/dav/files/u/')).toBe('/remote.php/dav/files/u/');
+    expect(await run('/docs', '/vault', { anchor: '/vault', opensOutside: false })).toBeNull();
+    expect(await run('/vault', '/x', { anchor: '/vault', opensOutside: false })).toBe('/vault');
+    // A launch that fell back to its ordinary folder reports no landing, even
+    // on a folder named like the asked one.
+    expect(await run('/docs', '/docs', null, true)).toBeNull();
+  });
+
+  // Review r4973851207: the folder a launch filled and showed is the folder
+  // its connect opens, never filled twice; one still holding `{username}`
+  // (a user name that writes it back or cannot fill it) is refused, as every
+  // connect refuses it, since the backend fills a start folder again.
+  it('is the folder the fresh connect opens, filled once', () => {
+    const shown = launchFolderToOpen('/{{username}name}', 'user');
+    expect(shown).toBe('/{username}');
+    expect(launchPathShown(shown!, 'etc')).toBe('/{username}/etc');
+    expect(() => launchConnectFolder(shown)).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    expect(launchConnectFolder(launchFolderToOpen('/home/{username}', 'alice'))).toBe('/home/alice');
+    expect(launchConnectFolder('/srv/www')).toBe('/srv/www');
+    expect(launchConnectFolder(undefined)).toBeNull();
+    expect(() => launchConnectFolder(launchFolderToOpen('/home/{username}', ''))).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    expect(() => connectStartFolder('/home/{username}', '')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
   });
 
   // Both ways a launch reaches its tab, the open one and a fresh connect, go
@@ -584,16 +834,64 @@ describe('launchFolderToOpen', () => {
     const saved = body('openSavedProfile');
     expect(saved).toContain('if (await activateSavedSession(matched.id) !== true) return;');
     expect(saved).toContain('profileConnector.current(matched.id, scope)');
-    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\);\s*$/);
+    expect(saved).toMatch(/^const openSavedProfile = async \(matched: ServerProfile, initialPath\?: string, entry\?: string \| null\) => \{\s*(?:\/\/[^\n]*\n\s*)*const folder = launchFolderToOpen\(initialPath, matched\.username\);\s*if \(hasUnresolvedUsernameTemplate\(folder\)\) \{\s*notify\.error\(t\('connection\.connectionFailed'\), USERNAME_TEMPLATE_UNRESOLVED\);\s*return;\s*\}/);
+    expect(saved).toMatch(/const landingPhase = remoteConnectPhaseVersionRef\.current;\s*const landed = folder \? await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\) : null;\s*if \(entry && landed != null\) \{\s*await armLaunchEntry\(entry, matched\.protocol as ProviderType, landingPhase, \{/);
     const remote = body('openRemoteUrlSession');
     // The open tab reads the link's own path on a trusted launch: a link
     // with no folder carries none (open_request.rs) and leaves the tab where
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
-    expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
-    expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath, req.username);');
+    expect(remote).toMatch(/if \(!switched\) return;\s*if \(launchReady && !launchReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/const connecting = connectToFtp\(params, \{\s*initialRemotePath: urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\),\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(reusedTabFolder \?\? undefined, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*const onLanded = launchEntry\s*\? \(folder: string, phase: number\) => \{ void armLaunchEntry\(launchEntry, targetProtocol, phase, \{ landed: folder \}, launchReady\); \}\s*: undefined;\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*onLanded,\s*\}\);/);
+    // #1534: a link path without a trailing slash opens its parent, then
+    // enters the last segment (or selects it) on every way a launch lands:
+    // the open tab, a fresh connect, and a sign-in profile.
+    expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
+    expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id, landed }, launchReady);');
+    expect(remote).toMatch(/const connectPhase = remoteConnectPhaseVersionRef\.current;\s*const ownPhase = urlHandlerAnswer \? connectPhase : null;/);
+    expect(remote).not.toContain('connectLanded');
+    // Reviews r4972415425, the reuse architecture note and the round 3
+    // review: the connect reports the folder it opened, only once it opened
+    // the one it was asked to, the open tab it reuses only once the launch
+    // folder landed there, each with the connect's own phase.
+    const connect = body('connectToFtpImpl');
+    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.reportLanding\?\.\(reusable\.remotePath, connectPhase\);\s*\} else if \(opts\.launchReady\?\.\(\) \?\? true\) \{\s*const landed = await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\);\s*if \(landed != null\) opts\.reportLanding\?\.\(landed, connectPhase\);\s*\}\s*return;/);
+    for (const site of ['oauthLanding', 'providerLanding', 'ftpLanding']) {
+      expect(connect).toMatch(new RegExp(`\\) === 'stale'\\) return;\\s*if \\(${site} !== null\\) opts\\?\\.reportLanding\\?\\.\\(${site}, connectPhase\\);`));
+    }
+    expect(connect.match(/reportLanding\?\.\(/g)).toHaveLength(5);
+    // Review r4973851198: an attempt reports to `reportLanding`, which lives
+    // for that attempt only; the launch's own `onLanded` is never called in
+    // the connect, so a 2FA challenge hands that one, not the attempt's, to
+    // its retry.
+    expect(connect).not.toMatch(/onLanded\?\.\(|onLanded\(/);
+    expect(connect).toContain('launchReady: opts?.launchReady, reuseOpenTab: opts?.reuseOpenTab, onLanded: opts?.onLanded,');
+    expect(body('connectToFtpLanding')).toContain('await connectToFtpImpl(overrideParams, { ...opts, reportLanding: (folder, phase) => { landing = [folder, phase]; } });');
+    expect(connect).toContain("ftpLanding = await changeRemoteDirectory(ftpResolvedRemoteDir, effectiveParams.protocol || 'ftp') ?? null;");
+    expect(connect).toContain('if (oauthResponse && !oauthStartFolder) oauthLanding = listedFolder(oauthResponse);');
+    expect(connect).toMatch(/const askedSpelling = !launchFellBack && !landsOnAnchor && startFolder\s*\? await placeRemote\(startFolder\)\.catch\(\(\) => null\)\s*: null;\s*const providerLanding = launchFellBack\s*\? null\s*: landsOnAnchor\s*\? \(startFolder && sameLaunchFolder\(providerShown, startFolder\) \? providerShown : null\)\s*: launchLandingOf\(startFolder, providerShown, askedSpelling\);/);
+    // Review 6404800188 (architecture 1, Onda L1 probe D): an OAuth landing
+    // needs a listing, and a listed folder counts only as the asked one.
+    expect(connect).toContain('if (oauthResponse && !oauthFellBack) oauthLanding = launchLandingOf(askedFolder, listedPath, askedFolder ? await placeRemote(askedFolder).catch(() => null) : null);');
+    expect(connect).toContain('if (oauthResponse && !oauthFellBack && sameLaunchFolder(overlayAnchor, askedFolder)) oauthLanding = overlayAnchor;');
+    // A 2FA challenge hands the launch to the retry, which reports its own landing.
+    expect(connect).toMatch(/if \(tryShowTwoFactorPrompt\(error, effectiveParams, maskedProviderName, logId, launch\)\)/);
+    // Review r4973851189: a retry whose launch a lock cancelled starts nothing.
+    expect(app).toMatch(/setTwoFactorPrompt\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) return;/);
+    expect(app).toMatch(/setTotpAutoRetry\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) \{\s*totpRetryCountRef\.current = 0;\s*return;\s*\}\s*void connectLaunchRetry\(retryParams,/);
+    expect(app).toContain('await connectLaunchRetry(newParams, { ...retryLaunch, existingLogId: retryLogId });');
+    expect(app).toContain('void connectLaunchRetry(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });');
+    expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
+    const arm = body('armLaunchEntry');
+    expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');
+    expect(arm).toContain('if (target.isTarget && !target.isTarget(session)) return;');
+    expect(arm).toContain('if (target.landed !== undefined && !sameLaunchFolder(displayPath, target.landed)) return;');
+    // The waiting entry is read again on every change of the listing state,
+    // the overlay unlock and its decrypted reload included.
+    expect(app).toContain('}, [launchEntryArmed, activeSessionId, isConnected, remoteListLoading, overlayDecrypting, pendingOverlayUnlock, currentRemotePath, remoteFiles, applyLaunchEntryWait]);');
+    expect(app).toContain('busy: remoteListLoading || overlayDecrypting || pendingOverlayUnlock !== null,');
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);
@@ -617,9 +915,12 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain("if (launchOptions.githubBranch === '') delete launchOptions.githubBranch;");
     expect(remote).toContain('options: launchOptions,');
     expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
-    // Matched on the request with the endpoint the connect goes to (the
-    // matched profile's when it supplies one), the branch and the region.
-    expect(remote).toMatch(/openSessionMatchesLaunch\(s\.connectionParams,\s*\(params\.options\?\.endpoint \?\? ''\) === \(req\.options\?\.endpoint \?\? ''\) \? req : \{ \.\.\.req, options: \{ \.\.\.req\.options, endpoint: params\.options\?\.endpoint \} \},\s*params\.options\?\.githubBranch, launchRegion \?\? undefined\)/);
+    // Matched on the request with the endpoint and the bucket the connect
+    // goes to (the matched profile's when the link names none), the branch
+    // and the region (review thread r4972415416).
+    expect(remote).toMatch(/const launchDestination: OpenRequest = \{ \.\.\.req, options: \{ \.\.\.req\.options, endpoint: params\.options\?\.endpoint, bucket: params\.options\?\.bucket \} \};\s*const isLaunchSession = \(s: FtpSession\) => !!s\.connectionParams\s*&& openSessionMatchesLaunch\(s\.connectionParams, launchDestination, params\.options\?\.githubBranch, launchRegion \?\? undefined\);/);
+    // The open tab and the launch's last segment use that one matcher.
+    expect(remote).toMatch(/const existingSession = reuseOpenTab\s*\? sessions\.find\(s => \(!urlHandlerAnswer \|\| !s\.connectionParams\?\.savedServerId \|\| s\.connectionParams\.savedServerId === urlHandlerAnswer\.profileId\)\s*&& isLaunchSession\(s\)\)/);
     expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');

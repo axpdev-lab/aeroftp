@@ -10,7 +10,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { connectionProtocol } from '../providers/connectionManifest';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
-import { launchS3Location, launchS3RegionConflict } from '../utils/launchUrlProfile';
+import { launchEntryToOpen, launchFolderToOpen, launchPathShown, launchS3Location, launchS3RegionConflict } from '../utils/launchUrlProfile';
 import type { OpenRequest } from '../types';
 
 /** The user's answer to the confirmation. `profileId` is the saved profile
@@ -30,6 +30,10 @@ export interface ExternalUrlConfirmAnswer {
    *  launch opens: on the fresh connection's start and in an already open
    *  tab alike, so consent never covers a folder other than the one shown. */
   folder: string;
+  /** The last segment of a link path that ends without a slash, shown as
+   *  part of the path: the launch enters it in `folder` when it is a folder
+   *  and selects it when it is a file (null when the link names a folder). */
+  entry: string | null;
   /** For an S3 link, the signing region the dialog showed (null for any
    *  other protocol): the caller refuses the link if the fresh profile now
    *  resolves another one, and reuses only a session that signs with it. */
@@ -153,9 +157,15 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const hasMatchedProfile = matchedProfileId != null || matchedProfileName != null;
     const isS3 = protocol.toLowerCase() === 's3';
     const showAccessKeyInput = !hasMatchedProfile && isS3 && !request.username;
-    // The folder shown is the folder used: the link's own, else the matched
+    // The user name the connect logs in with: the one typed here or the link's.
+    const username = showAccessKeyInput ? accessKeyId : (request.username || '');
+    // The folder shown is the folder used: the link's own (its `{username}`
+    // filled by that user name, as the connect fills it), else the matched
     // profile's start, else the root, for a fresh connect and an open tab.
-    const folder = request.initialPath || matchedProfileStart || '/';
+    const folder = launchFolderToOpen(request.initialPath, username) || matchedProfileStart || '/';
+    // A link path without a trailing slash names its last segment too: the
+    // path shown is the whole one the link names.
+    const entry = launchEntryToOpen(request);
     // The region the connect signs with, next to the host, from the same
     // resolver the connection uses; a host that spells another region than
     // the link states is flagged.
@@ -167,12 +177,13 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
             profileId: matchedProfileId ?? null,
             profileStart: matchedProfileStart ?? null,
             folder,
+            entry,
             s3SigningRegion: s3Region,
             profileEndpoint,
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,
-            username: showAccessKeyInput ? accessKeyId : (request.username || ''),
+            username,
         });
     };
 
@@ -181,7 +192,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
         [t('settings.host'), request.server || '-'],
         ...(s3Region ? [[t('settings.region'), s3Region] as [string, string]] : []),
         [t('connection.port'), port ? String(port) : '-'],
-        [t('common.path'), folder],
+        [t('common.path'), launchPathShown(folder, entry)],
         [t('connection.username'), request.username || '-'],
     ];
     if (bucket) rows.push([t('settings.bucket'), bucket]);

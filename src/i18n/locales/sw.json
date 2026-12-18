@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Sehemu hii inatarajia barua pepe ya akaunti yako",
             "fieldNotEmail": "Tumia jina la mtumiaji hapa, si barua pepe",
             "fieldAwsAccessKeyId": "Kitambulisho cha Ufunguo wa Ufikiaji cha AWS huanza na AKIA au ASIA na kina herufi 20",
-            "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal"
+            "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal",
+            "launchFolderUnavailable": "Folda ya kiungo {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake."
         },
         "connectUrl": {
             "title": "Unganisha kwa URL",

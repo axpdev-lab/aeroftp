@@ -5,7 +5,9 @@ import { connectionProtocol } from '../providers/connectionManifest';
 import { resolveProfileS3Location, s3RegionFromPresetHost } from '../providers/registry';
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
-import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
+import { joinRemotePath } from './transferQueueJournal';
+import { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
+import type { ConnectionParams, OpenRequest, RemoteFile, ServerProfile } from '../types';
 
 /** A bare `host:port` from the connect form. A URL, a path, and an
  *  unbracketed IPv6 address stay whole: their colons are not a port. */
@@ -494,9 +496,135 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
  *  connect: the link's own path, `/` included (a `dropbox://work/` link asks
  *  for the root, so a tab left in a subfolder moves there). `null` when the
  *  link names no folder (`sftp://host`, `dropbox://work`): the open tab stays
- *  where it is, and a fresh connect keeps the profile's start folder. */
-export const launchFolderToOpen = (initialPath: string | undefined): string | null =>
-  initialPath ? initialPath : null;
+ *  where it is, and a fresh connect keeps the profile's start folder. A
+ *  `{username}` in it is filled with the link's user name, as a fresh
+ *  connect fills its start folder (`connectStartFolder`): the confirmation
+ *  shows that folder, and an open tab and a fresh connect both open it. */
+export const launchFolderToOpen = (initialPath: string | undefined, username?: string | null): string | null =>
+  resolveUsernameTemplate(initialPath, username);
+
+/** The start folder a launch's connect opens: the folder the launch already
+ *  filled (`launchFolderToOpen`, `launchStartFolder`) and showed, as it is,
+ *  never filled twice. One that still holds `{username}` (a user name that
+ *  cannot fill it, or one that writes it back: `/{{username}name}` filled
+ *  with `user` reads `/{username}`) is refused as every connect refuses it,
+ *  since the backend fills a start folder again and would open another
+ *  folder than the one shown. */
+export const launchConnectFolder = (folder: string | null | undefined): string | null => {
+  if (!folder) return null;
+  if (hasUnresolvedUsernameTemplate(folder)) throw new Error(USERNAME_TEMPLATE_UNRESOLVED);
+  return folder;
+};
+
+/** The last segment of a link path that ends without a slash
+ *  (`sftp://h/usr/local/etc`). The parser cannot tell a folder from a file
+ *  there, so the launch opens the parent (`/usr/local`) and, once it is
+ *  listed, enters the entry when it is a folder or selects it when it is a
+ *  file (#1534). `null` when the link names a folder (`/usr/local/etc/`), the
+ *  root, or no path. */
+export const launchEntryToOpen = (req: Pick<OpenRequest, 'initialPath' | 'name' | 'isDir'>): string | null =>
+  req.initialPath && !req.isDir && req.name ? req.name : null;
+
+/** The path a link names, as the confirmation shows it: its folder, plus the
+ *  entry the launch enters or selects there. */
+export const launchPathShown = (folder: string, entry: string | null): string =>
+  entry ? joinRemotePath(folder, entry) : folder;
+
+const withoutTrailingSlash = (path: string): string =>
+  path.length > 1 ? path.replace(/\/+$/, '') || '/' : path;
+
+/** The last segment of a link waiting for its folder's listing: armed once
+ *  the launch landed on that folder, in its own tab and connect phase.
+ *  `landing` is the path the tab reported there (a WebDAV root such as
+ *  `/remote.php/dav/files/u/` for a link's `/`), not the link's spelling. */
+export interface LaunchEntryWait {
+  entry: string;
+  phase: number;
+  sessionId: string;
+  landing: string;
+}
+
+/** The tab as it stands at each step of a waiting entry. `busy` holds while
+ *  its listing is not usable yet: a listing in flight, an overlay unlock
+ *  pending, or its decrypted reload. */
+export interface LaunchEntryView {
+  phase: number;
+  activeSessionId: string | null;
+  connected: boolean;
+  busy: boolean;
+  path: string;
+  files: ReadonlyArray<RemoteFile>;
+}
+
+export type LaunchEntryStep =
+  | { kind: 'wait' }
+  | { kind: 'drop' }
+  | { kind: 'enter' | 'select'; file: RemoteFile };
+
+/** Two remote folders are the same one with or without a trailing slash. */
+export const sameLaunchFolder = (a: string, b: string): boolean => withoutTrailingSlash(a) === withoutTrailingSlash(b);
+
+/** Opens a launch's own folder on a session already signed in. When that
+ *  listing fails, the session's ordinary folder (`ordinary`, the profile's
+ *  start or the login folder) is opened once instead, on the same session:
+ *  no new sign-in, no code asked again. A cancelled listing (`keepError`),
+ *  a connect no longer current (a lock, a newer connect, `stillCurrent`),
+ *  no ordinary folder, or one that is the launch's own folder end the
+ *  fallback with the first error, and so does a fallback that fails too. A connect that stops being current while
+ *  the fallback lists returns null: nothing of it may be shown. */
+export const listLaunchFolder = async <T>(
+  folder: string,
+  ordinary: () => Promise<string | null>,
+  list: (path: string) => Promise<T>,
+  stillCurrent: () => boolean,
+  keepError: (error: unknown) => boolean,
+): Promise<{ listed: T; fellBack: boolean } | null> => {
+  try {
+    return { listed: await list(folder), fellBack: false };
+  } catch (error) {
+    if (keepError(error) || !stillCurrent()) throw error;
+    const other = await ordinary().catch(() => null);
+    if (!other || !stillCurrent() || sameLaunchFolder(other, folder)) throw error;
+    let listed: T;
+    try {
+      listed = await list(other);
+    } catch (second) {
+      // A failed fallback reports the launch folder's error, the one the
+      // user asked about; a cancel of the fallback stays a cancel.
+      throw keepError(second) ? second : error;
+    }
+    return stillCurrent() ? { listed, fellBack: true } : null;
+  }
+};
+
+/** The landing a connect reports for the folder it was asked to open
+ *  (`asked`, absolute or null) once the tab shows `shown`: the tab's folder
+ *  when it is that folder, as the link spells it or as the live connection
+ *  spells it (`spelled`, from `provider_place_path`: a WebDAV files root
+ *  lists `/remote.php/dav/files/u/docs` for `/docs`). Anything else is no
+ *  landing, even after a listing of the asked folder: a provider that lists a
+ *  path without entering it reports another folder (its `pwd`), and the last
+ *  segment joined to that one would open the wrong path. A folder that only
+ *  ends like the asked one (`/Projects/docs` for `/docs`) is another folder.
+ *  With no folder asked, the tab's folder is the landing. */
+export const launchLandingOf = (asked: string | null | undefined, shown: string, spelled?: string | null): string | null => {
+  if (!asked) return shown;
+  return sameLaunchFolder(shown, asked) || (!!spelled && sameLaunchFolder(shown, spelled)) ? shown : null;
+};
+
+/** What a waiting entry does now: it is dropped once its tab, its phase, its
+ *  connection or its folder is gone (a folder left while the listing was
+ *  busy included, so a return to it does not revive the entry), waits while
+ *  the listing is not usable, then is entered (a folder) or selected (a
+ *  file), and dropped when the entry is not listed. */
+export const launchEntryStep = (wait: LaunchEntryWait, view: LaunchEntryView): LaunchEntryStep => {
+  if (view.phase !== wait.phase || view.activeSessionId !== wait.sessionId || !view.connected) return { kind: 'drop' };
+  if (!sameLaunchFolder(view.path, wait.landing)) return { kind: 'drop' };
+  if (view.busy) return { kind: 'wait' };
+  const file = view.files.find(f => f.name === wait.entry);
+  if (!file) return { kind: 'drop' };
+  return { kind: file.is_dir ? 'enter' : 'select', file };
+};
 
 /** The folder a fresh connect from a link opens on: the link's own path,
  *  else the start folder of the saved profile it matched, else the root. */

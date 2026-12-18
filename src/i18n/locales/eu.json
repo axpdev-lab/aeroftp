@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Eremu honek zure kontuko e-posta helbidea espero du",
             "fieldNotEmail": "Erabili hemen zure erabiltzaile-izena, ez e-posta",
             "fieldAwsAccessKeyId": "AWS sarbide-gakoaren IDa AKIA edo ASIA-rekin hasten da eta 20 karaktere ditu",
-            "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu"
+            "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu",
+            "launchFolderUnavailable": "Esteka honen karpeta ({folder}) ezin izan da ireki, beraz {shown} bistaratzen da horren ordez."
         },
         "connectUrl": {
             "title": "Konektatu URL batera",

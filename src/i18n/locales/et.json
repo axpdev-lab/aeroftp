@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "See väli eeldab Teie konto e-posti aadressi",
             "fieldNotEmail": "Kasutage siin oma kasutajanime, mitte e-posti aadressi",
             "fieldAwsAccessKeyId": "AWS access key ID algab AKIA või ASIA ja on 20 tähemärki pikk",
-            "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki"
+            "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki",
+            "launchFolderUnavailable": "Lingi kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}."
         },
         "connectUrl": {
             "title": "Ühenda URL-iga",

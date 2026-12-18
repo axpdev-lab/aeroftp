@@ -33,7 +33,7 @@ import { useTauriListener, guardedUnlisten } from './hooks/useTauriListener';
 import { useSelectionFolderSizes } from './hooks/useSelectionFolderSizes';
 import type { BackendSwapDetail } from './hooks/useOAuth2';
 import { connectionProtocol, getConnectionPreset } from './providers/connectionManifest';
-import { launchFolderToOpen, launchProfileEndpoint, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
+import { launchConnectFolder, launchLandingOf, listLaunchFolder, launchEntryStep, launchEntryToOpen, launchFolderToOpen, sameLaunchFolder, type LaunchEntryWait, launchProfileEndpoint, launchS3Location, launchStartFolder, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './utils/launchUrlProfile';
 import { protocolDisplayName } from './utils/protocolDisplayName';
 import { pickFile } from './utils/pickPath';
 import { homeDir, downloadDir } from '@tauri-apps/api/path';
@@ -303,7 +303,7 @@ import type { UpdateVerificationInfo } from './utils/updateVerification';
 import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
-import { connectStartFolder } from './utils/usernameTemplate';
+import { connectStartFolder, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './utils/usernameTemplate';
 import { isLoginRelativeScope, knownCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
 import { migrateFilenApiKeysToVault } from './utils/filenApiKeyMigration';
 import { CustomTitlebar } from './components/CustomTitlebar';
@@ -757,6 +757,22 @@ const localEntryProperties = (f: LocalFile, dir: string): FileProperties => ({
   modified: f.modified,
   isRemote: false,
 });
+
+/** What a launch hands its connect (`connectToFtpImpl`). A 2FA challenge
+ *  keeps it for the retry, so the retried connect opens the link's folder
+ *  and reports its own landing (`onLanded`, with the retry's phase). */
+type LaunchConnectOpts = {
+  initialRemotePath?: string;
+  reusedTabFolder?: string | null;
+  launchReady?: () => boolean;
+  reuseOpenTab?: boolean;
+  onLanded?: (folder: string, phase: number) => void;
+};
+
+/** The folder a listing shows in the path bar: its plaintext path when the
+ *  backend reports one, else the path it listed. */
+const listedFolder = (response: FileListResponse): string =>
+  (response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path;
 
 const App: React.FC = () => {
   // Mouse Back button (button code 3) → synthetic Escape, so any open
@@ -8915,6 +8931,8 @@ const App: React.FC = () => {
     // Connecting -> "enter your 2FA code" (live) -> "2FA code verified"
     // (done), instead of leaving a stranded entry and minting a new one.
     logId?: string;
+    // The launch the challenged connect was opening, carried to the retry.
+    launch?: LaunchConnectOpts;
   } | null>(null);
 
   // Saved-server profile id whose connect is currently in flight, INCLUDING the
@@ -8937,6 +8955,8 @@ const App: React.FC = () => {
     // Reuse the original connect attempt's activity-log entry (#128) so the
     // saved-secret auto-retry resolves the same line to done on success.
     logId?: string;
+    // The launch the challenged connect was opening, carried to the retry.
+    launch?: LaunchConnectOpts;
   } | null>(null);
   // Caps the saved-secret auto-retry at a single attempt: a second 2FA
   // failure means the stored secret itself is wrong, not a reused code.
@@ -8953,6 +8973,7 @@ const App: React.FC = () => {
     params: ConnectionParams,
     accountLabel: string,
     logId?: string,
+    launch?: LaunchConnectOpts,
   ): boolean => {
     const protocol = params.protocol;
     if (protocol !== 'mega' && protocol !== 'filen' && protocol !== 'internxt') return false;
@@ -8983,7 +9004,7 @@ const App: React.FC = () => {
       totpRetryCountRef.current += 1;
       // Leave the log entry in its calm "running" state (it reads "Connecting"):
       // the saved-secret path reconnects itself, so there is nothing to type.
-      void scheduleTotpAutoRetry(params, accountLabel, savedSecret, logId);
+      void scheduleTotpAutoRetry(params, accountLabel, savedSecret, logId, launch);
       return true;
     }
 
@@ -8999,6 +9020,7 @@ const App: React.FC = () => {
       pendingParams: params,
       loading: false,
       logId,
+      launch,
     });
     return true;
   };
@@ -9011,6 +9033,7 @@ const App: React.FC = () => {
     accountLabel: string,
     secret: string,
     logId?: string,
+    launch?: LaunchConnectOpts,
   ) => {
     let waitSeconds = 30;
     try {
@@ -9022,8 +9045,32 @@ const App: React.FC = () => {
     } catch {
       // Keep the 30s worst-case default if the preview call fails.
     }
-    setTotpAutoRetry({ accountLabel, secondsLeft: waitSeconds, params, logId });
+    setTotpAutoRetry({ accountLabel, secondsLeft: waitSeconds, params, logId, launch });
   };
+
+  /** A 2FA retry of a launch that a lock or an account change cancelled
+   *  meanwhile starts nothing: its row is settled as cancelled. A retry that
+   *  carries no launch always runs. */
+  const launchRetryCancelled = useLatestCallback((launch?: LaunchConnectOpts, logId?: string): boolean => {
+    if (!launch?.launchReady || launch.launchReady()) return false;
+    if (logId) humanLog.updateEntry(logId, { status: 'cancelled' });
+    return true;
+  });
+
+  /** A 2FA retry's connect. An OS link's retry is recorded as the link's own
+   *  connect was (`launchConnectPhaseRef`), so a lock while it runs
+   *  supersedes it (`supersedeLaunchConnect`) as it would the first attempt. */
+  const connectLaunchRetry = useLatestCallback(async (params: ConnectionParams, retryOpts: LaunchConnectOpts & { isAutoRetry?: boolean; existingLogId?: string }) => {
+    const connecting = connectToFtp(params, retryOpts);
+    // The connect took its phase synchronously.
+    const ownPhase = retryOpts.launchReady ? remoteConnectPhaseVersionRef.current : null;
+    if (ownPhase !== null) launchConnectPhaseRef.current = ownPhase;
+    try {
+      await connecting;
+    } finally {
+      if (ownPhase !== null && launchConnectPhaseRef.current === ownPhase) launchConnectPhaseRef.current = null;
+    }
+  });
 
   /** Modal callback. Closes the prompt; if the retry triggers another 2FA
    *  failure, the catch handler will reopen the prompt with the new error. */
@@ -9037,16 +9084,19 @@ const App: React.FC = () => {
       },
     };
     const retryLogId = twoFactorPrompt.logId;
+    const retryLaunch = twoFactorPrompt.launch;
     const retryProfileId = twoFactorPrompt.pendingParams.savedServerId ?? null;
     setTwoFactorPrompt(null);
+    if (launchRetryCancelled(retryLaunch, retryLogId)) return;
     // Keep the saved-server card's connect button spinning through the retry
     // (the modal cleared the per-card local spinner). #128-C.
     setConnectingProfileId(retryProfileId);
     try {
       // Reuse the original entry so it resolves to "2FA code verified" on
       // success, or flips back to the calm "enter your code" line on a wrong
-      // code, without ever leaving a stranded log entry behind (#128).
-      await connectToFtp(newParams, { existingLogId: retryLogId });
+      // code, without ever leaving a stranded log entry behind (#128). A
+      // launch's folder and landing go on with the retry.
+      await connectLaunchRetry(newParams, { ...retryLaunch, existingLogId: retryLogId });
     } finally {
       setConnectingProfileId(null);
     }
@@ -9059,8 +9109,13 @@ const App: React.FC = () => {
     if (totpAutoRetry.secondsLeft <= 0) {
       const retryParams = totpAutoRetry.params;
       const retryLogId = totpAutoRetry.logId;
+      const retryLaunch = totpAutoRetry.launch;
       setTotpAutoRetry(null);
-      void connectToFtp(retryParams, { isAutoRetry: true, existingLogId: retryLogId });
+      if (launchRetryCancelled(retryLaunch, retryLogId)) {
+        totpRetryCountRef.current = 0;
+        return;
+      }
+      void connectLaunchRetry(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });
       return;
     }
     const id = window.setTimeout(() => {
@@ -9148,8 +9203,14 @@ const App: React.FC = () => {
   // FTP operations
   const connectToFtpImpl = async (
     overrideParams?: ConnectionParams,
-    opts?: { isAutoRetry?: boolean; existingLogId?: string; initialRemotePath?: string; reusedTabFolder?: string | null; launchReady?: () => boolean; reuseOpenTab?: boolean },
+    opts?: { isAutoRetry?: boolean; existingLogId?: string; reportLanding?: (folder: string, phase: number) => void } & LaunchConnectOpts,
   ) => {
+    // `reportLanding` is told the folder the connect opened its tab on, as the
+    // path bar shows it, and the connect's phase: a live session it created
+    // on the folder it was asked to open, or an open tab it reused with the
+    // launch's folder opened. A connect that returns otherwise (a refused
+    // host key, a newer connect, a failure, a cancel, a 2FA challenge, a
+    // landing elsewhere) never calls it; a 2FA retry carries it on.
     // Snapshot the abort epoch: a Cancel on the connect listing bumps it, and
     // the branches below that swallow a failed listing (rather than throwing out
     // of here) test it before they go on to build the session.
@@ -9177,6 +9238,11 @@ const App: React.FC = () => {
     // overrideParams: used by IntroHub form tabs to pass params directly (avoids stale React state)
     let effectiveParams = overrideParams || connectionParams;
     const remoteDirInput = opts?.initialRemotePath ?? quickConnectDirs.remoteDir;
+    // The folder this connect opens. A launch hands the one it already filled
+    // and showed (`launchConnectFolder`), which is never filled twice.
+    const startFolderFor = (username: string | null | undefined) => opts?.initialRemotePath !== undefined
+      ? launchConnectFolder(opts.initialRemotePath)
+      : connectStartFolder(remoteDirInput, username);
     // A bare host:port in the form is split. An override keeps that split
     // off the Quick Connect form, so a failed tab cannot mix the next
     // connect. A launch URL already has a separate host and port.
@@ -9277,7 +9343,7 @@ const App: React.FC = () => {
       // or the session changes (connectStartFolder).
       let oauthStartFolder: string | null;
       try {
-        oauthStartFolder = connectStartFolder(remoteDirInput, effectiveParams.username);
+        oauthStartFolder = startFolderFor(effectiveParams.username);
       } catch (error) {
         notify.error(t('connection.connectionFailed'), String(error instanceof Error ? error.message : error));
         setLoading(false);
@@ -9302,10 +9368,16 @@ const App: React.FC = () => {
       let oauthInitialPath = oauthStartFolder || '/';
       let overlayHint = overlaySavedId ? await getProfileOverlayHint(overlaySavedId, oauthInitialPath) : null;
       let oauthResponse: FileListResponse | null = null;
+      // The folder this connect opened, when it is the one it was asked to
+      // open (`reportLanding`): a probe that fell back to the root, or a landing
+      // on an overlay anchor elsewhere, is not.
+      let oauthLanding: string | null = null;
       if (overlayHint && overlaySavedId) {
         // Probe the configured landing, but never let a transient listing error
         // break the connect: loadRemoteFiles (the non-overlay path) swallows
         // such errors, so this direct probe must too.
+        const askedFolder = oauthInitialPath;
+        let oauthFellBack = false;
         try {
           oauthResponse = await withRemoteListSpinner(() => invoke<FileListResponse>('provider_change_dir', { path: oauthInitialPath }));
         } catch (error) {
@@ -9315,6 +9387,7 @@ const App: React.FC = () => {
           if (isListingCancelled(error)) return;
           try {
             oauthResponse = await withRemoteListSpinner(() => invoke<FileListResponse>('provider_list_files', { path: null }));
+            oauthFellBack = true;
             // The fallback is the actual landing, including for the deferred
             // unlock and its phase-2 reload. Do not retry the rejected path.
             oauthInitialPath = oauthResponse.current_path;
@@ -9339,6 +9412,7 @@ const App: React.FC = () => {
           setRemoteFiles(oauthResponse?.files ?? []);
           setCurrentRemotePath(oauthResponse?.current_path || oauthInitialPath);
           setCurrentRemoteDisplayPath(listedPath);
+          if (oauthResponse && !oauthFellBack) oauthLanding = launchLandingOf(askedFolder, listedPath, askedFolder ? await placeRemote(askedFolder).catch(() => null) : null);
           connectListingLogIdRef.current = oauthResponse
             ? logListingComplete(listedPath, oauthResponse.files?.length ?? 0)
             : null;
@@ -9347,11 +9421,15 @@ const App: React.FC = () => {
           setRemoteFiles([]);
           setCurrentRemotePath(oauthResponse?.current_path || overlayAnchor);
           setCurrentRemoteDisplayPath(overlayAnchor);
+          if (oauthResponse && !oauthFellBack && sameLaunchFolder(overlayAnchor, askedFolder)) oauthLanding = overlayAnchor;
           setOverlayDecrypting(true);
           connectListingLogIdRef.current = null;
         }
       } else {
         oauthResponse = await loadRemoteFiles(protocol);
+        // This listing names no folder: it is the one asked for only when
+        // the connect was given none.
+        if (oauthResponse && !oauthStartFolder) oauthLanding = listedFolder(oauthResponse);
       }
       // loadRemoteFiles reports an aborted listing as a null response, the same
       // shape it uses for a transient error it means to swallow. Only the epoch
@@ -9391,6 +9469,7 @@ const App: React.FC = () => {
         overlayHint ? oauthInitialPath : undefined,
         oauthReplacedAt,
       ) === 'stale') return;
+      if (oauthLanding !== null) opts?.reportLanding?.(oauthLanding, connectPhase);
       if (overlayHint && overlaySavedId) {
         markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
       }
@@ -9439,7 +9518,7 @@ const App: React.FC = () => {
       // changes, a reused session included (connectStartFolder).
       let providerStartFolder: string | null;
       try {
-        providerStartFolder = connectStartFolder(remoteDirInput, effectiveParams.username);
+        providerStartFolder = startFolderFor(effectiveParams.username);
       } catch (error) {
         notify.error(t('connection.connectionFailed'), String(error instanceof Error ? error.message : error));
         return;
@@ -9510,8 +9589,11 @@ const App: React.FC = () => {
             // confirmed folder, not the folder the tab was left in. An OS link
             // re-checks readiness after the local read and after the commit
             // barrier: a lock that landed meanwhile opens no remote folder.
-            if (opts?.reusedTabFolder && (opts.launchReady?.() ?? true)) {
-              await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id, opts.launchReady);
+            if (!opts?.reusedTabFolder) {
+              opts?.reportLanding?.(reusable.remotePath, connectPhase);
+            } else if (opts.launchReady?.() ?? true) {
+              const landed = await navigateAfterLaunch(opts.reusedTabFolder, protocol, reusable.id, opts.launchReady);
+              if (landed != null) opts.reportLanding?.(landed, connectPhase);
             }
             return;
           }
@@ -9726,12 +9808,60 @@ const App: React.FC = () => {
         const overlaySavedId = effectiveParams.savedServerId;
         // A relative or `~` start folder, as one absolute folder, before
         // anything lists it (the connect may have opened it already).
-        const startFolder = await placeStartFolder(resolvedRemoteDir);
-        const overlayHint = overlaySavedId ? await getProfileOverlayHint(overlaySavedId, startFolder) : null;
-        logger.debug('[connectToFtp] Calling provider_list_files for:', protocol);
-        const response = await withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>(overlayHint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
-          path: overlayHint?.opensOutside ? startFolder || '/' : startFolder || null
-        }), listingReason(startFolder));
+        const placedStart = await placeStartFolder(resolvedRemoteDir);
+        // One folder opened: the overlay hint read for that folder, and its
+        // listing. A launch passes `pin`: its listing is sent only while its
+        // connect is still current after the hint read, and only to the
+        // connection that connect opened (`expectedGuiTarget`), so a switch
+        // meanwhile neither lists nor moves another tab's folder. Either
+        // change ends the listing as a cancel does.
+        const openFolder = async (folder: string | null, pin?: { current: () => boolean; guiTarget: number | null }) => {
+          const hint = overlaySavedId ? await getProfileOverlayHint(overlaySavedId, folder) : null;
+          if (pin && !pin.current()) throw new Error(LISTING_CANCELLED);
+          logger.debug('[connectToFtp] Calling provider_list_files for:', protocol);
+          const listed = await withRemoteListSpinner(() => invoke<{ files: any[]; current_path: string }>(hint?.opensOutside ? 'provider_change_dir' : 'provider_list_files', {
+            path: hint?.opensOutside ? folder || '/' : folder || null,
+            ...(pin && pin.guiTarget !== null ? { expectedGuiTarget: pin.guiTarget } : {}),
+          }), listingReason(folder)).catch((error: unknown) => {
+            throw pin && String(error).includes('CONNECTION_CHANGED:') ? new Error(LISTING_CANCELLED) : error;
+          });
+          return { folder, hint, listed };
+        };
+        // A launch's own folder that cannot be listed once signed in (a 2FA
+        // retry included) falls back once, on this session, to the folder the
+        // connection opens without the link: the saved profile's start, else
+        // the login folder, never a Quick Connect folder (review 6405880415).
+        // Nothing of the fallback is reported as the link's folder.
+        const launchFolder = opts?.initialRemotePath !== undefined ? placedStart : null;
+        const ordinaryFolder = async (): Promise<string | null> => {
+          const ordinaryStart = startAndScope(
+            connectStartFolder(effectiveParams.savedServerId ? effectiveParams.profileStart ?? '' : '', effectiveParams.username),
+            null,
+            effectiveParams.providerId,
+            effectiveParams.username,
+            effectiveParams.server,
+            qcBound,
+          ).start;
+          return await placeStartFolder(ordinaryStart) || await invoke<string>('provider_login_folder').catch(() => '') || '/';
+        };
+        const launchCurrent = () => connectPhase === remoteConnectPhaseVersionRef.current && (!opts?.launchReady || opts.launchReady());
+        // The connection this connect opened, read once it is current.
+        const launchPin = launchFolder
+          ? { current: launchCurrent, guiTarget: await invoke<number>('provider_gui_target_epoch').catch(() => null) }
+          : null;
+        const opening = launchPin && launchFolder
+          ? await listLaunchFolder(
+            launchFolder,
+            ordinaryFolder,
+            path => openFolder(path, launchPin),
+            launchCurrent,
+            isListingCancelled,
+          )
+          : { listed: await openFolder(placedStart), fellBack: false };
+        if (!opening) return;
+        const { folder: startFolder, hint: overlayHint, listed: response } = opening.listed;
+        const launchFellBack = opening.fellBack;
+        if (launchFellBack) notify.warning(t('connection.launchFolderUnavailable', { folder: launchFolder ?? '', shown: response.current_path }));
         logger.debug('[connectToFtp] provider_list_files response:', {
           fileCount: response.files?.length ?? 0,
           currentPath: response.current_path,
@@ -9767,16 +9897,32 @@ const App: React.FC = () => {
           setCryptOverlayOwner({ savedServerId: overlaySavedId, sessionId: null });
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         }
-        if (overlayHint && overlaySavedId && !overlayHint.opensOutside) {
+        // The folder the tab shows: an overlay that does not open outside its
+        // island lands on its anchor, any other connect on the folder listed.
+        const landsOnAnchor = !!(overlayHint && overlaySavedId && !overlayHint.opensOutside);
+        const providerShown = landsOnAnchor ? overlayHint?.anchor || response.current_path : listedFolder(response);
+        // The folder it was asked to open (`reportLanding`): an anchor that is
+        // that folder, or a listed folder the tab shows as that one
+        // (`launchLandingOf`); a provider whose reported folder is another
+        // (a `pwd` that did not follow the listing) reports none.
+        const askedSpelling = !launchFellBack && !landsOnAnchor && startFolder
+          ? await placeRemote(startFolder).catch(() => null)
+          : null;
+        const providerLanding = launchFellBack
+          ? null
+          : landsOnAnchor
+            ? (startFolder && sameLaunchFolder(providerShown, startFolder) ? providerShown : null)
+            : launchLandingOf(startFolder, providerShown, askedSpelling);
+        if (landsOnAnchor) {
           overlaySuppressedRef.current = true;
           setRemoteFiles([]);
-          setCurrentRemoteDisplayPath(overlayHint.anchor || response.current_path);
+          setCurrentRemoteDisplayPath(providerShown);
           setOverlayDecrypting(true);
           connectListingLogIdRef.current = null;
         } else {
           overlaySuppressedRef.current = false;
           setRemoteFiles(files);
-          setCurrentRemoteDisplayPath((response as FileListResponse & { display_current_path?: string }).display_current_path || response.current_path);
+          setCurrentRemoteDisplayPath(providerShown);
           connectListingLogIdRef.current = logListingComplete(response.current_path, files.length);
         }
 
@@ -9789,9 +9935,12 @@ const App: React.FC = () => {
         // picks: the start of a profile that names none, kept with the tab.
         // A tab with no id keeps it too: a profile its connection matches
         // lands there as well.
-        const tabScanCapture: ScanCapture | null = !resolvedRemoteDir
-          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, '/')), start: response.current_path }
-          : providerScanCapture;
+        // A launch that fell back keeps the folder it opened instead.
+        const tabScanCapture: ScanCapture | null = launchFellBack
+          ? { ...scanCaptureOf(effectiveParams, startFolder || '/'), start: response.current_path }
+          : !resolvedRemoteDir
+            ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, '/')), start: response.current_path }
+            : providerScanCapture;
 
         // Create session with provider options preserved
         const sessionParams: ConnectionParams = {
@@ -9818,6 +9967,7 @@ const App: React.FC = () => {
           providerReplacedAt,
           tabScanCapture,
         ) === 'stale') return;
+        if (providerLanding !== null) opts?.reportLanding?.(providerLanding, connectPhase);
         if (overlayHint && overlaySavedId) {
           markSessionOverlayKind({ savedServerId: overlaySavedId }, overlayHint.kind, overlayHint.anchor);
         }
@@ -9853,7 +10003,13 @@ const App: React.FC = () => {
         // Replace the "Check credentials" log line with a 2FA-specific one
         // so the activity log doesn't mislead the user into thinking the
         // password is wrong when the server is just asking for a TOTP.
-        if (tryShowTwoFactorPrompt(error, effectiveParams, maskedProviderName, logId)) {
+        // A launch goes on with the retry: its folder, its readiness and its
+        // landing.
+        const launch: LaunchConnectOpts = {
+          initialRemotePath: opts?.initialRemotePath, reusedTabFolder: opts?.reusedTabFolder,
+          launchReady: opts?.launchReady, reuseOpenTab: opts?.reuseOpenTab, onLanded: opts?.onLanded,
+        };
+        if (tryShowTwoFactorPrompt(error, effectiveParams, maskedProviderName, logId, launch)) {
           setLoading(false);
           return;
         }
@@ -9882,7 +10038,7 @@ const App: React.FC = () => {
     let ftpHeldToken: string | null = null;
     try {
       // Refused before any state change or request (connectStartFolder).
-      const ftpStartFolder = connectStartFolder(remoteDirInput, effectiveParams.username);
+      const ftpStartFolder = startFolderFor(effectiveParams.username);
       // The live tab is put aside before its backend goes.
       parkActiveSession();
       // First disconnect any active OAuth provider to avoid conflicts
@@ -9925,12 +10081,15 @@ const App: React.FC = () => {
       // resolution (Nextcloud-based presets) happens here too, mirroring the
       // provider-API path above.
       let ftpResponse: FileListResponse | null = null;
+      // The folder it opened (`reportLanding`): none when its listing failed.
+      let ftpLanding: string | null = null;
       const ftpResolvedRemoteDir = ftpStartFolder;
       if (ftpResolvedRemoteDir) {
         // Pass protocol explicitly to avoid stale state from previous provider session
-        await changeRemoteDirectory(ftpResolvedRemoteDir, effectiveParams.protocol || 'ftp');
+        ftpLanding = await changeRemoteDirectory(ftpResolvedRemoteDir, effectiveParams.protocol || 'ftp') ?? null;
       } else {
         ftpResponse = await loadRemoteFiles(effectiveParams.protocol || 'ftp');
+        if (ftpResponse) ftpLanding = listedFolder(ftpResponse);
       }
       // Both branches absorb an aborted listing (changeRemoteDirectory returns
       // void, loadRemoteFiles returns null), so the epoch is what stops us from
@@ -9954,6 +10113,7 @@ const App: React.FC = () => {
         undefined,
         ftpReplacedAt,
       ) === 'stale') return;
+      if (ftpLanding !== null) opts?.reportLanding?.(ftpLanding, connectPhase);
     } catch (error) {
       // W3.1: user-cancelled connect, not a failure (see runConnect). Its
       // CONNECT row is settled as cancelled, not left running (Escape during
@@ -9990,7 +10150,19 @@ const App: React.FC = () => {
   // A connect owns the remote panel from its first byte to its last setState, so
   // the spinner's Cancel knows that aborting its listing must tear the session
   // down rather than leave it half-open.
-  const connectToFtp = useLatestCallback(asConnectPhase(connectToFtpImpl));
+  // A launch's landing is told once its connect returned: the overlay unlock
+  // and the quota the connect arms come first. The connect writes its landing
+  // to `reportLanding`, which lives only for this attempt; `onLanded` stays the
+  // launch's own, so a 2FA challenge hands that one to its retry, whose own
+  // attempt reports it in turn.
+  const connectToFtpLanding = async (overrideParams?: ConnectionParams, opts?: LaunchConnectOpts & { isAutoRetry?: boolean; existingLogId?: string }) => {
+    const onLanded = opts?.onLanded;
+    if (!onLanded) return connectToFtpImpl(overrideParams, opts);
+    let landing: [string, number] | null = null;
+    await connectToFtpImpl(overrideParams, { ...opts, reportLanding: (folder, phase) => { landing = [folder, phase]; } });
+    if (landing) onLanded(...(landing as [string, number]));
+  };
+  const connectToFtp = useLatestCallback(asConnectPhase(connectToFtpLanding));
 
   // Ehud #347 (18352684) follow-up, raised in review: the AeroSync dialog owns a
   // Compare scan of one specific remote session, and no teardown path closed it.
@@ -10173,7 +10345,7 @@ const App: React.FC = () => {
   // refused host key, a cancel or a failed reconnect resolve false, so a
   // caller that acts on the tab next (a launch's navigation) does not act on
   // the tab the user is still on.
-  const switchSession = async (sessionId: string, connectScope = new ConnectScope()): Promise<boolean> => {
+  const switchSession = async (sessionId: string, connectScope = new ConnectScope(), launch?: LaunchConnectOpts): Promise<boolean> => {
     connectScope.assert();
     // Find the target session from current sessions state
     const targetSession = sessions.find(s => s.id === sessionId);
@@ -10765,7 +10937,8 @@ const App: React.FC = () => {
       // Issue #128: when reconnect fails because the saved session is stale
       // and the provider now wants a fresh TOTP, surface the 2FA prompt so
       // the user can supply the code without re-opening Edit on the profile.
-      tryShowTwoFactorPrompt(e, targetSession.connectionParams, targetSession.serverName, reconnectLogId);
+      // A launch that switched here carries on into the retry (`launch`).
+      tryShowTwoFactorPrompt(e, targetSession.connectionParams, targetSession.serverName, reconnectLogId, launch);
       return false;
     } finally {
       if (phaseVersion === remoteConnectPhaseVersionRef.current) remoteConnectPhaseRef.current = false;
@@ -20311,12 +20484,23 @@ const App: React.FC = () => {
   const latestChangeRemoteDirectory = useLatestCallback((path: string, protocol?: string) =>
     changeRemoteDirectory(path, protocol));
   const latestActiveSessionId = useLatestCallback(() => activeSessionId);
+  // The navigation a link's last segment started (#1534), until it ends.
+  const launchEntryNavRef = useRef<Promise<unknown> | null>(null);
+  // Whether that navigation is an OS link's: a lock drops its response.
+  const launchEntryNavOsLinkRef = useRef(false);
   // An OS link passes `stillReady` (its readiness check): a lock that lands
   // during the wait (the app lock, or an account switch that asks for its
   // passphrase) changes no phase, so it is read again after the barrier. A
   // trusted launch passes none.
   const navigateAfterLaunch = async (path: string, protocol: string | undefined, sessionId?: string, stillReady?: () => boolean) => {
+    // A link's last segment still opening (an earlier launch of the same
+    // queue) would refuse this navigation as one already in flight: it ends
+    // first, then this launch opens its own folder.
+    // The phase is read before that wait: a switch away and back meanwhile
+    // drops this launch.
     const phase = remoteConnectPhaseVersionRef.current;
+    const entryOpening = launchEntryNavRef.current;
+    if (entryOpening) await entryOpening.catch(() => undefined);
     await afterCommit();
     if (phase !== remoteConnectPhaseVersionRef.current || (sessionId !== undefined && latestActiveSessionId() !== sessionId)) {
       logger.debug('[navigateAfterLaunch] another tab or connect took the workspace: the link folder is not opened');
@@ -20329,8 +20513,82 @@ const App: React.FC = () => {
     return latestChangeRemoteDirectory(path, protocol);
   };
 
+  // #1534: a link path without a trailing slash (`sftp://h/srv/etc`) opens
+  // its parent; its last segment waits here from the moment the launch
+  // landed there until that listing is usable (an overlay unlock and its
+  // decrypted reload included). Then it is entered when the listing shows a
+  // folder and selected when it shows a file, as a double click would, or
+  // dropped once the launch lost its tab, its phase or its folder.
+  const launchEntryWaitRef = useRef<(LaunchEntryWait & { protocol?: ProviderType; stillReady?: () => boolean }) | null>(null);
+  const [launchEntryArmed, setLaunchEntryArmed] = useState(0);
+  const latestLaunchTab = useLatestCallback(() => ({
+    session: isConnected ? sessions.find(s => s.id === activeSessionId) ?? null : null,
+    path: currentRemotePath,
+    displayPath: currentRemoteDisplayPath,
+  }));
+  // Armed only for the launch's own landing: `phase` was read before the
+  // connect or navigation awaited, so a switch or a newer connect meanwhile
+  // drops it; the tab must be the one the launch opened (`sessionId`, or a
+  // saved profile's `isTarget`), and still on the folder its navigation
+  // landed in (`landed`, the path it returned, as the path bar shows it). A
+  // fresh connect arms only on the folder it reported (`onLanded`).
+  const armLaunchEntry = async (
+    entry: string,
+    protocol: ProviderType | undefined,
+    phase: number,
+    target: { sessionId?: string; isTarget?: (session: FtpSession) => boolean; landed?: string },
+    stillReady?: () => boolean,
+  ) => {
+    await afterCommit();
+    if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;
+    const { session, path, displayPath } = latestLaunchTab();
+    if (!session) return;
+    if (target.sessionId !== undefined && session.id !== target.sessionId) return;
+    if (target.isTarget && !target.isTarget(session)) return;
+    if (target.landed !== undefined && !sameLaunchFolder(displayPath, target.landed)) return;
+    launchEntryWaitRef.current = { entry, protocol, phase, sessionId: session.id, landing: path, stillReady };
+    setLaunchEntryArmed(n => n + 1);
+  };
+  const applyLaunchEntryWait = useLatestCallback(() => {
+    const wait = launchEntryWaitRef.current;
+    if (!wait) return;
+    const step = wait.stillReady && !wait.stillReady() ? { kind: 'drop' as const } : launchEntryStep(wait, {
+      phase: remoteConnectPhaseVersionRef.current,
+      activeSessionId,
+      connected: isConnected,
+      busy: remoteListLoading || overlayDecrypting || pendingOverlayUnlock !== null,
+      path: currentRemotePath,
+      files: remoteFiles,
+    });
+    if (step.kind === 'wait') return;
+    launchEntryWaitRef.current = null;
+    if (step.kind === 'enter') {
+      const opening = changeRemoteDirectory(usesProviderApi(wait.protocol) ? step.file.path : step.file.name, wait.protocol);
+      launchEntryNavRef.current = opening;
+      launchEntryNavOsLinkRef.current = !!wait.stillReady;
+      void opening.catch(() => undefined).finally(() => {
+        if (launchEntryNavRef.current === opening) launchEntryNavRef.current = null;
+      });
+    } else if (step.kind === 'select') {
+      // A filter left in the search box would hide the row it selects.
+      setRemoteSearchQuery('');
+      setSelectedRemoteFiles(new Set([step.file.name]));
+    }
+  });
+  useEffect(() => {
+    applyLaunchEntryWait();
+  }, [launchEntryArmed, activeSessionId, isConnected, remoteListLoading, overlayDecrypting, pendingOverlayUnlock, currentRemotePath, remoteFiles, applyLaunchEntryWait]);
+
   // Open one saved profile: its live tab when it has one, else a connect.
-  const openSavedProfile = async (matched: ServerProfile, initialPath?: string) => {
+  const openSavedProfile = async (matched: ServerProfile, initialPath?: string, entry?: string | null) => {
+    // The link's folder, its `{username}` filled with the profile's user name
+    // as the profile's connect fills it. One still holding the placeholder
+    // once filled is refused first: no tab is activated, nothing connects.
+    const folder = launchFolderToOpen(initialPath, matched.username);
+    if (hasUnresolvedUsernameTemplate(folder)) {
+      notify.error(t('connection.connectionFailed'), USERNAME_TEMPLATE_UNRESOLVED);
+      return;
+    }
     const existing = sessions.find(
       s => s.savedServerId === matched.id || s.connectionParams?.savedServerId === matched.id,
     );
@@ -20354,8 +20612,16 @@ const App: React.FC = () => {
     // After either branch, the open tab or the fresh connect: `/` is a folder
     // the link asks for too; a link that names none leaves the tab where it
     // is, or on the profile's start folder.
-    const folder = launchFolderToOpen(initialPath);
-    if (folder) await navigateAfterLaunch(folder, matched.protocol, targetSessionId);
+    // The phase the tab was opened under, read before the navigation awaits.
+    const landingPhase = remoteConnectPhaseVersionRef.current;
+    const landed = folder ? await navigateAfterLaunch(folder, matched.protocol, targetSessionId) : null;
+    if (entry && landed != null) {
+      await armLaunchEntry(entry, matched.protocol as ProviderType, landingPhase, {
+        sessionId: targetSessionId,
+        landed,
+        isTarget: s => s.savedServerId === matched.id || s.connectionParams?.savedServerId === matched.id,
+      });
+    }
   };
 
   // A sign-in provider (OAuth and the like) opens only through a saved
@@ -20381,7 +20647,7 @@ const App: React.FC = () => {
       );
       return;
     }
-    await openSavedProfile(match.profile, req.initialPath);
+    await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));
   };
 
   // The port a protocol listens on when a link names none: the manifest's
@@ -20427,6 +20693,15 @@ const App: React.FC = () => {
 
   // The connect phase of an OS link's connect while it runs (null otherwise).
   const launchConnectPhaseRef = useRef<number | null>(null);
+  // Counts the locks and account changes that dropped OS-link work.
+  const openRequestDropsRef = useRef(0);
+  // An OS link's readiness from now on: false for good once a lock dropped
+  // its work, even after the unlock, so a step in flight across the lock (a
+  // profile read, a parent navigation, a 2FA retry) never resumes it.
+  const launchReadiness = () => {
+    const drops = openRequestDropsRef.current;
+    return () => drops === openRequestDropsRef.current && latestOpenRequestsReady();
+  };
   // A lock takes the workspace from an OS link's connect, as a newer connect
   // would: its phase is superseded, so every check that phase already guards
   // stops it (after the host-key prompt, before the tab is parked; before the
@@ -20447,10 +20722,22 @@ const App: React.FC = () => {
   // dropped, never auto-confirmed. It also cancels an OS link's running
   // switch and supersedes its running connect.
   const dropOpenRequestWork = () => {
+    openRequestDropsRef.current += 1;
     settleExternalUrlConfirm(null);
     for (const scope of openRequestScopesRef.current) scope.cancel(new Error(CONNECT_CANCELLED_MARKER));
     openRequestScopesRef.current.clear();
     supersedeLaunchConnect();
+    // A link's last segment waiting on its listing is cancelled with it: an
+    // unlock does not resume it.
+    if (launchEntryWaitRef.current?.stillReady) launchEntryWaitRef.current = null;
+    // And so is the navigation into it that an OS link already started: its
+    // response is dropped (`releaseRemoteNavigation` moves the navigation
+    // counter on and cancels the listing), so the folder does not change
+    // after the lock.
+    if (launchEntryNavRef.current && launchEntryNavOsLinkRef.current) {
+      launchEntryNavRef.current = null;
+      releaseRemoteNavigation();
+    }
   };
   useEffect(() => {
     if (accountLockState === 'needed' || isAppLocked) dropOpenRequestWork();
@@ -20525,6 +20812,8 @@ const App: React.FC = () => {
     // (null when none matched) plus, for an unmatched link, the credentials
     // typed into the dialog; null means the user cancelled.
     let urlHandlerAnswer: ExternalUrlConfirmAnswer | null = null;
+    // An OS link keeps its readiness check through every later wait.
+    let launchReady: (() => boolean) | undefined;
     if (req.origin === 'urlHandler') {
       // Rust never builds a secret handle or a sign-in target for an OS
       // link: a payload that carries either is not trusted, and is dropped.
@@ -20534,6 +20823,7 @@ const App: React.FC = () => {
       // Consent is not a stale ticket: re-check readiness once the dialog
       // closed, and again after every later await, right before the connect.
       if (!latestOpenRequestsReady()) return;
+      launchReady = launchReadiness();
       // The dialog may answer an S3 access key id the link lacked: the rest
       // of the launch (profile match, open tab, connect) reads the confirmed
       // username, on a copy of the request.
@@ -20578,7 +20868,7 @@ const App: React.FC = () => {
     let needsSavedPassword = false;
     if (!params.password && !req.options?.launchSecret) {
       const all = await loadSavedServerProfiles().catch(() => [] as ServerProfile[]);
-      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+      if (launchReady && !launchReady()) return;
       const match = all.find(s => savedProfileMatchesLaunch(s, req));
       matchedProfile = match;
       // An OS link reuses only the profile the user confirmed: none when the
@@ -20621,9 +20911,19 @@ const App: React.FC = () => {
     // elsewhere; a trusted launch that names none leaves the tab there. The
     // same folder when the connect below finds an open tab itself (one that
     // connected while the dialog was open).
-    const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);
-    // An OS link keeps its readiness check through every later wait.
-    const launchReady = urlHandlerAnswer ? latestOpenRequestsReady : undefined;
+    const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath, req.username);
+    // A folder that still holds `{username}` once filled (a user name that
+    // cannot fill it, or one that writes it back) is refused before any tab
+    // changes, as every connect refuses it: the backend fills a start folder
+    // again, so neither the open tab nor a fresh connect could open the
+    // folder the link showed.
+    if (hasUnresolvedUsernameTemplate(reusedTabFolder)) {
+      notify.error(t('connection.connectionFailed'), USERNAME_TEMPLATE_UNRESOLVED);
+      return;
+    }
+    // The last segment of a link path without a trailing slash, entered or
+    // selected once its parent is listed: the one the dialog showed.
+    const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);
     // An OS link whose dialog matched no profile signs in with what was typed
     // there (blank stays blank): an open tab for the same destination was
     // authenticated otherwise, so it is never reused, here or by the connect.
@@ -20637,14 +20937,16 @@ const App: React.FC = () => {
     // An OS link reuses only a tab of the profile its dialog confirmed: a
     // tab saved under another profile with the same endpoint and user is
     // that profile's session. A tab with no saved profile keeps the match.
+    // Matched on the destination the connect goes to: the endpoint and the
+    // bucket a matched profile supplies count (the link's own win in the
+    // merge above), so a tab on the bare host or on another bucket is not
+    // taken for a link confirmed to that profile's destination.
+    const launchDestination: OpenRequest = { ...req, options: { ...req.options, endpoint: params.options?.endpoint, bucket: params.options?.bucket } };
+    const isLaunchSession = (s: FtpSession) => !!s.connectionParams
+      && openSessionMatchesLaunch(s.connectionParams, launchDestination, params.options?.githubBranch, launchRegion ?? undefined);
     const existingSession = reuseOpenTab
       ? sessions.find(s => (!urlHandlerAnswer || !s.connectionParams?.savedServerId || s.connectionParams.savedServerId === urlHandlerAnswer.profileId)
-        // Matched on the destination the connect goes to: the endpoint a
-        // matched profile supplies counts, so a tab on the bare host is not
-        // taken for a link confirmed to that profile's endpoint.
-        && openSessionMatchesLaunch(s.connectionParams,
-          (params.options?.endpoint ?? '') === (req.options?.endpoint ?? '') ? req : { ...req, options: { ...req.options, endpoint: params.options?.endpoint } },
-          params.options?.githubBranch, launchRegion ?? undefined))
+        && isLaunchSession(s))
       : undefined;
 
     if (existingSession) {
@@ -20655,20 +20957,38 @@ const App: React.FC = () => {
       // open at the lock closes, and an accepted one activates nothing. A
       // trusted launch switches as before.
       const switchScope = urlHandlerAnswer ? openRequestScope() : null;
+      // A switch that asks for a 2FA code returns false and carries the
+      // launch into its retry: the retry opens the link's folder and arms the
+      // last segment on the landing it reports, as a fresh connect does. A
+      // failed or cancelled switch opens nothing.
+      const switchLaunch: LaunchConnectOpts | undefined = reusedTabFolder
+        ? {
+          initialRemotePath: reusedTabFolder,
+          launchReady,
+          onLanded: launchEntry
+            ? (folder: string, phase: number) => { void armLaunchEntry(launchEntry, targetProtocol, phase, { landed: folder }, launchReady); }
+            : undefined,
+        }
+        : undefined;
       let switched = false;
       try {
-        switched = switchScope ? await switchSession(existingSession.id, switchScope) : await switchSession(existingSession.id);
+        switched = await switchSession(existingSession.id, switchScope ?? undefined, switchLaunch);
       } catch (error) {
         if (!switchScope) throw error;
       } finally {
         if (switchScope) openRequestScopesRef.current.delete(switchScope);
       }
       if (!switched) return;
-      if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+      if (launchReady && !launchReady()) return;
       // A trusted launch navigates exactly as before; an OS link keeps its
       // readiness check through the wait.
-      if (reusedTabFolder && launchReady) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id, launchReady);
-      else if (reusedTabFolder) await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
+      // The phase the switch left this tab in, read before the navigation
+      // awaits: a later switch or connect drops the link's last segment.
+      const tabPhase = remoteConnectPhaseVersionRef.current;
+      let landed: string | null | undefined = null;
+      if (reusedTabFolder && launchReady) landed = await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id, launchReady);
+      else if (reusedTabFolder) landed = await navigateAfterLaunch(reusedTabFolder, targetProtocol, existingSession.id);
+      if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id, landed }, launchReady);
       return;
     }
 
@@ -20683,16 +21003,28 @@ const App: React.FC = () => {
     // The connect is the first real action after the awaits above: an OS
     // link re-checks readiness once more, so a lock that arrived meanwhile
     // stops it.
-    if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
+    if (launchReady && !launchReady()) return;
+    const connectFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(reusedTabFolder ?? undefined, matchedProfile);
+    // The connect reports the folder it opened as the link named it, once it
+    // returned, in its own phase (a 2FA retry, which carries this on, in the
+    // retry's): a refused host key, a newer connect, a failure, a cancel or a
+    // landing elsewhere reports none, and the tab left active gets nothing,
+    // even one on the link's own destination. The last segment waits on that
+    // folder, in the tab that phase opened, until the user leaves it.
+    const onLanded = launchEntry
+      ? (folder: string, phase: number) => { void armLaunchEntry(launchEntry, targetProtocol, phase, { landed: folder }, launchReady); }
+      : undefined;
     const connecting = connectToFtp(params, {
-      initialRemotePath: urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile),
+      initialRemotePath: connectFolder,
       reusedTabFolder,
       launchReady,
       reuseOpenTab,
+      onLanded,
     });
     // The connect took its phase synchronously: an OS link records it, so a
     // lock while it runs supersedes it (`supersedeLaunchConnect`).
-    const ownPhase = urlHandlerAnswer ? remoteConnectPhaseVersionRef.current : null;
+    const connectPhase = remoteConnectPhaseVersionRef.current;
+    const ownPhase = urlHandlerAnswer ? connectPhase : null;
     if (ownPhase !== null) launchConnectPhaseRef.current = ownPhase;
     try {
       await connecting;

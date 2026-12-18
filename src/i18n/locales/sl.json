@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "To polje pričakuje e-poštni naslov vašega računa",
             "fieldNotEmail": "Tukaj uporabite svoje uporabniško ime, ne e-poštnega naslova",
             "fieldAwsAccessKeyId": "AWS access key ID se začne z AKIA ali ASIA in ima 20 znakov",
-            "fieldR2AccountId": "ID računa Cloudflare ima 32 heksadecimalnih znakov"
+            "fieldR2AccountId": "ID računa Cloudflare ima 32 heksadecimalnih znakov",
+            "launchFolderUnavailable": "Mape povezave {folder} ni bilo mogoče odpreti, zato je namesto nje prikazana {shown}."
         },
         "connectUrl": {
             "title": "Poveži z URL",
