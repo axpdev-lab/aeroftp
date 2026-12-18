@@ -38,6 +38,7 @@ use std::path::{Path, PathBuf};
 
 use crate::aerorsync::engine_adapter::EngineDeltaOp;
 use crate::aerorsync::events::EventSink;
+use crate::aerorsync::native_driver::FileChecksumHasher;
 use crate::aerorsync::native_driver::{
     map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, DeltaReceiveDecoder,
     LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
@@ -232,14 +233,15 @@ pub enum EntryFailure {
     /// The sender's data rebuilt a file of another size than the file list
     /// announced: nothing is published, the old local file stays.
     SizeMismatch { announced: i64, received: u64 },
-    /// The sender's tokens do not apply to the basis the request was signed
-    /// from: nothing is published, the old local file stays.
-    DeltaNotApplicable,
     /// The source has a directory where the destination has something else
     /// (a regular file): the local entry is left as it is. Stock rsync
     /// deletes it and makes the directory; this download carries no
     /// permission to delete.
     NotADirectoryLocally,
+    /// On Windows, a name Win32 would read as another file
+    /// ([`is_windows_unrepresentable`]): nothing is created and the walk
+    /// continues.
+    NameUnrepresentable,
 }
 
 /// What a decoded ndx means for the B3.2 event loop. Pure function:
@@ -255,9 +257,10 @@ pub enum TreeNdx {
     FlistEof,
     /// End-of-phase marker (`NDX_DONE`).
     Done,
-    /// Delete statistics (`NDX_DEL_STATS`); only ever seen after
-    /// `FlistEof` with `--delete`, kept total so the classifier never
-    /// panics on a sentinel it does not handle.
+    /// Delete statistics (`NDX_DEL_STATS`). A receiver gets it only as the
+    /// sender's echo of the one its own generator wrote (`rsync.c`
+    /// 337-340), which this receiver never writes, so the walk refuses it;
+    /// kept total so the classifier never panics on a sentinel.
     DelStats,
 }
 
@@ -375,8 +378,8 @@ pub enum TreePathError {
     NulByte,
     /// The joined path exceeds [`PATH_MAX_BYTES`].
     TooLong,
-    /// On Windows, a name Win32 reads as something else than a file of
-    /// that name ([`is_windows_path_syntax`]).
+    /// On Windows, a name that leaves the download root there
+    /// ([`is_windows_path_escape`]).
     WindowsPathSyntax,
 }
 
@@ -390,7 +393,7 @@ impl fmt::Display for TreePathError {
             TreePathError::NulByte => "file-list name with a NUL byte",
             TreePathError::TooLong => "joined local path exceeds PATH_MAX",
             TreePathError::WindowsPathSyntax => {
-                "file-list name Windows reads as a separator, drive, stream, device or another name"
+                "file-list name Windows reads as a separator, a drive or a parent directory"
             }
         };
         f.write_str(msg)
@@ -410,15 +413,35 @@ impl From<TreePathError> for AerorsyncError {
     }
 }
 
-/// Whether Win32 reads `name` as something else than the file it names,
-/// all of it legal on Unix: `\\` is a separator (`..\\..\\x` climbs), `:`
-/// makes a drive prefix (`C:\\x`) or an alternate data stream, a component
-/// ending in `.` or ` ` is trimmed (`.. ` becomes `..`), and a reserved
-/// device name (`CON`, `NUL`, `COM1`, with or without an extension) opens
-/// the device.
-pub fn is_windows_path_syntax(name: &[u8]) -> bool {
-    const DEVICES: [&[u8]; 4] = [b"CON", b"PRN", b"AUX", b"NUL"];
-    if name.iter().any(|b| *b == b'\\' || *b == b':') {
+/// Whether `name` leaves the download root on Windows, all of it legal on
+/// Unix: `\\` is a separator there (`..\\..\\x` climbs), a drive letter
+/// and `:` open the first component on another drive (`C:x`, `C:\\x`), and
+/// a component of dots and spaces only is trimmed by Win32 to `.`, `..`
+/// or nothing (`.. ` reads as `..`). A stream error, like every other
+/// escape.
+pub fn is_windows_path_escape(name: &[u8]) -> bool {
+    name.contains(&b'\\')
+        || matches!(name, [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || name
+            .split(|b| *b == b'/')
+            .any(|part| part.iter().all(|b| *b == b'.' || *b == b' '))
+}
+
+/// Whether Win32 reads `name` as another file than the one it names inside
+/// the download root: a `:` opens an alternate data stream, a component
+/// ending in `.` or a space loses it, and a reserved device name (`CON`,
+/// `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM` or `LPT` with a digit
+/// 0-9 or a superscript 1-3, with or without an extension) opens the
+/// device. Legal names on Unix: the entry fails alone
+/// ([`EntryFailure::NameUnrepresentable`]).
+pub fn is_windows_unrepresentable(name: &[u8]) -> bool {
+    const DEVICES: [&[u8]; 6] = [b"CON", b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"];
+    const SUPERSCRIPTS: [&[u8]; 3] = [
+        "\u{b9}".as_bytes(),
+        "\u{b2}".as_bytes(),
+        "\u{b3}".as_bytes(),
+    ];
+    if name.contains(&b':') {
         return true;
     }
     name.split(|b| *b == b'/').any(|part| {
@@ -427,19 +450,28 @@ pub fn is_windows_path_syntax(name: &[u8]) -> bool {
         }
         let stem = part.split(|b| *b == b'.').next().unwrap_or(part);
         let stem = stem.trim_ascii_end();
-        DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
-            || (stem.len() == 4
-                && (stem[..3].eq_ignore_ascii_case(b"COM")
-                    || stem[..3].eq_ignore_ascii_case(b"LPT"))
-                && (b'1'..=b'9').contains(&stem[3]))
+        if DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d)) {
+            return true;
+        }
+        let Some((port, number)) = stem.split_at_checked(3) else {
+            return false;
+        };
+        (port.eq_ignore_ascii_case(b"COM") || port.eq_ignore_ascii_case(b"LPT"))
+            && (matches!(number, [d] if d.is_ascii_digit()) || SUPERSCRIPTS.contains(&number))
     })
+}
+
+/// The per-entry Windows refusal, [`is_windows_unrepresentable`] on
+/// Windows only.
+fn windows_refuses_name(name: &[u8]) -> bool {
+    cfg!(windows) && is_windows_unrepresentable(name)
 }
 
 /// Map one peer-chosen file-list name to a local path under `dest_root`.
 /// Pure: no filesystem access. The name `.` alone is the root itself (the
 /// first entry of a list sent from `src/`). Refuses empty names, absolute
-/// names, `.` / `..` / empty components, NUL bytes, on Windows the bytes of
-/// [`is_windows_path_syntax`], and joined paths over [`PATH_MAX_BYTES`]. The returned path stays under `dest_root` by
+/// names, `.` / `..` / empty components, NUL bytes, on Windows the names of
+/// [`is_windows_path_escape`], and joined paths over [`PATH_MAX_BYTES`]. The returned path stays under `dest_root` by
 /// construction; the no-symlink-component rule is enforced at creation
 /// time (step 1's second rule).
 pub fn tree_entry_local_path(
@@ -458,9 +490,6 @@ pub fn tree_entry_local_path(
     if name == b"." {
         return Ok(dest_root.to_path_buf());
     }
-    if cfg!(windows) && is_windows_path_syntax(name) {
-        return Err(TreePathError::WindowsPathSyntax);
-    }
     for part in name.split(|b| *b == b'/') {
         if part.is_empty() {
             return Err(TreePathError::EmptyComponent);
@@ -468,6 +497,9 @@ pub fn tree_entry_local_path(
         if part == b"." || part == b".." {
             return Err(TreePathError::DotComponent);
         }
+    }
+    if cfg!(windows) && is_windows_path_escape(name) {
+        return Err(TreePathError::WindowsPathSyntax);
     }
     #[cfg(unix)]
     let joined = {
@@ -920,17 +952,13 @@ async fn place_tree_symlink(target: &str, local: &Path) -> EntryResult {
         }
         Err(_) => return EntryResult::Failed(EntryFailure::LocalIo),
     }
-    let Some(name) = local.file_name() else {
-        return EntryResult::Failed(EntryFailure::LocalIo);
-    };
-    let mut temp_name = std::ffi::OsString::from(".");
-    temp_name.push(name);
-    temp_name.push(format!(
+    // A short fixed temporary name, so a target name near NAME_MAX can be
+    // replaced too; pid and counter keep it unique.
+    let temp = local.with_file_name(format!(
         ".aerorsync-link-{}-{}",
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
-    let temp = local.with_file_name(temp_name);
     if tokio::fs::symlink(target, &temp).await.is_err() {
         return EntryResult::Failed(EntryFailure::LocalIo);
     }
@@ -950,6 +978,29 @@ async fn place_tree_symlink(target: &str, local: &Path) -> EntryResult {
 /// at `local` itself counts as no basis.
 async fn read_tree_basis(root: &Path, local: &Path) -> Result<Vec<u8>, AerorsyncError> {
     ensure_no_symlink_parents(root, local).await?;
+    // Unix: opened without following a final symlink and without waiting
+    // on a FIFO, then checked on the open descriptor, so nothing swapped
+    // in between the check and the read is read.
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncReadExt;
+        let mut options = tokio::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let Ok(mut file) = options.open(local).await else {
+            return Ok(Vec::new());
+        };
+        if !file.metadata().await.is_ok_and(|md| md.is_file()) {
+            return Ok(Vec::new());
+        }
+        let mut bytes = Vec::new();
+        Ok(match file.read_to_end(&mut bytes).await {
+            Ok(_) => bytes,
+            Err(_) => Vec::new(),
+        })
+    }
+    #[cfg(not(unix))]
     Ok(match tokio::fs::symlink_metadata(local).await {
         Ok(md) if md.file_type().is_file() => tokio::fs::read(local).await.unwrap_or_default(),
         _ => Vec::new(),
@@ -1272,7 +1323,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     basis,
                     echo_iflags,
                     &options,
-                    adapter,
                     &mut state,
                     sink,
                 )
@@ -1357,7 +1407,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ) -> Result<SignedBasis, AerorsyncError> {
         use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumBlock, SumHead};
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
-        let baseline = read_tree_basis(dest_root, &local).await?;
+        // A name Windows cannot hold is never opened: `CON` would read the
+        // console.
+        let baseline = if windows_refuses_name(&entry.entry.path) {
+            Vec::new()
+        } else {
+            read_tree_basis(dest_root, &local).await?
+        };
         let (head, sum_blocks) = if baseline.is_empty() {
             (
                 SumHead {
@@ -1555,29 +1611,48 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         ensure_no_symlink_parents(dest_root, &local).await?;
-        match tokio::fs::create_dir(&local).await {
-            Ok(()) => {}
-            // A directory already there is this entry. A symlink is
-            // replaced, never followed, as rsync does (the remote turned a
-            // link into a directory). Anything else (a regular file) is
-            // left untouched, mode and dates included.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                match tokio::fs::symlink_metadata(&local).await {
-                    Ok(meta) if meta.is_dir() => {}
-                    Ok(meta) if meta.file_type().is_symlink() => {
-                        if tokio::fs::remove_file(&local).await.is_err()
-                            || tokio::fs::create_dir(&local).await.is_err()
-                        {
-                            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
-                        }
+        if windows_refuses_name(&entry.entry.path) {
+            return Ok(EntryResult::Failed(EntryFailure::NameUnrepresentable));
+        }
+        if local == dest_root {
+            // `.` is the download root the user chose: a symlink to a
+            // directory there is followed, as rsync's chdir into the
+            // destination does, and never replaced.
+            match tokio::fs::metadata(&local).await {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Ok(EntryResult::Failed(EntryFailure::NotADirectoryLocally)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if tokio::fs::create_dir(&local).await.is_err() {
+                        return Ok(EntryResult::Failed(EntryFailure::LocalIo));
                     }
-                    Ok(_) => {
-                        return Ok(EntryResult::Failed(EntryFailure::NotADirectoryLocally));
-                    }
-                    Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
                 }
+                Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
             }
-            Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
+        } else {
+            match tokio::fs::create_dir(&local).await {
+                Ok(()) => {}
+                // A directory already there is this entry. A symlink is
+                // replaced, never followed, as rsync does (the remote
+                // turned a link into a directory). Anything else (a
+                // regular file) is left untouched, mode and dates included.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match tokio::fs::symlink_metadata(&local).await {
+                        Ok(meta) if meta.is_dir() => {}
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            if tokio::fs::remove_file(&local).await.is_err()
+                                || tokio::fs::create_dir(&local).await.is_err()
+                            {
+                                return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+                            }
+                        }
+                        Ok(_) => {
+                            return Ok(EntryResult::Failed(EntryFailure::NotADirectoryLocally));
+                        }
+                        Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
+                    }
+                }
+                Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
+            }
         }
         // Unix only, masked to the rwx bits: the mode comes from the peer's
         // file list, so setuid/setgid/sticky are attacker-supplied, the same
@@ -1611,6 +1686,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         ensure_no_symlink_parents(dest_root, &local).await?;
+        if windows_refuses_name(&entry.entry.path) {
+            return Ok(EntryResult::Failed(EntryFailure::NameUnrepresentable));
+        }
         let Some(target_bytes) = entry.entry.symlink_target.as_deref() else {
             return Ok(EntryResult::Failed(EntryFailure::LocalIo));
         };
@@ -1646,7 +1724,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         basis: SignedBasis,
         echo_iflags: u16,
         options: &TreeDownloadOptions,
-        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
         state: &mut TreeListState,
         sink: &mut dyn EventSink,
     ) -> Result<EntryResult, AerorsyncError> {
@@ -1753,38 +1830,37 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
         // The single-file incremental decoders: each frame is fed once and
         // decoded from where the last one stopped, and literals are
-        // decompressed one bounded step at a time. What the delta builds is
-        // counted as it comes out (a copied block at the block size, a
-        // literal at its plaintext length): past the announced size the
-        // ops are dropped and the stream is still read to its end, so a
-        // file that grew on the sender fails this entry only
-        // (SizeMismatch), while no sender can make the receiver hold more
-        // than the announced size, whatever it copies or decompresses.
+        // decompressed one bounded step at a time through the session's
+        // zstd context. What the delta builds goes straight to a temporary
+        // file next to the target, in slices, with the whole-file hash
+        // alongside, so the receiver holds one slice and the signed basis,
+        // never the file: past the announced size the bytes are only
+        // counted and the stream is still read to its end, so a file that
+        // grew on the sender fails this entry only (SizeMismatch), as
+        // rsync's own receiver goes on.
         let stream_grammar = match grammar {
             TreeDeltaGrammar::Compressed => DeltaStreamGrammar::Compressed,
             TreeDeltaGrammar::Raw => DeltaStreamGrammar::Raw,
         };
         let announced = u64::try_from(entry.entry.size).unwrap_or(0);
-        let basis_shape = (basis.bytes.len() as u64, basis.block_size as u64);
+        let refused_name = windows_refuses_name(&entry.entry.path);
+        let mut out = TreeFileSink::open(
+            (!refused_name).then_some(local.as_path()),
+            announced,
+            self.file_checksum_kind().ok().map(|k| k.streaming_hasher()),
+        )
+        .await;
         let mut decoder =
             DeltaStreamDecoder::new(stream_grammar, file_checksum_len, Some(basis.count));
         decoder.feed(&std::mem::take(&mut state.buffered));
         let mut receive = DeltaReceiveDecoder::with_zstd(compression, state.zstd_rx.take());
-        let mut engine_ops: Vec<EngineDeltaOp> = Vec::new();
-        let mut produced: u64 = 0;
         let decoded: Result<(), AerorsyncError> = async {
             loop {
                 self.check_cancel("tree file delta")?;
                 match decoder.next_op() {
                     Ok(Some(op)) => {
                         receive.push(op)?;
-                        drain_tree_engine_ops(
-                            &mut receive,
-                            &mut engine_ops,
-                            &mut produced,
-                            announced,
-                            basis_shape,
-                        )?;
+                        write_tree_engine_ops(&mut receive, &basis, &mut out).await?;
                     }
                     Ok(None) => break,
                     Err(RealWireError::DeltaTokenTruncated { .. })
@@ -1795,59 +1871,38 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     Err(e) => return Err(map_realwire_error(e, "tree file delta")),
                 }
             }
+            // Close the trailing literal run, the receive decoder's
+            // contract. With a per-file deflate decoder (rsync resets its
+            // inflater at every file, token.c:522) a sync-flushed run has
+            // already given all its plaintext, so nothing new comes here.
             receive.finish();
-            drain_tree_engine_ops(
-                &mut receive,
-                &mut engine_ops,
-                &mut produced,
-                announced,
-                basis_shape,
-            )
+            write_tree_engine_ops(&mut receive, &basis, &mut out).await
         }
         .await;
         state.zstd_rx = receive.into_zstd();
-        decoded?;
+        if let Err(e) = decoded {
+            out.discard().await;
+            return Err(e);
+        }
         let file_checksum = decoder.file_checksum().to_vec();
         state.buffered = decoder.take_leftover();
-        if produced > announced {
-            return Ok(EntryResult::Failed(EntryFailure::SizeMismatch {
-                announced: entry.entry.size,
-                received: produced,
-            }));
-        }
-        // The sender's copy tokens name blocks of the basis the request was
-        // signed from, at its block size: the local file is not read again,
-        // so one replaced in between cannot change what they point at. A
-        // token that still does not apply fails this file only.
-        let Ok(reconstructed) = adapter.apply_delta(&basis.bytes, &engine_ops, basis.block_size)
-        else {
-            return Ok(EntryResult::Failed(EntryFailure::DeltaNotApplicable));
-        };
-        drop(engine_ops);
         drop(basis);
-        let received = reconstructed.len() as u64;
-        if i64::try_from(received).ok() != Some(entry.entry.size) {
+        let received = out.produced;
+        if received != announced || i64::try_from(received).ok() != Some(entry.entry.size) {
+            out.discard().await;
             return Ok(EntryResult::Failed(EntryFailure::SizeMismatch {
                 announced: entry.entry.size,
                 received,
             }));
         }
-        let mut writer =
-            match crate::aerorsync::streaming_writer::StreamingAtomicWriter::new(&local).await {
-                Ok(w) => w,
-                Err(_) => return Ok(EntryResult::Failed(EntryFailure::LocalIo)),
-            };
-        use tokio::io::AsyncWriteExt;
-        if writer.write_all(&reconstructed).await.is_err() || writer.flush().await.is_err() {
-            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
-            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+        if refused_name {
+            return Ok(EntryResult::Failed(EntryFailure::NameUnrepresentable));
         }
+        let Some((writer, actual)) = out.finish().await else {
+            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+        };
         // Whole-file verify before finalize (step 3 helper, unseeded).
         let algo = self.effective_checksum_algo();
-        let actual = self
-            .file_checksum_kind()
-            .ok()
-            .map(|k| k.digest(&reconstructed));
         let decision = crate::aerorsync::delta_transport_impl::decide_whole_file_checksum(
             algo,
             Some(&file_checksum),
@@ -1905,43 +1960,124 @@ pub(crate) enum TreeDeltaGrammar {
     Raw,
 }
 
-/// The length a copy of block `index` adds: the block's own length in a
-/// basis of `basis_len` bytes cut at `block_size` (the last block may be
-/// shorter); a block past the basis counts a whole block, so even tokens
-/// that will not apply cannot pile up uncounted.
-fn tree_copy_len(index: u32, basis_len: u64, block_size: u64) -> u64 {
-    let start = u64::from(index).saturating_mul(block_size);
-    if start >= basis_len {
-        block_size
-    } else {
-        (basis_len - start).min(block_size)
+/// Bytes gathered before one write to the temporary file of a tree file.
+const TREE_WRITE_SLICE: usize = 256 * 1024;
+
+/// Where one tree file's delta output goes as it is decoded: the
+/// temporary file next to the target, fed in slices of about
+/// [`TREE_WRITE_SLICE`] bytes, and the whole-file hash. Past the announced
+/// size, or once the temporary file cannot be opened or written, the
+/// bytes are only counted, so the delta can still be read to its end.
+struct TreeFileSink {
+    writer: Option<crate::aerorsync::streaming_writer::StreamingAtomicWriter>,
+    hasher: Option<FileChecksumHasher>,
+    pending: Vec<u8>,
+    produced: u64,
+    announced: u64,
+}
+
+impl TreeFileSink {
+    /// With no `local` the bytes are only counted.
+    async fn open(
+        local: Option<&Path>,
+        announced: u64,
+        hasher: Option<FileChecksumHasher>,
+    ) -> Self {
+        let writer = match local {
+            Some(local) => crate::aerorsync::streaming_writer::StreamingAtomicWriter::new(local)
+                .await
+                .ok(),
+            None => None,
+        };
+        Self {
+            writer,
+            hasher,
+            pending: Vec::new(),
+            produced: 0,
+            announced,
+        }
+    }
+
+    async fn put(&mut self, bytes: &[u8]) {
+        self.produced = self.produced.saturating_add(bytes.len() as u64);
+        if self.produced > self.announced {
+            self.pending = Vec::new();
+            return;
+        }
+        if self.writer.is_none() {
+            return;
+        }
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(bytes);
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= TREE_WRITE_SLICE {
+            self.write_pending().await;
+        }
+    }
+
+    async fn write_pending(&mut self) {
+        use tokio::io::AsyncWriteExt;
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        if writer.write_all(&self.pending).await.is_err() {
+            if let Some(writer) = self.writer.take() {
+                crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+            }
+        }
+        self.pending.clear();
+    }
+
+    /// The temporary file, flushed, and the whole-file digest; `None`
+    /// when the file could not be opened or written (its temporary is
+    /// already gone).
+    async fn finish(
+        mut self,
+    ) -> Option<(
+        crate::aerorsync::streaming_writer::StreamingAtomicWriter,
+        Option<Vec<u8>>,
+    )> {
+        use tokio::io::AsyncWriteExt;
+        self.write_pending().await;
+        let mut writer = self.writer.take()?;
+        if writer.flush().await.is_err() {
+            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+            return None;
+        }
+        Some((writer, self.hasher.map(FileChecksumHasher::finish)))
+    }
+
+    async fn discard(mut self) {
+        if let Some(writer) = self.writer.take() {
+            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+        }
     }
 }
 
-/// Move every engine op the receive decoder can produce now into `ops`,
-/// adding what each builds to `produced` (a copied block at its length, a
-/// literal at its plaintext length). Once `produced` passes `announced`
-/// the ops are dropped and only the count goes on, so memory stays within
-/// the announced size.
-fn drain_tree_engine_ops(
+/// Write every engine op the receive decoder can produce now: a copy is
+/// the block of the signed basis it names (the decoder already refused a
+/// token outside the signed blocks), a literal its plaintext.
+async fn write_tree_engine_ops(
     receive: &mut DeltaReceiveDecoder,
-    ops: &mut Vec<EngineDeltaOp>,
-    produced: &mut u64,
-    announced: u64,
-    basis: (u64, u64),
+    basis: &SignedBasis,
+    out: &mut TreeFileSink,
 ) -> Result<(), AerorsyncError> {
-    let (basis_len, block_size) = basis;
     while let Some(op) = receive.next_engine_op()? {
-        *produced = produced.saturating_add(match &op {
-            EngineDeltaOp::CopyBlock(index) => tree_copy_len(*index, basis_len, block_size),
-            EngineDeltaOp::Literal(bytes) => bytes.len() as u64,
-        });
-        if *produced > announced {
-            if !ops.is_empty() {
-                *ops = Vec::new();
+        match op {
+            EngineDeltaOp::CopyBlock(index) => {
+                let start = (index as usize).saturating_mul(basis.block_size);
+                let end = start
+                    .saturating_add(basis.block_size)
+                    .min(basis.bytes.len());
+                let Some(block) = basis.bytes.get(start..end).filter(|b| !b.is_empty()) else {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "tree file copy token {index} is outside the signed basis"
+                    )));
+                };
+                out.put(block).await;
             }
-        } else {
-            ops.push(op);
+            EngineDeltaOp::Literal(bytes) => out.put(&bytes).await,
         }
     }
     Ok(())
@@ -2156,6 +2292,37 @@ mod tests {
         );
     }
 
+    /// Independent review of B3a: the tree file output is written in
+    /// slices and nothing past the announced size is held, so memory does
+    /// not follow what a sender makes the delta build; a discarded sink
+    /// leaves no temporary file.
+    #[tokio::test]
+    async fn the_tree_file_sink_holds_one_slice_and_nothing_past_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = TreeFileSink::open(
+            Some(&dir.path().join("f")),
+            3 * TREE_WRITE_SLICE as u64,
+            None,
+        )
+        .await;
+        out.put(&vec![1u8; TREE_WRITE_SLICE]).await;
+        assert!(out.pending.is_empty(), "a full slice is written out");
+        out.put(&[2u8; 10]).await;
+        assert_eq!(out.pending.len(), 10);
+        let mut over = TreeFileSink::open(Some(&dir.path().join("g")), 4, None).await;
+        over.put(b"abc").await;
+        over.put(b"defgh").await;
+        over.put(b"more").await;
+        assert_eq!(over.produced, 12);
+        assert!(
+            over.pending.is_empty(),
+            "nothing is held past the announced size"
+        );
+        out.discard().await;
+        over.discard().await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     /// Independent review of B3a: `.` is the download root, so only a
     /// directory may be it; a `.` file, link or device stops the list.
     #[tokio::test]
@@ -2204,37 +2371,67 @@ mod tests {
         );
     }
 
-    /// Independent review of B3a: on Windows `\\` separates, `:` makes a
-    /// drive or a stream, a trailing `.` or space is trimmed and device
-    /// names open devices, so a peer name with any of them is refused
-    /// there. The predicate is the same on every platform.
+    /// Independent review of B3a: on Windows `\\`, a drive prefix and a
+    /// component of dots and spaces leave the root (a stream error), while
+    /// a stream `:`, a trailing `.` or space and the device names only
+    /// name another file (that entry fails alone). The predicates are the
+    /// same on every platform.
     #[test]
     fn windows_path_syntax_is_recognised() {
         for name in [
             &b"..\\..\\x"[..],
             b"C:\\x",
-            b"a:stream",
+            b"c:x",
             b"a\\b",
             b"a/.. /b",
+            b"...",
+            b"d/ ",
+        ] {
+            assert!(is_windows_path_escape(name), "{name:?}");
+        }
+        // `a:stream` at the start names drive A:, an escape; the same
+        // stream inside a folder stays in the root.
+        assert!(is_windows_path_escape(b"a:stream"));
+        for name in [
+            &b"d/a:stream"[..],
+            b"12:30.log",
             b"d/x.",
+            b"notes ",
+            b"aux.c",
+        ] {
+            assert!(!is_windows_path_escape(name), "{name:?}");
+        }
+        for name in [
+            &b"d/a:stream"[..],
+            b"12:30.log",
+            b"d/x.",
+            b"notes ",
             b"NUL",
             b"d/con.txt",
+            b"aux.c",
             b"COM1",
+            b"com0",
             b"lpt9.log",
             b"aux .txt",
+            b"CONIN$",
+            b"conout$.log",
+            "COM\u{b9}".as_bytes(),
+            "lpt\u{b3}.txt".as_bytes(),
         ] {
-            assert!(is_windows_path_syntax(name), "{name:?}");
+            assert!(is_windows_unrepresentable(name), "{name:?}");
         }
         for name in [
             &b"a/b"[..],
             b"caf\xc3\xa9",
             b".hidden",
             b"console",
-            b"COM0",
+            b"COM10",
             b"nul2",
             b"a.b/c",
+            b"CO",
+            "COM\u{b4}".as_bytes(),
         ] {
-            assert!(!is_windows_path_syntax(name), "{name:?}");
+            assert!(!is_windows_unrepresentable(name), "{name:?}");
         }
         if cfg!(windows) {
             assert_eq!(
@@ -2453,38 +2650,5 @@ mod tests {
         assert_eq!(mode(&child), 0o500);
         assert_eq!(mtime(&child), 2_000_000);
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    /// Independent review of B3a: what a delta builds is counted at the
-    /// real length of each copied block (the last one is shorter), and
-    /// past the announced size the ops are dropped, so a stream of copies
-    /// cannot grow the receiver's memory however long it runs.
-    #[test]
-    fn copies_past_the_announced_size_are_counted_and_dropped() {
-        use crate::aerorsync::real_wire::DeltaOp;
-        assert_eq!(tree_copy_len(0, 1000, 700), 700);
-        assert_eq!(tree_copy_len(1, 1000, 700), 300);
-        assert_eq!(tree_copy_len(2, 1000, 700), 700);
-        let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
-        let mut ops = Vec::new();
-        let mut produced = 0u64;
-        receive
-            .push(DeltaOp::CopyRun {
-                start_token_index: 0,
-                run_length: 2,
-            })
-            .unwrap();
-        drain_tree_engine_ops(&mut receive, &mut ops, &mut produced, 1000, (1000, 700)).unwrap();
-        assert_eq!(produced, 1000);
-        assert_eq!(ops.len(), 2);
-        receive
-            .push(DeltaOp::CopyRun {
-                start_token_index: 0,
-                run_length: 10_000,
-            })
-            .unwrap();
-        drain_tree_engine_ops(&mut receive, &mut ops, &mut produced, 1000, (1000, 700)).unwrap();
-        assert!(produced > 1000);
-        assert!(ops.is_empty());
     }
 }

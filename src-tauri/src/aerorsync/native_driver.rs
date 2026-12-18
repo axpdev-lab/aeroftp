@@ -195,7 +195,7 @@ impl FileChecksumKind {
         }
     }
 
-    fn streaming_hasher(self) -> FileChecksumHasher {
+    pub(super) fn streaming_hasher(self) -> FileChecksumHasher {
         use md5::Digest;
         match self {
             Self::Xxh128 => FileChecksumHasher::Xxh128(Xxh3Default::new()),
@@ -208,7 +208,7 @@ impl FileChecksumKind {
     }
 }
 
-enum FileChecksumHasher {
+pub(super) enum FileChecksumHasher {
     Xxh128(Xxh3Default),
     Xxh3(Xxh3Default),
     Xxh64(Xxh64),
@@ -218,7 +218,7 @@ enum FileChecksumHasher {
 }
 
 impl FileChecksumHasher {
-    fn update(&mut self, data: &[u8]) {
+    pub(super) fn update(&mut self, data: &[u8]) {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) | Self::Xxh3(hasher) => hasher.update(data),
@@ -229,7 +229,7 @@ impl FileChecksumHasher {
         }
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(super) fn finish(self) -> Vec<u8> {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) => xxh128_wire_bytes(hasher.digest128()),

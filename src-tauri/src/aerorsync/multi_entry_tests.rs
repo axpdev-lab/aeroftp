@@ -4732,7 +4732,8 @@ mod b3_2_reactive {
             .to_vec()
         }
 
-        fn preamble(inc: bool) -> Vec<u8> {
+        /// The sender's preamble, offering `compression`.
+        fn preamble_with(inc: bool, compression: &str) -> Vec<u8> {
             // CF_VARINT_FLIST_FLAGS and CF_INC_RECURSE are both i64 here;
             // the preamble field is i32.
             let mut compat = CF_VARINT_FLIST_FLAGS;
@@ -4743,7 +4744,7 @@ mod b3_2_reactive {
                 protocol_version: 31,
                 compat_flags: compat as i32,
                 checksum_algos: "xxh128".to_string(),
-                compression_algos: "none".to_string(),
+                compression_algos: compression.to_string(),
                 checksum_seed: 0,
                 consumed: 0,
             })
@@ -4779,10 +4780,24 @@ mod b3_2_reactive {
             echo_total: usize,
             dest: tempfile::TempDir,
         ) -> Session {
+            let root = dest.path().to_path_buf();
+            run_session_at(inc, events, echo_total, dest, &root, "none").await
+        }
+
+        /// [`run_session_in`] downloading into `root` (inside `dest`, or
+        /// `dest` itself) with `compression` negotiated.
+        async fn run_session_at(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+            root: &std::path::Path,
+            compression: &str,
+        ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
             let feeder_outbound = outbound.clone();
-            let pre = preamble(inc);
+            let pre = preamble_with(inc, compression);
             tokio::spawn(async move {
                 run_feeder(tx, pre, events, echo_total, feeder_outbound, "t3").await;
             });
@@ -4794,14 +4809,14 @@ mod b3_2_reactive {
             d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
                 .await
                 .unwrap();
-            d.perform_preamble_exchange(31, "xxh128", "none")
+            d.perform_preamble_exchange(31, "xxh128", compression)
                 .await
                 .unwrap();
             let dl_opts = TreeDownloadOptions::default();
             let mut sink = CollectingSink::default();
             let res = tokio::time::timeout(
                 STALL,
-                d.drive_download_tree(dest.path(), dl_opts, &CurrentDeltaSyncBridge, &mut sink),
+                d.drive_download_tree(root, dl_opts, &CurrentDeltaSyncBridge, &mut sink),
             )
             .await
             .expect("tree download stalled past the bounded timeout");
@@ -5108,6 +5123,128 @@ mod b3_2_reactive {
                 "{err}"
             );
             assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
+        }
+
+        /// Independent review of B3a: `.` maps to the download root, and a
+        /// root that is the user's symlink to a directory was replaced by
+        /// an empty directory (the symlink rule for entries inside the
+        /// tree). The root is followed, as rsync's chdir does: the link
+        /// stays and the files land where it points.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_download_root_that_is_a_symlink_is_followed() {
+            let content = b"into the linked root".to_vec();
+            let outer = tempfile::tempdir().unwrap();
+            let real = outer.path().join("real");
+            let link = outer.path().join("link");
+            std::fs::create_dir(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("."),
+                file_entry("a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_at(false, events, 3, outer, &link, "none").await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(std::fs::read(real.join("a.bin")).unwrap(), content);
+        }
+
+        /// Independent review of B3a: copies were held as ops and rebuilt
+        /// in memory before the size check, so tokens naming a block over
+        /// and over grew the receiver far past the announced size. The
+        /// output now goes to disk as it is decoded and past the announced
+        /// size is only counted: the entry fails alone, its old file stays,
+        /// and the next file lands.
+        #[tokio::test]
+        async fn copies_past_the_announced_size_fail_only_their_entry() {
+            let basis = vec![b'B'; 100];
+            let announced = b"short".to_vec();
+            let other = b"the next file".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("a.bin"), &basis).unwrap();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                file_entry("a.bin", &announced),
+                file_entry("b.bin", &other),
+            ]))];
+            let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
+            answer.extend_from_slice(&signed_head(basis.len()));
+            for _ in 0..50 {
+                answer.extend_from_slice(&(-1i32).to_le_bytes());
+            }
+            answer.extend_from_slice(&0i32.to_le_bytes());
+            answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&announced)));
+            events.push(ReplayEvent::ItemAnswer(0, answer));
+            events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &other, &mut ns)));
+            events.extend(closing_events(
+                (announced.len() + other.len()) as i64,
+                false,
+                &mut ns,
+            ));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session goes on past the entry");
+            assert_eq!(
+                row(&outcome, 0),
+                EntryResult::Failed(EntryFailure::SizeMismatch {
+                    announced: announced.len() as i64,
+                    received: 50 * basis.len() as u64,
+                })
+            );
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
+            assert_eq!(std::fs::read(s.dest.path().join("b.bin")).unwrap(), other);
+        }
+
+        /// Independent review of B3a: no tree test used deflate, so the
+        /// deflate grammar and decoder were never exercised on the tree
+        /// path. A `zlibx` session downloads a file whose whole content is
+        /// one deflated run.
+        #[tokio::test]
+        async fn a_deflated_file_is_closed_and_lands_whole() {
+            use crate::aerorsync::real_wire::{
+                compress_deflate_literal_stream, encode_delta_op, DeltaOp, DeltaStreamState,
+            };
+            let content = b"a deflated literal run that ends with the file".repeat(8);
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[file_entry(
+                "z.bin", &content,
+            )]))];
+            let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
+            answer.extend_from_slice(&signed_head(0));
+            let mut state = DeltaStreamState::new();
+            for payload in compress_deflate_literal_stream(&[&content]).unwrap() {
+                answer.extend_from_slice(&encode_delta_op(
+                    &DeltaOp::Literal {
+                        compressed_payload: payload,
+                    },
+                    &mut state,
+                ));
+            }
+            answer.push(0x00);
+            answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+            events.push(ReplayEvent::ItemAnswer(0, answer));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().to_path_buf();
+            let s = run_session_at(false, events, 3, dest, &root, "zlibx").await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("z.bin")).unwrap(), content);
         }
 
         /// CodeRabbit CLI on #1648: a directory entry over a regular file of
