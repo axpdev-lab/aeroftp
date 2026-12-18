@@ -719,9 +719,9 @@ mod engine_runs {
         transport_error_once: Option<(String, &'static str)>,
         /// Matching mkdirs let through before `transport_error_once` fires.
         transport_skip: usize,
-        /// The first existence check of this path answers that the
-        /// destination changed.
-        target_changed_on_exists: Option<String>,
+        /// The first existence check of this path fails with a transport
+        /// error (`network`, `timeout` or `target`).
+        transport_on_exists: Option<(String, &'static str)>,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -965,9 +965,16 @@ mod engine_runs {
                 std::future::pending::<()>().await;
             }
             let mut r = self.0.lock().unwrap();
-            if r.target_changed_on_exists.as_deref() == Some(p) {
-                r.target_changed_on_exists = None;
-                return Err(ProviderError::TargetChanged);
+            if r.transport_on_exists
+                .as_ref()
+                .is_some_and(|(dir, _)| dir == p)
+            {
+                let (_, kind) = r.transport_on_exists.take().unwrap();
+                return Err(match kind {
+                    "timeout" => ProviderError::Timeout,
+                    "target" => ProviderError::TargetChanged,
+                    _ => ProviderError::NetworkError("connection reset".into()),
+                });
             }
             if r.fail_exists {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
@@ -1591,7 +1598,7 @@ mod engine_runs {
             .to_string();
             // (step, start folder, prefix, path, matching mkdirs let through,
             // expected mkdirs, folders named as possibly left)
-            let cases: [(&str, &str, Option<&str>, &str, usize, Vec<&str>, Vec<&str>); 5] = [
+            let cases: [(&str, &str, Option<&str>, &str, usize, Vec<&str>, Vec<&str>); 6] = [
                 (
                     "start folder",
                     "Enc",
@@ -1629,6 +1636,17 @@ mod engine_runs {
                     vec!["/data", "/data/live-tests"],
                     vec!["/data/live-tests"],
                 ),
+                // `/data` was there before: a failed mkdir of it made
+                // nothing, and it is never offered for removal.
+                (
+                    "existing prefix",
+                    "/data",
+                    Some("/data/live-tests"),
+                    "/data",
+                    0,
+                    vec!["/data"],
+                    vec![],
+                ),
             ];
             for (step, start, prefix, path, skip, mkdirs, named) in cases {
                 let (state, provider) = remote();
@@ -1636,7 +1654,7 @@ mod engine_runs {
                     let mut r = state.lock().unwrap();
                     r.require_parent = prefix.is_none();
                     if step == "check" {
-                        r.target_changed_on_exists = Some(path.into());
+                        r.transport_on_exists = Some((path.into(), kind));
                     } else {
                         r.transport_error_once = Some((path.into(), kind));
                         r.transport_skip = skip;
@@ -1648,11 +1666,6 @@ mod engine_runs {
                     Err(error) => error,
                     Ok(_) => panic!("{kind} on {step}: the run went on"),
                 };
-                let cause = if step == "check" {
-                    ProviderError::TargetChanged.to_string()
-                } else {
-                    cause.clone()
-                };
                 assert!(
                     error.contains(&format!("'{path}' failed ({cause})"))
                         && error.contains("could not be confirmed"),
@@ -1662,8 +1675,16 @@ mod engine_runs {
                     assert!(error.contains(folder), "{kind} on {step}: {error}");
                 }
                 if named.is_empty() {
-                    assert!(!error.contains("may exist"), "{kind} on {step}: {error}");
+                    assert!(
+                        !error.contains("may have been created"),
+                        "{kind} on {step}: {error}"
+                    );
                 }
+                assert_eq!(
+                    error.contains("check that the profile still points"),
+                    kind == "target",
+                    "{kind} on {step}: {error}"
+                );
                 let r = state.lock().unwrap();
                 assert_eq!(r.mkdirs, mkdirs, "{kind} on {step}");
                 assert!(

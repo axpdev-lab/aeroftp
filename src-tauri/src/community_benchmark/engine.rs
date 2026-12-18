@@ -448,10 +448,13 @@ pub async fn run(
                 }
                 other => other,
             };
+            // A folder of the prefix that was there before is the user's:
+            // a failed mkdir of it made nothing.
+            let absent = matches!(existed, Some(Ok(false)));
             match until_stopped(&stop, provider.mkdir(&dir)).await {
                 None => break,
                 Some(Err(e)) if benchmark_transport_error(&e) => {
-                    setup_failure = Some((dir, e, true));
+                    setup_failure = Some((dir, e, absent));
                     break;
                 }
                 Some(Ok(())) => {
@@ -581,10 +584,12 @@ pub async fn run(
         Some(Err((failed, e))) if benchmark_transport_error(&e) => {
             stopper.abort();
             let mut may_remain = created_by_run.clone();
-            if opts.test_root_prefix.is_none() {
+            // Without a prefix the base is the run's own folder; with one,
+            // a base that is not in `created_by_run` was there before.
+            if opts.test_root_prefix.is_none() && !may_remain.contains(&bench_base) {
                 may_remain.push(bench_base.clone());
             }
-            if !may_remain.contains(&failed) {
+            if failed == test_root && !may_remain.contains(&failed) {
                 may_remain.push(failed.clone());
             }
             let _ = bounded(provider.disconnect()).await;
@@ -1583,18 +1588,25 @@ async fn mkdir_scratch(
 
 /// The error for a setup stopped by a connection failure, a provider timeout
 /// or a changed destination. No request follows on that session, not even a
-/// removal, so the folders the run may have made are named instead.
+/// removal, so the folders the run may have made are named instead: only
+/// folders that were absent before the run, never one of the user's.
 fn setup_transport_stop(failed: &str, error: &ProviderError, may_remain: &[String]) -> String {
     let mut message = format!(
         "benchmark cannot create its base folder: the request on '{failed}' failed ({error}) and its result could not be confirmed. Nothing else was attempted, not even a cleanup"
     );
     if !may_remain.is_empty() {
         message.push_str(&format!(
-            "; these folders may exist and can be removed by hand once empty: {}",
+            "; these folders may have been created by this run: {}. Check them after reconnecting and remove only empty folders you can confirm this benchmark created",
             may_remain.join(", ")
         ));
     }
-    message.push_str("; run it again once the server answers.");
+    if matches!(error, ProviderError::TargetChanged) {
+        message.push_str(
+            "; the destination changed during the run, so check that the profile still points where you expect before running it again.",
+        );
+    } else {
+        message.push_str("; run it again once the server answers.");
+    }
     message
 }
 
