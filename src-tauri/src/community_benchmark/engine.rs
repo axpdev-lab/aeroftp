@@ -524,50 +524,42 @@ pub async fn run(
         None if !timed_out.load(Ordering::SeqCst) => false,
         None => {
             stopper.abort();
-            let _ = bounded(provider.disconnect()).await;
-            return Err(format!(
+            // The folders made before the server stopped answering go too.
+            // Whether the run folder exists is unknown: a base that holds it
+            // lists something and stays, and is said.
+            let mut message = format!(
                 "benchmark timed out after {}s creating its scratch folder; the server did not answer",
                 profile_timeout_secs
-            ));
+            );
+            remove_folders_before_run(
+                &mut provider,
+                opts.test_root_prefix
+                    .is_none()
+                    .then_some(bench_base.as_str()),
+                &created_by_run,
+                &mut message,
+                observer,
+            )
+            .await;
+            let _ = bounded(provider.disconnect()).await;
+            return Err(message);
         }
         Some(Err(e)) => {
             stopper.abort();
-            // The folders this run made before the refusal go too, the base
-            // first and then the ones above it, deepest first and only when
-            // empty (#368, FileLu left one). What stays is said.
-            let (mut left, mut kept) = (Vec::new(), Vec::new());
-            let base_gone = opts.test_root_prefix.is_some()
-                || remove_empty_folder(
-                    &mut provider,
-                    &bench_base,
-                    true,
-                    &mut left,
-                    &mut kept,
-                    observer,
-                )
-                .await;
-            if base_gone {
-                for dir in created_by_run.iter().rev() {
-                    if !remove_empty_folder(
-                        &mut provider,
-                        dir,
-                        false,
-                        &mut left,
-                        &mut kept,
-                        observer,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                }
-            }
-            let _ = bounded(provider.disconnect()).await;
+            // The folders this run made before the refusal go too (#368,
+            // FileLu left one).
             let mut message = scratch_dir_error(&test_root, initial_path, &e);
-            for line in left.iter().chain(&kept) {
-                message.push(' ');
-                message.push_str(line);
-            }
+            remove_folders_before_run(
+                &mut provider,
+                opts.test_root_prefix
+                    .is_none()
+                    .then_some(bench_base.as_str()),
+                &created_by_run,
+                &mut message,
+                observer,
+            )
+            .await;
+            let _ = bounded(provider.disconnect()).await;
             return Err(message);
         }
     };
@@ -1372,6 +1364,11 @@ pub(super) async fn remove_empty_folder(
 ) -> bool {
     let empty = match bounded(provider.list(dir)).await {
         Some(Ok(entries)) => entries.is_empty(),
+        // A folder that is not there (a base both creations failed to make)
+        // is gone already, once the server confirms it.
+        Some(Err(_)) if matches!(bounded(provider.exists(dir)).await, Some(Ok(false))) => {
+            return true;
+        }
         // If we cannot confirm emptiness, leave the folder in place rather
         // than risk deleting non-benchmark data.
         _ => false,
@@ -1389,6 +1386,7 @@ pub(super) async fn remove_empty_folder(
     };
     match bounded(provider.rmdir(dir)).await {
         Some(Ok(())) => {}
+        Some(Err(ProviderError::NotFound(_))) => return true,
         Some(Err(ProviderError::DirectoryNotEmpty(_))) => {
             errors.push(format!(
                 "note: scratch folder '{}' left in place (not empty after cleanup)",
@@ -1438,6 +1436,37 @@ pub(super) async fn remove_empty_folder(
         )),
     }
     true
+}
+
+/// Remove what a run made before it gave up without running: its `base`
+/// (the `aeroftp-bench` folder, `None` under `--test-root-prefix`) first,
+/// then the folders it `created` above, deepest first, each only when empty.
+/// What stays, and why, is appended to `message`.
+async fn remove_folders_before_run(
+    provider: &mut Box<dyn StorageProvider>,
+    base: Option<&str>,
+    created: &[String],
+    message: &mut String,
+    observer: &dyn BenchmarkObserver,
+) {
+    let (mut left, mut kept) = (Vec::new(), Vec::new());
+    let base_gone = match base {
+        Some(base) => {
+            remove_empty_folder(provider, base, true, &mut left, &mut kept, observer).await
+        }
+        None => true,
+    };
+    if base_gone {
+        for dir in created.iter().rev() {
+            if !remove_empty_folder(provider, dir, false, &mut left, &mut kept, observer).await {
+                break;
+            }
+        }
+    }
+    for line in left.iter().chain(&kept) {
+        message.push(' ');
+        message.push_str(line);
+    }
 }
 
 /// Create the run's base folder, unless it is the root, then `test_root` in

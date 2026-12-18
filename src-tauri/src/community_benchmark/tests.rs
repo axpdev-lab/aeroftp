@@ -695,6 +695,14 @@ mod engine_runs {
         /// A file that lands right after its folder is listed, as one
         /// written by someone else between the check and the removal.
         arrive_after_list: Option<String>,
+        /// This folder is refused with a server error, as a base Koofr
+        /// would not create.
+        fail_mkdir_of: Option<String>,
+        /// Creating a folder inside this one never answers.
+        hang_mkdir_under: Option<String>,
+        /// Listing a folder that does not exist is an error, not an empty
+        /// list.
+        list_missing_not_found: bool,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -730,6 +738,9 @@ mod engine_runs {
         async fn list(&mut self, p: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
             let mut r = self.0.lock().unwrap();
             let p = p.trim_end_matches('/');
+            if r.list_missing_not_found && !r.dirs.contains(p) {
+                return Err(ProviderError::NotFound(p.into()));
+            }
             let child = |q: &String| under(q, p) && !q[p.len() + 1..].contains('/');
             let name = |q: &String| q.rsplit('/').next().unwrap_or(q).to_string();
             let mut out: Vec<RemoteEntry> = r
@@ -817,6 +828,19 @@ mod engine_runs {
             self.0.lock().unwrap().mkdirs.push(p.into());
             if self.0.lock().unwrap().deny_mkdir.as_deref() == Some(p) {
                 return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
+            }
+            if self.0.lock().unwrap().fail_mkdir_of.as_deref() == Some(p) {
+                return Err(ProviderError::ServerError("Folder not found".into()));
+            }
+            let hang = self
+                .0
+                .lock()
+                .unwrap()
+                .hang_mkdir_under
+                .as_deref()
+                .is_some_and(|dir| under(p, dir));
+            if hang {
+                std::future::pending::<()>().await;
             }
             if self.0.lock().unwrap().refuse_mkdir {
                 return Err(ProviderError::ServerError("Folder not found".into()));
@@ -1235,6 +1259,52 @@ mod engine_runs {
             "{:?}",
             r.recursive_removals
         );
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit CLI on #1745: the server stops answering while the run
+    /// folder is created, after the run made the start folder and the base.
+    /// Both go before the error is returned, as on a refusal.
+    #[tokio::test]
+    async fn a_run_folder_that_never_answers_still_removes_the_folders_made() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.hang_mkdir_under = Some("/Enc/aeroftp-bench".into());
+        }
+        let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+        opts.profile_timeout_secs = 1;
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run folder never answered"),
+        };
+        assert!(error.contains("timed out"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc/aeroftp-bench", "/Enc"]);
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit CLI on #1745: the run made the start folder, but the base
+    /// was refused both times. A base the server says is not there is
+    /// already gone, so the start folder above it is still removed.
+    #[tokio::test]
+    async fn a_base_never_created_does_not_keep_the_start_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.list_missing_not_found = true;
+            r.fail_mkdir_of = Some("/Enc/aeroftp-bench".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the base was refused"),
+        };
+        assert!(!error.contains("left in place"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc"]);
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
