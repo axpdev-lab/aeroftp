@@ -8,9 +8,10 @@
   export it. Declaring the Common-Controls 6.0 dependency binds the process to
   the side-by-side assembly that does.
 
-  It is embedded by build.rs through rustc-link-arg-tests, so it applies to
-  test targets only: the application gets its manifest from Tauri and the CLI
-  has never needed one.
+  It is embedded by build.rs only for a `cargo test` run that sets
+  AEROFTP_EMBED_TEST_MANIFEST, so it applies to test binaries only: the
+  application and the CLI binaries get theirs, windows/app.manifest, through
+  Tauri's Windows resource.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
