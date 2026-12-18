@@ -438,6 +438,13 @@ pub async fn run(
     // any check or mkdir of the setup: the request that failed, its error,
     // and whether it was a mkdir (which may have made the folder).
     let mut setup_failure: Option<(String, ProviderError, bool)> = None;
+    // A mkdir of a folder that was not there, sent before the stop and cut
+    // off by it with no answer: the server may have made it. It is named in
+    // the report, never removed, since nothing confirms what it holds or
+    // that this run made it. (A stop raised just before the call can make it
+    // named without the request having gone out: named, never wrongly kept
+    // silent.)
+    let mut unanswered_mkdir: Option<String> = None;
     if opts.test_root_prefix.is_some() {
         let mut last_error: Option<ProviderError> = None;
         for dir in benchmark_mkdir_ladder(&bench_base) {
@@ -451,8 +458,14 @@ pub async fn run(
             // A folder of the prefix that was there before is the user's:
             // a failed mkdir of it made nothing.
             let absent = matches!(existed, Some(Ok(false)));
+            let sent = !stop.is_cancelled();
             match until_stopped(&stop, provider.mkdir(&dir)).await {
-                None => break,
+                None => {
+                    if sent && !matches!(existed, Some(Ok(true))) {
+                        unanswered_mkdir = Some(dir);
+                    }
+                    break;
+                }
                 Some(Err(e)) if benchmark_transport_error(&e) => {
                     setup_failure = Some((dir, e, absent));
                     break;
@@ -516,13 +529,20 @@ pub async fn run(
                             }
                             _ => break,
                         }
+                        let sent = !stop.is_cancelled();
                         match until_stopped(&stop, provider.mkdir(dir)).await {
                             Some(Ok(())) => created_by_run.push(dir.clone()),
                             Some(Err(e)) if benchmark_transport_error(&e) => {
                                 setup_failure = Some((dir.clone(), e, true));
                                 break;
                             }
-                            _ => break,
+                            None => {
+                                if sent {
+                                    unanswered_mkdir = Some(dir.clone());
+                                }
+                                break;
+                            }
+                            Some(Err(_)) => break,
                         }
                     }
                 }
@@ -534,7 +554,7 @@ pub async fn run(
                 match retried {
                     Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {
                         start_folder_note = Some(format!(
-                            "the start folder {} did not exist on the server, so the run created it and removes it afterwards when empty",
+                            "the start folder {} did not exist on the server, so the run created it",
                             created_by_run[0]
                         ));
                     }
@@ -606,6 +626,10 @@ pub async fn run(
                 "benchmark timed out after {}s creating its scratch folder; the server did not answer",
                 profile_timeout_secs
             );
+            if let Some(dir) = &unanswered_mkdir {
+                message.push(' ');
+                message.push_str(&unanswered_mkdir_note(dir));
+            }
             remove_folders_before_run(
                 &mut provider,
                 opts.test_root_prefix
@@ -1150,42 +1174,31 @@ pub async fn run(
             observer,
         )
         .await;
-        // The missing start folders this run created to hold the base,
-        // deepest first, each only when empty.
+        // The missing start folders this run created to hold the base.
         if base_gone {
-            for dir in created_by_run.iter().rev() {
-                if !remove_empty_folder(
-                    &mut provider,
-                    dir,
-                    false,
-                    &mut errors,
-                    &mut trash_notes,
-                    observer,
-                )
-                .await
-                {
-                    break;
-                }
-            }
-        }
-    } else {
-        // The prefix folders this run created, deepest first, each only when
-        // empty: a folder the user already had is not in the list, and the
-        // first one still holding something stops the walk up.
-        for dir in created_by_run.iter().rev() {
-            if !remove_empty_folder(
+            remove_created_folders(
                 &mut provider,
-                dir,
-                false,
+                &created_by_run,
                 &mut errors,
                 &mut trash_notes,
                 observer,
             )
-            .await
-            {
-                break;
-            }
+            .await;
         }
+    } else {
+        // The prefix folders this run created: a folder the user already
+        // had is not in the list.
+        remove_created_folders(
+            &mut provider,
+            &created_by_run,
+            &mut errors,
+            &mut trash_notes,
+            observer,
+        )
+        .await;
+    }
+    if let Some(dir) = &unanswered_mkdir {
+        errors.push(format!("note: {}", unanswered_mkdir_note(dir)));
     }
     let mut notes: Vec<String> = provider
         .measurement_note()
@@ -1544,23 +1557,67 @@ async fn remove_folders_before_run(
     observer: &dyn BenchmarkObserver,
 ) {
     let (mut left, mut kept) = (Vec::new(), Vec::new());
-    let base_gone = match base {
+    match base {
         Some(base) => {
-            remove_empty_folder(provider, base, true, &mut left, &mut kept, observer).await
-        }
-        None => true,
-    };
-    if base_gone {
-        for dir in created.iter().rev() {
-            if !remove_empty_folder(provider, dir, false, &mut left, &mut kept, observer).await {
-                break;
+            if remove_empty_folder(provider, base, true, &mut left, &mut kept, observer).await {
+                remove_created_folders(provider, created, &mut left, &mut kept, observer).await;
             }
         }
+        None => remove_created_folders(provider, created, &mut left, &mut kept, observer).await,
     }
     for line in left.iter().chain(&kept) {
         message.push(' ');
         message.push_str(line);
     }
+}
+
+/// Remove the folders this run `created` (missing start folders, or folders
+/// of an explicit prefix), deepest first, each only when empty, on a backend
+/// whose `rmdir` the server itself refuses for a folder that holds anything
+/// and that keeps no trash; the first one still holding something stops the
+/// walk up. Elsewhere they stay and are named in `notes`: a removal that
+/// lists and then deletes could take a file another client wrote there after
+/// the listing, and a trashed folder could not be told apart from another of
+/// its name (CodeRabbit on #1745).
+async fn remove_created_folders(
+    provider: &mut Box<dyn StorageProvider>,
+    created: &[String],
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+    observer: &dyn BenchmarkObserver,
+) {
+    if created.is_empty() {
+        return;
+    }
+    if !provider.rmdir_is_final_and_empty_only() {
+        notes.push(start_folders_left_note(created));
+        return;
+    }
+    for dir in created.iter().rev() {
+        if !remove_empty_folder(provider, dir, false, errors, notes, observer).await {
+            break;
+        }
+    }
+}
+
+/// The sentence for a mkdir the stop cut off before the server answered.
+fn unanswered_mkdir_note(dir: &str) -> String {
+    format!(
+        "the request creating '{dir}' was cut off before the server answered, so that folder may exist: check it, and remove it only if it is empty and this benchmark made it"
+    )
+}
+
+/// The note for start folders the run created and does not remove.
+fn start_folders_left_note(created: &[String]) -> String {
+    let (what, them) = if created.len() == 1 {
+        ("this folder created by the run stays", "it")
+    } else {
+        ("these folders created by the run stay", "them")
+    };
+    format!(
+        "{what} on the server: {}. This provider cannot remove a folder only while it is empty, so a file written there meanwhile would go with it; remove {them} if you do not need {them}",
+        created.join(", ")
+    )
 }
 
 /// Create the run's base folder, unless it is the root, then `test_root` in

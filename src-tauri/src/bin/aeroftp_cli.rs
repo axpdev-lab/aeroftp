@@ -54989,6 +54989,9 @@ fn display_width(s: &str) -> usize {
 /// `text` cut into pieces of at most `width` terminal columns, at the last
 /// space that fits when there is one, else between two characters (never
 /// inside one, so a CJK character is not split). A zero width is taken as one.
+/// A single character wider than `width` is the one exception: it is kept
+/// whole as a piece of its own, wider than `width`, and the caller makes room
+/// for it ([`indent_within`]).
 fn split_to_width(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut pieces = Vec::new();
@@ -55017,6 +55020,15 @@ fn split_to_width(text: &str, width: usize) -> Vec<String> {
     }
     pieces.push(rest.to_string());
     pieces
+}
+
+/// `piece` after `indent` spaces, or fewer when the piece needs that room:
+/// a piece keeps every character, and a two-column one cut alone into a
+/// narrow terminal makes the line no wider than `limit` because of its
+/// indentation.
+fn indent_within(indent: usize, piece: &str, limit: usize) -> String {
+    let pad = indent.min(limit.saturating_sub(display_width(piece)));
+    format!("{}{piece}", " ".repeat(pad))
 }
 
 /// `cell` padded with spaces to `width` terminal columns, on the right when
@@ -55107,14 +55119,14 @@ fn render_benchmark_table(
         let inner = "    ";
         for row in rows {
             for piece in split_to_width(&row[0], limit.saturating_sub(indent.len())) {
-                lines.push(format!("{indent}{piece}"));
+                lines.push(indent_within(indent.len(), &piece, limit));
             }
             let room = limit.saturating_sub(inner.len());
             let mut line = String::new();
             for (header, cell) in header_cells.iter().zip(row).skip(1) {
                 let pair = format!("{header}: {cell}");
                 if !line.is_empty() && display_width(&line) + 3 + display_width(&pair) > room {
-                    lines.push(format!("{inner}{line}"));
+                    lines.push(indent_within(inner.len(), &line, limit));
                     line.clear();
                 }
                 if !line.is_empty() {
@@ -55127,12 +55139,12 @@ fn render_benchmark_table(
                     let mut pieces = split_to_width(&line, room);
                     line = pieces.pop().unwrap_or_default();
                     for piece in pieces {
-                        lines.push(format!("{inner}{piece}"));
+                        lines.push(indent_within(inner.len(), &piece, limit));
                     }
                 }
             }
             if !line.is_empty() {
-                lines.push(format!("{inner}{line}"));
+                lines.push(indent_within(inner.len(), &line, limit));
             }
         }
         return lines;
@@ -88425,6 +88437,31 @@ mod tests {
         }
         assert_eq!(split_to_width("ab cd", 0), vec!["a", "b", "c", "d"]);
         assert_eq!(split_to_width("ab cd", 3), vec!["ab", "cd"]);
+        // A character wider than the width is kept whole, never dropped.
+        assert_eq!(split_to_width("\u{7f51}a", 1), vec!["\u{7f51}", "a"]);
+    }
+
+    /// CodeRabbit on #1745: at five columns the pairs are indented by four
+    /// and cut to one column, and a two-column character cannot be cut, so
+    /// the line took six columns and wrapped. The indentation gives way
+    /// instead: every character is kept and no line passes the limit.
+    #[test]
+    fn benchmark_table_keeps_a_wide_character_within_a_narrow_limit() {
+        let rows = vec![vec!["\u{7f51}".to_string(), "\u{7f51}".to_string()]];
+        let lines = render_benchmark_table(
+            "t",
+            &["profile", "server"],
+            &[true, true],
+            &rows,
+            false,
+            Some(5),
+        );
+        for line in &lines[1..] {
+            assert!(display_width(line) <= 5, "{line:?} in {lines:#?}");
+        }
+        let joined: String = lines[1..].iter().map(|l| l.trim()).collect();
+        assert_eq!(joined.matches('\u{7f51}').count(), 2, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.trim() == "\u{7f51}"), "{lines:#?}");
     }
 
     #[test]

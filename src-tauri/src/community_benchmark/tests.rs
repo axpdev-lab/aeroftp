@@ -700,6 +700,9 @@ mod engine_runs {
         fail_mkdir_of: Option<String>,
         /// Creating a folder inside this one never answers.
         hang_mkdir_under: Option<String>,
+        /// The mkdir of this folder makes it on the server and then never
+        /// answers, as a reply lost after the server acted.
+        commit_then_hang_mkdir: Option<String>,
         /// Listing a folder that does not exist is an error, not an empty
         /// list.
         list_missing_not_found: bool,
@@ -714,6 +717,10 @@ mod engine_runs {
         with_ids: bool,
         /// Every path a purge was asked for, in order.
         purges: Vec<String>,
+        /// Items of these paths were in the trash before the run, not put
+        /// there by it. A purge that looks the trash up by path takes one of
+        /// them first, as a search by name may.
+        older_trash: BTreeSet<String>,
         /// The first mkdir of this folder fails with a transport error
         /// (`network` or `timeout`), as a connection that dropped.
         transport_error_once: Option<(String, &'static str)>,
@@ -722,6 +729,16 @@ mod engine_runs {
         /// The first existence check of this path fails with a transport
         /// error (`network`, `timeout` or `target`).
         transport_on_exists: Option<(String, &'static str)>,
+        /// `rmdir` works as on WebDAV: a listing refuses a folder that holds
+        /// anything, then a DELETE takes the folder with whatever it holds by
+        /// then (recorded in `recursive_removals`).
+        rmdir_lists_first: bool,
+        /// A file that lands in its folder between the listing and the DELETE
+        /// of a `rmdir_lists_first` removal.
+        arrive_during_rmdir: Option<String>,
+        /// Every request the run sent (`op path`), reads included, in order;
+        /// `disconnect` is not one.
+        ops: Vec<String>,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -729,6 +746,12 @@ mod engine_runs {
     }
 
     struct MemRemote(Arc<Mutex<Remote>>);
+
+    impl MemRemote {
+        fn log(&self, op: &str, p: &str) {
+            self.0.lock().unwrap().ops.push(format!("{op} {p}"));
+        }
+    }
 
     fn under(path: &str, dir: &str) -> bool {
         path.starts_with(&format!("{}/", dir.trim_end_matches('/')))
@@ -755,6 +778,7 @@ mod engine_runs {
             true
         }
         async fn list(&mut self, p: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            self.log("list", p);
             let mut r = self.0.lock().unwrap();
             let p = p.trim_end_matches('/');
             if r.list_missing_not_found && !r.dirs.contains(p) {
@@ -783,6 +807,7 @@ mod engine_runs {
             Ok(out)
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
+            self.log("pwd", "");
             if self.0.lock().unwrap().hang_pwd {
                 std::future::pending::<()>().await;
             }
@@ -806,6 +831,7 @@ mod engine_runs {
             l: &str,
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.log("download", r);
             if self.0.lock().unwrap().hang_downloads {
                 std::future::pending::<()>().await;
             }
@@ -820,6 +846,7 @@ mod engine_runs {
             std::fs::write(l, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+            self.log("download", r);
             self.0
                 .lock()
                 .unwrap()
@@ -834,6 +861,7 @@ mod engine_runs {
             r: &str,
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.log("upload", r);
             if self.0.lock().unwrap().refuse_uploads {
                 return Err(ProviderError::Other("quota exceeded".into()));
             }
@@ -844,6 +872,7 @@ mod engine_runs {
             Ok(())
         }
         async fn mkdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("mkdir", p);
             self.0.lock().unwrap().mkdirs.push(p.into());
             if self.0.lock().unwrap().deny_mkdir.as_deref() == Some(p) {
                 return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
@@ -875,6 +904,17 @@ mod engine_runs {
                 Some("target") => return Err(ProviderError::TargetChanged),
                 Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
                 None => {}
+            }
+            let committed = {
+                let mut r = self.0.lock().unwrap();
+                let hit = r.commit_then_hang_mkdir.as_deref() == Some(p);
+                if hit {
+                    r.dirs.insert(p.into());
+                }
+                hit
+            };
+            if committed {
+                std::future::pending::<()>().await;
             }
             let hang = self
                 .0
@@ -911,6 +951,7 @@ mod engine_runs {
             Ok(())
         }
         async fn delete(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("delete", p);
             self.0
                 .lock()
                 .unwrap()
@@ -920,9 +961,26 @@ mod engine_runs {
                 .ok_or_else(|| ProviderError::NotFound(p.into()))
         }
         async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("rmdir", p);
             let mut r = self.0.lock().unwrap();
             if r.files.keys().chain(r.dirs.iter()).any(|q| under(q, p)) {
                 return Err(ProviderError::DirectoryNotEmpty(p.into()));
+            }
+            if r.rmdir_lists_first {
+                if let Some(file) = r.arrive_during_rmdir.take() {
+                    if under(&file, p) {
+                        r.files.insert(file, b"someone else's".to_vec());
+                    } else {
+                        r.arrive_during_rmdir = Some(file);
+                    }
+                }
+                r.recursive_removals.push(p.into());
+                r.files.retain(|q, _| !under(q, p));
+                r.dirs.retain(|q| q != p && !under(q, p));
+                if r.has_trash {
+                    r.trash.insert(p.into());
+                }
+                return Ok(());
             }
             r.rmdirs.push(p.into());
             r.dirs.remove(p);
@@ -932,6 +990,7 @@ mod engine_runs {
             Ok(())
         }
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("rmdir_recursive", p);
             let mut r = self.0.lock().unwrap();
             r.recursive_removals.push(p.into());
             if r.has_trash {
@@ -945,6 +1004,7 @@ mod engine_runs {
             Err(ProviderError::NotSupported("rename".into()))
         }
         async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
+            self.log("stat", p);
             let r = self.0.lock().unwrap();
             r.files
                 .get(p)
@@ -952,6 +1012,7 @@ mod engine_runs {
                 .ok_or_else(|| ProviderError::NotFound(p.into()))
         }
         async fn size(&mut self, p: &str) -> Result<u64, ProviderError> {
+            self.log("size", p);
             Ok(self
                 .0
                 .lock()
@@ -961,6 +1022,7 @@ mod engine_runs {
                 .map_or(0, |b| b.len() as u64))
         }
         async fn exists(&mut self, p: &str) -> Result<bool, ProviderError> {
+            self.log("exists", p);
             if self.0.lock().unwrap().hang_exists {
                 std::future::pending::<()>().await;
             }
@@ -991,6 +1053,9 @@ mod engine_runs {
             &mut self,
             paths: &[String],
         ) -> Vec<Result<Option<String>, ProviderError>> {
+            for p in paths {
+                self.log("capture", p);
+            }
             let (fail, ids) = {
                 let r = self.0.lock().unwrap();
                 (r.fail_capture, r.with_ids)
@@ -1008,9 +1073,17 @@ mod engine_runs {
                 })
                 .collect()
         }
+        fn rmdir_is_final_and_empty_only(&self) -> bool {
+            let r = self.0.lock().unwrap();
+            !r.rmdir_lists_first && !r.has_trash
+        }
         async fn delete_permanent(&mut self, p: &str) -> Result<bool, ProviderError> {
+            self.log("purge", p);
             let mut r = self.0.lock().unwrap();
             r.purges.push(p.into());
+            if r.older_trash.remove(p) {
+                return Ok(true);
+            }
             Ok(r.trash.remove(p))
         }
         async fn delete_permanent_with_identity(
@@ -1018,10 +1091,14 @@ mod engine_runs {
             p: &str,
             identity: Option<&str>,
         ) -> Result<bool, ProviderError> {
+            self.log("purge", p);
             let mut r = self.0.lock().unwrap();
             r.purges.push(p.into());
             if r.with_ids && identity != Some(format!("id:{p}").as_str()) {
                 return Ok(false);
+            }
+            if !r.with_ids && r.older_trash.remove(p) {
+                return Ok(true);
             }
             Ok(r.trash.remove(p))
         }
@@ -1384,6 +1461,47 @@ mod engine_runs {
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
+    /// CodeRabbit on #1745: the server makes a missing start folder, or a
+    /// folder of an explicit prefix, and its answer never comes before the
+    /// profile deadline. That folder was named nowhere: neither confirmed
+    /// nor failed. The error names it as one that may exist, and it is not
+    /// removed, since nothing confirms what it holds.
+    #[tokio::test]
+    async fn a_mkdir_cut_off_by_the_deadline_is_named_and_kept() {
+        for (start, prefix, folder) in [
+            ("/Enc", None, "/Enc"),
+            ("/data", Some("/data/live-tests"), "/data/live-tests"),
+        ] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = prefix.is_none();
+                r.commit_then_hang_mkdir = Some(folder.into());
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.profile_timeout_secs = 1;
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let error = match run(provider, start, opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{folder}: the mkdir never answered"),
+            };
+            assert!(
+                error.contains("timed out")
+                    && error.contains(&format!(
+                        "the request creating '{folder}' was cut off before the server answered, so that folder may exist"
+                    )),
+                "{folder}: {error}"
+            );
+            let r = state.lock().unwrap();
+            assert!(r.dirs.contains(folder), "{folder}: {:?}", r.dirs);
+            assert!(
+                !r.rmdirs.iter().any(|dir| dir == folder),
+                "{folder}: {:?}",
+                r.rmdirs
+            );
+        }
+    }
+
     /// CodeRabbit CLI on #1745: the run made the start folder, but the base
     /// was refused both times. A base the server says is not there is
     /// already gone, so the start folder above it is still removed.
@@ -1576,6 +1694,13 @@ mod engine_runs {
             let r = state.lock().unwrap();
             assert_eq!(r.mkdirs, vec!["Enc/aeroftp-bench"], "{kind}");
             assert!(!r.dirs.contains("Enc"), "{kind}: {:?}", r.dirs);
+            // Nothing follows the failed request, a read included.
+            assert_eq!(
+                r.ops.last().map(String::as_str),
+                Some("mkdir Enc/aeroftp-bench"),
+                "{kind}: {:?}",
+                r.ops
+            );
         }
     }
 
@@ -1700,12 +1825,20 @@ mod engine_runs {
                         && error.contains("could not be confirmed"),
                     "{kind} on {step}: {error}"
                 );
-                for folder in &named {
-                    assert!(error.contains(folder), "{kind} on {step}: {error}");
-                }
+                // The clause is there exactly when folders are expected, and
+                // names those folders and no other.
+                let clause = "; these folders may have been created by this run: ";
+                let listed = error.split_once(clause).map(|(_, rest)| {
+                    rest.split_once(". Check them")
+                        .map_or(rest, |(list, _)| list)
+                        .to_string()
+                });
                 if named.is_empty() {
-                    assert!(
-                        !error.contains("may have been created"),
+                    assert_eq!(listed, None, "{kind} on {step}: {error}");
+                } else {
+                    assert_eq!(
+                        listed.as_deref(),
+                        Some(named.join(", ").as_str()),
                         "{kind} on {step}: {error}"
                     );
                 }
@@ -1716,6 +1849,14 @@ mod engine_runs {
                 );
                 let r = state.lock().unwrap();
                 assert_eq!(r.mkdirs, mkdirs, "{kind} on {step}");
+                // The failed request is the last one sent, reads included:
+                // no check is retried after it.
+                let failed = if step == "check" {
+                    format!("exists {path}")
+                } else {
+                    format!("mkdir {path}")
+                };
+                assert_eq!(r.ops.last(), Some(&failed), "{kind} on {step}: {:?}", r.ops);
                 assert!(
                     r.rmdirs.is_empty() && r.recursive_removals.is_empty() && r.purges.is_empty(),
                     "{kind} on {step}: {:?} {:?} {:?}",
@@ -1764,6 +1905,47 @@ mod engine_runs {
                 .all(|dir| dir.starts_with("Enc/aeroftp-bench/")),
             "{:?}",
             r.recursive_removals
+        );
+    }
+
+    /// CodeRabbit on #1745: on WebDAV `rmdir` lists the folder and then
+    /// sends a DELETE that takes whatever it holds by then, so a file written
+    /// in the created start folder after that listing went with it. Where
+    /// the server cannot refuse a folder that is not empty at removal time,
+    /// the start folders the run created stay and are named; the run's own
+    /// base still goes.
+    #[tokio::test]
+    async fn a_created_start_folder_stays_where_removal_lists_then_deletes() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.rmdir_lists_first = true;
+            r.arrive_during_rmdir = Some("Enc/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.notes.iter().any(|n| n.starts_with(
+                "this folder created by the run stays on the server: Enc. This provider cannot remove"
+            )),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert!(r.dirs.contains("Enc"), "{:?}", r.dirs);
+        assert!(!r.dirs.contains("Enc/aeroftp-bench"), "{:?}", r.dirs);
+        assert!(
+            !r.recursive_removals.iter().any(|dir| dir == "Enc"),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert!(r.rmdirs.is_empty(), "{:?}", r.rmdirs);
+        // Nothing arrived: no removal of the start folder ever ran.
+        assert_eq!(
+            r.arrive_during_rmdir.as_deref(),
+            Some("Enc/theirs.txt"),
+            "a removal of the start folder ran"
         );
     }
 
@@ -2187,8 +2369,10 @@ mod engine_runs {
         let mut opts = options(BenchmarkLevel::Quick, "1K", None);
         opts.test_root_prefix = Some("/tests/run".into());
         let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
-        // The run folder and the two prefix folders the run created were
-        // purged where they stood, never moved to the trash by a plain delete.
+        // The run folder was purged where it stood, never moved to the trash
+        // by a plain delete. The two prefix folders the run created stay and
+        // are named: this backend's removal is not refused by the server for
+        // a folder that is not empty (CodeRabbit on #1745).
         {
             let seen_trash = trash.lock().unwrap().clone();
             assert!(seen_trash.is_empty(), "{:?}", seen_trash);
@@ -2198,8 +2382,18 @@ mod engine_runs {
             "{:?}",
             outcome.report.summary.errors
         );
+        assert!(
+            outcome.report.notes.iter().any(|n| n.starts_with(
+                "these folders created by the run stay on the server: /tests, /tests/run."
+            )),
+            "{:?}",
+            outcome.report.notes
+        );
         let r = state.lock().unwrap();
-        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+        assert_eq!(
+            r.dirs,
+            BTreeSet::from(["/data", "/tests", "/tests/run"].map(String::from))
+        );
     }
 
     #[tokio::test]
@@ -2546,6 +2740,56 @@ mod engine_runs {
             BTreeSet::from(["/data".to_string(), "/keep".to_string()])
         );
         assert!(r.files.is_empty(), "{:?}", r.files.keys());
+    }
+
+    /// CodeRabbit on #1745: MEGAcmd's `rmdir` lists the folder and then
+    /// moves it to the bin, and its purge goes by a handle read before a
+    /// move addressed by path, so neither proves which folder went or that
+    /// it was still empty. A prefix folder the run created on such a
+    /// backend stays and is named, as a start folder does, whether or not a
+    /// file lands in it: nothing of it reaches the trash, nothing is purged,
+    /// and an older item of its name in the trash stays. On a server that
+    /// refuses a folder that is not empty, it is removed.
+    #[tokio::test]
+    async fn a_created_prefix_stays_where_removal_lists_then_deletes() {
+        for arrival in [None, Some("/keep/new/theirs.txt")] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.dirs.insert("/keep".into());
+                r.has_trash = true;
+                r.rmdir_lists_first = true;
+                r.arrive_during_rmdir = arrival.map(str::to_string);
+                r.older_trash.insert("/keep/new".into());
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = Some("/keep/new/deeper".into());
+            let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+            let r = state.lock().unwrap();
+            assert!(r.dirs.contains("/keep/new"), "{arrival:?}: {:?}", r.dirs);
+            assert!(
+                !r.recursive_removals.iter().any(|d| d == "/keep/new"),
+                "{arrival:?}: {:?}",
+                r.recursive_removals
+            );
+            assert!(
+                !r.purges.iter().any(|d| d == "/keep/new"),
+                "{arrival:?}: {:?}",
+                r.purges
+            );
+            assert!(r.older_trash.contains("/keep/new"), "{arrival:?}");
+            assert!(
+                outcome
+                    .report
+                    .notes
+                    .iter()
+                    .any(|n| n.contains(
+                        "created by the run stay on the server: /keep/new, /keep/new/deeper"
+                    ) || n.contains("created by the run stays on the server: /keep/new")),
+                "{arrival:?}: {:?}",
+                outcome.report.notes
+            );
+        }
     }
 
     #[tokio::test]

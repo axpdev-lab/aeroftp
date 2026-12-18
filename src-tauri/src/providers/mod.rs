@@ -3902,6 +3902,18 @@ pub trait StorageProvider: Send + Sync {
         false
     }
 
+    /// Whether [`Self::rmdir`] is refused by the server itself, at the moment
+    /// of removal, for a directory that holds anything (FTP `RMD`, SFTP
+    /// `SSH_FXP_RMDIR`), and the removal is final, with no trash. A caller
+    /// may then remove an empty folder it made even where another client can
+    /// write: what arrives after a listing makes the removal fail instead of
+    /// going with it, and nothing is left in a trash to purge. `false` for a
+    /// backend that lists and then deletes (see the table of
+    /// [`Self::rmdir`]), that keeps a trash, or that is an overlay.
+    fn rmdir_is_final_and_empty_only(&self) -> bool {
+        false
+    }
+
     /// Whether [`replace`] puts a file over an existing one by setting the
     /// previous item aside first: it is renamed to [`set_aside_name`], the
     /// new one moves into its place, and only then is the old one deleted.

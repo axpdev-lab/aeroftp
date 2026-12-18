@@ -249,10 +249,17 @@ fn dropbox_retry_marker_tail(
 /// access this endpoint because it does not have the required scope ..."), not
 /// as the `missing_scope` JSON of a token issued without that scope, and it
 /// says nothing about the account's plan, so neither does the reason below.
+/// Only that plain-text structure counts: the text opens with the endpoint's
+/// own name and states the scope in one sentence, so a JSON answer, or a
+/// text that only quotes both phrases somewhere, stays the error it was.
 fn permanent_delete_scope_refused(status: u16, body: &str) -> bool {
     status == 400
-        && body.contains("is not permitted to access this endpoint")
-        && body.contains("files.permanent_delete")
+        && body
+            .trim_start()
+            .starts_with("Error in call to API function \"files/permanently_delete\":")
+        && body.contains(
+            "is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'",
+        )
 }
 
 /// The reason given when [`permanent_delete_scope_refused`] holds: the item
@@ -3326,9 +3333,18 @@ mod tests {
         body: &'static str,
     ) -> Result<bool, ProviderError> {
         use axum::response::IntoResponse;
-        let app = axum::Router::new().fallback(axum::routing::post(move || async move {
-            (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response()
-        }));
+        // Only `files/permanently_delete` answers, and only for the folder
+        // asked for: a call to `files/delete_v2` (a soft delete) gets 404 and
+        // another target a 409, so neither can pass for the answer below.
+        let app = axum::Router::new().route(
+            "/files/permanently_delete",
+            axum::routing::post(move |request: axum::Json<serde_json::Value>| async move {
+                if request.0["path"] != "/aeroftp-bench" {
+                    return (axum::http::StatusCode::CONFLICT, "wrong target").into_response();
+                }
+                (axum::http::StatusCode::from_u16(status).unwrap(), body).into_response()
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3557,6 +3573,16 @@ mod tests {
         assert!(!permanent_delete_scope_refused(
             400,
             r#"{"error_summary":"missing_scope/..","error":{".tag":"missing_scope","required_scope":"files.permanent_delete"}}"#
+        ));
+        // A JSON answer that only quotes both phrases is not the refusal.
+        assert!(!permanent_delete_scope_refused(
+            400,
+            r#"{"error_summary":"other/","user_message":"is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'"}"#
+        ));
+        // Neither is a text of another endpoint that quotes the scope.
+        assert!(!permanent_delete_scope_refused(
+            400,
+            "Error in call to API function \"files/delete_v2\": Your app is not permitted to access this endpoint because it does not have the required scope 'files.permanent_delete'."
         ));
         assert!(!PERMANENT_DELETE_SCOPE_REFUSED.contains("1234567"));
         // A team admin can disable permanent deletion on dropbox.com too.
