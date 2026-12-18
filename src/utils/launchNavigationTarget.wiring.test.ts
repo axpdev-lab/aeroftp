@@ -4,8 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchEntryAction, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
-import { joinRemotePath } from './transferQueueJournal';
+import { launchEntryStep, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, savedProfileMatchesLaunch } from './launchUrlProfile';
 
 // The production launch paths of App.tsx, run with stand-ins for what they
 // call: a launch opens its folder only on the tab it made active, never on
@@ -26,67 +25,189 @@ async function load<T>(name: string, context: Record<string, unknown>, end?: str
 const panels = { setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn() };
 const tabB = { id: 'B', savedServerId: 'profile-b', connectionParams: { protocol: 'sftp', server: 'b.example', port: 22, savedServerId: 'profile-b' } };
 
-// #1534: a link path without a trailing slash opened the parent of its last
-// segment. Once the parent is listed, the segment is entered when it is a
-// folder and selected when it is a file, only on the tab the launch landed on.
-describe('a launch enters the last segment of a path without a trailing slash', () => {
-    const listing = { connected: true, path: '/usr/local/nagios', files: [{ name: 'etc', is_dir: true }, { name: 'nagios.cfg', is_dir: false }] };
-    async function enterWith(overrides: Record<string, unknown> = {}) {
-        const latestChangeRemoteDirectory = vi.fn(async () => null);
-        const setSelectedRemoteFiles = vi.fn();
-        const enter = await load<(folder: string, entry: string, protocol?: string, sessionId?: string, stillReady?: () => boolean) => Promise<void>>('enterLaunchEntry', {
-            remoteConnectPhaseVersionRef: { current: 3 }, afterCommit: async () => {}, latestActiveSessionId: () => 'S1',
-            latestRemoteListing: () => listing, launchEntryAction, joinRemotePath, latestChangeRemoteDirectory, setSelectedRemoteFiles,
-            ...overrides,
+// #1534: a link path without a trailing slash opens the parent of its last
+// segment. The segment is armed only for the launch's own landing, waits for
+// a usable listing, then is entered (a folder) or selected (a file).
+async function loadLatest<T>(name: string, context: Record<string, unknown>): Promise<T> {
+    const start = app.indexOf(`  const ${name} = useLatestCallback(() => {`);
+    const stop = app.indexOf('\n  });\n', start);
+    if (start < 0 || stop < 0) throw new Error(`App.tsx has no ${name}`);
+    const { code } = await transformWithOxc(app.slice(start, stop + 6), `${name}.ts`);
+    return new Function('useLatestCallback', ...Object.keys(context), `${code}\nreturn ${name};`)(
+        (fn: unknown) => fn, ...Object.values(context));
+}
+
+type Tab = { id: string; savedServerId?: string; connectionParams?: object };
+const file = (name: string, is_dir: boolean, path = `/usr/local/nagios/${name}`) =>
+    ({ name, path, is_dir, size: null, modified: null, permissions: null });
+const nagios = [file('etc', true), file('nagios.cfg', false)];
+
+describe('a link path without a trailing slash, its last segment', () => {
+    // The production armLaunchEntry over one shared wait slot, with the tab
+    // the last commit shows given by `tab()`.
+    async function armWith(phaseRef: { current: number }, tab: () => { session: Tab | null; path: string }, afterCommit = async () => {}) {
+        const waitRef: { current: null | Record<string, unknown> } = { current: null };
+        const arm = await load<(entry: string, protocol: string | undefined, phase: number, target: { sessionId?: string; isTarget?: (s: Tab) => boolean }, stillReady?: () => boolean) => Promise<void>>('armLaunchEntry', {
+            afterCommit, remoteConnectPhaseVersionRef: phaseRef, latestLaunchTab: tab,
+            launchEntryWaitRef: waitRef, setLaunchEntryArmed: vi.fn(),
         });
-        return { enter, latestChangeRemoteDirectory, setSelectedRemoteFiles };
+        return { arm, waitRef };
     }
-
-    it('enters a folder', async () => {
-        const { enter, latestChangeRemoteDirectory, setSelectedRemoteFiles } = await enterWith();
-        await enter('/usr/local/nagios', 'etc', 'sftp', 'S1');
-        expect(latestChangeRemoteDirectory).toHaveBeenCalledWith('/usr/local/nagios/etc', 'sftp');
-        expect(setSelectedRemoteFiles).not.toHaveBeenCalled();
-    });
-
-    it('selects a file', async () => {
-        const { enter, latestChangeRemoteDirectory, setSelectedRemoteFiles } = await enterWith();
-        await enter('/usr/local/nagios', 'nagios.cfg', 'sftp');
-        expect(setSelectedRemoteFiles).toHaveBeenCalledWith(new Set(['nagios.cfg']));
-        expect(latestChangeRemoteDirectory).not.toHaveBeenCalled();
-    });
-
-    it.each([
-        ['another tab is active', { latestActiveSessionId: () => 'S2' }],
-        ['the app locked meanwhile', {}, () => false],
-        ['the connect failed', { latestRemoteListing: () => ({ ...listing, connected: false }) }],
-        ['the tab is on another folder', { latestRemoteListing: () => ({ ...listing, path: '/home/alice' }) }],
-    ] as const)('does nothing when %s', async (_label, overrides, stillReady?: () => boolean) => {
-        const { enter, latestChangeRemoteDirectory, setSelectedRemoteFiles } = await enterWith(overrides);
-        await enter('/usr/local/nagios', 'etc', 'sftp', 'S1', stillReady);
-        expect(latestChangeRemoteDirectory).not.toHaveBeenCalled();
-        expect(setSelectedRemoteFiles).not.toHaveBeenCalled();
-    });
-
-    it('does nothing when a newer connect or switch began during the commit wait', async () => {
-        const remoteConnectPhaseVersionRef = { current: 3 };
-        const { enter, latestChangeRemoteDirectory } = await enterWith({
-            remoteConnectPhaseVersionRef, afterCommit: async () => { remoteConnectPhaseVersionRef.current++; },
+    // The production applyLaunchEntryWait over one render's state.
+    async function applyWith(waitRef: { current: unknown }, state: Record<string, unknown>) {
+        const changeRemoteDirectory = vi.fn();
+        const setRemoteSearchQuery = vi.fn();
+        const setSelectedRemoteFiles = vi.fn();
+        const apply = await loadLatest<() => void>('applyLaunchEntryWait', {
+            launchEntryWaitRef: waitRef, launchEntryStep, remoteConnectPhaseVersionRef: { current: 3 },
+            activeSessionId: 'S1', isConnected: true, remoteListLoading: false, overlayDecrypting: false,
+            pendingOverlayUnlock: null, currentRemotePath: '/usr/local/nagios', remoteFiles: nagios,
+            usesProviderApi: (p?: string) => p === 'webdav', changeRemoteDirectory, setRemoteSearchQuery, setSelectedRemoteFiles,
+            ...state,
         });
-        await enter('/usr/local/nagios', 'etc', 'sftp', 'S1');
-        expect(latestChangeRemoteDirectory).not.toHaveBeenCalled();
+        apply();
+        return { changeRemoteDirectory, setRemoteSearchQuery, setSelectedRemoteFiles };
+    }
+    const armed = (extra: Record<string, unknown> = {}) =>
+        ({ current: { entry: 'etc', protocol: 'sftp', phase: 3, sessionId: 'S1', landing: '/usr/local/nagios', ...extra } });
+
+    it('enters a folder as a double click does', async () => {
+        const waitRef = armed();
+        const { changeRemoteDirectory, setSelectedRemoteFiles } = await applyWith(waitRef, {});
+        expect(changeRemoteDirectory).toHaveBeenCalledWith('etc', 'sftp');
+        expect(setSelectedRemoteFiles).not.toHaveBeenCalled();
+        expect(waitRef.current).toBeNull();
     });
 
-    it('a sign-in profile enters the entry after its folder', async () => {
-        const navigateAfterLaunch = vi.fn();
-        const enterLaunchEntry = vi.fn();
+    // Review r4971288068: a query left in the search box would hide the row.
+    it('selects a file and clears the filter that would hide its row', async () => {
+        const waitRef = armed({ entry: 'nagios.cfg' });
+        const { setRemoteSearchQuery, setSelectedRemoteFiles, changeRemoteDirectory } = await applyWith(waitRef, {});
+        expect(setRemoteSearchQuery).toHaveBeenCalledWith('');
+        expect(setSelectedRemoteFiles).toHaveBeenCalledWith(new Set(['nagios.cfg']));
+        expect(changeRemoteDirectory).not.toHaveBeenCalled();
+    });
+
+    // Review r4971288057: an overlay connect lists nothing until its unlock
+    // and decrypted reload; the entry waits through them and reaches /Reports.
+    it('waits through an overlay unlock and its decrypted reload, then enters', async () => {
+        const waitRef = armed({ entry: 'Reports', landing: '/vault' });
+        for (const pending of [
+            { pendingOverlayUnlock: 'profile-1', remoteFiles: [] },
+            { overlayDecrypting: true, remoteFiles: [] },
+            { remoteListLoading: true, remoteFiles: [] },
+        ]) {
+            const { changeRemoteDirectory } = await applyWith(waitRef, { currentRemotePath: '/vault', ...pending });
+            expect(changeRemoteDirectory).not.toHaveBeenCalled();
+            expect(waitRef.current).not.toBeNull();
+        }
+        const { changeRemoteDirectory } = await applyWith(waitRef, { currentRemotePath: '/vault', remoteFiles: [file('Reports', true, '/vault/Reports')] });
+        expect(changeRemoteDirectory).toHaveBeenCalledWith('Reports', 'sftp');
+        expect(waitRef.current).toBeNull();
+    });
+
+    // Review r4971288062: a Nextcloud WebDAV tab lists `/` under its files
+    // root. The landing is the path the tab reported, and a provider enters
+    // by the listed path.
+    it('arms with the path the tab landed on and enters a prefixed WebDAV root by the listed path', async () => {
+        const phaseRef = { current: 3 };
+        const { arm, waitRef } = await armWith(phaseRef, () => ({ session: { id: 'S1' }, path: '/remote.php/dav/files/u/' }));
+        await arm('Reports', 'webdav', 3, { sessionId: 'S1' });
+        expect(waitRef.current).toMatchObject({ entry: 'Reports', sessionId: 'S1', landing: '/remote.php/dav/files/u/' });
+        const { changeRemoteDirectory } = await applyWith(waitRef, {
+            currentRemotePath: '/remote.php/dav/files/u/', remoteFiles: [file('Reports', true, '/remote.php/dav/files/u/Reports')],
+        });
+        expect(changeRemoteDirectory).toHaveBeenCalledWith('/remote.php/dav/files/u/Reports', 'webdav');
+    });
+
+    it('drops the wait once the tab, the phase or the folder changed', async () => {
+        for (const state of [{ activeSessionId: 'S2' }, { remoteConnectPhaseVersionRef: { current: 4 } }, { currentRemotePath: '/home/alice' }, { isConnected: false }]) {
+            const waitRef = armed();
+            const { changeRemoteDirectory, setSelectedRemoteFiles } = await applyWith(waitRef, state);
+            expect(changeRemoteDirectory).not.toHaveBeenCalled();
+            expect(setSelectedRemoteFiles).not.toHaveBeenCalled();
+            expect(waitRef.current).toBeNull();
+        }
+    });
+
+    // Review r4971288052: two tabs on the same parent with the same entry. A
+    // switch to the second tab while the first one's navigation is pending
+    // takes a newer phase: the first launch arms nothing on the second tab.
+    it('arms nothing when a switch took a newer phase during the navigation', async () => {
+        const phaseRef = { current: 7 };
+        let active: Tab = { id: 'S1' };
+        const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, path: '/usr/local/nagios' }));
+        const navigateAfterLaunch = vi.fn(async () => {
+            phaseRef.current++;
+            active = { id: 'S2' };
+            return '/usr/local/nagios';
+        });
+        const tab1 = { id: 'S1', connectionParams: { protocol: 'sftp', server: 'h.example', port: 22 } };
+        const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+            ...panels, sessions: [tab1, { ...tab1, id: 'S2' }], manifestDefaultPort: () => 22, openSessionMatchesLaunch: () => true,
+            remoteConnectPhaseVersionRef: phaseRef, loadSavedServerProfiles: async () => [],
+            switchSession: async () => true, launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch, armLaunchEntry: arm,
+        });
+        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'h.example', initialPath: '/usr/local/nagios', name: 'etc', isDir: false });
+        expect(navigateAfterLaunch).toHaveBeenCalled();
+        expect(waitRef.current).toBeNull();
+
+        // Away and back to the same tab: the tab matches, the phase does not.
+        phaseRef.current = 7;
+        active = { id: 'S1' };
+        navigateAfterLaunch.mockImplementationOnce(async () => { phaseRef.current += 2; return '/usr/local/nagios'; });
+        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'h.example', initialPath: '/usr/local/nagios', name: 'etc', isDir: false });
+        expect(active.id).toBe('S1');
+        expect(waitRef.current).toBeNull();
+
+        // Control: the same launch with no switch meanwhile arms the entry.
+        phaseRef.current = 7;
+        navigateAfterLaunch.mockImplementationOnce(async () => '/usr/local/nagios');
+        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'h.example', initialPath: '/usr/local/nagios', name: 'etc', isDir: false });
+        expect(waitRef.current).toMatchObject({ entry: 'etc', sessionId: 'S1', phase: 7 });
+    });
+
+    // Review r4971288070: tab B on another host lists the same parent and
+    // entry. A connect for host A that returns without connecting (a refused
+    // host key) or after a newer connect took over arms nothing on tab B; a
+    // connect that opens host A's tab arms the entry there.
+    it.each([
+        ['a refused host key', () => {}, false],
+        ['a superseded connect', (phaseRef: { current: number }) => { phaseRef.current++; }, false],
+        ['a successful connect', (_phaseRef: { current: number }, open: (t: Tab) => void) => open({ id: 'A1', connectionParams: { protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice' } }), true],
+    ] as const)('a fresh connect: %s', async (_label, outcome, arms) => {
+        const phaseRef = { current: 7 };
+        let active: Tab = { id: 'B1', connectionParams: { protocol: 'sftp', server: 'host-b.example', port: 22, username: 'alice' } };
+        const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, path: '/parent' }));
+        const connectToFtp = vi.fn((): Promise<void> => {
+            phaseRef.current++; // asConnectPhase takes the connect's phase synchronously.
+            return Promise.resolve().then(() => outcome(phaseRef, (t: Tab) => { active = t; }));
+        });
+        const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+            ...panels, sessions: [active], manifestDefaultPort: () => 22, openSessionMatchesLaunch,
+            remoteConnectPhaseVersionRef: phaseRef, loadSavedServerProfiles: async () => [], launchStartFolder: (p?: string) => p || '/',
+            launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(), connectToFtp, armLaunchEntry: arm,
+            launchConnectPhaseRef: { current: null },
+        });
+        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', password: 'pw', initialPath: '/parent', name: 'child', isDir: false });
+        expect(connectToFtp).toHaveBeenCalled();
+        if (arms) expect(waitRef.current).toMatchObject({ entry: 'child', sessionId: 'A1', landing: '/parent' });
+        else expect(waitRef.current).toBeNull();
+    });
+
+    it('a sign-in profile arms the entry on its own tab after its folder', async () => {
+        const navigateAfterLaunch = vi.fn(async () => '/Work');
+        const armLaunchEntry = vi.fn();
         const openSavedProfile = await load<(profile: object, path?: string, entry?: string | null) => Promise<void>>('openSavedProfile', {
-            ...panels, sessions: [tabB], activateSavedSession: async () => true,
-            profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch, enterLaunchEntry,
+            ...panels, sessions: [tabB], activateSavedSession: async () => true, remoteConnectPhaseVersionRef: { current: 5 },
+            profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch, armLaunchEntry,
         });
         await openSavedProfile({ id: 'profile-b', protocol: 'dropbox' }, '/Work', 'Reports');
         expect(navigateAfterLaunch.mock.calls).toEqual([['/Work', 'dropbox', 'B']]);
-        expect(enterLaunchEntry.mock.calls).toEqual([['/Work', 'Reports', 'dropbox', 'B']]);
+        expect(armLaunchEntry).toHaveBeenCalledWith('Reports', 'dropbox', 5, expect.objectContaining({ sessionId: 'B' }));
+        const isTarget = armLaunchEntry.mock.calls[0][3].isTarget;
+        expect(isTarget({ id: 'B', savedServerId: 'profile-b' })).toBe(true);
+        expect(isTarget({ id: 'X', savedServerId: 'profile-x' })).toBe(false);
     });
 });
 
@@ -167,7 +288,7 @@ describe('a launch navigates only on the tab it made active', () => {
             const navigateAfterLaunch = vi.fn();
             const openSavedProfile = await load<(profile: object, path?: string) => Promise<void>>('openSavedProfile', {
                 ...panels, sessions: [tabB], activateSavedSession: async () => activated,
-                profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch,
+                profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch, remoteConnectPhaseVersionRef: { current: 1 },
             });
             await openSavedProfile({ id: 'profile-b', protocol: 'sftp' }, '/b/');
             expect(navigateAfterLaunch.mock.calls).toEqual(navigations);
@@ -177,7 +298,7 @@ describe('a launch navigates only on the tab it made active', () => {
         const navigateAfterLaunch = vi.fn();
         const openSavedProfile = await load<(profile: object, path?: string) => Promise<void>>('openSavedProfile', {
             ...panels, sessions: [], activateSavedSession: async () => null, ConnectScope: class {},
-            profileConnector: { current: async () => 'connected' }, launchFolderToOpen, navigateAfterLaunch,
+            profileConnector: { current: async () => 'connected' }, launchFolderToOpen, navigateAfterLaunch, remoteConnectPhaseVersionRef: { current: 1 },
         });
         await openSavedProfile({ id: 'profile-c', protocol: 'dropbox' }, '/c/');
         expect(navigateAfterLaunch.mock.calls).toEqual([['/c/', 'dropbox', undefined]]);

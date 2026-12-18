@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchEntryAction, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchEntryStep, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -589,26 +589,49 @@ describe('launchPathShown', () => {
   });
 });
 
-describe('launchEntryAction', () => {
-  const files = [
-    { name: 'etc', is_dir: true },
-    { name: 'nagios.cfg', is_dir: false },
-  ];
+describe('launchEntryStep', () => {
+  const dir = { name: 'etc', path: '/usr/local/nagios/etc', is_dir: true, size: null, modified: null, permissions: null };
+  const file = { name: 'nagios.cfg', path: '/usr/local/nagios/nagios.cfg', is_dir: false, size: 1, modified: null, permissions: null };
+  const wait = { entry: 'etc', phase: 4, sessionId: 'S1', landing: '/usr/local/nagios' };
+  const view = { phase: 4, activeSessionId: 'S1', connected: true, busy: false, path: '/usr/local/nagios', files: [dir, file] };
 
-  it('enters a folder and selects a file in the link folder', () => {
-    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'etc')).toBe('enter');
-    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'nagios.cfg')).toBe('select');
+  it('enters a folder and selects a file where the launch landed', () => {
+    expect(launchEntryStep(wait, view)).toEqual({ kind: 'enter', file: dir });
+    expect(launchEntryStep({ ...wait, entry: 'nagios.cfg' }, view)).toEqual({ kind: 'select', file });
   });
 
   it('reads a trailing slash on either side as the same folder', () => {
-    expect(launchEntryAction({ path: '/usr/local/nagios/', files }, '/usr/local/nagios', 'etc')).toBe('enter');
-    expect(launchEntryAction({ path: '/', files }, '/', 'etc')).toBe('enter');
+    expect(launchEntryStep(wait, { ...view, path: '/usr/local/nagios/' }).kind).toBe('enter');
+    expect(launchEntryStep({ ...wait, landing: '/' }, { ...view, path: '/' }).kind).toBe('enter');
   });
 
-  it('does nothing off the link folder or for an entry the listing lacks', () => {
-    expect(launchEntryAction({ path: '/home/alice', files }, '/usr/local/nagios', 'etc')).toBeNull();
-    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'missing')).toBeNull();
-    expect(launchEntryAction({ path: '/usr/local/nagios', files }, '/usr/local/nagios', 'ETC')).toBeNull();
+  // Review r4971288062: a WebDAV root such as Nextcloud's lists `/` under
+  // its files root. The landing is the path the tab reported, so the entry
+  // is found there and entered by its listed path.
+  it('compares with the path the tab landed on, a prefixed WebDAV root included', () => {
+    const reports = { ...dir, name: 'Reports', path: '/remote.php/dav/files/u/Reports' };
+    const nextcloud = { ...view, path: '/remote.php/dav/files/u/', files: [reports] };
+    expect(launchEntryStep({ ...wait, entry: 'Reports', landing: '/remote.php/dav/files/u/' }, nextcloud)).toEqual({ kind: 'enter', file: reports });
+  });
+
+  // Review r4971288057: an overlay unlock lists nothing until its decrypted
+  // reload: the entry waits instead of being dropped on the empty list.
+  it('waits while the listing is not usable, then acts on the usable one', () => {
+    expect(launchEntryStep(wait, { ...view, busy: true, files: [] })).toEqual({ kind: 'wait' });
+    expect(launchEntryStep(wait, view).kind).toBe('enter');
+  });
+
+  // Review r4971288052 and r4971288070: another tab, a newer phase or a
+  // lost connection drops the entry, even when that listing would match.
+  it('drops on another tab, a newer phase, a lost connection, another folder or a missing entry', () => {
+    expect(launchEntryStep(wait, { ...view, activeSessionId: 'S2' })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, phase: 5 })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, connected: false })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep(wait, { ...view, path: '/home/alice' })).toEqual({ kind: 'drop' });
+    expect(launchEntryStep({ ...wait, entry: 'missing' }, view)).toEqual({ kind: 'drop' });
+    expect(launchEntryStep({ ...wait, entry: 'ETC' }, view)).toEqual({ kind: 'drop' });
+    // A drop wins over a wait: a tab that is gone waits for nothing.
+    expect(launchEntryStep(wait, { ...view, busy: true, activeSessionId: 'S2' })).toEqual({ kind: 'drop' });
   });
 });
 
@@ -632,26 +655,31 @@ describe('launchFolderToOpen', () => {
     const saved = body('openSavedProfile');
     expect(saved).toContain('if (await activateSavedSession(matched.id) !== true) return;');
     expect(saved).toContain('profileConnector.current(matched.id, scope)');
-    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*if \(folder\) await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\);\s*if \(folder && entry\) await enterLaunchEntry\(folder, entry, matched\.protocol, targetSessionId\);\s*$/);
+    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*(?:\/\/[^\n]*\n\s*)*const landingPhase = remoteConnectPhaseVersionRef\.current;\s*const landed = folder \? await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\) : null;\s*if \(entry && landed != null\) \{\s*await armLaunchEntry\(entry, matched\.protocol as ProviderType, landingPhase, \{/);
     const remote = body('openRemoteUrlSession');
     // The open tab reads the link's own path on a trusted launch: a link
     // with no folder carries none (open_request.rs) and leaves the tab where
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
-    expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*if \(reusedTabFolder && launchReady\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
     expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
     // #1534: a link path without a trailing slash opens its parent, then
     // enters the last segment (or selects it) on every way a launch lands:
     // the open tab, a fresh connect, and a sign-in profile.
     expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
-    expect(remote).toContain('if (reusedTabFolder && launchEntry) await enterLaunchEntry(reusedTabFolder, launchEntry, targetProtocol, existingSession.id, launchReady);');
-    expect(remote).toMatch(/\}\s*if \(launchEntry\) await enterLaunchEntry\(connectFolder, launchEntry, targetProtocol, undefined, launchReady\);\s*$/);
+    expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id }, launchReady);');
+    expect(remote).toMatch(/const connectPhase = remoteConnectPhaseVersionRef\.current;\s*const ownPhase = urlHandlerAnswer \? connectPhase : null;/);
+    expect(remote).toMatch(/if \(launchEntry\) await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{ isTarget: isLaunchSession \}, launchReady\);\s*$/);
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
-    const enter = body('enterLaunchEntry');
-    expect(enter).toContain('const action = launchEntryAction(listing, folder, entry);');
-    expect(enter).toContain("if (action === 'enter') await latestChangeRemoteDirectory(joinRemotePath(folder, entry), protocol);");
+    const arm = body('armLaunchEntry');
+    expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');
+    expect(arm).toContain('if (target.isTarget && !target.isTarget(session)) return;');
+    // The waiting entry is read again on every change of the listing state,
+    // the overlay unlock and its decrypted reload included.
+    expect(app).toContain('}, [launchEntryArmed, activeSessionId, isConnected, remoteListLoading, overlayDecrypting, pendingOverlayUnlock, currentRemotePath, remoteFiles, applyLaunchEntryWait]);');
+    expect(app).toContain('busy: remoteListLoading || overlayDecrypting || pendingOverlayUnlock !== null,');
     const connectStart = app.indexOf('const connectToFtpImpl = async');
     const normalizeAt = app.indexOf('effectiveParams = normalizeProviderConnectionParams', connectStart);
     const connectGate = app.slice(connectStart, normalizeAt);
@@ -677,7 +705,9 @@ describe('launchFolderToOpen', () => {
     expect(remote.match(/\.\.\.launchOptions/g)).toHaveLength(1);
     // Matched on the request with the endpoint the connect goes to (the
     // matched profile's when it supplies one), the branch and the region.
-    expect(remote).toMatch(/openSessionMatchesLaunch\(s\.connectionParams,\s*\(params\.options\?\.endpoint \?\? ''\) === \(req\.options\?\.endpoint \?\? ''\) \? req : \{ \.\.\.req, options: \{ \.\.\.req\.options, endpoint: params\.options\?\.endpoint \} \},\s*params\.options\?\.githubBranch, launchRegion \?\? undefined\)/);
+    expect(remote).toMatch(/const launchDestination = \(params\.options\?\.endpoint \?\? ''\) === \(req\.options\?\.endpoint \?\? ''\) \? req : \{ \.\.\.req, options: \{ \.\.\.req\.options, endpoint: params\.options\?\.endpoint \} \};\s*const isLaunchSession = \(s: FtpSession\) => !!s\.connectionParams\s*&& openSessionMatchesLaunch\(s\.connectionParams, launchDestination, params\.options\?\.githubBranch, launchRegion \?\? undefined\);/);
+    // The open tab and the launch's last segment use that one matcher.
+    expect(remote).toMatch(/const existingSession = reuseOpenTab\s*\? sessions\.find\(s => \(!urlHandlerAnswer \|\| !s\.connectionParams\?\.savedServerId \|\| s\.connectionParams\.savedServerId === urlHandlerAnswer\.profileId\)\s*&& isLaunchSession\(s\)\)/);
     expect(remote.indexOf('const existingSession')).toBeGreaterThan(remote.indexOf('matchedProfile = match;'));
     // A chain link has no password in the webview: no saved profile's secret stands in for it.
     expect(remote).toContain('if (!params.password && !req.options?.launchSecret) {');

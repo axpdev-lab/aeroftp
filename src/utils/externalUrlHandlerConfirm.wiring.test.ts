@@ -62,7 +62,7 @@ const baseContext = (overrides: Record<string, unknown> = {}) => ({
     loadSavedServerProfiles: async () => [], savedProfileMatchesLaunch, openSessionMatchesLaunch,
     savedPasswordStaysInRust: () => false, getCredentialWithRetry: vi.fn(async () => ''),
     switchSession: vi.fn(async () => true), launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(),
-    enterLaunchEntry: vi.fn(async () => {}),
+    armLaunchEntry: vi.fn(async () => {}),
     connectToFtp: vi.fn(async () => {}), launchStartFolder: (path?: string) => path || '/',
     openSignInUrlSession: vi.fn(async () => {}),
     enqueueExternalUrlConfirm: vi.fn(async () => answer()),
@@ -145,44 +145,54 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
 
     // #1534: `xdg-open sftp://alice@example.com/usr/local/nagios/etc` with a
     // tab already open on that server. The dialog showed the whole path; the
-    // tab moves to its parent, then enters `etc` (or selects it as a file).
-    it('a link path without a trailing slash enters its last segment, in an open tab and on a fresh connect', async () => {
+    // tab moves to its parent, then its last segment is armed on that tab.
+    it('a link path without a trailing slash arms its last segment, in an open tab and on a fresh connect', async () => {
         const link = req({ path: 'sftp://alice@example.com/usr/local/nagios/etc', folder: '/usr/local/nagios', name: 'etc', isDir: false, initialPath: '/usr/local/nagios', password: undefined });
         const profile = { id: 'p1', name: 'Production', protocol: 'sftp', host: 'example.com', port: 22, username: 'alice' };
         const tab = { id: 'S1', connectionParams: { protocol: 'sftp', server: 'example.com', port: 22, username: 'alice', savedServerId: 'p1' } };
         const confirmed = answer({ profileId: 'p1', folder: '/usr/local/nagios', entry: 'etc' });
         const calls: string[] = [];
-        const navigateAfterLaunch = vi.fn(async (path: string) => { calls.push(`navigate ${path}`); });
-        const enterLaunchEntry = vi.fn(async (folder: string, entry: string) => { calls.push(`enter ${folder} ${entry}`); });
+        const navigateAfterLaunch = vi.fn(async (path: string) => { calls.push(`navigate ${path}`); return path; });
+        const armLaunchEntry = vi.fn(async (entry: string, ..._rest: unknown[]) => { calls.push(`arm ${entry}`); });
         const connectToFtp = vi.fn(async () => { calls.push('connect'); });
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
-            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await open(link);
-        expect(calls).toEqual(['navigate /usr/local/nagios', 'enter /usr/local/nagios etc']);
-        expect(enterLaunchEntry).toHaveBeenCalledWith('/usr/local/nagios', 'etc', 'sftp', 'S1', expect.any(Function));
+        expect(calls).toEqual(['navigate /usr/local/nagios', 'arm etc']);
+        expect(armLaunchEntry).toHaveBeenCalledWith('etc', 'sftp', 1, { sessionId: 'S1' }, expect.any(Function));
 
-        // No open tab: the connect opens the parent, then the entry follows.
+        // A navigation that did not land (refused, superseded) arms nothing.
+        calls.length = 0;
+        navigateAfterLaunch.mockImplementationOnce(async (path: string) => { calls.push(`navigate ${path}`); return null as unknown as string; });
+        await open(link);
+        expect(calls).toEqual(['navigate /usr/local/nagios']);
+
+        // No open tab: the connect opens the parent, then the entry is armed
+        // on the connection that reaches the link's destination.
         calls.length = 0;
         const fresh = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
-            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+            enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await fresh(link);
-        expect(calls).toEqual(['connect', 'enter /usr/local/nagios etc']);
+        expect(calls).toEqual(['connect', 'arm etc']);
         expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/usr/local/nagios' }));
+        const target = armLaunchEntry.mock.calls[armLaunchEntry.mock.calls.length - 1][3] as { isTarget: (s: object) => boolean };
+        expect(target.isTarget(tab)).toBe(true);
+        expect(target.isTarget({ id: 'B', connectionParams: { protocol: 'sftp', server: 'other.example', port: 22, username: 'alice' } })).toBe(false);
 
         // A trusted launch (the command line) reads the entry from the link.
         calls.length = 0;
         const trusted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
-            navigateAfterLaunch, enterLaunchEntry, connectToFtp,
+            navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await trusted({ ...link, origin: 'commandLine' });
-        expect(calls).toEqual(['navigate /usr/local/nagios', 'enter /usr/local/nagios etc']);
+        expect(calls).toEqual(['navigate /usr/local/nagios', 'arm etc']);
 
-        // A folder link (trailing slash) enters nothing.
+        // A folder link (trailing slash) arms nothing.
         calls.length = 0;
         await trusted({ ...link, origin: 'commandLine', name: '', isDir: true, initialPath: '/usr/local/nagios/etc/' });
         expect(calls).toEqual(['navigate /usr/local/nagios/etc/']);

@@ -516,19 +516,45 @@ export const launchPathShown = (folder: string, entry: string | null): string =>
 const withoutTrailingSlash = (path: string): string =>
   path.length > 1 ? path.replace(/\/+$/, '') || '/' : path;
 
-/** What a launch does with its entry once the tab lists a folder: `enter`
- *  for a folder, `select` for a file, `null` when the tab is not on the
- *  link's folder (a failed connect, a navigation elsewhere) or the listing
- *  has no such entry. */
-export const launchEntryAction = (
-  listing: { path: string; files: ReadonlyArray<Pick<RemoteFile, 'name' | 'is_dir'>> },
-  folder: string,
-  entry: string,
-): 'enter' | 'select' | null => {
-  if (withoutTrailingSlash(listing.path) !== withoutTrailingSlash(folder)) return null;
-  const found = listing.files.find(f => f.name === entry);
-  if (!found) return null;
-  return found.is_dir ? 'enter' : 'select';
+/** The last segment of a link waiting for its folder's listing: armed once
+ *  the launch landed on that folder, in its own tab and connect phase.
+ *  `landing` is the path the tab reported there (a WebDAV root such as
+ *  `/remote.php/dav/files/u/` for a link's `/`), not the link's spelling. */
+export interface LaunchEntryWait {
+  entry: string;
+  phase: number;
+  sessionId: string;
+  landing: string;
+}
+
+/** The tab as it stands at each step of a waiting entry. `busy` holds while
+ *  its listing is not usable yet: a listing in flight, an overlay unlock
+ *  pending, or its decrypted reload. */
+export interface LaunchEntryView {
+  phase: number;
+  activeSessionId: string | null;
+  connected: boolean;
+  busy: boolean;
+  path: string;
+  files: ReadonlyArray<RemoteFile>;
+}
+
+export type LaunchEntryStep =
+  | { kind: 'wait' }
+  | { kind: 'drop' }
+  | { kind: 'enter' | 'select'; file: RemoteFile };
+
+/** What a waiting entry does now: it is dropped once its tab, its phase or
+ *  its connection is gone, waits while the listing is not usable, then is
+ *  entered (a folder) or selected (a file) in the folder it landed on, and
+ *  dropped when the tab is elsewhere or the entry is not listed. */
+export const launchEntryStep = (wait: LaunchEntryWait, view: LaunchEntryView): LaunchEntryStep => {
+  if (view.phase !== wait.phase || view.activeSessionId !== wait.sessionId || !view.connected) return { kind: 'drop' };
+  if (view.busy) return { kind: 'wait' };
+  if (withoutTrailingSlash(view.path) !== withoutTrailingSlash(wait.landing)) return { kind: 'drop' };
+  const file = view.files.find(f => f.name === wait.entry);
+  if (!file) return { kind: 'drop' };
+  return { kind: file.is_dir ? 'enter' : 'select', file };
 };
 
 /** The folder a fresh connect from a link opens on: the link's own path,
