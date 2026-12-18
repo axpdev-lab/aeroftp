@@ -1289,7 +1289,7 @@ fn validate_command_metadata_flags(
         return Err(AerorsyncError::new(
             AerorsyncErrorKind::NegotiationFailed,
             format!(
-                "effective rsync server flags negotiate o/g/D/A/X as {:?}, but the session codec requested {:?}",
+                "effective rsync server flags negotiate o/g/l/D/A/X as {:?}, but the session codec requested {:?} (an override must keep -l: the file-list codec reads symlink targets only with it)",
                 effective, requested
             ),
         ));
@@ -5765,7 +5765,27 @@ mod tests {
         let error = validate_command_metadata_flags(&spec, &args)
             .expect_err("inserting o/g/D into the product profile must fail before wire open");
         assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
-        assert!(error.detail.contains("o/g/D"));
+        assert!(error.detail.contains("o/g/l/D"));
+    }
+
+    /// CodeRabbit on #1645: the file-list codec now follows `-l` from the
+    /// argv actually sent, so a product override that drops it is refused
+    /// before wire open, and the refusal names `-l`.
+    #[test]
+    fn product_server_flag_override_cannot_drop_links() {
+        let spec = RemoteCommandSpec::upload("/remote/target.bin");
+        let mut args = spec.to_exec_request().args;
+        let bundle = args
+            .iter_mut()
+            .find(|arg| arg.starts_with('-') && !arg.starts_with("--"))
+            .expect("compact bundle");
+        let (short, rest) = bundle.split_once('.').expect("compact bundle with caps");
+        assert!(short.contains('l'), "the product bundle keeps -l: {bundle}");
+        *bundle = format!("{}.{rest}", short.replace('l', ""));
+        let error = validate_command_metadata_flags(&spec, &args)
+            .expect_err("dropping -l from the product profile must fail before wire open");
+        assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
+        assert!(error.detail.contains("must keep -l"), "{}", error.detail);
     }
 
     #[tokio::test]

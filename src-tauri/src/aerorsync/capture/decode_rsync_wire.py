@@ -8,8 +8,8 @@ every multiplex frame, and the application stream of each direction decoded
 field by field with its offset, so a wire-evidence document can quote bytes
 and their meaning instead of a description.
 
-Scope is the B0/C0 wire campaign (`12-multi-entry-wire-evidence.md`,
-`13-filters-and-flags-wire-evidence.md`): file-list entries, incremental
+Scope is the B0/C0 wire campaign (the captures under
+`artifacts_real/frozen/b0c0/`): file-list entries, incremental
 file-list segments, NDX values, filter lists, files-from, item flags and the
 per-file transfer framing without compression. It is an instrument, not a
 reimplementation: when it meets a byte it does not understand it stops and

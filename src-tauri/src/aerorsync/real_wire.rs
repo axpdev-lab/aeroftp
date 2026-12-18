@@ -258,7 +258,7 @@ pub enum RealWireError {
     /// nothing else. Decoding it as a full entry would read the index as
     /// the file size and desynchronise the rest of the list, so the codec
     /// refuses it by name. Hard links are not supported in this version
-    /// (`12-multi-entry-wire-evidence.md` §7).
+    /// (measured on the `p6-dl` and `p6-dl-noinc` captures).
     HardlinkUnsupported {
         path: String,
     },
@@ -1629,8 +1629,8 @@ impl FileListDecodeOptions {
 /// `flist.c::recv_file_entry` / `send_file_entry` in rsync 3.2.7, which
 /// start at zero and the empty name.
 ///
-/// Three facts measured on the wire (`12-multi-entry-wire-evidence.md`
-/// §2) fix the shape of this type:
+/// Three facts measured on the wire (the `p1-up` and `p1c-dl` captures)
+/// fix the shape of this type:
 ///
 /// - the reference is the previous entry **as sent**, not as sorted, so
 ///   the state follows the byte stream and never a sorted list;
@@ -1645,8 +1645,8 @@ impl FileListDecodeOptions {
 /// device major (what `XMIT_SAME_RDEV_MAJOR` stands for) only when a device
 /// number is on the wire. The
 /// product profile (`-ltp`) sets `XMIT_SAME_UID|XMIT_SAME_GID` on entries
-/// that carry no id at all (§8), so the bits alone never mean "an id
-/// exists".
+/// that carry no id at all (the `p7-*-product` captures), so the bits
+/// alone never mean "an id exists".
 ///
 /// Decoder and encoder each own one instance per direction. Nanoseconds
 /// are not part of it: rsync resets them to zero unless `XMIT_MOD_NSEC`
@@ -2695,8 +2695,8 @@ pub fn decode_file_list_entry(
 
     // --- 2.5 Hard-link follower ------------------------------------------
     // `flist.c::recv_file_entry` reads `first_hlink_ndx` right here, and a
-    // follower in the same segment ends at that index (§7 of the B0
-    // evidence). Reading on as if it were a full entry would take the
+    // follower in the same segment ends at that index (the `p6-dl`
+    // capture). Reading on as if it were a full entry would take the
     // index for the file size. A group leader (`XMIT_HLINK_FIRST`) is a
     // full entry and decodes as one; only followers are refused.
     if flags & XMIT_HLINKED != 0 && flags & XMIT_HLINK_FIRST == 0 {
@@ -2746,8 +2746,8 @@ pub fn decode_file_list_entry(
 
     // --- 7. uid (varint) + optional USER_NAME_FOLLOWS ----------------------
     // Keyed on `-o` first and on the bit second: without `-o` the product
-    // profile still sets XMIT_SAME_UID and no uid travels (§8 of the B0
-    // evidence). With `-o` and the bit set the uid is the previous one.
+    // profile still sets XMIT_SAME_UID and no uid travels (the
+    // `p7-*-product` captures). With `-o` and the bit set the uid is the previous one.
     let (uid, uid_name) = if !options.preserve_uid {
         (None, None)
     } else if flags & XMIT_SAME_UID != 0 {
@@ -3207,7 +3207,12 @@ pub fn resolve_xattr_datum_section(
 /// below). A SAME_MODE / SAME_TIME / SAME_UID / SAME_GID flag whose value
 /// differs from `state` is a caller bug and panics: the peer would silently apply
 /// the previous entry's value, which is metadata loss. A `None` uid or gid
-/// under its SAME flag means "inherit" and passes. The entry then becomes
+/// under its SAME flag means "inherit" and passes. A hard-link follower
+/// (`XMIT_HLINKED` without `XMIT_HLINK_FIRST`) is a caller bug too and
+/// panics before any byte is written or `state` moves: its body on the wire
+/// is a `first_hlink_ndx`, which this codec does not write, and a full
+/// entry in its place would make the receiver read the file size as that
+/// index. Group leaders are full entries and encode. The entry then becomes
 /// the new `state`, exactly as on the decoding side.
 pub fn encode_file_list_entry(
     entry: &FileListEntry,
@@ -3225,6 +3230,12 @@ pub fn encode_file_list_entry(
         entry.path.len() < MAXPATHLEN,
         "entry path of {} bytes reaches MAXPATHLEN {MAXPATHLEN}",
         entry.path.len()
+    );
+    assert!(
+        entry.flags & XMIT_HLINKED == 0 || entry.flags & XMIT_HLINK_FIRST != 0,
+        "entry {:?} is a hard-link follower (XMIT_HLINKED without XMIT_HLINK_FIRST): \
+         hard links are not supported in this version",
+        entry.path_lossy()
     );
 
     if entry.flags & XMIT_SAME_MODE != 0 {
@@ -3564,8 +3575,7 @@ pub fn encode_file_list_terminator(options: &FileListDecodeOptions, io_error: i3
 //
 // Without incremental recursion the file-list entries carry bare ids and
 // the names follow the list, one list per preserved id kind
-// (`uidlist.c::send_id_lists`). Measured on `p2-dl-noinc`
-// (`12-multi-entry-wire-evidence.md` §8):
+// (`uidlist.c::send_id_lists`). Measured on `p2-dl-noinc`:
 //
 //   83 ea 08 "testuser"   id 1002, name length, name
 //   00 04 "root"          end (varint 0), then with CF_ID0_NAMES the name of id 0
@@ -3680,13 +3690,14 @@ pub fn encode_id_list(list: &IdNameList, id0_names: bool) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 // B1: streaming file-list decoder.
 //
-// Measured on `p8-dl` (`12-multi-entry-wire-evidence.md` §9): one
+// Measured on `p8-dl`: one
 // directory of 50,000 files is ONE segment of 2,546,687 bytes spread over
 // MSG_DATA frames of up to 65,532 bytes. A decoder that buffers the whole
 // list before looking at it needs a ceiling on the list, and any ceiling
 // small enough to protect memory rejects a legitimate directory. This one
-// holds at most one incomplete entry plus the last chunk fed, and bounds
-// the entry, not the list.
+// holds at most one incomplete entry plus the last chunk fed, as long as
+// the caller drains every decoded entry before feeding the next chunk, and
+// bounds the entry, not the list.
 // ---------------------------------------------------------------------------
 
 /// Ceiling on the bytes one file-list entry may occupy before it is
@@ -3722,7 +3733,7 @@ pub const MAX_FILE_LIST_ENTRY_BYTES: usize = 512 * 1024;
 /// True when `err` only means "the entry is not complete yet". A
 /// structurally impossible value is never in this set, so it fails at
 /// once instead of waiting for bytes that cannot fix it.
-fn is_incomplete_entry(err: &RealWireError) -> bool {
+pub(crate) fn is_incomplete_entry(err: &RealWireError) -> bool {
     match err {
         RealWireError::TruncatedBuffer { .. } => true,
         RealWireError::InvalidNameLen {
@@ -3733,14 +3744,59 @@ fn is_incomplete_entry(err: &RealWireError) -> bool {
     }
 }
 
+/// The fewest bytes the entry at the start of the buffer can take, read
+/// from an attempt on `buffered` bytes that stopped short with `err`. Every
+/// truncation names the bytes a field still needs (`needed`, or the
+/// declared length of a name) counted from where its own `available` bytes
+/// start, and those reach the end of the buffer, so the field ends at
+/// `buffered - available + needed`. The entry cannot end before that field,
+/// so a new attempt with fewer bytes would stop at the same place. The
+/// result is always more than `buffered`.
+pub(crate) fn incomplete_entry_needs(err: &RealWireError, buffered: usize) -> usize {
+    let bound = match err {
+        RealWireError::TruncatedBuffer {
+            needed, available, ..
+        } => buffered.saturating_sub(*available) + needed,
+        RealWireError::InvalidNameLen {
+            declared,
+            available,
+        } => buffered.saturating_sub(*available) + declared,
+        _ => 0,
+    };
+    bound.max(buffered + 1)
+}
+
+/// Longest end-of-list marker: the flags (one varint byte, or the classic
+/// two-byte short `XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`), then the
+/// I/O error as a varint of at most five bytes.
+const MAX_FILE_LIST_TERMINATOR_BYTES: usize = 2 + 5;
+
+/// Whether `buf`, an incomplete start of the next item, can still be an
+/// end-of-list marker. A classic marker without an I/O error is the single
+/// byte `00`, never incomplete; with one it starts `04 10`.
+fn may_be_file_list_terminator(buf: &[u8], options: &FileListDecodeOptions) -> bool {
+    if buf.len() > MAX_FILE_LIST_TERMINATOR_BYTES {
+        return false;
+    }
+    if options.xfer_flags_as_varint {
+        return buf.first().is_none_or(|&b| b == 0);
+    }
+    let marker = (XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST).to_le_bytes();
+    buf.iter().take(2).zip(marker.iter()).all(|(a, b)| a == b)
+}
+
 /// Decode one file list entry by entry from bytes that arrive in chunks
 /// of any size (for example `MSG_DATA` payloads, whose boundaries are
-/// arbitrary: §9 of the B0 evidence).
+/// arbitrary, as the `p8-dl` capture shows).
 ///
 /// Memory is bounded by one incomplete entry, at most
 /// [`MAX_FILE_LIST_ENTRY_BYTES`] (or the caller's
 /// [`FileListStreamDecoder::with_max_entry_bytes`]), plus the chunk being
-/// fed; the number of entries by the caller's `max_entries`. Decoded entries are handed out
+/// fed, provided the caller drains [`FileListStreamDecoder::next_outcome`]
+/// until it returns `Ok(None)` before each feed: `feed` checks no limit and
+/// keeps every byte it is given until an entry consumes it, so complete
+/// entries fed together are all held until they are polled. The number of
+/// entries is bounded by the caller's `max_entries`. Decoded entries are handed out
 /// one at a time and never kept.
 ///
 /// The decoder covers one list, up to and including its end-of-list
@@ -3757,6 +3813,11 @@ pub struct FileListStreamDecoder {
     max_entry_bytes: usize,
     entries: usize,
     finished: bool,
+    /// Buffered bytes the next attempt needs, from the last attempt that
+    /// stopped short (see [`incomplete_entry_needs`]); 0 when none did.
+    resume_at: usize,
+    #[cfg(test)]
+    attempts: usize,
 }
 
 impl FileListStreamDecoder {
@@ -3777,6 +3838,9 @@ impl FileListStreamDecoder {
             max_entry_bytes: MAX_FILE_LIST_ENTRY_BYTES,
             entries: 0,
             finished: false,
+            resume_at: 0,
+            #[cfg(test)]
+            attempts: 0,
         }
     }
 
@@ -3787,7 +3851,10 @@ impl FileListStreamDecoder {
         self
     }
 
-    /// Append the next chunk of the application stream.
+    /// Append the next chunk of the application stream. The chunk is kept
+    /// until decoded, so drain [`Self::next_outcome`] until it returns
+    /// `Ok(None)` before feeding more to keep the memory bound in the type
+    /// docs.
     pub fn feed(&mut self, chunk: &[u8]) {
         if self.start > 0 {
             self.pending.drain(..self.start);
@@ -3801,11 +3868,40 @@ impl FileListStreamDecoder {
         self.pending.len() - self.start
     }
 
-    /// Bytes physically held, consumed ones not yet compacted included:
-    /// what the memory bound is about, as opposed to [`Self::buffered`].
+    /// Length of the bytes held, consumed ones not yet compacted included,
+    /// as opposed to [`Self::buffered`]. It is the buffer's length, not its
+    /// allocated capacity: after a growth the allocation can be up to twice
+    /// as large, so a bound on this value pins that consumed bytes are
+    /// released, not the size of the allocation.
     #[cfg(test)]
     pub(crate) fn retained(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Decode attempts made so far, the ones that stopped short included.
+    #[cfg(test)]
+    pub(crate) fn decode_attempts(&self) -> usize {
+        self.attempts
+    }
+
+    /// Refuse an incomplete start that has outgrown the per-entry ceiling.
+    /// A possible end-of-list marker is measured against the longest marker
+    /// instead, so a marker split across chunks is accepted exactly as a
+    /// whole one is, whatever ceiling the caller set.
+    fn check_incomplete_ceiling(&self) -> Result<(), RealWireError> {
+        let buffered = self.buffered();
+        let ceiling = if may_be_file_list_terminator(&self.pending[self.start..], &self.options) {
+            self.max_entry_bytes.max(MAX_FILE_LIST_TERMINATOR_BYTES)
+        } else {
+            self.max_entry_bytes
+        };
+        if buffered > ceiling {
+            return Err(RealWireError::FileListEntryTooLarge {
+                limit: self.max_entry_bytes,
+                buffered,
+            });
+        }
+        Ok(())
     }
 
     /// Entries decoded so far, the end-of-list marker excluded.
@@ -3824,6 +3920,18 @@ impl FileListStreamDecoder {
     pub fn next_outcome(&mut self) -> Result<Option<FileListDecodeOutcome>, RealWireError> {
         if self.finished {
             return Ok(None);
+        }
+        // The last attempt showed how many bytes the entry needs at least:
+        // with fewer, a new attempt would stop at the same field. Waiting
+        // for them keeps a stream fed in small chunks from parsing the
+        // same entry again for every chunk, which is quadratic in its size.
+        if self.buffered() < self.resume_at {
+            self.check_incomplete_ceiling()?;
+            return Ok(None);
+        }
+        #[cfg(test)]
+        {
+            self.attempts += 1;
         }
         let buf = &self.pending[self.start..];
         // Decoded against a copy of the state: an entry refused by a limit
@@ -3853,16 +3961,12 @@ impl FileListStreamDecoder {
                 }
                 self.start += consumed;
                 self.state = next;
+                self.resume_at = 0;
                 Ok(Some(outcome))
             }
             Err(err) if is_incomplete_entry(&err) => {
-                let buffered = self.buffered();
-                if buffered > self.max_entry_bytes {
-                    return Err(RealWireError::FileListEntryTooLarge {
-                        limit: self.max_entry_bytes,
-                        buffered,
-                    });
-                }
+                self.check_incomplete_ceiling()?;
+                self.resume_at = incomplete_entry_needs(&err, self.buffered());
                 Ok(None)
             }
             Err(err) => Err(err),
