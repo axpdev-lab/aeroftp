@@ -2661,9 +2661,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             preserve_specials: self.effective_metadata.preserve_devices,
             safe_file_list: self.compat_flags & CF_SAFE_FLIST != 0,
             // The product writes UTF-8 names only: the codec refuses any
-            // other path or symlink target at the field, so a connection
-            // lost later in the entry cannot turn that hard refusal into a
-            // truncation the fallback would retry.
+            // other path or symlink target at the field, on a received
+            // entry (so a connection lost later in the entry cannot turn
+            // that hard refusal into a truncation the fallback would retry)
+            // and on an entry about to be sent, before a byte of it.
             require_utf8_names: true,
         }
     }
@@ -8441,6 +8442,55 @@ mod tests {
                 assert_only_the_client_preamble(&written, &label);
                 assert!(!d.committed(), "{label}");
             }
+        }
+    }
+
+    /// CodeRabbit on #1645 (612caf320): `require_utf8_names` was enforced on
+    /// decode only, so a caller's entry with a non-UTF-8 path or symlink
+    /// target reached the stream. Both are now refused as `InvalidFrame`
+    /// with only the client preamble written and nothing committed.
+    #[tokio::test]
+    async fn driver_upload_refuses_a_non_utf8_name_before_sending_it() {
+        for case in ["path", "symlink target"] {
+            let transport = mock_transport_with_raw_inbound(canonical_server_preamble_bytes());
+            let outbound = transport.last_raw_outbound.clone();
+            let mut d = make_driver(transport);
+            let mut sink = CollectingSink::default();
+            let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+            let err = if case == "path" {
+                let entry = FileListEntry {
+                    path: b"caf\xe9.bin".to_vec(),
+                    ..sample_file_list_entry("unused")
+                };
+                d.drive_upload(spec, entry, &[], &MockSigAdapter::default(), &mut sink)
+                    .await
+            } else {
+                let entry = FileListEntry {
+                    path: b"link".to_vec(),
+                    mode: 0o120_777,
+                    checksum: Vec::new(),
+                    symlink_target: Some(b"t\xff".to_vec()),
+                    ..sample_file_list_entry("unused")
+                };
+                d.drive_upload_symlink(spec, entry, &mut sink).await
+            }
+            .expect_err(case);
+            let written = outbound
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("raw stream opened")
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                err.kind,
+                AerorsyncErrorKind::InvalidFrame,
+                "{case}: {err:?}"
+            );
+            assert!(err.detail.contains("non-UTF8"), "{case}: {err:?}");
+            assert_only_the_client_preamble(&written, case);
+            assert!(!d.committed(), "{case}");
         }
     }
 
