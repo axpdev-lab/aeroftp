@@ -65,6 +65,24 @@ test('dpiAwareness without its 2016 namespace fails', () => {
   assert.deepEqual(checkExecutableText(exe(body)), ['embedded manifest lacks dpiAwareness PerMonitorV2']);
 });
 
+test('an attribute that only ends in xmlns is not a namespace declaration', () => {
+  for (const attr of ['data-xmlns', 'xxmlns', 'xmlns:ws']) {
+    const body = edit(
+      '<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">',
+      `<dpiAwareness ${attr}="http://schemas.microsoft.com/SMI/2016/WindowsSettings">`,
+    );
+    assert.deepEqual(checkExecutableText(exe(body)), ['embedded manifest lacks dpiAwareness PerMonitorV2'], attr);
+  }
+});
+
+test('a namespace declared with single quotes is read', () => {
+  const body = edit(
+    '<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">',
+    "<dpiAwareness xmlns='http://schemas.microsoft.com/SMI/2016/WindowsSettings'>",
+  );
+  assert.deepEqual(checkExecutableText(exe(body)), []);
+});
+
 test('dpiAware without its 2005 namespace fails', () => {
   const body = edit('<dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">', '<dpiAware>');
   assert.deepEqual(checkExecutableText(exe(body)), ['embedded manifest lacks dpiAware true/pm']);

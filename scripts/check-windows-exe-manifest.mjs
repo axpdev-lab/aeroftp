@@ -29,9 +29,16 @@ import { pathToFileURL } from 'node:url';
 const NS_2005 = 'http://schemas.microsoft.com/SMI/2005/WindowsSettings';
 const NS_2016 = 'http://schemas.microsoft.com/SMI/2016/WindowsSettings';
 
+// The default-namespace declaration of one start tag: a whole xmlns
+// attribute, not one that only ends in xmlns (data-xmlns) or a prefixed one.
+const defaultNamespace = (attrs) => {
+  const m = /(?:^|\s)xmlns\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
+  return m ? (m[1] ?? m[2]) : undefined;
+};
+
 const elements = (markup, name) =>
   [...markup.matchAll(new RegExp(`<${name}\\b([^>]*)>([^<]*)</${name}\\s*>`, 'g'))].map(
-    ([, attrs, value]) => ({ ns: /\bxmlns\s*=\s*"([^"]*)"/.exec(attrs)?.[1], value: value.trim() }),
+    ([, attrs, value]) => ({ ns: defaultNamespace(attrs), value: value.trim() }),
   );
 
 const checks = [
