@@ -6384,9 +6384,10 @@ mod tests {
     /// the unit suite could not catch this. Production uploads use
     /// `build_source_entry` and were never affected.
     ///
-    /// Flags mirror `build_source_entry` minus the USER/GROUP_NAME_FOLLOWS
-    /// pair: explicit mtime (+nsec) and mode on the wire, numeric
-    /// uid/gid varints (the harness user is uid 1000).
+    /// Flags and fields mirror `build_source_entry` for the product upload
+    /// session (`RemoteCommandSpec::upload`, no `-o`/`-g`): explicit mtime
+    /// (+nsec) and mode on the wire, no uid or gid, which that session
+    /// does not send and the encoder refuses to drop in silence.
     fn live_file_list_entry(path: &str) -> FileListEntry {
         const XMIT_MOD_NSEC: u32 = 1 << 13;
         let mtime = std::time::SystemTime::now()
@@ -6400,9 +6401,9 @@ mod tests {
             mtime,
             mtime_nsec: Some(0),
             mode: 0o100_644,
-            uid: Some(1000),
+            uid: None,
             uid_name: None,
-            gid: Some(1000),
+            gid: None,
             gid_name: None,
             checksum: vec![0xAA; 16],
             symlink_target: None,
