@@ -2526,6 +2526,18 @@ fn benchmark_redact_text_keeps_user_paths_and_plain_text() {
 /// A URL whose host is an address, or whose path carries a token, went
 /// partly in clear: the address or token placeholder stopped the URL match at
 /// its `<` and the path, id and signed query stayed (#368, Onda review).
+/// A URL in single quotes loses the URL, not the quotes nor the text after
+/// them; plain quoted words are left as they are.
+#[test]
+fn benchmark_redaction_keeps_the_quotes_around_a_url() {
+    assert_eq!(
+        benchmark_redact_text(
+            "GET 'https://example.test/a?sig=SYNTH77' failed, scope 'files.read'"
+        ),
+        "GET '<redacted-url>' failed, scope 'files.read'"
+    );
+}
+
 #[test]
 fn benchmark_redaction_takes_urls_whole_whatever_they_carry() {
     let urls = [
@@ -2535,6 +2547,11 @@ fn benchmark_redaction_takes_urls_whole_whatever_they_carry() {
         "https://example.test/ghp_abcdefghijklmnopqrstuvwxyz0123456789/FILE42?sig=SYNTH77",
         "https://example.test/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SYNTHSIG/FILE42?sig=SYNTH77",
         "webdavs://user@example.test/FILE42?sig=SYNTH77",
+        // An apostrophe is valid in a path; the signed query after it went
+        // in clear (CodeRabbit CLI on #1745).
+        "https://example.test/it's/FILE42?sig=SYNTH77",
+        "'https://example.test/it's/FILE42?sig=SYNTH77'",
+        "'https://example.test/it's/FILE42?sig=SYNTH77",
     ];
     for url in urls {
         let text = format!("upload failed: error sending request for url ({url}): closed");

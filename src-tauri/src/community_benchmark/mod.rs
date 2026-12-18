@@ -887,9 +887,11 @@ fn trash_kept_note(path: &str, reason: &str) -> String {
 
 // ── Sanitization ──────────────────────────────────────────────────────
 
-/// A URL with its scheme, up to the first space, quote, angle bracket or
-/// backslash: the host, the path, the query and an IPv6 host in brackets.
-const BENCHMARK_URL_PATTERN: &str = r#"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"'<>\\]+"#;
+/// A URL with its scheme, up to the first space, double quote, angle bracket
+/// or backslash: the host, the path, the query and an IPv6 host in brackets.
+/// An apostrophe is part of it, as a path may hold one (`it's`); a URL
+/// quoted in single quotes keeps its closing quote, see [`redact_urls`].
+const BENCHMARK_URL_PATTERN: &str = r#"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"<>\\]+"#;
 
 /// Pattern table reused by both [`benchmark_sanitize`] (replacement pass) and
 /// [`benchmark_sanitization_sweep`] (assertion pass).
@@ -1041,12 +1043,35 @@ pub(crate) fn redact_ipv6(text: &str) -> String {
 }
 
 /// Every URL in `text` replaced by `<redacted-url>`, whole: host, path,
-/// query.
+/// query, an apostrophe in any of them included. A URL written in single
+/// quotes (`'https://host/x'`) keeps its closing quote and what follows it.
 fn redact_urls(text: String) -> String {
-    match regex::Regex::new(BENCHMARK_URL_PATTERN) {
-        Ok(re) => re.replace_all(&text, "<redacted-url>").into_owned(),
-        Err(_) => text,
+    let Ok(re) = regex::Regex::new(BENCHMARK_URL_PATTERN) else {
+        return text;
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in re.find_iter(&text) {
+        let quoted = text[..found.start()].ends_with('\'');
+        // The closing quote ends the URL only when nothing but punctuation
+        // follows it: an unbalanced quote never lets the query through.
+        let end = match found.as_str().rfind('\'') {
+            Some(quote)
+                if quoted
+                    && found.as_str()[quote + 1..]
+                        .chars()
+                        .all(|c| ").,;:!?]".contains(c)) =>
+            {
+                found.start() + quote
+            }
+            _ => found.end(),
+        };
+        out.push_str(&text[last..found.start()]);
+        out.push_str("<redacted-url>");
+        last = end;
     }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// Replacement pass: substitutes any PII match with a fixed placeholder so
