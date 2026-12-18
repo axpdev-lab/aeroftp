@@ -2,6 +2,8 @@
 
 The people behind AeroFTP and what each of them looks after. Not everyone on the team is a maintainer: the roles are listed as they are.
 
+How decisions are made, how changes and releases land, and what each role can do in the repository are described in [GOVERNANCE.md](GOVERNANCE.md).
+
 **A.P.** ([@axpnet](https://github.com/axpnet)) - Founder, developer, maintainer, co-designer
 
 Architecture, the Rust backend, the React frontend, the CLI and TUI, releases, and everything not listed below. AeroFTP began as a personal tool in 2024 and is still built and maintained by one person, with AI assistance that is documented openly in [AI-TRANSPARENCY.md](AI-TRANSPARENCY.md).

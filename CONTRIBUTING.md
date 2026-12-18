@@ -8,6 +8,10 @@ First off, thank you for considering contributing to AeroFTP!
 
 Be respectful, inclusive, and professional. We're here to build great software together.
 
+## Governance
+
+How decisions are made, who reviews and merges, and how releases are cut are described in [GOVERNANCE.md](GOVERNANCE.md).
+
 ## How Can I Contribute?
 
 ### Reporting Bugs
