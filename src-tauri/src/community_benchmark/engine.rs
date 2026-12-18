@@ -459,18 +459,28 @@ pub async fn run(
     } else {
         match until_stopped(&stop, provider.mkdir(&bench_base)).await {
             None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {}
+            // The connection failed or the destination changed: nothing says
+            // where a write would land now, so the run writes nothing more.
+            Some(Err(first)) if benchmark_transport_error(&first) => {
+                stopper.abort();
+                let _ = bounded(provider.disconnect()).await;
+                return Err(format!(
+                    "benchmark cannot create its base folder '{bench_base}': {first}. Nothing was written; run it again once the server answers."
+                ));
+            }
             Some(Err(first)) => {
                 // The folder the base sits in may be missing: a start folder
                 // that does not exist on the server, which Koofr answers by
                 // opening at its root (#368). Only a parent the server says
-                // is absent is created, never on a refusal, a dropped
-                // connection or an answer that leaves it uncertain; each
+                // is absent is created: the mkdir answered "not found" or
+                // "parent missing", and the parent's own check says so too;
+                // never on a refusal or an answer that leaves it uncertain; each
                 // folder the run makes is recorded, so it is removed at the
                 // end once empty instead of staying on the user's drive.
                 let ladder = benchmark_mkdir_ladder(&bench_base);
                 let parents = &ladder[..ladder.len().saturating_sub(1)];
                 let parent_missing = match parents.last() {
-                    Some(parent) if !benchmark_refusal_not_absence(&first) => matches!(
+                    Some(parent) if benchmark_parent_missing_error(&first) => matches!(
                         until_stopped(&stop, provider.exists(parent)).await,
                         Some(Ok(false))
                     ),
@@ -1278,7 +1288,7 @@ async fn purge_from_trash(
         notes.push(trash_kept_note(path, reason));
         return;
     }
-    match bounded(provider.delete_permanent(path)).await {
+    match bounded(provider.delete_permanent_dir_with_identity(path, None)).await {
         Some(outcome) => {
             if note_trash_purge(path, outcome, errors, notes) {
                 observer.event(BenchmarkEvent::TrashPurged { path });
@@ -1311,7 +1321,7 @@ async fn remove_and_purge(
     let live = provider.purges_live_path();
     let mut live_purge_failed = false;
     if live {
-        match bounded(provider.delete_permanent(path)).await {
+        match bounded(provider.delete_permanent_dir_with_identity(path, None)).await {
             Some(Ok(true)) => {
                 observer.event(BenchmarkEvent::TrashPurged { path });
                 return Some(Ok(()));
@@ -1383,7 +1393,7 @@ pub(super) async fn remove_empty_folder(
     // `Err` is a capture that failed, timed out or answered for another
     // number of paths: it must not pass for a provider with no identity.
     let identity: Result<Option<String>, String> =
-        match bounded(provider.capture_trash_identities(&[dir.to_string()])).await {
+        match bounded(provider.capture_dir_trash_identities(&[dir.to_string()])).await {
             Some(mut captured) if captured.len() == 1 => match captured.pop() {
                 Some(Ok(identity)) => Ok(identity),
                 Some(Err(e)) => Err(e.to_string()),
@@ -1421,9 +1431,9 @@ pub(super) async fn remove_empty_folder(
         return true;
     }
     let outcome = match identity {
-        Ok(Some(id)) => bounded(provider.delete_permanent_with_identity(dir, Some(&id))).await,
+        Ok(Some(id)) => bounded(provider.delete_permanent_dir_with_identity(dir, Some(&id))).await,
         Ok(None) if owned_name && !provider.purges_live_path() => {
-            bounded(provider.delete_permanent(dir)).await
+            bounded(provider.delete_permanent_dir_with_identity(dir, None)).await
         }
         // No identity to tell this folder from another of the same name in
         // the trash: a purge by path could take the wrong one.
@@ -1502,16 +1512,27 @@ async fn mkdir_scratch(
     provider.mkdir(test_root).await
 }
 
-/// Whether a refused mkdir says something other than "the parent is
-/// missing": a refusal, a login or a connection problem. Then the run does
-/// not create the folders above the base, whatever their state.
-fn benchmark_refusal_not_absence(error: &ProviderError) -> bool {
+/// Whether a refused mkdir can mean "the parent is missing": a not-found
+/// answer (Koofr's API) or an invalid path (WebDAV's 409, normalized). Only
+/// then are the folders above the base checked and created.
+fn benchmark_parent_missing_error(error: &ProviderError) -> bool {
     matches!(
         error,
-        ProviderError::PermissionDenied(_)
-            | ProviderError::AuthenticationFailed(_)
-            | ProviderError::ConnectionFailed(_)
+        ProviderError::NotFound(_) | ProviderError::InvalidPath(_)
+    )
+}
+
+/// Whether a refused mkdir is a connection failure or a changed
+/// destination rather than an answer about the folder.
+fn benchmark_transport_error(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ConnectionFailed(_)
+            | ProviderError::ConnectionLost(_)
+            | ProviderError::NetworkError(_)
+            | ProviderError::Timeout
             | ProviderError::NotConnected
+            | ProviderError::TargetChanged
     )
 }
 

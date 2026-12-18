@@ -705,6 +705,18 @@ mod engine_runs {
         list_missing_not_found: bool,
         /// Every trash identity capture fails.
         fail_capture: bool,
+        /// A removed folder goes to `trash`, as on a cloud with a bin.
+        has_trash: bool,
+        /// What the trash holds, by the path each item had.
+        trash: BTreeSet<String>,
+        /// Identities are captured (`id:<path>`) and a purge with one
+        /// takes only the item it names.
+        with_ids: bool,
+        /// Every path a purge was asked for, in order.
+        purges: Vec<String>,
+        /// The first mkdir of this folder fails with a transport error
+        /// (`network` or `timeout`), as a connection that dropped.
+        transport_error_once: Option<(String, &'static str)>,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -832,7 +844,22 @@ mod engine_runs {
                 return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
             }
             if self.0.lock().unwrap().fail_mkdir_of.as_deref() == Some(p) {
-                return Err(ProviderError::ServerError("Folder not found".into()));
+                return Err(ProviderError::NotFound("Folder not found".into()));
+            }
+            let transport = {
+                let mut r = self.0.lock().unwrap();
+                match r.transport_error_once.take() {
+                    Some((dir, kind)) if dir == p => Some(kind),
+                    other => {
+                        r.transport_error_once = other;
+                        None
+                    }
+                }
+            };
+            match transport {
+                Some("timeout") => return Err(ProviderError::Timeout),
+                Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
+                None => {}
             }
             let hang = self
                 .0
@@ -884,11 +911,17 @@ mod engine_runs {
             }
             r.rmdirs.push(p.into());
             r.dirs.remove(p);
+            if r.has_trash {
+                r.trash.insert(p.into());
+            }
             Ok(())
         }
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
             let mut r = self.0.lock().unwrap();
             r.recursive_removals.push(p.into());
+            if r.has_trash {
+                r.trash.insert(p.into());
+            }
             r.files.retain(|q, _| !under(q, p));
             r.dirs.retain(|q| q != p && !under(q, p));
             Ok(())
@@ -932,17 +965,39 @@ mod engine_runs {
             &mut self,
             paths: &[String],
         ) -> Vec<Result<Option<String>, ProviderError>> {
-            let fail = self.0.lock().unwrap().fail_capture;
+            let (fail, ids) = {
+                let r = self.0.lock().unwrap();
+                (r.fail_capture, r.with_ids)
+            };
             paths
                 .iter()
-                .map(|_| {
+                .map(|p| {
                     if fail {
                         Err(ProviderError::ConnectionFailed("connection reset".into()))
+                    } else if ids {
+                        Ok(Some(format!("id:{p}")))
                     } else {
                         Ok(None)
                     }
                 })
                 .collect()
+        }
+        async fn delete_permanent(&mut self, p: &str) -> Result<bool, ProviderError> {
+            let mut r = self.0.lock().unwrap();
+            r.purges.push(p.into());
+            Ok(r.trash.remove(p))
+        }
+        async fn delete_permanent_with_identity(
+            &mut self,
+            p: &str,
+            identity: Option<&str>,
+        ) -> Result<bool, ProviderError> {
+            let mut r = self.0.lock().unwrap();
+            r.purges.push(p.into());
+            if r.with_ids && identity != Some(format!("id:{p}").as_str()) {
+                return Ok(false);
+            }
+            Ok(r.trash.remove(p))
         }
     }
 
@@ -1356,6 +1411,130 @@ mod engine_runs {
             "{errors:?} {notes:?}"
         );
         assert!(!state.lock().unwrap().dirs.contains("/data/aeroftp-bench"));
+    }
+
+    /// rclone-crypt keys in `off` mode with a `.bin` suffix: a folder keeps
+    /// its name on the wire and a file gets `.bin`.
+    fn off_mode_overlay(state: &Arc<Mutex<Remote>>) -> Box<dyn StorageProvider> {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
+        let (name_key, data_key, name_tweak) =
+            rclone_crypt::derive_keys_with_tweak("overlay-pass", "overlay-salt").unwrap();
+        let keys = OverlayKeys::Rclone(RcloneCryptKeys {
+            name_key,
+            data_key,
+            name_tweak,
+            filename_encryption: FilenameEncryption::Off,
+            off_suffix: ".bin".into(),
+            directory_name_encryption: false,
+        });
+        Box::new(CryptOverlayProvider::new(
+            Box::new(MemRemote(state.clone())),
+            keys,
+            "/",
+        ))
+    }
+
+    /// Onda R3 on #1745: behind rclone-crypt `off` with a `.bin` suffix the
+    /// base `aeroftp-bench` and a file `aeroftp-bench.bin` are two names on
+    /// the wire, and the generic purge tries the file first. An old
+    /// `aeroftp-bench.bin` in the trash stays; only the folder is purged,
+    /// with and without a captured identity.
+    #[tokio::test]
+    async fn a_folder_purge_behind_an_overlay_never_takes_a_file_of_its_name() {
+        for with_ids in [false, true] {
+            let state = Arc::new(Mutex::new(Remote::default()));
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = with_ids;
+                r.dirs
+                    .extend(["/data".to_string(), "/data/aeroftp-bench".to_string()]);
+                r.trash.insert("/data/aeroftp-bench.bin".into());
+            }
+            let mut overlay = off_mode_overlay(&state);
+            let (mut errors, mut notes) = (Vec::new(), Vec::new());
+            let gone = super::super::engine::remove_empty_folder(
+                &mut overlay,
+                "/data/aeroftp-bench",
+                true,
+                &mut errors,
+                &mut notes,
+                &Silent,
+            )
+            .await;
+            assert!(gone, "{with_ids}: {errors:?}");
+            let r = state.lock().unwrap();
+            assert_eq!(r.purges, vec!["/data/aeroftp-bench"], "ids {with_ids}");
+            assert_eq!(
+                r.trash,
+                BTreeSet::from(["/data/aeroftp-bench.bin".to_string()]),
+                "ids {with_ids}"
+            );
+        }
+    }
+
+    /// Onda R3 on #1745: the run folder too is purged in its folder form
+    /// behind an `off`-mode overlay, never as `<run folder>.bin`.
+    #[tokio::test]
+    async fn a_run_behind_an_overlay_purges_its_run_folder_as_a_folder() {
+        let state = Arc::new(Mutex::new(Remote::default()));
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.dirs.insert("/data".into());
+        }
+        let provider = off_mode_overlay(&state);
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.summary.errors.is_empty(),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        let r = state.lock().unwrap();
+        let run_folder = r
+            .mkdirs
+            .iter()
+            .find(|dir| dir.starts_with("/data/aeroftp-bench/"))
+            .expect("the run made its folder")
+            .clone();
+        assert!(r.purges.contains(&run_folder), "{:?}", r.purges);
+        assert!(
+            !r.purges
+                .iter()
+                .any(|p| *p == format!("{run_folder}.bin") || p == "/data/aeroftp-bench.bin"),
+            "{:?}",
+            r.purges
+        );
+    }
+
+    /// Onda R3 on #1745: a first mkdir of the base that fails on the
+    /// connection, or times out, says nothing about the folder above it. The
+    /// run creates no folder above the base and writes nothing more, even
+    /// when the existence checks answer afterwards.
+    #[tokio::test]
+    async fn a_transport_error_on_the_base_creates_nothing_and_stops() {
+        for kind in ["network", "timeout"] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = true;
+                r.transport_error_once = Some(("Enc/aeroftp-bench".into(), kind));
+            }
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let error = match run(provider, "Enc", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{kind}: the run went on"),
+            };
+            assert!(
+                error.contains("cannot create its base folder"),
+                "{kind}: {error}"
+            );
+            let r = state.lock().unwrap();
+            assert_eq!(r.mkdirs, vec!["Enc/aeroftp-bench"], "{kind}");
+            assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{kind}");
+        }
     }
 
     /// Onda R2 on #1745: a file that lands in the created start folder after

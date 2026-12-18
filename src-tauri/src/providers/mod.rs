@@ -4023,6 +4023,29 @@ pub trait StorageProvider: Send + Sync {
         self.delete_permanent(path).await
     }
 
+    /// [`Self::capture_trash_identities`] for paths the caller knows are
+    /// directories. A backend names a file and a directory of the same path
+    /// alike, so the default is that call; an overlay whose on-wire name of a
+    /// directory differs from a file's (rclone-crypt `off` with a suffix)
+    /// captures the directory's, never the file's.
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.capture_trash_identities(paths).await
+    }
+
+    /// [`Self::delete_permanent_with_identity`] for a path the caller knows
+    /// is a directory: it purges that directory and never a file of the same
+    /// name, which [`Self::delete_permanent`] behind an overlay tries first.
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        self.delete_permanent_with_identity(path, identity).await
+    }
+
     /// Check if provider supports chmod
     fn supports_chmod(&self) -> bool {
         false

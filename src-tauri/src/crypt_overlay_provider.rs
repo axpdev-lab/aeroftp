@@ -752,6 +752,38 @@ impl CryptOverlayProvider {
         UndecryptedEntries::from_counts(rows, decrypted_rows)
     }
 
+    /// The trash identities of `paths`, each mapped to its on-wire name as a
+    /// directory when `as_dir`, as a file otherwise.
+    async fn capture_identities_as(
+        &mut self,
+        paths: &[String],
+        as_dir: bool,
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        if let Err(error) = self.settle_scope_alias().await {
+            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
+            if !paths.is_empty() {
+                out.insert(0, Err(error));
+            }
+            return out;
+        }
+        let mapped = paths
+            .iter()
+            .map(|path| self.map(path, as_dir, AccessKind::Write))
+            .collect::<Result<Vec<_>, _>>();
+        match mapped {
+            Ok(paths) if as_dir => self.inner.capture_dir_trash_identities(&paths).await,
+            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
+            Err(error) => paths
+                .iter()
+                .map(|_| {
+                    Err(ProviderError::Other(format!(
+                        "cannot map trash identity path: {error}"
+                    )))
+                })
+                .collect(),
+        }
+    }
+
     /// Wrap `inner` with the unlocked `keys` bound to the plaintext `scope`
     /// (`""`/`"/"` = the whole remote). The scope is normalized internally.
     pub fn new(inner: Box<dyn StorageProvider>, keys: OverlayKeys, scope: &str) -> Self {
@@ -1955,28 +1987,14 @@ impl StorageProvider for CryptOverlayProvider {
         &mut self,
         paths: &[String],
     ) -> Vec<Result<Option<String>, ProviderError>> {
-        if let Err(error) = self.settle_scope_alias().await {
-            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
-            if !paths.is_empty() {
-                out.insert(0, Err(error));
-            }
-            return out;
-        }
-        let mapped = paths
-            .iter()
-            .map(|path| self.map(path, false, AccessKind::Write))
-            .collect::<Result<Vec<_>, _>>();
-        match mapped {
-            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
-            Err(error) => paths
-                .iter()
-                .map(|_| {
-                    Err(ProviderError::Other(format!(
-                        "cannot map trash identity path: {error}"
-                    )))
-                })
-                .collect(),
-        }
+        self.capture_identities_as(paths, false).await
+    }
+
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.capture_identities_as(paths, true).await
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
@@ -2077,6 +2095,21 @@ impl StorageProvider for CryptOverlayProvider {
             return Ok(false);
         }
         self.inner.delete_permanent(&enc_dir).await
+    }
+
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        // The caller knows it is a directory: its on-wire form only, so a
+        // trashed file of the same name (`name.bin` under rclone `off` with a
+        // suffix) is never the one purged.
+        self.settle_scope_alias().await?;
+        let enc_dir = self.map(path, true, AccessKind::Write)?;
+        self.inner
+            .delete_permanent_dir_with_identity(&enc_dir, identity)
+            .await
     }
 
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {

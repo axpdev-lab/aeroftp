@@ -583,6 +583,23 @@ impl StorageProvider for CompressOverlayProvider {
             .await
     }
 
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.inner.capture_dir_trash_identities(paths).await
+    }
+
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        self.inner
+            .delete_permanent_dir_with_identity(path, identity)
+            .await
+    }
+
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
         // Without it every purge behind compression was the trait's no-op:
         // a benchmark or a cleanup left its items in the provider's trash.
