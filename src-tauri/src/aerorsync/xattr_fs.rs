@@ -137,6 +137,32 @@ pub fn sanitize_xattrs_for_apply(
     Ok(out)
 }
 
+/// Check xattrs read for an upload against the file-list codec's ceilings:
+/// at most [`MAX_XATTR_PAIRS`] attributes, names of at most
+/// [`MAX_XATTR_NAME_LEN`] bytes, values of at most
+/// [`MAX_XATTR_TOTAL_BYTES`] in all. They are the limits this codec reads
+/// back and that [`sanitize_xattrs_for_apply`] enforces on a download, so
+/// an upload over them is refused before the session opens, as the ACL
+/// read refuses more than `MAX_ACL_NAMED_ENTRIES` named entries.
+pub fn check_xattrs_for_send(pairs: &[XattrPair]) -> Result<(), XattrSanitizeError> {
+    if pairs.len() > MAX_XATTR_PAIRS {
+        return Err(XattrSanitizeError::TooManyPairs { count: pairs.len() });
+    }
+    let mut total = 0usize;
+    for pair in pairs {
+        if pair.name.len() > MAX_XATTR_NAME_LEN {
+            return Err(XattrSanitizeError::NameTooLong {
+                len: pair.name.len(),
+            });
+        }
+        total = total.saturating_add(pair.datum.len());
+        if total > MAX_XATTR_TOTAL_BYTES {
+            return Err(XattrSanitizeError::TotalBytesTooLarge { total });
+        }
+    }
+    Ok(())
+}
+
 /// Read `user.*` xattrs from `path` (X.3). Returns `None` on non-Unix or
 /// when the path has no readable user attributes. Soft errors (e.g. the
 /// source filesystem has no xattr support) also yield `None` so a
@@ -571,6 +597,48 @@ mod tests {
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].0, "user.a");
         assert_eq!(got[1].1, vec![0, 1, 2]);
+    }
+
+    /// CodeRabbit on #1645 (612caf320): the encoder now holds the decoder's
+    /// xattr ceilings, and the upload collector applies the same ones
+    /// first, so a file over them is refused before the session opens
+    /// instead of failing inside the encoder. The exact limit passes.
+    #[test]
+    fn send_check_holds_the_codec_ceilings() {
+        let pair = |name: String, len: usize| XattrPair::inline(name, vec![7u8; len]);
+        let count = |n: usize| {
+            (0..n)
+                .map(|i| pair(format!("user.{i}"), 1))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(check_xattrs_for_send(&count(MAX_XATTR_PAIRS)), Ok(()));
+        assert_eq!(
+            check_xattrs_for_send(&count(MAX_XATTR_PAIRS + 1)),
+            Err(XattrSanitizeError::TooManyPairs {
+                count: MAX_XATTR_PAIRS + 1
+            })
+        );
+        let name = |len: usize| vec![pair("u".repeat(len), 1)];
+        assert_eq!(check_xattrs_for_send(&name(MAX_XATTR_NAME_LEN)), Ok(()));
+        assert_eq!(
+            check_xattrs_for_send(&name(MAX_XATTR_NAME_LEN + 1)),
+            Err(XattrSanitizeError::NameTooLong {
+                len: MAX_XATTR_NAME_LEN + 1
+            })
+        );
+        let total = |len: usize| {
+            vec![
+                pair("user.a".to_string(), len - 1),
+                pair("user.b".to_string(), 1),
+            ]
+        };
+        assert_eq!(check_xattrs_for_send(&total(MAX_XATTR_TOTAL_BYTES)), Ok(()));
+        assert_eq!(
+            check_xattrs_for_send(&total(MAX_XATTR_TOTAL_BYTES + 1)),
+            Err(XattrSanitizeError::TotalBytesTooLarge {
+                total: MAX_XATTR_TOTAL_BYTES + 1
+            })
+        );
     }
 
     #[test]

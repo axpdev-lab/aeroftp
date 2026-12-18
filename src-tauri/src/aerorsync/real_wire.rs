@@ -122,7 +122,8 @@ pub enum RealWireError {
         available: usize,
     },
     /// A non-UTF8 byte sequence was decoded where rsync guarantees ASCII
-    /// (uid_name, gid_name), or in a path or symlink target when
+    /// (uid_name, gid_name), or found in a path or symlink target, decoded
+    /// or about to be encoded, when
     /// [`FileListDecodeOptions::require_utf8_names`] is on. We surface the
     /// first offending offset.
     NonUtf8Name {
@@ -1650,13 +1651,14 @@ pub struct FileListDecodeOptions {
     /// reading it is harmless, only writing it to a peer without a safe
     /// file list breaks the session.
     pub safe_file_list: bool,
-    /// Refuse a path or a symlink target that is not UTF-8 as soon as the
-    /// field is complete, with [`RealWireError::NonUtf8Name`]. The product
-    /// writes UTF-8 names only, and refusing at the field, before the rest
-    /// of the entry arrives, keeps a connection lost later in the entry
-    /// from turning the refusal into a truncation a fallback may retry.
-    /// Off for a caller of the codec alone, which gets the bytes rsync
-    /// sent (see [`FileListEntry::path`]).
+    /// Refuse a path or a symlink target that is not UTF-8 with
+    /// [`RealWireError::NonUtf8Name`]: on decode as soon as the field is
+    /// complete, and on encode before a byte of the entry is written. The
+    /// product writes UTF-8 names only, and refusing at the field, before
+    /// the rest of the entry arrives, keeps a connection lost later in the
+    /// entry from turning the refusal into a truncation a fallback may
+    /// retry. Off for a caller of the codec alone, which gets and sends the
+    /// bytes as they are (see [`FileListEntry::path`]).
     pub require_utf8_names: bool,
 }
 
@@ -2742,6 +2744,13 @@ fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) -> Result<(), RealWi
                         require(name.len() <= MAX_ACL_NAME_LEN, || {
                             format!("ACL name length {} exceeds u8 wire encoding", name.len())
                         })?;
+                        // `acls.c::recv_ida_entries` hands the name to
+                        // `uidlist.c::recv_user_name`, a C string.
+                        require(!name.contains('\0'), || {
+                            format!(
+                                "ACL name {name:?} contains a NUL byte, where rsync ends the name"
+                            )
+                        })?;
                         out.push(name.len() as u8);
                         out.extend_from_slice(name.as_bytes());
                     }
@@ -3320,6 +3329,14 @@ fn encode_xattr_blob(pairs: &[XattrPair], out: &mut Vec<u8>) -> Result<(), RealW
                 pair.name.len()
             )
         })?;
+        // `xattrs.c::receive_xattr` checks only the trailing NUL and keeps
+        // the name as a C string, so one inside would end it there.
+        require(!pair.name.contains('\0'), || {
+            format!(
+                "xattr name {:?} contains a NUL byte, where rsync ends the name",
+                pair.name
+            )
+        })?;
         total = total
             .checked_add(pair.datum.len())
             .filter(|total| *total <= MAX_XATTR_TOTAL_BYTES)
@@ -3554,8 +3571,8 @@ pub fn resolve_xattr_datum_section(
 ///   as a deferred value of inline length (see `encode_xattr_blob`);
 /// - `XMIT_MOD_NSEC` below protocol 31, where this codec writes no
 ///   nanoseconds and rsync's receiver still reads them for the bit;
-/// - a path or a symlink target with an embedded NUL, where rsync's
-///   receiver ends the name;
+/// - a path, symlink target, owner or group name, ACL name or xattr name
+///   with an embedded NUL, where rsync's receiver ends the string;
 /// - a path or a symlink target that is not UTF-8 when
 ///   `options.require_utf8_names` is set ([`RealWireError::NonUtf8Name`]);
 /// - a path or a symlink target at or past [`MAXPATHLEN`]
@@ -3745,9 +3762,8 @@ pub fn try_encode_file_list_entry(
         // rsync 3.1.3 read the upload's file list as empty.
         // Classic flags are at most a short; protocol 31 defines no bit
         // above 14. A wider value would be truncated on the wire without a
-        // trace, so it is a caller bug like the encoder's other asserts
-        // (an assert, not a debug_assert: release builds must not ship the
-        // truncation either).
+        // trace, so it is refused like the encoder's other preconditions,
+        // in release builds too.
         require(flags <= 0xFFFF, || {
             format!(
                 "entry {:?} has flags {:#x}, wider than the classic two-byte encoding",
@@ -3812,6 +3828,10 @@ pub fn try_encode_file_list_entry(
             require(name.len() <= u8::MAX as usize, || {
                 format!("uid_name length {} exceeds u8 wire encoding", name.len())
             })?;
+            // `uidlist.c::recv_user_name` keeps the name as a C string.
+            require(!name.contains('\0'), || {
+                format!("uid_name {name:?} contains a NUL byte, where rsync ends the name")
+            })?;
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
@@ -3825,6 +3845,10 @@ pub fn try_encode_file_list_entry(
             let name = entry.gid_name.as_deref().unwrap_or("");
             require(name.len() <= u8::MAX as usize, || {
                 format!("gid_name length {} exceeds u8 wire encoding", name.len())
+            })?;
+            // `uidlist.c::recv_user_name` keeps the name as a C string.
+            require(!name.contains('\0'), || {
+                format!("gid_name {name:?} contains a NUL byte, where rsync ends the name")
             })?;
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
@@ -12530,5 +12554,52 @@ mod tests {
             },
             &at(30),
         );
+    }
+
+    /// rsync keeps the owner and group names, the ACL names and the xattr
+    /// names it receives as C strings too, so a NUL inside any of them is
+    /// refused with `state` unchanged, like a path.
+    #[test]
+    fn an_embedded_nul_is_refused_in_every_name_rsync_reads_as_a_c_string() {
+        let opts = frozen_oracle_options_for_test();
+        let uid = FileListEntry {
+            uid_name: Some("ax\0p".to_string()),
+            ..baseline_entry()
+        };
+        let gid = FileListEntry {
+            gid_name: Some("ax\0p".to_string()),
+            ..baseline_entry()
+        };
+        let acl = FileListEntry {
+            acls: Some(FileListAcls {
+                access: AclWireEntry::Literal(RsyncAcl {
+                    names: vec![AclNamedEntry {
+                        name: Some("no\0body".to_string()),
+                        ..nobody_named_user()
+                    }],
+                    ..RsyncAcl::empty()
+                }),
+                default: None,
+            }),
+            ..baseline_entry()
+        };
+        let xattr = FileListEntry {
+            xattrs: Some(vec![XattrPair::inline("user.a\0b", vec![1u8])]),
+            ..baseline_entry()
+        };
+        for (label, entry, entry_opts) in [
+            ("uid_name", &uid, opts),
+            ("gid_name", &gid, opts),
+            ("ACL name", &acl, acl_options_for_test()),
+            ("xattr name", &xattr, xattr_options_for_test()),
+        ] {
+            assert_entry_refused(
+                entry,
+                &entry_opts,
+                &FileListCodecState::new(),
+                &format!("{label} "),
+                label,
+            );
+        }
     }
 }
