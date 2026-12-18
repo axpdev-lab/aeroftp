@@ -1731,8 +1731,9 @@ mod tests {
     use crate::aerorsync::events::CollectingSink;
     use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
     use crate::aerorsync::real_wire::{
-        decode_ndx, encode_file_list_entry, encode_file_list_terminator, encode_ndx,
-        encode_server_preamble, FileListDecodeOptions, MuxHeader, MuxTag, NdxState, ServerPreamble,
+        decode_ndx, encode_file_list_entry, encode_file_list_terminator,
+        encode_file_list_terminator_with_io_error, encode_ndx, encode_server_preamble,
+        FileListDecodeOptions, MuxHeader, MuxTag, NdxState, ServerPreamble,
     };
     use crate::aerorsync::remote_command::RemoteCommandSpec;
     use crate::aerorsync::transport::CancelHandle;
@@ -1776,6 +1777,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: true,
             preserve_specials: true,
+            safe_file_list: false,
+            require_utf8_names: false,
         }
     }
 
@@ -1826,7 +1829,7 @@ mod tests {
         let o = opts();
         let mut payload =
             encode_file_list_entry(&sample_entry("a.txt"), &o, &mut FileListCodecState::new());
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 0));
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
         // one item ndx right after the terminator, in the SAME frame
         payload.extend_from_slice(&encode_ndx(0, &mut NdxState::new()));
         let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
@@ -1923,7 +1926,10 @@ mod tests {
         let o = opts();
         let mut payload =
             encode_file_list_entry(&sample_entry("a.txt"), &o, &mut FileListCodecState::new());
-        payload.extend_from_slice(&encode_file_list_terminator(&o, 2));
+        payload.extend_from_slice(
+            &encode_file_list_terminator_with_io_error(&o, 2)
+                .expect("protocol 31 has a safe file list"),
+        );
         let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
         let start = d
             .receive_initial_tree_list(TreeListLimits::default(), &mut CollectingSink::default())

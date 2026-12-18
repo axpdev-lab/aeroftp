@@ -294,10 +294,20 @@ pub enum RealWireError {
     FileListProtocolUnsupported {
         protocol: u32,
     },
-    /// A list cannot end with a nonzero I/O error in a session that did not
-    /// negotiate [`CF_SAFE_FLIST`] ([`FileListDecodeOptions::safe_file_list`]).
+    /// A list cannot end with a nonzero I/O error in classic flags in a
+    /// session without a safe file list
+    /// ([`FileListDecodeOptions::has_safe_file_list`]): protocol 30 without
+    /// [`CF_SAFE_FLIST`]. With varint flags the error is written.
     FileListIoErrorUnsupported {
         io_error: i32,
+    },
+    /// An entry sets `XMIT_MOD_NSEC` below protocol 31. rsync's sender sets
+    /// the bit only from 31 (`flist.c::send_file_entry`), its receiver reads
+    /// the nanoseconds whenever the bit is set, and this codec carries the
+    /// field from 31 only, so the bytes that follow could not be read in
+    /// step with the peer.
+    FileListModNsecUnsupported {
+        protocol: u32,
     },
     /// An entry the encoder refuses before writing a byte: it breaks a
     /// precondition of the wire (a hard-link follower, a `XMIT_SAME_*` flag
@@ -305,6 +315,14 @@ pub enum RealWireError {
     /// does not put on the wire, and so on). `reason` names the entry and
     /// the precondition. See [`try_encode_file_list_entry`].
     FileListEntryRejected {
+        reason: String,
+    },
+    /// A uid or gid name list the encoder refuses before writing a byte: an
+    /// id the wire cannot carry, a name over 255 bytes or with an embedded
+    /// NUL, or a name for id 0 that does not match `CF_ID0_NAMES`. `reason`
+    /// names the id or the name and the precondition. See
+    /// [`encode_id_list`].
+    IdListRejected {
         reason: String,
     },
 }
@@ -501,11 +519,20 @@ impl fmt::Display for RealWireError {
             RealWireError::FileListIoErrorUnsupported { io_error } => {
                 write!(
                     f,
-                    "file list cannot end with I/O error {io_error}: the session has no safe file list (protocol 30 without CF_SAFE_FLIST)"
+                    "file list cannot end with I/O error {io_error}: classic flags need a safe file list (protocol 30 without CF_SAFE_FLIST)"
+                )
+            }
+            RealWireError::FileListModNsecUnsupported { protocol } => {
+                write!(
+                    f,
+                    "file-list entry sets XMIT_MOD_NSEC at protocol {protocol}, where this codec carries no nanoseconds"
                 )
             }
             RealWireError::FileListEntryRejected { reason } => {
                 write!(f, "file-list entry cannot be encoded: {reason}")
+            }
+            RealWireError::IdListRejected { reason } => {
+                write!(f, "uid or gid list cannot be encoded: {reason}")
             }
         }
     }
@@ -1637,19 +1664,22 @@ pub struct FileListDecodeOptions {
     /// `-D` / `--specials`: below protocol 31 a fifo or socket entry
     /// carries a device number too; from 31 on it never does.
     pub preserve_specials: bool,
-    /// [`CF_SAFE_FLIST`] was negotiated. A sender may end a list with a
-    /// nonzero I/O error only in a session with a safe file list:
-    /// `flist.c::send_file_list` writes the error into the end marker only
-    /// when `use_safe_inc_flist` is set, and the receiver exits on that
-    /// marker otherwise ("Invalid flist flag"). rsync sets it from this bit
+    /// [`CF_SAFE_FLIST`] was negotiated. rsync's own sender puts a nonzero
+    /// I/O error into the end marker only in a session with a safe file
+    /// list (`flist.c::send_file_list` passes the error only when
+    /// `use_safe_inc_flist` is set), and its receiver exits on the classic
+    /// extended marker otherwise ("Invalid flist flag"). rsync sets it from this bit
     /// or from protocol 31 on (`compat.c::setup_protocol`:
     /// `(compat_flags & CF_SAFE_FLIST) || protocol_version >= 31`, the same
     /// line in 3.1.3, 3.2.7 and 3.5.2), so
     /// [`FileListDecodeOptions::has_safe_file_list`] reads both and
     /// [`encode_file_list_terminator_with_io_error`] refuses only when
-    /// neither holds. The decoder reads the marker whatever this says:
-    /// reading it is harmless, only writing it to a peer without a safe
-    /// file list breaks the session.
+    /// neither holds and the flags are classic: with varint flags the
+    /// receiver reads the error after the zero flags whatever this says
+    /// (`flist.c::recv_file_list`), and only the classic extended marker
+    /// needs `use_safe_inc_flist`. The decoder reads the marker whatever
+    /// this says: reading it is harmless, only writing the classic marker
+    /// to a peer without a safe file list breaks the session.
     pub safe_file_list: bool,
     /// Refuse a path or a symlink target that is not UTF-8 with
     /// [`RealWireError::NonUtf8Name`]: on decode as soon as the field is
@@ -1747,23 +1777,20 @@ impl FileListCodecState {
         self.name = Some(entry.path.clone());
         self.mode = entry.mode;
         self.mtime = entry.mtime;
-        // The inherited id is the one last sent on the wire: an entry
-        // without XMIT_SAME_UID that has no uid sends 0, and 0 is what the
-        // next entry inherits, on both sides. `None` under XMIT_SAME_UID is
-        // the inheritance itself. Same for the gid.
+        // The inherited id is the one last sent on the wire. Under `-o` an
+        // entry reaches here with a uid unless it sets XMIT_SAME_UID (the
+        // encoder refuses a missing one, the decoder always fills it), and
+        // `None` under XMIT_SAME_UID is the inheritance itself. Same for
+        // the gid.
         if options.preserve_uid {
-            self.uid = match entry.uid {
-                Some(uid) => uid,
-                None if entry.flags & XMIT_SAME_UID != 0 => self.uid,
-                None => 0,
-            };
+            if let Some(uid) = entry.uid {
+                self.uid = uid;
+            }
         }
         if options.preserve_gid {
-            self.gid = match entry.gid {
-                Some(gid) => gid,
-                None if entry.flags & XMIT_SAME_GID != 0 => self.gid,
-                None => 0,
-            };
+            if let Some(gid) = entry.gid {
+                self.gid = gid;
+            }
         }
         if let Some(rdev) = entry.rdev {
             self.rdev_major = rdev.major;
@@ -2005,11 +2032,14 @@ pub struct FileListAcls {
     pub default: Option<AclWireEntry>,
 }
 
-/// Decoded file-list entry, protocol ≥ 31: a regular file, a directory
-/// or a symlink. Every `XMIT_SAME_*` field holds the resolved value (the
-/// one inherited from [`FileListCodecState`]), and `flags` keeps the raw
-/// wire bits, so re-encoding reproduces the original bytes. Device and
-/// special-file fields (`rdev`) and hard-link followers are not modelled:
+/// Decoded file-list entry, protocol 30 and later: a regular file, a
+/// directory, a symlink, a device or a special file. Every `XMIT_SAME_*`
+/// field holds the resolved value (the one inherited from
+/// [`FileListCodecState`]), and `flags` keeps the raw wire bits, so
+/// re-encoding reproduces the original bytes. Each optional field is
+/// present exactly when the session and the flags put it on the wire, and
+/// the encoder refuses an entry that disagrees (see
+/// [`try_encode_file_list_entry`]). Hard-link followers are not modelled:
 /// a follower is refused with [`RealWireError::HardlinkUnsupported`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileListEntry {
@@ -2022,14 +2052,24 @@ pub struct FileListEntry {
     pub path: Vec<u8>,
     pub size: i64,
     pub mtime: i64,
+    /// Nanoseconds of `mtime`, present iff the protocol is 31 or later and
+    /// `XMIT_MOD_NSEC` is set.
     pub mtime_nsec: Option<i32>,
     pub mode: u32,
+    /// Present iff `-o` was negotiated: the entry's own uid, or under
+    /// `XMIT_SAME_UID` the inherited one (the encoder also takes `None`
+    /// there).
     pub uid: Option<i64>,
+    /// Present iff the name is on the wire: `-o`, no `XMIT_SAME_UID` and
+    /// `XMIT_USER_NAME_FOLLOWS`. It may be empty.
     pub uid_name: Option<String>,
+    /// As `uid`, for `-g` and `XMIT_SAME_GID`.
     pub gid: Option<i64>,
+    /// As `uid_name`, for `-g`, `XMIT_SAME_GID` and
+    /// `XMIT_GROUP_NAME_FOLLOWS`.
     pub gid_name: Option<String>,
-    /// Raw checksum bytes when `always_checksum` is active. Length
-    /// equals `options.csum_len`; empty otherwise. Always empty for
+    /// Raw checksum bytes for a regular file when `always_checksum` is
+    /// active. Length equals `options.csum_len`; empty otherwise. Always empty for
     /// symlink entries: from proto 28 onward `flist.c` sends the flist
     /// checksum only for `S_ISREG` entries.
     pub checksum: Vec<u8>,
@@ -2876,6 +2916,15 @@ fn decode_entry_head(
             consumed: cursor,
         });
     }
+    // rsync's receiver reads the nanoseconds whenever XMIT_MOD_NSEC is set
+    // (`flist.c::recv_file_entry`), and this codec reads them from protocol
+    // 31 only, so below 31 the bit is refused here, before the entry body,
+    // as the encoder refuses to write it.
+    if options.protocol < 31 && flags & XMIT_MOD_NSEC != 0 {
+        return Err(RealWireError::FileListModNsecUnsupported {
+            protocol: options.protocol,
+        });
+    }
 
     // --- 2. Name length + name ---------------------------------------------
     let mut path_bytes: Vec<u8> = Vec::new();
@@ -3650,8 +3699,15 @@ pub fn resolve_xattr_datum_section(
 /// - a path or a symlink target at or past [`MAXPATHLEN`]
 ///   ([`RealWireError::PathTooLong`]), a protocol below 30
 ///   ([`RealWireError::FileListProtocolUnsupported`]), and a field the
-///   session does not put on the wire or a negotiated one that is missing
-///   ([`RealWireError::FileListEntryRejected`]).
+///   session or the entry's flags do not put on the wire, or one they do
+///   put there that is missing: nanoseconds, a checksum, a uid or gid the
+///   session does not carry or a missing one it does (under `XMIT_SAME_*`
+///   the inherited value, or `None`), owner and group names, the target of
+///   a `-l` symlink, a device number, ACL data
+///   ([`RealWireError::FileListEntryRejected`]). Xattrs are the one field a
+///   `-X` session accepts as `None`, written as the empty list: no xattr
+///   and an empty list are the same fact, while an ACL left out and
+///   written empty would replace the file's real one.
 ///
 /// Otherwise the entry becomes the new `state`, exactly as on the decoding
 /// side. [`encode_file_list_entry`] is the same encoder for entries whose
@@ -3881,9 +3937,26 @@ pub fn try_encode_file_list_entry(
     }
 
     // --- 5. mtime nsec (protocol ≥ 31, XMIT_MOD_NSEC) --------------------
+    // Exact mirror of the decoder: nanoseconds the entry does not write,
+    // or a bit set without them, are caller bugs (one would be lost, the
+    // other would put a made-up 0 on the wire).
     if options.protocol >= 31 && (entry.flags & XMIT_MOD_NSEC) != 0 {
-        let n = entry.mtime_nsec.unwrap_or(0);
+        let n = entry
+            .mtime_nsec
+            .ok_or_else(|| RealWireError::FileListEntryRejected {
+                reason: format!(
+                    "entry {:?} sets XMIT_MOD_NSEC but carries no nanoseconds",
+                    entry.path_lossy()
+                ),
+            })?;
         out.extend_from_slice(&encode_varint(n));
+    } else {
+        require(entry.mtime_nsec.is_none(), || {
+            format!(
+                "entry {:?} carries nanoseconds the entry does not put on the wire",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // --- 6. Mode (u32 LE) unless XMIT_SAME_MODE --------------------------
@@ -3892,11 +3965,49 @@ pub fn try_encode_file_list_entry(
     }
 
     // --- 7. uid + optional name ------------------------------------------
+    // The decoder fills `uid_name` only when the name is on the wire, so a
+    // name supplied where none is written would be lost without a trace.
+    require(
+        entry.uid_name.is_none()
+            || (options.preserve_uid
+                && entry.flags & XMIT_SAME_UID == 0
+                && entry.flags & XMIT_USER_NAME_FOLLOWS != 0),
+        || {
+            format!(
+                "entry {:?} carries a uid_name the entry does not put on the wire",
+                entry.path_lossy()
+            )
+        },
+    )?;
+    // A uid the session does not carry would be lost, and a missing one it
+    // does carry would go out as 0, root: both are caller bugs.
+    require(options.preserve_uid || entry.uid.is_none(), || {
+        format!(
+            "entry {:?} carries a uid the session does not put on the wire",
+            entry.path_lossy()
+        )
+    })?;
     if options.preserve_uid && (entry.flags & XMIT_SAME_UID) == 0 {
-        let uid_value = entry.uid.unwrap_or(0);
+        let uid_value = entry
+            .uid
+            .ok_or_else(|| RealWireError::FileListEntryRejected {
+                reason: format!(
+                    "entry {:?} carries no uid, which the session puts on the wire",
+                    entry.path_lossy()
+                ),
+            })?;
         out.extend_from_slice(&encode_varint(id_on_wire(uid_value)));
         if (entry.flags & XMIT_USER_NAME_FOLLOWS) != 0 {
-            let name = entry.uid_name.as_deref().unwrap_or("");
+            let name =
+                entry
+                    .uid_name
+                    .as_deref()
+                    .ok_or_else(|| RealWireError::FileListEntryRejected {
+                        reason: format!(
+                            "entry {:?} sets the uid name-follows bit but carries no uid_name",
+                            entry.path_lossy()
+                        ),
+                    })?;
             require(name.len() <= u8::MAX as usize, || {
                 format!("uid_name length {} exceeds u8 wire encoding", name.len())
             })?;
@@ -3910,11 +4021,49 @@ pub fn try_encode_file_list_entry(
     }
 
     // --- 8. gid + optional name ------------------------------------------
+    // The decoder fills `gid_name` only when the name is on the wire, so a
+    // name supplied where none is written would be lost without a trace.
+    require(
+        entry.gid_name.is_none()
+            || (options.preserve_gid
+                && entry.flags & XMIT_SAME_GID == 0
+                && entry.flags & XMIT_GROUP_NAME_FOLLOWS != 0),
+        || {
+            format!(
+                "entry {:?} carries a gid_name the entry does not put on the wire",
+                entry.path_lossy()
+            )
+        },
+    )?;
+    // A gid the session does not carry would be lost, and a missing one it
+    // does carry would go out as 0, root: both are caller bugs.
+    require(options.preserve_gid || entry.gid.is_none(), || {
+        format!(
+            "entry {:?} carries a gid the session does not put on the wire",
+            entry.path_lossy()
+        )
+    })?;
     if options.preserve_gid && (entry.flags & XMIT_SAME_GID) == 0 {
-        let gid_value = entry.gid.unwrap_or(0);
+        let gid_value = entry
+            .gid
+            .ok_or_else(|| RealWireError::FileListEntryRejected {
+                reason: format!(
+                    "entry {:?} carries no gid, which the session puts on the wire",
+                    entry.path_lossy()
+                ),
+            })?;
         out.extend_from_slice(&encode_varint(id_on_wire(gid_value)));
         if (entry.flags & XMIT_GROUP_NAME_FOLLOWS) != 0 {
-            let name = entry.gid_name.as_deref().unwrap_or("");
+            let name =
+                entry
+                    .gid_name
+                    .as_deref()
+                    .ok_or_else(|| RealWireError::FileListEntryRejected {
+                        reason: format!(
+                            "entry {:?} sets the gid name-follows bit but carries no gid_name",
+                            entry.path_lossy()
+                        ),
+                    })?;
             require(name.len() <= u8::MAX as usize, || {
                 format!("gid_name length {} exceeds u8 wire encoding", name.len())
             })?;
@@ -3962,7 +4111,16 @@ pub fn try_encode_file_list_entry(
     // Exact mirror of the decoder: `write_varint(len)` then `len` raw
     // bytes, only for symlink entries of a `-l` session.
     if options.preserve_links && is_symlink_mode(entry.mode) {
-        let target = entry.symlink_target.as_deref().unwrap_or(b"");
+        // The decoder always fills the target of a `-l` symlink, an empty
+        // one included, so a missing target is a caller bug.
+        let target = entry.symlink_target.as_deref().ok_or_else(|| {
+            RealWireError::FileListEntryRejected {
+                reason: format!(
+                    "symlink entry {:?} carries no target, which the session puts on the wire",
+                    entry.path_lossy()
+                ),
+            }
+        })?;
         out.extend_from_slice(&encode_varint(target.len() as i32));
         out.extend_from_slice(target);
     } else {
@@ -3988,15 +4146,14 @@ pub fn try_encode_file_list_entry(
         })?;
         out.extend_from_slice(&entry.checksum);
     } else {
-        require(
-            entry.checksum.is_empty() || !options.always_checksum,
-            || {
-                format!(
-                    "non-regular entry {:?} carries a checksum that rsync never puts on the wire",
-                    entry.path_lossy()
-                )
-            },
-        )?;
+        // The decoder reads a checksum only for a regular file under
+        // `-c`, so one carried anywhere else would be lost.
+        require(entry.checksum.is_empty(), || {
+            format!(
+                "entry {:?} carries a checksum the session does not put on the wire (rsync sends one only for a regular file under -c)",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // --- 9.5 ACL (`-A` negotiated, skipped on symlinks) -------------------
@@ -4092,6 +4249,15 @@ pub fn encode_file_list_entry(
     try_encode_file_list_entry(entry, options, state).unwrap_or_else(|err| panic!("{err}"))
 }
 
+/// [`require`] for [`encode_id_list`]: the refusal is the list's.
+fn require_id_list(holds: bool, reason: impl FnOnce() -> String) -> Result<(), RealWireError> {
+    if holds {
+        Ok(())
+    } else {
+        Err(RealWireError::IdListRejected { reason: reason() })
+    }
+}
+
 /// `Ok` when `holds`, otherwise the encoder's refusal of the entry, with
 /// the reason built only on that path.
 fn require(holds: bool, reason: impl FnOnce() -> String) -> Result<(), RealWireError> {
@@ -4125,8 +4291,8 @@ pub fn encode_file_list_terminator(options: &FileListDecodeOptions) -> Vec<u8> {
     }
 }
 
-/// Encode the end-of-list marker carrying `io_error`. Mirrors
-/// `flist.c::write_end_of_flist` and the decoder's `EndOfList`:
+/// Encode the end-of-list marker carrying `io_error`, in the shapes of
+/// `flist.c::write_end_of_flist`, which the decoder reads as `EndOfList`:
 ///
 /// | Flags | `io_error` | Wire |
 /// |---|---|---|
@@ -4134,11 +4300,14 @@ pub fn encode_file_list_terminator(options: &FileListDecodeOptions) -> Vec<u8> {
 /// | varint | not 0 | `varint(0) varint(io_error)` |
 /// | classic | not 0 | `04 10 varint(io_error)` (`XMIT_EXTENDED_FLAGS \| XMIT_IO_ERROR_ENDLIST`) |
 ///
-/// A nonzero error needs [`FileListDecodeOptions::has_safe_file_list`]:
-/// without it stock rsync writes the plain marker and rejects the extended one, so
-/// the error is refused here with
-/// [`RealWireError::FileListIoErrorUnsupported`] instead of being written
-/// to a peer that cannot read it or silently dropped.
+/// With classic flags a nonzero error needs
+/// [`FileListDecodeOptions::has_safe_file_list`]: without it stock rsync
+/// rejects the extended marker ("Invalid flist flag"), so the error is
+/// refused here with [`RealWireError::FileListIoErrorUnsupported`] instead
+/// of being written to a peer that cannot read it or silently dropped.
+/// With varint flags the receiver reads the error after the zero flags in
+/// any session (`flist.c::recv_file_list`), so it is written, where
+/// rsync's own sender would write a plain end without a safe file list.
 pub fn encode_file_list_terminator_with_io_error(
     options: &FileListDecodeOptions,
     io_error: i32,
@@ -4146,12 +4315,12 @@ pub fn encode_file_list_terminator_with_io_error(
     if io_error == 0 {
         return Ok(encode_file_list_terminator(options));
     }
-    if !options.has_safe_file_list() {
-        return Err(RealWireError::FileListIoErrorUnsupported { io_error });
-    }
     let mut out = if options.xfer_flags_as_varint {
         encode_varint(0)
     } else {
+        if !options.has_safe_file_list() {
+            return Err(RealWireError::FileListIoErrorUnsupported { io_error });
+        }
         let flags = XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST;
         vec![(flags & 0xFF) as u8, (flags >> 8) as u8]
     };
@@ -4242,38 +4411,61 @@ pub fn decode_id_list(buf: &[u8], id0_names: bool) -> Result<(IdNameList, usize)
 }
 
 /// Encode one uid or gid list, exact mirror of [`decode_id_list`].
-pub fn encode_id_list(list: &IdNameList, id0_names: bool) -> Vec<u8> {
+///
+/// A list the wire cannot carry is refused with
+/// [`RealWireError::IdListRejected`], writing nothing: an id that is
+/// 0 or wider than 32 bits (0 ends the list), a name longer than 255 bytes
+/// or with an embedded NUL (`uidlist.c::recv_user_name` keeps the name as
+/// a C string, so the peer would map the prefix), and a name for id 0 that
+/// is missing with `CF_ID0_NAMES` or present without it.
+pub fn encode_id_list(list: &IdNameList, id0_names: bool) -> Result<Vec<u8>, RealWireError> {
+    let check_name = |name: &str| {
+        require_id_list(name.len() <= u8::MAX as usize, || {
+            format!(
+                "id list name length {} exceeds u8 wire encoding",
+                name.len()
+            )
+        })?;
+        require_id_list(!name.contains('\0'), || {
+            format!("id list name {name:?} contains a NUL byte, where rsync ends the name")
+        })
+    };
+    for (id, name) in &list.names {
+        require_id_list(*id > 0 && *id <= i64::from(u32::MAX), || {
+            format!("id list entry {id} is not a 32-bit id other than 0 (0 terminates the list)")
+        })?;
+        check_name(name)?;
+    }
+    match (id0_names, list.id0_name.as_deref()) {
+        (true, Some(name)) => check_name(name)?,
+        (true, None) => {
+            return Err(RealWireError::IdListRejected {
+                reason: "CF_ID0_NAMES negotiated but the id list carries no name for id 0"
+                    .to_string(),
+            })
+        }
+        (false, Some(_)) => {
+            return Err(RealWireError::IdListRejected {
+                reason: "id list carries a name for id 0 but CF_ID0_NAMES was not negotiated"
+                    .to_string(),
+            })
+        }
+        (false, None) => {}
+    }
     let mut out = Vec::new();
     let push_name = |out: &mut Vec<u8>, name: &str| {
-        assert!(
-            name.len() <= u8::MAX as usize,
-            "id list name length {} exceeds u8 wire encoding",
-            name.len()
-        );
         out.push(name.len() as u8);
         out.extend_from_slice(name.as_bytes());
     };
     for (id, name) in &list.names {
-        assert!(
-            *id > 0 && *id <= i64::from(u32::MAX),
-            "id list entry {id} is not a 32-bit id other than 0 (0 terminates the list)"
-        );
         out.extend_from_slice(&encode_varint(id_on_wire(*id)));
         push_name(&mut out, name);
     }
     out.extend_from_slice(&encode_varint(0));
-    if id0_names {
-        let name = list.id0_name.as_deref().unwrap_or_else(|| {
-            panic!("CF_ID0_NAMES negotiated but the id list carries no name for id 0")
-        });
+    if let Some(name) = list.id0_name.as_deref().filter(|_| id0_names) {
         push_name(&mut out, name);
-    } else {
-        assert!(
-            list.id0_name.is_none(),
-            "id list carries a name for id 0 but CF_ID0_NAMES was not negotiated"
-        );
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -12271,9 +12463,13 @@ mod tests {
                 &format!("{field} {value}"),
             );
         }
+        // A SAME entry puts no id and no name on the wire.
         let same = FileListEntry {
-            flags: first.flags | XMIT_SAME_UID | XMIT_SAME_GID,
+            flags: (first.flags | XMIT_SAME_UID | XMIT_SAME_GID)
+                & !(XMIT_USER_NAME_FOLLOWS | XMIT_GROUP_NAME_FOLLOWS),
             path: b"second.bin".to_vec(),
+            uid_name: None,
+            gid_name: None,
             ..first.clone()
         };
         wire.extend(
@@ -12720,6 +12916,348 @@ mod tests {
             FileListEntry {
                 xattrs: Some(XattrWireEntry::Reference(i32::MAX as u32 - 1)),
                 ..baseline_entry()
+            },
+            &opts,
+        );
+    }
+
+    /// CodeRabbit on #1646 (7f65fda77): rsync's receiver reads the
+    /// nanoseconds whenever `XMIT_MOD_NSEC` is set, and this codec reads them
+    /// from protocol 31 only, so at protocol 30 the bit is refused before the
+    /// entry body, in both flag forms, with `state` unchanged. Without the
+    /// bit an entry decodes at 30.
+    #[test]
+    fn the_decoder_refuses_mod_nsec_below_protocol_31() {
+        for varint in [true, false] {
+            let at = |protocol: u32| FileListDecodeOptions {
+                protocol,
+                xfer_flags_as_varint: varint,
+                ..frozen_oracle_options_for_test()
+            };
+            let entry = baseline_entry();
+            assert_ne!(entry.flags & XMIT_MOD_NSEC, 0);
+            let bytes = encode_file_list_entry(&entry, &at(31), &mut FileListCodecState::new());
+            // The flags alone already carry the refusal: the check sits at
+            // the flag boundary, before any byte of the entry body.
+            let flags_len = if varint {
+                encode_varint(entry.flags as i32).len()
+            } else {
+                2
+            };
+            for buf in [&bytes[..], &bytes[..flags_len]] {
+                let mut state = FileListCodecState::new();
+                assert_eq!(
+                    decode_file_list_entry(buf, &at(30), &mut state),
+                    Err(RealWireError::FileListModNsecUnsupported { protocol: 30 }),
+                    "varint flags {varint}, {} bytes",
+                    buf.len()
+                );
+                assert_eq!(state, FileListCodecState::new(), "varint flags {varint}");
+            }
+            // Classic flags with a high byte go out with
+            // XMIT_EXTENDED_FLAGS, which the decoder keeps.
+            let extended = if varint { 0 } else { XMIT_EXTENDED_FLAGS };
+            let plain = FileListEntry {
+                flags: (entry.flags & !XMIT_MOD_NSEC) | extended,
+                mtime_nsec: None,
+                ..entry
+            };
+            assert_flist_entry_round_trip(plain, &at(30));
+        }
+    }
+
+    /// CodeRabbit on #1646 (7f65fda77): `uidlist.c::recv_user_name` keeps an
+    /// id-list name as a C string, so a NUL inside one is refused, for a
+    /// nonzero id and for the name of id 0; the list's other preconditions
+    /// are refused the same way, and a clean list round-trips.
+    #[test]
+    fn an_id_list_the_wire_cannot_carry_is_refused() {
+        let list = |names: Vec<(i64, &str)>, id0: Option<&str>| IdNameList {
+            names: names.into_iter().map(|(i, n)| (i, n.to_string())).collect(),
+            id0_name: id0.map(str::to_string),
+        };
+        let clean = list(vec![(1002, "testuser")], Some("root"));
+        let bytes = encode_id_list(&clean, true).expect("a clean list encodes");
+        assert_eq!(decode_id_list(&bytes, true), Ok((clean, bytes.len())));
+        let long = "n".repeat(256);
+        for (label, bad, id0_names, named) in [
+            (
+                "NUL, nonzero id",
+                list(vec![(1002, "test\0user")], None),
+                false,
+                "NUL",
+            ),
+            (
+                "NUL, id 0",
+                list(vec![(1002, "testuser")], Some("ro\0ot")),
+                true,
+                "NUL",
+            ),
+            (
+                "id 0 in the list",
+                list(vec![(0, "root")], None),
+                false,
+                "not a 32-bit id",
+            ),
+            (
+                "id past 32 bits",
+                list(vec![(1 << 32, "x")], None),
+                false,
+                "not a 32-bit id",
+            ),
+            (
+                "name past 255",
+                list(vec![(1, &long)], None),
+                false,
+                "exceeds u8",
+            ),
+            (
+                "missing id 0 name",
+                list(vec![], None),
+                true,
+                "no name for id 0",
+            ),
+            (
+                "unexpected id 0 name",
+                list(vec![], Some("root")),
+                false,
+                "was not negotiated",
+            ),
+        ] {
+            match encode_id_list(&bad, id0_names) {
+                Err(RealWireError::IdListRejected { reason }) => {
+                    assert!(reason.contains(named), "{label}: {reason}");
+                }
+                other => panic!("{label}: expected a refusal naming {named:?}, got {other:?}"),
+            }
+        }
+    }
+
+    /// CodeRabbit on #1646 (7f65fda77): the decoder fills `uid_name` and
+    /// `gid_name` only when the name is on the wire, so a name supplied
+    /// where the session or the entry's flags write none is refused with
+    /// `state` unchanged: without the name-follows bit, with the SAME bit,
+    /// and with owner or group not preserved. The baseline, which writes
+    /// both names, still round-trips.
+    #[test]
+    fn a_name_the_entry_does_not_write_is_refused() {
+        let opts = frozen_oracle_options_for_test();
+        let mut previous = FileListCodecState::new();
+        encode_file_list_entry(&baseline_entry(), &opts, &mut previous);
+        for (kind, follows, same) in [
+            ("uid_name", XMIT_USER_NAME_FOLLOWS, XMIT_SAME_UID),
+            ("gid_name", XMIT_GROUP_NAME_FOLLOWS, XMIT_SAME_GID),
+        ] {
+            let named = format!("carries a {kind} the entry does not put on the wire");
+            let no_follows = FileListEntry {
+                flags: baseline_entry().flags & !follows,
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &no_follows,
+                &opts,
+                &FileListCodecState::new(),
+                &named,
+                &format!("{kind} without the name-follows bit"),
+            );
+            let same = FileListEntry {
+                flags: baseline_entry().flags | same,
+                path: b"next.bin".to_vec(),
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &same,
+                &opts,
+                &previous,
+                &named,
+                &format!("{kind} with the SAME bit"),
+            );
+            let mut off = opts;
+            // The name-follows bit stays on: only the option keeps the
+            // name off the wire here.
+            let not_preserved = if kind == "uid_name" {
+                off.preserve_uid = false;
+                FileListEntry {
+                    uid: None,
+                    ..baseline_entry()
+                }
+            } else {
+                off.preserve_gid = false;
+                FileListEntry {
+                    gid: None,
+                    ..baseline_entry()
+                }
+            };
+            assert_entry_refused(
+                &not_preserved,
+                &off,
+                &FileListCodecState::new(),
+                &named,
+                &format!("{kind} not preserved"),
+            );
+        }
+        assert_flist_entry_round_trip(baseline_entry(), &opts);
+    }
+
+    /// CodeRabbit on #1646 (7f65fda77): the decoder always fills the target
+    /// of a `-l` symlink, so a symlink entry without one is refused with
+    /// `state` unchanged, while an explicit empty target still round-trips
+    /// (`empty_symlink_target_round_trips`).
+    #[test]
+    fn a_symlink_without_a_target_is_refused() {
+        let mut opts = frozen_oracle_options_for_test();
+        opts.always_checksum = false;
+        opts.csum_len = 0;
+        opts.preserve_uid = false;
+        opts.preserve_gid = false;
+        let link = |target: Option<Vec<u8>>| FileListEntry {
+            flags: XMIT_TOP_DIR,
+            path: b"e.lnk".to_vec(),
+            size: 0,
+            mtime: 0,
+            mtime_nsec: None,
+            mode: S_IFLNK | 0o777,
+            uid: None,
+            uid_name: None,
+            gid: None,
+            gid_name: None,
+            checksum: vec![],
+            symlink_target: target,
+            rdev: None,
+            xattrs: None,
+            acls: None,
+        };
+        assert_entry_refused(
+            &link(None),
+            &opts,
+            &FileListCodecState::new(),
+            "carries no target",
+            "missing target",
+        );
+        assert_flist_entry_round_trip(link(Some(Vec::new())), &opts);
+        assert_flist_entry_round_trip(link(Some(b"t".to_vec())), &opts);
+    }
+
+    /// Independent review of the #1646 fixes: the class of F4 and F5 in the
+    /// other fields. A field the session or the flags put on the wire and
+    /// the entry does not carry would go out as a made-up value (a uid of
+    /// 0 is root), and a field they do not put there would be lost, so
+    /// both are refused with `state` unchanged, for nanoseconds, uid, gid,
+    /// the owner and group names, and a checksum outside a regular file
+    /// under `-c`.
+    #[test]
+    fn a_field_the_wire_disagrees_with_is_refused() {
+        let opts = frozen_oracle_options_for_test();
+        let fresh = FileListCodecState::new();
+        let base = baseline_entry;
+        let cases: Vec<(&str, FileListEntry, FileListDecodeOptions, &str)> = vec![
+            (
+                "nanoseconds missing",
+                FileListEntry {
+                    mtime_nsec: None,
+                    ..base()
+                },
+                opts,
+                "carries no nanoseconds",
+            ),
+            (
+                "nanoseconds without the bit",
+                FileListEntry {
+                    flags: base().flags & !XMIT_MOD_NSEC,
+                    ..base()
+                },
+                opts,
+                "carries nanoseconds the entry does not put on the wire",
+            ),
+            (
+                "uid missing",
+                FileListEntry {
+                    uid: None,
+                    ..base()
+                },
+                opts,
+                "carries no uid,",
+            ),
+            (
+                "gid missing",
+                FileListEntry {
+                    gid: None,
+                    ..base()
+                },
+                opts,
+                "carries no gid,",
+            ),
+            (
+                "uid without -o",
+                FileListEntry {
+                    flags: base().flags & !XMIT_USER_NAME_FOLLOWS,
+                    uid_name: None,
+                    ..base()
+                },
+                FileListDecodeOptions {
+                    preserve_uid: false,
+                    ..opts
+                },
+                "carries a uid the session does not put on the wire",
+            ),
+            (
+                "gid without -g",
+                FileListEntry {
+                    flags: base().flags & !XMIT_GROUP_NAME_FOLLOWS,
+                    gid_name: None,
+                    ..base()
+                },
+                FileListDecodeOptions {
+                    preserve_gid: false,
+                    ..opts
+                },
+                "carries a gid the session does not put on the wire",
+            ),
+            (
+                "uid_name missing",
+                FileListEntry {
+                    uid_name: None,
+                    ..base()
+                },
+                opts,
+                "carries no uid_name",
+            ),
+            (
+                "gid_name missing",
+                FileListEntry {
+                    gid_name: None,
+                    ..base()
+                },
+                opts,
+                "carries no gid_name",
+            ),
+            (
+                "checksum without -c",
+                base(),
+                FileListDecodeOptions {
+                    always_checksum: false,
+                    ..opts
+                },
+                "carries a checksum the session does not put on the wire",
+            ),
+            (
+                "checksum on a directory",
+                FileListEntry {
+                    mode: 0o040_755,
+                    ..base()
+                },
+                opts,
+                "carries a checksum the session does not put on the wire",
+            ),
+        ];
+        for (label, entry, o, named) in &cases {
+            assert_entry_refused(entry, o, &fresh, named, label);
+        }
+        // An empty name the entry does carry still round-trips.
+        assert_flist_entry_round_trip(
+            FileListEntry {
+                uid_name: Some(String::new()),
+                ..base()
             },
             &opts,
         );

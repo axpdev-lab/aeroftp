@@ -4073,9 +4073,11 @@ mod tests {
             mtime: 1_750_000_000,
             mtime_nsec: Some(0),
             mode: 0o120_777,
-            uid: Some(1000),
+            // The session preserves neither owner nor group, so no id
+            // travels and the encoder refuses one.
+            uid: None,
             uid_name: None,
-            gid: Some(1000),
+            gid: None,
             gid_name: None,
             checksum: vec![],
             symlink_target: Some(target.as_bytes().to_vec()),
