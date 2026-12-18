@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Tämä kenttä odottaa tilisi sähköpostiosoitetta",
             "fieldNotEmail": "Käytä tässä käyttäjänimeäsi, älä sähköpostia",
             "fieldAwsAccessKeyId": "AWS access key ID alkaa AKIA:lla tai ASIA:lla ja on 20 merkkiä pitkä",
-            "fieldR2AccountId": "Cloudflare-tilin ID on 32 heksadesimaalimerkkiä"
+            "fieldR2AccountId": "Cloudflare-tilin ID on 32 heksadesimaalimerkkiä",
+            "launchFolderUnavailable": "Linkin kansiota {folder} ei voitu avata, joten sen sijaan näytetään {shown}."
         },
         "connectUrl": {
             "title": "Yhdistä URL-osoitteeseen",

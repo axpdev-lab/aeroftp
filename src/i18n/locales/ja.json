@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "このフィールドにはアカウントのメールアドレスを入力してください",
             "fieldNotEmail": "ここにはメールアドレスではなくユーザー名を入力してください",
             "fieldAwsAccessKeyId": "AWS アクセスキー ID は AKIA または ASIA で始まり 20 文字です",
-            "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です"
+            "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です",
+            "launchFolderUnavailable": "リンク先のフォルダー {folder} を開けなかったため、代わりに {shown} を表示しています。"
         },
         "connectUrl": {
             "title": "URLに接続",

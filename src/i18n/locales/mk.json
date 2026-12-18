@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Ова поле очекува е-пошта на вашата сметка",
             "fieldNotEmail": "Тука ставете корисничко име, не е-пошта",
             "fieldAwsAccessKeyId": "AWS access key ID почнува со AKIA или ASIA и има 20 знаци",
-            "fieldR2AccountId": "Cloudflare ID на сметка има 32 хексадецимални знаци"
+            "fieldR2AccountId": "Cloudflare ID на сметка има 32 хексадецимални знаци",
+            "launchFolderUnavailable": "Папката на врската {folder} не можеше да се отвори, затоа се прикажува {shown}."
         },
         "connectUrl": {
             "title": "Поврзи се со URL",

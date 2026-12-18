@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Dit veld verwacht het e-mailadres van uw account",
             "fieldNotEmail": "Gebruik hier uw gebruikersnaam, niet uw e-mailadres",
             "fieldAwsAccessKeyId": "Een AWS access key ID begint met AKIA of ASIA en heeft 20 tekens",
-            "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens"
+            "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens",
+            "launchFolderUnavailable": "De map van de link {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond."
         },
         "connectUrl": {
             "title": "Verbinden met URL",

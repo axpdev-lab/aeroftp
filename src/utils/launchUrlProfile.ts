@@ -564,6 +564,54 @@ export type LaunchEntryStep =
 /** Two remote folders are the same one with or without a trailing slash. */
 export const sameLaunchFolder = (a: string, b: string): boolean => withoutTrailingSlash(a) === withoutTrailingSlash(b);
 
+/** Opens a launch's own folder on a session already signed in. When that
+ *  listing fails, the session's ordinary folder (`ordinary`, the profile's
+ *  start or the login folder) is opened once instead, on the same session:
+ *  no new sign-in, no code asked again. A cancelled listing (`keepError`),
+ *  a connect no longer current (a lock, a newer connect, `stillCurrent`),
+ *  no ordinary folder, or one that is the launch's own folder end the
+ *  fallback with the first error, and so does a fallback that fails too. A connect that stops being current while
+ *  the fallback lists returns null: nothing of it may be shown. */
+export const listLaunchFolder = async <T>(
+  folder: string,
+  ordinary: () => Promise<string | null>,
+  list: (path: string) => Promise<T>,
+  stillCurrent: () => boolean,
+  keepError: (error: unknown) => boolean,
+): Promise<{ listed: T; fellBack: boolean } | null> => {
+  try {
+    return { listed: await list(folder), fellBack: false };
+  } catch (error) {
+    if (keepError(error) || !stillCurrent()) throw error;
+    const other = await ordinary().catch(() => null);
+    if (!other || !stillCurrent() || sameLaunchFolder(other, folder)) throw error;
+    let listed: T;
+    try {
+      listed = await list(other);
+    } catch (second) {
+      // A failed fallback reports the launch folder's error, the one the
+      // user asked about; a cancel of the fallback stays a cancel.
+      throw keepError(second) ? second : error;
+    }
+    return stillCurrent() ? { listed, fellBack: true } : null;
+  }
+};
+
+/** The landing a connect reports for the folder it was asked to open
+ *  (`asked`, absolute or null) once the tab shows `shown`: the tab's folder
+ *  when it is that folder, as the link spells it or as the live connection
+ *  spells it (`spelled`, from `provider_place_path`: a WebDAV files root
+ *  lists `/remote.php/dav/files/u/docs` for `/docs`). Anything else is no
+ *  landing, even after a listing of the asked folder: a provider that lists a
+ *  path without entering it reports another folder (its `pwd`), and the last
+ *  segment joined to that one would open the wrong path. A folder that only
+ *  ends like the asked one (`/Projects/docs` for `/docs`) is another folder.
+ *  With no folder asked, the tab's folder is the landing. */
+export const launchLandingOf = (asked: string | null | undefined, shown: string, spelled?: string | null): string | null => {
+  if (!asked) return shown;
+  return sameLaunchFolder(shown, asked) || (!!spelled && sameLaunchFolder(shown, spelled)) ? shown : null;
+};
+
 /** What a waiting entry does now: it is dropped once its tab, its phase, its
  *  connection or its folder is gone (a folder left while the listing was
  *  busy included, so a return to it does not revive the entry), waits while

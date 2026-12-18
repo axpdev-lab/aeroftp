@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Это поле ожидает адрес электронной почты вашего аккаунта",
             "fieldNotEmail": "Введите здесь имя пользователя, а не адрес почты",
             "fieldAwsAccessKeyId": "AWS access key ID начинается с AKIA или ASIA и содержит 20 символов",
-            "fieldR2AccountId": "ID аккаунта Cloudflare состоит из 32 шестнадцатеричных символов"
+            "fieldR2AccountId": "ID аккаунта Cloudflare состоит из 32 шестнадцатеричных символов",
+            "launchFolderUnavailable": "Не удалось открыть папку ссылки {folder}, поэтому вместо неё показана {shown}."
         },
         "connectUrl": {
             "title": "Подключение к URL",

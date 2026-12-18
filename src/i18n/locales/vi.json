@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Trường này yêu cầu địa chỉ email của tài khoản của bạn",
             "fieldNotEmail": "Nhập tên người dùng của bạn ở đây, không phải email",
             "fieldAwsAccessKeyId": "AWS access key ID bắt đầu bằng AKIA hoặc ASIA và dài 20 ký tự",
-            "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân"
+            "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân",
+            "launchFolderUnavailable": "Không thể mở thư mục của liên kết {folder}, nên {shown} được hiển thị thay thế."
         },
         "connectUrl": {
             "title": "Kết nối tới URL",

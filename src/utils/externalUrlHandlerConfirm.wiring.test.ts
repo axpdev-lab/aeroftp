@@ -79,6 +79,8 @@ const baseContext = (overrides: Record<string, unknown> = {}) => {
     return { launchReadiness: () => () => (context.latestOpenRequestsReady as () => boolean)(), ...context };
 };
 
+// The tab and the scope a switch was asked for (its third argument is the launch a 2FA retry carries on).
+const switchCalls = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls.map(c => c.slice(0, 2));
 describe('openRemoteUrlSession confirms OS url-handler links first', () => {
     it.each([
         ['a sign-in target', { signIn: true, protocol: 'dropbox', server: 'Work' }],
@@ -146,7 +148,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
             switchSession, navigateAfterLaunch,
         }));
         await accepted(req({ password: undefined }));
-        expect(switchSession).toHaveBeenCalledWith('S1', expect.any(ConnectScope));
+        expect(switchCalls(switchSession)).toContainEqual(['S1', expect.any(ConnectScope)]);
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/reports', 'sftp', 'S1', expect.any(Function));
     });
 
@@ -225,7 +227,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
             switchSession, navigateAfterLaunch, connectToFtp,
         }));
         await open(req({ initialPath: undefined, password: undefined }));
-        expect(switchSession).toHaveBeenCalledWith('S1', expect.any(ConnectScope));
+        expect(switchCalls(switchSession)).toContainEqual(['S1', expect.any(ConnectScope)]);
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/srv/start', 'sftp', 'S1', expect.any(Function));
         expect(connectToFtp).not.toHaveBeenCalled();
 
@@ -339,6 +341,75 @@ describe('only the profile id confirmed in the dialog is reused', () => {
     // saved profile holds. The connect reports the tab it opened, so the
     // entry is armed with no destination matcher that would compare the
     // link's absent bucket with the tab's.
+    // Review thread r4972415416 (Onda L1 probes A and A2): an open tab is
+    // reused only on the bucket the connect would open, the one the link
+    // names or else the one its confirmed profile supplies.
+    it('reuses only an open tab on the bucket the connect would open', async () => {
+        const withBucket = { id: 'p1', name: 'Docs', protocol: 's3', host: 's3.example.com', port: 443, username: 'AKID', options: { bucket: 'b1' } };
+        const tab = (id: string, bucket: string, savedServerId?: string) => ({ id, connectionParams: { protocol: 's3', server: withBucket.host, port: 443, username: 'AKID', options: { bucket }, ...(savedServerId ? { savedServerId } : {}) } });
+        const run = async (sessions: object[], linkBucket?: string, profile: { host: string; options: object } = withBucket) => {
+            const link = req({ protocol: 's3', server: profile.host, port: 443, username: 'AKID', initialPath: '/docs', name: 'report.txt', isDir: false, ...(linkBucket ? { options: { bucket: linkBucket } } : {}) });
+            const switchSession = vi.fn(async (..._args: unknown[]) => true);
+            const connectToFtp = vi.fn(async (..._args: unknown[]) => {});
+            const armLaunchEntry = vi.fn(async (..._args: unknown[]) => {});
+            const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+                launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+                loadSavedServerProfiles: async () => [profile], sessions,
+                enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', username: 'AKID', folder: '/docs', entry: 'report.txt', s3SigningRegion: launchS3Location(link, profile as never).signingRegion }),
+                switchSession, connectToFtp, navigateAfterLaunch: async () => '/docs', armLaunchEntry,
+            }));
+            await open(link);
+            return { switched: switchSession.mock.calls.map(c => c[0]), connects: connectToFtp.mock.calls.length, armed: armLaunchEntry.mock.calls.map(c => (c[3] as { sessionId?: string }).sessionId) };
+        };
+        // The profile's tab on the inherited bucket is reused, also when a
+        // bucketless tab comes first.
+        expect(await run([tab('right', 'b1', 'p1')])).toEqual({ switched: ['right'], connects: 0, armed: ['right'] });
+        expect(await run([tab('empty', ''), tab('right', 'b1')])).toEqual({ switched: ['right'], connects: 0, armed: ['right'] });
+        // A tab on no bucket or on another bucket is never taken: a fresh connect.
+        expect(await run([tab('empty', '')])).toEqual({ switched: [], connects: 1, armed: [] });
+        expect(await run([tab('other', 'b2')])).toEqual({ switched: [], connects: 1, armed: [] });
+        // A bucket the link names is the destination (a profile matches such a
+        // link only on that bucket): the tab on it is reused, not another.
+        const onB2 = { ...withBucket, options: { bucket: 'b2' } };
+        expect(await run([tab('right', 'b1'), tab('other', 'b2')], 'b2', onB2)).toEqual({ switched: ['other'], connects: 0, armed: ['other'] });
+        expect(await run([tab('right', 'b1')], 'b2', onB2)).toEqual({ switched: [], connects: 1, armed: [] });
+    });
+
+    // CLI review of the whole PR: a switch to a cached tab that asks for a 2FA
+    // code returns false and carries the launch into its retry (`launch`):
+    // nothing opens or arms now; the retry's landing arms the last segment.
+    it('a switch that asks for a 2FA code carries the launch into its retry', async () => {
+        const profile = { id: 'p1', name: 'Docs', protocol: 's3', host: 's3.example.com', port: 443, username: 'AKID', options: { bucket: 'b1' } };
+        const link = req({ protocol: 's3', server: profile.host, port: 443, username: 'AKID', initialPath: '/docs', name: 'report.txt', isDir: false });
+        let carried: { initialRemotePath?: string | null; launchReady?: () => boolean; onLanded?: (folder: string, phase: number) => void } | undefined;
+        const switchSession = vi.fn(async (_id: string, _scope?: unknown, launch?: typeof carried) => { carried = launch; return false; });
+        const navigateAfterLaunch = vi.fn(async () => '/docs');
+        const armLaunchEntry = vi.fn(async (..._args: unknown[]) => {});
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            loadSavedServerProfiles: async () => [profile],
+            sessions: [{ id: 'cached', connectionParams: { protocol: 's3', server: profile.host, port: 443, username: 'AKID', options: { bucket: 'b1' }, savedServerId: 'p1' } }],
+            enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', username: 'AKID', folder: '/docs', entry: 'report.txt', s3SigningRegion: launchS3Location(link, profile as never).signingRegion }),
+            switchSession, connectToFtp: vi.fn(), navigateAfterLaunch, armLaunchEntry,
+        }));
+        await open(link);
+        expect(switchSession).toHaveBeenCalledOnce();
+        expect(navigateAfterLaunch).not.toHaveBeenCalled();
+        expect(armLaunchEntry).not.toHaveBeenCalled();
+        expect(carried?.initialRemotePath).toBe('/docs');
+        expect(carried?.launchReady).toEqual(expect.any(Function));
+        carried?.onLanded?.('/docs', 9);
+        expect(armLaunchEntry).toHaveBeenCalledWith('report.txt', 's3', 9, { landed: '/docs' }, carried?.launchReady);
+    });
+
+    it('switchSession hands its launch to the 2FA prompt it shows', () => {
+        const from = app.indexOf('  const switchSession = async (sessionId: string, connectScope = new ConnectScope(), launch?: LaunchConnectOpts): Promise<boolean> => {');
+        expect(from).toBeGreaterThan(0);
+        const body = app.slice(from, app.indexOf('\n  };\n', from));
+        expect(body).toContain('tryShowTwoFactorPrompt(e, targetSession.connectionParams, targetSession.serverName, reconnectLogId, launch);');
+        expect(body.match(/tryShowTwoFactorPrompt\(/g)).toHaveLength(1);
+    });
+
     it('arms the last segment on a connect to a bucket inherited from the saved profile', async () => {
         const armLaunchEntry = vi.fn(async () => {});
         const connectToFtp = vi.fn(async (_params: Record<string, unknown>, opts?: { onLanded?: (folder: string, phase: number) => void }) => { opts?.onLanded?.('/docs', 1); });
@@ -422,7 +493,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         expect(bare.connectToFtp).toHaveBeenCalledTimes(1);
         expect((bare.connectToFtp.mock.calls[0][0] as { options: Record<string, string> }).options.endpoint).toBe('https://beta.example.com');
         // A tab of the same profile on beta is the confirmed destination.
-        expect((await run(tabOn('https://beta.example.com'))).switchSession).toHaveBeenCalledWith('tab-alpha', expect.any(ConnectScope));
+        expect(switchCalls((await run(tabOn('https://beta.example.com'))).switchSession)).toContainEqual(['tab-alpha', expect.any(ConnectScope)]);
     });
 
     it('signs a blank-endpoint link with the region of the profile endpoint it connects to, in the dialog and the connect', async () => {
@@ -763,13 +834,13 @@ describe('an OS link opens the folder and region its dialog showed', () => {
         // The tab of the confirmed region is reused.
         const same = await launchWith({ sessions: [tabIn('us-east-1')], profiles: [customProfile('us-east-1')], answer: answer('us-east-1') });
         await same.open(s3Link);
-        expect(same.switchSession).toHaveBeenCalledWith('S', expect.any(ConnectScope));
+        expect(switchCalls(same.switchSession)).toContainEqual(['S', expect.any(ConnectScope)]);
         expect(same.connectToFtp).not.toHaveBeenCalled();
         // The region compared is the one resolved over the matched profile,
         // not the link's alone (which names none and would read us-east-1).
         const viaProfile = await launchWith({ sessions: [tabIn('eu-west-1')], profiles: [customProfile('eu-west-1')], answer: answer('eu-west-1') });
         await viaProfile.open(s3Link);
-        expect(viaProfile.switchSession).toHaveBeenCalledWith('S', expect.any(ConnectScope));
+        expect(switchCalls(viaProfile.switchSession)).toContainEqual(['S', expect.any(ConnectScope)]);
         expect(viaProfile.connectToFtp).not.toHaveBeenCalled();
     });
 
@@ -892,13 +963,13 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             answer: { profileId: 'p', profileStart: '/', folder: '/new', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'u' },
         });
         await matched.open(sftpLink);
-        expect(matched.switchSession).toHaveBeenCalledWith('S', expect.any(ConnectScope));
+        expect(switchCalls(matched.switchSession)).toContainEqual(['S', expect.any(ConnectScope)]);
         expect(matched.navigateAfterLaunch).toHaveBeenCalledWith('/new', 'sftp', 'S', expect.any(Function));
         expect(matched.connectToFtp).not.toHaveBeenCalled();
         // So does a trusted launch.
         const trusted = await launchWith({ sessions: [openTab], profiles: [], answer: unmatched('') });
         await trusted.open({ ...sftpLink, origin: 'commandLine' });
-        expect(trusted.switchSession).toHaveBeenCalledWith('S');
+        expect(switchCalls(trusted.switchSession)).toContainEqual(['S', undefined]);
         expect(trusted.navigateAfterLaunch).toHaveBeenCalledWith('/new', 'sftp', 'S');
     });
 });
@@ -927,6 +998,8 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             ConnectScope, CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
             launchEntryWaitRef: { current: null as { stillReady?: () => boolean } | null },
             openRequestDropsRef: { current: 0 },
+            launchEntryNavRef: { current: null as Promise<unknown> | null },
+            launchEntryNavOsLinkRef: { current: false },
         };
         return kit;
     };
@@ -951,6 +1024,26 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         kit.launchEntryWaitRef.current = trusted;
         lock.dropOpenRequestWork();
         expect(kit.launchEntryWaitRef.current).toBe(trusted);
+    });
+
+    // CLI review of the whole PR: the navigation into the last segment that an
+    // OS link already started is dropped by a lock too, so its response does
+    // not change the folder after it; a trusted launch's goes on.
+    it("a lock drops an OS link's running navigation into its last segment", async () => {
+        for (const osLink of [true, false]) {
+            const kit = lockKit({ current: 5 }, { value: false });
+            const lock = await loadLock(kit);
+            const opening = new Promise<unknown>(() => {});
+            kit.launchEntryNavRef.current = opening;
+            kit.launchEntryNavOsLinkRef.current = osLink;
+            lock.dropOpenRequestWork();
+            expect(kit.releaseRemoteNavigation).toHaveBeenCalledTimes(osLink ? 1 : 0);
+            expect(kit.launchEntryNavRef.current).toBe(osLink ? null : opening);
+        }
+        // No navigation running: nothing is released.
+        const idle = lockKit({ current: 5 }, { value: false });
+        (await loadLock(idle)).dropOpenRequestWork();
+        expect(idle.releaseRemoteNavigation).not.toHaveBeenCalled();
     });
 
     // Review r4973851189: the app locks while a launch's 2FA prompt is open or
@@ -1274,10 +1367,10 @@ describe('an OS link reuses only a tab of the profile its dialog confirmed', () 
         expect(other.connectToFtp).toHaveBeenCalledTimes(1);
         expect((other.connectToFtp.mock.calls[0] as unknown[])[0]).toMatchObject({ savedServerId: 'pA' });
         // Profile A's own tab, and a tab with no saved profile, are reused.
-        expect((await run(tabOf('pA'))).switchSession).toHaveBeenCalledWith('T', expect.any(ConnectScope));
-        expect((await run(tabOf())).switchSession).toHaveBeenCalledWith('T', expect.any(ConnectScope));
+        expect(switchCalls((await run(tabOf('pA'))).switchSession)).toContainEqual(['T', expect.any(ConnectScope)]);
+        expect(switchCalls((await run(tabOf())).switchSession)).toContainEqual(['T', expect.any(ConnectScope)]);
         // A trusted launch keeps the endpoint match.
-        expect((await run(tabOf('pB'), 'commandLine')).switchSession).toHaveBeenCalledWith('T');
+        expect(switchCalls((await run(tabOf('pB'), 'commandLine')).switchSession)).toContainEqual(['T', undefined]);
     });
 });
 
@@ -1323,7 +1416,7 @@ describe('a saved relative start opens where a fresh connection opens it', () =>
         }
         // A placed start still reuses the open tab, moved to that one folder.
         const placed = await run('/home/alice/www', [tab]);
-        expect(placed.switchSession).toHaveBeenCalledWith('T', expect.any(ConnectScope));
+        expect(switchCalls(placed.switchSession)).toContainEqual(['T', expect.any(ConnectScope)]);
         expect(placed.navigateAfterLaunch).toHaveBeenCalledWith('/home/alice/www', 'sftp', 'T', expect.any(Function));
         expect(placed.connectToFtp).not.toHaveBeenCalled();
     });

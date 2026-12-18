@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Kolom ini mengharapkan alamat email akun Anda",
             "fieldNotEmail": "Gunakan nama pengguna Anda di sini, bukan email",
             "fieldAwsAccessKeyId": "AWS access key ID dimulai dengan AKIA atau ASIA dan 20 karakter",
-            "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal"
+            "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal",
+            "launchFolderUnavailable": "Folder tautan {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya."
         },
         "connectUrl": {
             "title": "Hubungkan ke URL",

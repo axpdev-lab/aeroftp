@@ -48,6 +48,8 @@ const file = (name: string, is_dir: boolean, path = `/usr/local/nagios/${name}`)
     ({ name, path, is_dir, size: null, modified: null, permissions: null });
 const nagios = [file('etc', true), file('nagios.cfg', false)];
 
+// The tab and the scope a switch was asked for (its third argument is the launch a 2FA retry carries on).
+const switchCalls = (fn: { mock: { calls: unknown[][] } }) => fn.mock.calls.map(c => c.slice(0, 2));
 describe('a link path without a trailing slash, its last segment', () => {
     // The production armLaunchEntry over one shared wait slot, with the tab
     // the last commit shows given by `tab()`.
@@ -61,7 +63,7 @@ describe('a link path without a trailing slash, its last segment', () => {
         return { arm, waitRef };
     }
     // The production applyLaunchEntryWait over one render's state.
-    async function applyWith(waitRef: { current: unknown }, state: Record<string, unknown>, launchEntryNavRef: { current: Promise<unknown> | null } = { current: null }) {
+    async function applyWith(waitRef: { current: unknown }, state: Record<string, unknown>, launchEntryNavRef: { current: Promise<unknown> | null } = { current: null }, launchEntryNavOsLinkRef = { current: false }) {
         const changeRemoteDirectory = vi.fn(async (): Promise<string | null> => null);
         const setRemoteSearchQuery = vi.fn();
         const setSelectedRemoteFiles = vi.fn();
@@ -70,10 +72,10 @@ describe('a link path without a trailing slash, its last segment', () => {
             activeSessionId: 'S1', isConnected: true, remoteListLoading: false, overlayDecrypting: false,
             pendingOverlayUnlock: null, currentRemotePath: '/usr/local/nagios', remoteFiles: nagios,
             usesProviderApi: (p?: string) => p === 'webdav', changeRemoteDirectory, setRemoteSearchQuery, setSelectedRemoteFiles,
-            launchEntryNavRef, ...state,
+            launchEntryNavRef, launchEntryNavOsLinkRef, ...state,
         });
         apply();
-        return { changeRemoteDirectory, setRemoteSearchQuery, setSelectedRemoteFiles };
+        return { changeRemoteDirectory, setRemoteSearchQuery, setSelectedRemoteFiles, launchEntryNavOsLinkRef };
     }
     const armed = (extra: Record<string, unknown> = {}) =>
         ({ current: { entry: 'etc', protocol: 'sftp', phase: 3, sessionId: 'S1', landing: '/usr/local/nagios', ...extra } });
@@ -84,6 +86,19 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(changeRemoteDirectory).toHaveBeenCalledWith('etc', 'sftp');
         expect(setSelectedRemoteFiles).not.toHaveBeenCalled();
         expect(waitRef.current).toBeNull();
+    });
+
+    // CLI review of the whole PR: the navigation an OS link's entry starts is
+    // marked as an OS link's, so a lock can drop it; a trusted launch's is not.
+    it("marks the navigation an OS link's entry starts", async () => {
+        for (const osLink of [true, false]) {
+            const waitRef = armed(osLink ? { stillReady: () => true } : {});
+            const navRef = { current: null as Promise<unknown> | null };
+            const { changeRemoteDirectory, launchEntryNavOsLinkRef } = await applyWith(waitRef, {}, navRef);
+            expect(changeRemoteDirectory).toHaveBeenCalledWith('etc', 'sftp');
+            expect(navRef.current).not.toBeNull();
+            expect(launchEntryNavOsLinkRef.current).toBe(osLink);
+        }
     });
 
     // Review r4971288068: a query left in the search box would hide the row.
@@ -179,7 +194,7 @@ describe('a link path without a trailing slash, its last segment', () => {
             pendingOverlayUnlock: null, currentRemotePath: '/usr/local/nagios', remoteFiles: nagios,
             usesProviderApi: () => false, setRemoteSearchQuery: vi.fn(), setSelectedRemoteFiles: vi.fn(),
             changeRemoteDirectory: (path: string) => { order.push(`entry ${path}`); return new Promise<string>(resolve => { finishEntry = resolve; }); },
-            launchEntryNavRef: navRef,
+            launchEntryNavRef: navRef, launchEntryNavOsLinkRef: { current: false },
         });
         apply();
         expect(navRef.current).not.toBeNull();
@@ -330,6 +345,49 @@ describe('a link path without a trailing slash, its last segment', () => {
         }
     });
 
+    // The same review, completed (Onda L1 F): a saved profile's fresh connect,
+    // the wait its arm really produced, and the production
+    // applyLaunchEntryWait over it. `child` exists both in the landing and
+    // in the folder the user moves to: the control enters it once, the move
+    // enters nothing. The fresh arm receives only `landed` and checks the
+    // phase, the tab and the folder before it stores the tab's id.
+    it('a saved profile fresh connect enters the entry once on its landing and never after a move', async () => {
+        for (const navigatesAway of [false, true]) {
+            const phaseRef = { current: 7 };
+            let shown = { path: '/parent', displayPath: '/parent' };
+            const active: Tab = { id: 'A1', connectionParams: { protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', savedServerId: 'p1' } };
+            const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, ...shown }));
+            const connectToFtp = vi.fn(async (_params: unknown, opts: { onLanded?: (folder: string, phase: number) => void }) => {
+                const connectPhase = ++phaseRef.current;
+                opts.onLanded?.('/parent', connectPhase);
+                if (navigatesAway) shown = { path: '/', displayPath: '/' };
+            });
+            const profile = { id: 'p1', name: 'A', protocol: 'sftp', host: 'host-a.example', port: 22, username: 'alice', options: {} };
+            const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+                ...panels, sessions: [], manifestDefaultPort: () => 22, openSessionMatchesLaunch, savedProfileMatchesLaunch,
+                savedPasswordStaysInRust: () => true, loadSavedServerProfiles: async () => [profile],
+                remoteConnectPhaseVersionRef: phaseRef, launchStartFolder: (p?: string) => p || '/',
+                launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(), connectToFtp, armLaunchEntry: arm,
+                launchConnectPhaseRef: { current: null },
+            });
+            await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', initialPath: '/parent', name: 'child', isDir: false });
+            await flush();
+            expect(connectToFtp).toHaveBeenCalledOnce();
+            expect((connectToFtp.mock.calls[0][0] as { savedServerId?: string }).savedServerId).toBe('p1');
+            const listing = [file('child', true), file('other', false)];
+            const { changeRemoteDirectory } = await applyWith(waitRef, {
+                remoteConnectPhaseVersionRef: phaseRef, activeSessionId: 'A1', currentRemotePath: shown.path, remoteFiles: listing,
+            });
+            if (navigatesAway) {
+                expect(waitRef.current).toBeNull();
+                expect(changeRemoteDirectory).not.toHaveBeenCalled();
+            } else {
+                expect(changeRemoteDirectory.mock.calls).toEqual([['child', 'sftp']]);
+                expect(waitRef.current).toBeNull();
+            }
+        }
+    });
+
     // Review 6404800188 (architecture): a link folder holding `{username}`
     // opens filled, in an open tab and on a fresh connect alike, as the
     // confirmation shows it.
@@ -369,24 +427,35 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(() => launchConnectFolder('/{username}')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
     });
 
-    // Review r4973851207, the sign-in path: its folder is filled with the
-    // profile's user name, and one still holding `{username}` opens nothing.
-    it('a sign-in profile fills its folder once and refuses one it cannot fill', async () => {
+    // Review r4973851207, the sign-in path (Onda L1 probe B): its folder is
+    // filled with the profile's user name, and one still holding `{username}`
+    // is refused before any tab is activated or any connect starts.
+    it('a sign-in profile fills its folder once and refuses one it cannot fill before connecting', async () => {
         const navigateAfterLaunch = vi.fn(async (path: string) => path);
-        const run = async (username: string, path: string) => {
+        const run = async (username: string, path: string, open: boolean) => {
             navigateAfterLaunch.mockClear();
             const notify = { error: vi.fn() };
+            const activateSavedSession = vi.fn(async () => true);
+            const connector = vi.fn(async () => 'connected');
             const openSavedProfile = await load<(profile: object, path?: string, entry?: string | null) => Promise<void>>('openSavedProfile', {
-                ...panels, notify, sessions: [tabB], activateSavedSession: async () => true, remoteConnectPhaseVersionRef: { current: 5 },
-                profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch, armLaunchEntry: vi.fn(),
+                ...panels, notify, sessions: open ? [tabB] : [], activateSavedSession, remoteConnectPhaseVersionRef: { current: 5 },
+                profileConnector: { current: connector }, launchFolderToOpen, navigateAfterLaunch, armLaunchEntry: vi.fn(), ConnectScope: class {},
             });
             await openSavedProfile({ id: 'profile-b', protocol: 'dropbox', username }, path, null);
-            return notify.error;
+            return { refused: notify.error.mock.calls, started: activateSavedSession.mock.calls.length + connector.mock.calls.length, navigated: navigateAfterLaunch.mock.calls };
         };
-        expect(await run('alice', '/home/{username}')).not.toHaveBeenCalled();
-        expect(navigateAfterLaunch.mock.calls).toEqual([['/home/alice', 'dropbox', 'B']]);
-        expect(await run('user', '/{{username}name}')).toHaveBeenCalledWith('connection.connectionFailed', USERNAME_TEMPLATE_UNRESOLVED);
-        expect(navigateAfterLaunch).not.toHaveBeenCalled();
+        for (const open of [true, false]) {
+            const filled = await run('alice', '/home/{username}', open);
+            expect(filled.refused).toEqual([]);
+            expect(filled.started).toBe(1);
+            expect(filled.navigated).toEqual([['/home/alice', 'dropbox', open ? 'B' : undefined]]);
+            for (const [username, path] of [['user', '/{{username}name}'], ['', '/home/{username}']]) {
+                const refused = await run(username, path, open);
+                expect(refused.refused).toEqual([['connection.connectionFailed', USERNAME_TEMPLATE_UNRESOLVED]]);
+                expect(refused.started).toBe(0);
+                expect(refused.navigated).toEqual([]);
+            }
+        }
     });
 
     it('a sign-in profile arms the entry on its own tab after its folder', async () => {
@@ -441,7 +510,7 @@ describe('a launch navigates only on the tab it made active', () => {
         await open({ kind: 'remoteUrl', protocol: 'github', server: 'owner/repo', username: 'alice', options: { githubBranch: '' } });
 
         expect(getCredentialWithRetry).not.toHaveBeenCalled();
-        expect(switchSession).toHaveBeenCalledWith('G');
+        expect(switchCalls(switchSession)).toContainEqual(['G', undefined]);
         expect(navigateAfterLaunch).not.toHaveBeenCalled();
     });
 
