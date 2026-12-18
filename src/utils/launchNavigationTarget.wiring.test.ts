@@ -4,7 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchEntryStep, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, sameLaunchFolder, savedProfileMatchesLaunch } from './launchUrlProfile';
+import { launchConnectFolder, launchEntryStep, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, sameLaunchFolder, savedProfileMatchesLaunch } from './launchUrlProfile';
 
 // The production launch paths of App.tsx, run with stand-ins for what they
 // call: a launch opens its folder only on the tab it made active, never on
@@ -344,6 +344,18 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/home/alice', 'sftp', 'S1');
         await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([])))(link);
         expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/home/alice', reusedTabFolder: '/home/alice' }));
+        // Review r4973851207: a user name that writes `{username}` back
+        // (`/{{username}name}` with `user` reads `/{username}`) is filled once:
+        // the open tab and the fresh connect open the folder the link showed.
+        const nested = { ...link, username: 'user', initialPath: '/{{username}name}' };
+        navigateAfterLaunch.mockClear();
+        connectToFtp.mockClear();
+        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([{ ...tab1, connectionParams: { ...tab1.connectionParams, username: 'user' } }])))(nested);
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/{username}', 'sftp', 'S1');
+        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([])))(nested);
+        expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/{username}', reusedTabFolder: '/{username}' }));
+        const { initialRemotePath } = (connectToFtp.mock.calls[0] as unknown as [unknown, { initialRemotePath: string }])[1];
+        expect(launchConnectFolder(initialRemotePath, 'user')).toBe('/{username}');
     });
 
     it('a sign-in profile arms the entry on its own tab after its folder', async () => {

@@ -240,7 +240,14 @@ describe('the start folder of a connect', () => {
         expect(readers).toHaveLength(allowed.length);
         for (const reader of readers) expect(allowed.some(a => a.test(reader)), reader).toBe(true);
 
-        const calls = [...appSource.matchAll(/connectStartFolder\(/g)].map(m => m.index!).filter(i => !appSource.slice(i - 30, i).includes('import'));
+        // connectToFtpImpl's branches fill it through `startFolderFor`, which
+        // keeps a launch's folder as the launch filled it and fills any other.
+        const code = (text: string) => text.replace(/\/\/[^\n]*/g, '');
+        const helper = appSource.indexOf('const startFolderFor = (');
+        const helperEnd = appSource.indexOf(';', helper);
+        expect(code(appSource.slice(helper, helperEnd))).toMatch(/opts\?\.initialRemotePath !== undefined\s*\?\s*launchConnectFolder\(opts\.initialRemotePath, username\)\s*:\s*connectStartFolder\(remoteDirInput, username\)/);
+        const calls = [...appSource.matchAll(/\bstartFolderFor\(|connectStartFolder\(/g)].map(m => m.index!)
+            .filter(i => !appSource.slice(i - 30, i).includes('import') && !(i > helper && i < helperEnd));
         // Every connect branch declares its kind, in source order: a new one
         // must be added here. An OAuth branch runs after its sign-in component
         // swapped the backend, so it puts the live tab aside before any await,
@@ -252,7 +259,6 @@ describe('the start folder of a connect', () => {
         // parkActiveSession.wiring.test.ts; the branch itself must not park again.
         const KINDS = ['oauth', 'direct', 'direct', 'parked-by-caller', 'direct', 'direct'] as const;
         expect(calls).toHaveLength(KINDS.length);
-        const code = (text: string) => text.replace(/\/\/[^\n]*/g, '');
         calls.forEach((call, k) => {
             if (KINDS[k] !== 'oauth') return;
             const line = appSource.slice(0, call).split('\n').length;

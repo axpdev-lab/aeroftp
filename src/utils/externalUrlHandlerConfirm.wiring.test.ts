@@ -4,7 +4,7 @@
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
-import { launchEntryToOpen, launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { launchConnectFolder, launchEntryToOpen, launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 import { connectStartFolder } from './usernameTemplate';
 import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
@@ -822,7 +822,7 @@ describe('an OS link opens the folder and region its dialog showed', () => {
                 logger: { debug: () => undefined }, redactServerForLog: (v: string) => v,
                 isOAuthProvider: () => false, isFourSharedProvider: () => false, backendMark: () => 0, parkActiveSession: () => undefined,
                 usesProviderApi: () => true, loadedOptionOn: () => false, notify: { error: () => order.push('error') }, t: (k: string) => k,
-                connectStartFolder, sessions: [reusable], reusesOpenTab: () => true,
+                connectStartFolder, launchConnectFolder, sessions: [reusable], reusesOpenTab: () => true,
                 backendReplacementSeqRef: { current: 0 }, backendTeardownsRef: { current: 0 },
                 probeAliveArgs: () => ({}),
                 invoke: async (cmd: string) => {
@@ -844,10 +844,10 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             });
             // The fall-through reconnect is not modelled: it fails on its
             // first missing stand-in, after the reuse decision.
-            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, { ...opts, onLanded: (folder: string, phase: number) => order.push(`landed ${folder} in ${phase}`) }).catch(() => order.push('reconnect'));
+            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, { ...opts, reportLanding: (folder: string, phase: number) => order.push(`landed ${folder} in ${phase}`) }).catch(() => order.push('reconnect'));
             return [...order];
         };
-        // The connect reports the reused tab (`onLanded`) only once the
+        // The connect reports the reused tab (`reportLanding`) only once the
         // launch folder opened there (the reuse note of review 6404138295),
         // with that folder and the connect's phase.
         expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['probe', 'tab at /old', 'open /new sftp on T', 'landed /new in 3']);
@@ -948,6 +948,41 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         kit.launchEntryWaitRef.current = trusted;
         lock.dropOpenRequestWork();
         expect(kit.launchEntryWaitRef.current).toBe(trusted);
+    });
+
+    // Review r4973851189: the app locks while a launch's 2FA prompt is open or
+    // its saved-secret countdown runs. Neither retry starts the cancelled
+    // launch's connect, even after the unlock, and its row is settled as
+    // cancelled; a retry with no launch, or with one no lock dropped, runs.
+    it.each(['manual', 'automatic'] as const)('a lock during the %s 2FA retry wait cancels the launch retry', async (kind) => {
+        const ready = { value: true };
+        const kit = lockKit({ current: 5 }, ready);
+        const lock = await loadLock(kit);
+        const run = async (launch: Record<string, unknown> | undefined, lockDuringWait: boolean) => {
+            const updateEntry = vi.fn();
+            const challenged = await challenge(kind, launch, updateEntry);
+            expect(challenged.show()).toBe(true);
+            await tick();
+            if (lockDuringWait) {
+                ready.value = false;
+                lock.dropOpenRequestWork();
+                ready.value = true;
+            }
+            const connectToFtp = vi.fn(async () => {});
+            const launchRetryCancelled = await loadRetryCancelled({ humanLog: { updateEntry } });
+            const totpRetryCountRef = { current: 1 };
+            await runRetry(kind, challenged.state, { connectToFtp, launchRetryCancelled, totpRetryCountRef });
+            return { connectToFtp, updateEntry, totpRetryCountRef };
+        };
+        const launch = () => ({ initialRemotePath: '/docs', launchReady: lock.launchReadiness(), onLanded: vi.fn() });
+        const cancelled = await run(launch(), true);
+        expect(cancelled.connectToFtp).not.toHaveBeenCalled();
+        expect(cancelled.updateEntry).toHaveBeenCalledWith('log-1', { status: 'cancelled' });
+        if (kind === 'automatic') expect(cancelled.totpRetryCountRef.current).toBe(0);
+        const kept = await run(launch(), false);
+        expect(kept.connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/docs', existingLogId: 'log-1' }));
+        const plain = await run(undefined, true);
+        expect(plain.connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ existingLogId: 'log-1' }));
     });
 
     // Review 6404800188 (architecture): the open tab's parent navigation is
@@ -1271,66 +1306,97 @@ describe('a saved relative start opens where a fresh connection opens it', () =>
 // launch goes on with the retry, manual or automatic: the retried connect
 // opens `/docs` and its own landing, in its own phase, arms `Reports`. A
 // retry that does not land arms nothing.
+// App's saved-secret auto-retry effect, fired once at the end of its countdown.
+async function autoRetryEffect(context: Record<string, unknown>) {
+    const from = app.indexOf('  useEffect(() => {\n    if (!totpAutoRetry) return;');
+    const to = app.indexOf('  }, [totpAutoRetry]);', from);
+    if (from < 0 || to < 0) throw new Error('App.tsx has no saved-secret auto-retry effect');
+    const { code } = await transformWithOxc(`const fire = ${app.slice(from + '  useEffect('.length, to + 3)};`, 'retry.ts');
+    return new Function(...Object.keys(context), `${code}\nreturn fire;`)(...Object.values(context)) as () => void;
+}
+
+const noTimers = { setTimeout: () => 0, clearTimeout: () => undefined };
+
+// App's launchRetryCancelled, a `useLatestCallback` taken as the function it wraps.
+async function loadRetryCancelled(context: Record<string, unknown>) {
+    const { code } = await transformWithOxc(slice('launchRetryCancelled', '\n  });\n'), 'launchRetryCancelled.ts');
+    return new Function('useLatestCallback', ...Object.keys(context), `${code}\nreturn launchRetryCancelled;`)((f: unknown) => f, ...Object.values(context)) as (...args: unknown[]) => boolean;
+}
+
+// A 2FA retry as App starts it, by hand (the prompt's submit) or by the
+// saved-secret countdown, through the given connect.
+async function runRetry(kind: 'manual' | 'automatic', state: { prompt: unknown; autoRetry: unknown }, kit: Record<string, unknown>) {
+    if (kind === 'manual') {
+        const submit = await load<(code: string) => Promise<void>>('handleTwoFactorSubmit', {
+            twoFactorPrompt: state.prompt, setTwoFactorPrompt: vi.fn(), setConnectingProfileId: vi.fn(), ...kit,
+        });
+        await submit('123456');
+    } else {
+        const fire = await autoRetryEffect({ totpAutoRetry: { ...(state.autoRetry as object), secondsLeft: 0 }, setTotpAutoRetry: vi.fn(), window: noTimers, ...kit });
+        fire();
+        await tick();
+    }
+}
+
+// What a challenged connect leaves for its retry: App's own
+// tryShowTwoFactorPrompt and scheduleTotpAutoRetry, given a launch.
+async function challenge(kind: 'manual' | 'automatic', launch: Record<string, unknown> | undefined, updateEntry = vi.fn()) {
+    const state: { prompt: unknown; autoRetry: unknown } = { prompt: null, autoRetry: null };
+    const kit = {
+        totpRetryCountRef: { current: 0 }, setTotpAutoRetry: (value: unknown) => { state.autoRetry = value; },
+        humanLog: { updateEntry }, notify: { error: vi.fn() }, t: (key: string) => key,
+        setTwoFactorPrompt: (value: unknown) => { state.prompt = value; },
+        invoke: async () => ({ code: '000000', seconds_remaining: 3 }),
+    };
+    const scheduleTotpAutoRetry = await load<(...args: unknown[]) => Promise<void>>('scheduleTotpAutoRetry', kit);
+    const tryShowTwoFactorPrompt = await load<(...args: unknown[]) => boolean>('tryShowTwoFactorPrompt', { ...kit, scheduleTotpAutoRetry });
+    const params = { protocol: 'mega', server: 'mega.nz', username: 'a@example.com', options: kind === 'automatic' ? { totp_secret: 'S' } : {} };
+    return { state, kit, show: () => tryShowTwoFactorPrompt(new Error('EMFAREQUIRED'), params, 'a@example.com', 'log-1', launch) };
+}
+
 describe('a launch goes on through a 2FA retry', () => {
     const megaLink = { kind: 'remoteUrl', origin: 'commandLine', protocol: 'mega', server: 'mega.nz', port: 443, username: 'a@example.com', password: 'pw', initialPath: '/docs', name: 'Reports', isDir: false } as OpenRequest;
-    const autoRetryEffect = async (context: Record<string, unknown>) => {
-        const from = app.indexOf('  useEffect(() => {\n    if (!totpAutoRetry) return;');
-        const to = app.indexOf('  }, [totpAutoRetry]);', from);
-        if (from < 0 || to < 0) throw new Error('App.tsx has no saved-secret auto-retry effect');
-        const { code } = await transformWithOxc(`const fire = ${app.slice(from + '  useEffect('.length, to + 3)};`, 'retry.ts');
-        return new Function(...Object.keys(context), `${code}\nreturn fire;`)(...Object.values(context)) as () => void;
-    };
 
+    // Review r4973851198: the launch's connect runs through App's own
+    // connectToFtpLanding. Its first attempt is challenged and hands
+    // tryShowTwoFactorPrompt what App's provider branch hands it (the
+    // attempt's own options); the retry goes through the wrapper again.
     it.each(['manual', 'automatic'] as const)('the %s retry opens the link folder and arms its last segment on the retry landing', async (kind) => {
         const armLaunchEntry = vi.fn(async () => {});
-        let challenged: Record<string, unknown> = {};
+        let lands = false;
+        let challenged: ReturnType<typeof challenge> | null = null;
+        const attempts: Record<string, unknown>[] = [];
+        const connectToFtpImpl = vi.fn(async (_params: unknown, opts: Record<string, any>) => {
+            attempts.push(opts);
+            if (attempts.length === 1) {
+                challenged = challenge(kind, {
+                    initialRemotePath: opts.initialRemotePath, reusedTabFolder: opts.reusedTabFolder,
+                    launchReady: opts.launchReady, reuseOpenTab: opts.reuseOpenTab, onLanded: opts.onLanded,
+                });
+                expect((await challenged).show()).toBe(true);
+                return;
+            }
+            if (lands) opts.reportLanding?.('/docs', 9);
+        });
+        const connectToFtp = await load<(...args: unknown[]) => Promise<void>>('connectToFtpLanding', { connectToFtpImpl });
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            launchStartFolder, armLaunchEntry, manifestDefaultPort: () => 443,
-            // The challenge: the connect returns without landing.
-            connectToFtp: vi.fn(async (_params: unknown, opts: Record<string, unknown>) => { challenged = opts; }),
+            launchStartFolder, armLaunchEntry, manifestDefaultPort: () => 443, connectToFtp,
         }));
         await open(megaLink);
-        expect(armLaunchEntry).not.toHaveBeenCalled();
-
-        // What the challenged connect hands tryShowTwoFactorPrompt.
-        const launch = {
-            initialRemotePath: challenged.initialRemotePath, reusedTabFolder: challenged.reusedTabFolder,
-            launchReady: challenged.launchReady, reuseOpenTab: challenged.reuseOpenTab, onLanded: challenged.onLanded,
-        };
-        let prompt: Record<string, unknown> | null = null;
-        let autoRetry: Record<string, unknown> | null = null;
-        const kit = {
-            totpRetryCountRef: { current: 0 }, setTotpAutoRetry: (value: Record<string, unknown> | null) => { autoRetry = value; },
-            humanLog: { updateEntry: vi.fn() }, notify: { error: vi.fn() }, t: (key: string) => key,
-            setTwoFactorPrompt: (value: Record<string, unknown> | null) => { prompt = value; },
-            invoke: async () => ({ code: '000000', seconds_remaining: 3 }),
-        };
-        const scheduleTotpAutoRetry = await load<(...args: unknown[]) => Promise<void>>('scheduleTotpAutoRetry', kit);
-        const tryShowTwoFactorPrompt = await load<(...args: unknown[]) => boolean>('tryShowTwoFactorPrompt', { ...kit, scheduleTotpAutoRetry });
-        const params = { protocol: 'mega', server: 'mega.nz', username: 'a@example.com', options: kind === 'automatic' ? { totp_secret: 'S' } : {} };
-        expect(tryShowTwoFactorPrompt(new Error('EMFAREQUIRED'), params, 'a@example.com', 'log-1', launch)).toBe(true);
         await tick();
-
-        const retry = async (lands: boolean) => {
-            const connectToFtp = vi.fn(async (_params: unknown, opts: { onLanded?: (folder: string, phase: number) => void }) => {
-                if (lands) opts.onLanded?.('/docs', 9);
-            });
-            if (kind === 'manual') {
-                const submit = await load<(code: string) => Promise<void>>('handleTwoFactorSubmit', {
-                    twoFactorPrompt: prompt, setTwoFactorPrompt: vi.fn(), setConnectingProfileId: vi.fn(), connectToFtp,
-                });
-                await submit('123456');
-            } else {
-                const fire = await autoRetryEffect({ totpAutoRetry: { ...autoRetry, secondsLeft: 0 }, setTotpAutoRetry: vi.fn(), connectToFtp, window: { setTimeout: () => 0, clearTimeout: () => undefined } });
-                fire();
-                await tick();
-            }
-            expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/docs', existingLogId: 'log-1' }));
+        expect(armLaunchEntry).not.toHaveBeenCalled();
+        const { state } = await challenged!;
+        const launchRetryCancelled = await loadRetryCancelled({ humanLog: { updateEntry: vi.fn() } });
+        const retry = async (land: boolean) => {
+            lands = land;
+            await runRetry(kind, state, { connectToFtp, launchRetryCancelled, totpRetryCountRef: { current: 1 } });
+            expect(attempts[attempts.length - 1]).toEqual(expect.objectContaining({ initialRemotePath: '/docs', existingLogId: 'log-1' }));
         };
         // A retry that is refused or cancelled lands nowhere: nothing is armed.
         await retry(false);
         expect(armLaunchEntry).not.toHaveBeenCalled();
         await retry(true);
+        expect(attempts).toHaveLength(3);
         expect(armLaunchEntry).toHaveBeenCalledTimes(1);
         expect(armLaunchEntry).toHaveBeenCalledWith('Reports', 'mega', 9, { landed: '/docs' }, undefined);
     });

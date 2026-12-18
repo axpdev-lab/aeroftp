@@ -5,8 +5,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
-import { launchEntryStep, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
-import { connectStartFolder } from './usernameTemplate';
+import { launchConnectFolder, launchEntryStep, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { connectStartFolder, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -657,6 +657,21 @@ describe('launchFolderToOpen', () => {
     expect(launchFolderToOpen('/srv/www', 'alice')).toBe('/srv/www');
   });
 
+  // Review r4973851207: the folder a launch filled and showed is the folder
+  // its connect opens, filled once; a `{username}` the user name cannot fill
+  // is refused as every connect refuses it.
+  it('is the folder the fresh connect opens, filled once', () => {
+    const shown = launchFolderToOpen('/{{username}name}', 'user');
+    expect(shown).toBe('/{username}');
+    expect(launchPathShown(shown!, 'etc')).toBe('/{username}/etc');
+    expect(launchConnectFolder(shown, 'user')).toBe('/{username}');
+    expect(launchConnectFolder(launchFolderToOpen('/home/{username}', 'alice'), 'alice')).toBe('/home/alice');
+    expect(launchConnectFolder('/srv/www', '')).toBe('/srv/www');
+    expect(launchConnectFolder(undefined, 'alice')).toBeNull();
+    expect(() => launchConnectFolder(launchFolderToOpen('/home/{username}', ''), '')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    expect(() => connectStartFolder('/home/{username}', '')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+  });
+
   // Both ways a launch reaches its tab, the open one and a fresh connect, go
   // through the helper in App.tsx, so neither can skip a root link again.
   it('is what both launch paths in App.tsx navigate by', () => {
@@ -691,16 +706,26 @@ describe('launchFolderToOpen', () => {
     // the one it was asked to, the open tab it reuses only once the launch
     // folder landed there, each with the connect's own phase.
     const connect = body('connectToFtpImpl');
-    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.onLanded\?\.\(reusable\.remotePath, connectPhase\);\s*\} else if \(opts\.launchReady\?\.\(\) \?\? true\) \{\s*const landed = await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\);\s*if \(landed != null\) opts\.onLanded\?\.\(landed, connectPhase\);\s*\}\s*return;/);
+    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.reportLanding\?\.\(reusable\.remotePath, connectPhase\);\s*\} else if \(opts\.launchReady\?\.\(\) \?\? true\) \{\s*const landed = await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\);\s*if \(landed != null\) opts\.reportLanding\?\.\(landed, connectPhase\);\s*\}\s*return;/);
     for (const site of ['oauthLanding', 'providerLanding', 'ftpLanding']) {
-      expect(connect).toMatch(new RegExp(`\\) === 'stale'\\) return;\\s*if \\(${site} !== null\\) opts\\?\\.onLanded\\?\\.\\(${site}, connectPhase\\);`));
+      expect(connect).toMatch(new RegExp(`\\) === 'stale'\\) return;\\s*if \\(${site} !== null\\) opts\\?\\.reportLanding\\?\\.\\(${site}, connectPhase\\);`));
     }
-    expect(connect.match(/onLanded\?\.\(/g)).toHaveLength(5);
+    expect(connect.match(/reportLanding\?\.\(/g)).toHaveLength(5);
+    // Review r4973851198: an attempt reports to `reportLanding`, which lives
+    // for that attempt only; the launch's own `onLanded` is never called in
+    // the connect, so a 2FA challenge hands that one, not the attempt's, to
+    // its retry.
+    expect(connect).not.toMatch(/onLanded\?\.\(|onLanded\(/);
+    expect(connect).toContain('launchReady: opts?.launchReady, reuseOpenTab: opts?.reuseOpenTab, onLanded: opts?.onLanded,');
+    expect(body('connectToFtpLanding')).toContain('await connectToFtpImpl(overrideParams, { ...opts, reportLanding: (folder, phase) => { landing = [folder, phase]; } });');
     expect(connect).toContain("ftpLanding = await changeRemoteDirectory(ftpResolvedRemoteDir, effectiveParams.protocol || 'ftp') ?? null;");
     expect(connect).toContain('if (oauthResponse && !oauthStartFolder) oauthLanding = listedFolder(oauthResponse);');
     expect(connect).toContain('const providerLanding = !landsOnAnchor || (startFolder && sameLaunchFolder(providerShown, startFolder)) ? providerShown : null;');
     // A 2FA challenge hands the launch to the retry, which reports its own landing.
     expect(connect).toMatch(/if \(tryShowTwoFactorPrompt\(error, effectiveParams, maskedProviderName, logId, launch\)\)/);
+    // Review r4973851189: a retry whose launch a lock cancelled starts nothing.
+    expect(app).toMatch(/setTwoFactorPrompt\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) return;/);
+    expect(app).toMatch(/setTotpAutoRetry\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) \{\s*totpRetryCountRef\.current = 0;\s*return;\s*\}\s*void connectToFtp\(retryParams,/);
     expect(app).toContain('await connectToFtp(newParams, { ...retryLaunch, existingLogId: retryLogId });');
     expect(app).toContain('void connectToFtp(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });');
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');

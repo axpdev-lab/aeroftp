@@ -166,6 +166,18 @@ describe('ExternalUrlConfirm', () => {
         expect(lastAnswer(onConfirm)).toMatchObject({ folder: '/home/alice', entry: 'etc', username: 'alice' });
     });
 
+    // Review r4973851207: a user name that writes `{username}` back is filled
+    // once; the dialog shows and answers the folder both launch paths open.
+    it('shows and answers a nested {username} folder filled once', async () => {
+        const { onConfirm } = await render({
+            request: sftpRequest({ path: 'sftp://user@example.com/%7B%7Busername%7Dname%7D/etc', username: 'user', folder: '/{{username}name}', name: 'etc', isDir: false, initialPath: '/{{username}name}' }),
+            matchedProfileName: 'Production', matchedProfileId: 'srv_1',
+        });
+        expect(host.textContent).toContain('/{username}/etc');
+        await clickOpen();
+        expect(lastAnswer(onConfirm)).toMatchObject({ folder: '/{username}', entry: 'etc', username: 'user' });
+    });
+
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
         const { onConfirm } = await render({
             request: { ...sftpRequest(), initialPath: undefined },

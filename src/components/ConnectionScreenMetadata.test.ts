@@ -4200,6 +4200,8 @@ describe('A provider connect that could reuse a live session', () => {
             protocol: 'webdav',
             isProvider: true,
             remoteDirInput: '',
+            // App's startFolderFor for a connect that is no launch (opts undefined).
+            startFolderFor: (username: string) => connectStartFolder(ctx.remoteDirInput as string, username),
             opts: undefined,
             sessions: [{ id: 's1', connectionParams: params, remoteFiles: [], remotePath: '/docs', localPath: '/home/u' }],
             invoke: vi.fn(async (command: string) => (command === 'get_local_files' ? [] : command === 'provider_probe_alive')),
@@ -4245,6 +4247,7 @@ async function connectWhileTabIsOpen(open: ConnectionParams, wanted: ConnectionP
     const { code } = await transformWithOxc(`async () => {\n${APP.slice(start, end)}}\nreturn 'reconnects';\n}\n`, 'provider-reuse-login.ts');
     const ctx: Record<string, unknown> = {
         effectiveParams: wanted, protocol, isProvider: true, remoteDirInput: '', opts: undefined,
+        startFolderFor: (username: string) => connectStartFolder(ctx.remoteDirInput as string, username),
         sessions: [{ id: 's1', connectionParams: open, remoteFiles: [], remotePath: '/photos', localPath: '/home/u' }],
         invoke: vi.fn(async (command: string) => command === 'provider_probe_alive' || []),
         notify: { error: vi.fn() }, t: (key: string) => key, connectStartFolder, probeAliveArgs,
@@ -4272,6 +4275,7 @@ describe('A provider connect that reuses a live session after a probe', () => {
         const remoteConnectPhaseVersionRef = { current: 1 };
         const ctx: Record<string, unknown> = {
             effectiveParams: params, protocol: 'webdav', isProvider: true, remoteDirInput: '/docs', opts: undefined,
+            startFolderFor: (username: string) => connectStartFolder(ctx.remoteDirInput as string, username),
             sessions: [{ id: 's1', connectionParams: params, remoteFiles: [], remotePath: '/docs', localPath: '/home/u' }],
             invoke: vi.fn(async (command: string) => {
                 if (command !== 'provider_probe_alive') return [];
