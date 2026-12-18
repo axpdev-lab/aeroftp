@@ -29,11 +29,15 @@ import { pathToFileURL } from 'node:url';
 const NS_2005 = 'http://schemas.microsoft.com/SMI/2005/WindowsSettings';
 const NS_2016 = 'http://schemas.microsoft.com/SMI/2016/WindowsSettings';
 
-// The default-namespace declaration of one start tag: a whole xmlns
-// attribute, not one that only ends in xmlns (data-xmlns) or a prefixed one.
+// The default-namespace declaration of one start tag. Attributes are read in
+// order with their quoting, so only a whole xmlns attribute counts: not one
+// that only ends in xmlns (data-xmlns), not a prefixed xmlns:ws, and not the
+// text xmlns="..." inside another attribute's quoted value.
 const defaultNamespace = (attrs) => {
-  const m = /(?:^|\s)xmlns\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(attrs);
-  return m ? (m[1] ?? m[2]) : undefined;
+  for (const [, name, double, single] of attrs.matchAll(/([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    if (name === 'xmlns') return double ?? single;
+  }
+  return undefined;
 };
 
 const elements = (markup, name) =>

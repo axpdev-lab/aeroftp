@@ -75,6 +75,19 @@ test('an attribute that only ends in xmlns is not a namespace declaration', () =
   }
 });
 
+test('xmlns text inside another attribute value is not a namespace declaration', () => {
+  for (const attr of [
+    `title="note xmlns='http://schemas.microsoft.com/SMI/2016/WindowsSettings'"`,
+    `title='note xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings"'`,
+  ]) {
+    const body = edit(
+      '<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">',
+      `<dpiAwareness ${attr}>`,
+    );
+    assert.deepEqual(checkExecutableText(exe(body)), ['embedded manifest lacks dpiAwareness PerMonitorV2'], attr);
+  }
+});
+
 test('a namespace declared with single quotes is read', () => {
   const body = edit(
     '<dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">',
