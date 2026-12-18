@@ -38,6 +38,8 @@ async function loadLatest<T>(name: string, context: Record<string, unknown>): Pr
 }
 
 type Tab = { id: string; savedServerId?: string; connectionParams?: object };
+// The arm a connect's report starts runs on its own: let it settle.
+const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 const file = (name: string, is_dir: boolean, path = `/usr/local/nagios/${name}`) =>
     ({ name, path, is_dir, size: null, modified: null, permissions: null });
 const nagios = [file('etc', true), file('nagios.cfg', false)];
@@ -192,6 +194,27 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(navRef.current).toBeNull();
     });
 
+    // Review r4972971324: the queued launch reads its phase before waiting
+    // for the earlier entry. A switch away and back meanwhile leaves the same
+    // tab active, under a newer phase: the parent is not opened.
+    it('a queued launch opens nothing after a switch away and back while the earlier entry was opening', async () => {
+        const navRef: { current: Promise<unknown> | null } = { current: null };
+        let finishEntry!: (path: string) => void;
+        navRef.current = new Promise<string>(resolve => { finishEntry = resolve; });
+        const phaseRef = { current: 3 };
+        const opened: string[] = [];
+        const navigateAfterLaunch = await load<(path: string, protocol?: string, sessionId?: string) => Promise<unknown>>('navigateAfterLaunch', {
+            launchEntryNavRef: navRef, afterCommit: async () => {}, remoteConnectPhaseVersionRef: phaseRef,
+            latestActiveSessionId: () => 'S1', logger: { debug: () => undefined },
+            latestChangeRemoteDirectory: async (path: string) => { opened.push(path); return path; },
+        });
+        const second = navigateAfterLaunch('/srv/www', 'sftp', 'S1');
+        phaseRef.current += 2; // away to S2, back to S1
+        finishEntry('/usr/local/nagios/etc');
+        await expect(second).resolves.toBeNull();
+        expect(opened).toEqual([]);
+    });
+
     // Review r4971288052: two tabs on the same parent with the same entry. A
     // switch to the second tab while the first one's navigation is pending
     // takes a newer phase: the first launch arms nothing on the second tab.
@@ -257,9 +280,9 @@ describe('a link path without a trailing slash, its last segment', () => {
         const phaseRef = { current: 7 };
         let active: Tab = before;
         const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, path: '/parent' }));
-        const connectToFtp = vi.fn((_params: unknown, opts: { onLanded?: () => void }): Promise<void> => {
-            phaseRef.current++; // asConnectPhase takes the connect's phase synchronously.
-            return Promise.resolve().then(() => outcome(phaseRef, (t: Tab) => { active = t; }, () => opts.onLanded?.()));
+        const connectToFtp = vi.fn((_params: unknown, opts: { onLanded?: (folder: string, phase: number) => void }): Promise<void> => {
+            const connectPhase = ++phaseRef.current; // asConnectPhase takes the connect's phase synchronously.
+            return Promise.resolve().then(() => outcome(phaseRef, (t: Tab) => { active = t; }, () => opts.onLanded?.('/parent', connectPhase)));
         });
         const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
             ...panels, sessions: [], manifestDefaultPort: () => 22, openSessionMatchesLaunch,
@@ -268,9 +291,59 @@ describe('a link path without a trailing slash, its last segment', () => {
             launchConnectPhaseRef: { current: null },
         });
         await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', password: 'pw', initialPath, name: 'child', isDir: false });
+        await flush();
         expect(connectToFtp).toHaveBeenCalled();
         if (armsOn) expect(waitRef.current).toMatchObject({ entry: 'child', sessionId: armsOn, landing: '/parent' });
         else expect(waitRef.current).toBeNull();
+    });
+
+    // Round 3 review (additional comment on the fresh connect): the connect
+    // reports the folder it landed in. A user who navigates away in that tab
+    // before the arm runs gets no entry in the folder they went to; with no
+    // navigation the entry is armed on the landing.
+    it('a fresh connect arms only on the folder it reported, not on one the user went to after', async () => {
+        for (const navigatesAway of [true, false]) {
+            const phaseRef = { current: 7 };
+            let shown = { path: '/parent', displayPath: '/parent' };
+            const active: Tab = { id: 'A1', connectionParams: { protocol: 'sftp', server: 'host-a.example', port: 22 } };
+            const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, ...shown }));
+            const connectToFtp = vi.fn(async (_params: unknown, opts: { onLanded?: (folder: string, phase: number) => void }) => {
+                const connectPhase = ++phaseRef.current;
+                opts.onLanded?.('/parent', connectPhase);
+                // The user opens `/` in the new tab: a navigation takes no phase.
+                if (navigatesAway) shown = { path: '/', displayPath: '/' };
+            });
+            const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
+                ...panels, sessions: [], manifestDefaultPort: () => 22, openSessionMatchesLaunch,
+                remoteConnectPhaseVersionRef: phaseRef, loadSavedServerProfiles: async () => [], launchStartFolder: (p?: string) => p || '/',
+                launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(), connectToFtp, armLaunchEntry: arm,
+                launchConnectPhaseRef: { current: null },
+            });
+            await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', password: 'pw', initialPath: '/parent', name: 'child', isDir: false });
+            await flush();
+            if (navigatesAway) expect(waitRef.current).toBeNull();
+            else expect(waitRef.current).toMatchObject({ entry: 'child', sessionId: 'A1', landing: '/parent', phase: 8 });
+        }
+    });
+
+    // Review 6404800188 (architecture): a link folder holding `{username}`
+    // opens filled, in an open tab and on a fresh connect alike, as the
+    // confirmation shows it.
+    it('opens a {username} link folder filled, in an open tab and on a fresh connect', async () => {
+        const tab1 = { id: 'S1', connectionParams: { protocol: 'sftp', server: 'h.example', port: 22, username: 'alice' } };
+        const navigateAfterLaunch = vi.fn(async (path: string) => path);
+        const connectToFtp = vi.fn(async () => undefined);
+        const context = (sessions: object[]) => ({
+            ...panels, sessions, manifestDefaultPort: () => 22, openSessionMatchesLaunch,
+            remoteConnectPhaseVersionRef: { current: 7 }, loadSavedServerProfiles: async () => [], launchStartFolder: (p?: string) => p || '/',
+            switchSession: async () => true, launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch, connectToFtp,
+            armLaunchEntry: vi.fn(), launchConnectPhaseRef: { current: null },
+        });
+        const link = { kind: 'remoteUrl', protocol: 'sftp', server: 'h.example', port: 22, username: 'alice', password: 'pw', initialPath: '/home/{username}', name: 'etc', isDir: false };
+        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([tab1])))(link);
+        expect(navigateAfterLaunch).toHaveBeenCalledWith('/home/alice', 'sftp', 'S1');
+        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([])))(link);
+        expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/home/alice', reusedTabFolder: '/home/alice' }));
     });
 
     it('a sign-in profile arms the entry on its own tab after its folder', async () => {

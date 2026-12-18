@@ -495,9 +495,12 @@ export const savedProfileMatchesLaunch = (profile: ServerProfile, req: OpenReque
  *  connect: the link's own path, `/` included (a `dropbox://work/` link asks
  *  for the root, so a tab left in a subfolder moves there). `null` when the
  *  link names no folder (`sftp://host`, `dropbox://work`): the open tab stays
- *  where it is, and a fresh connect keeps the profile's start folder. */
-export const launchFolderToOpen = (initialPath: string | undefined): string | null =>
-  initialPath ? initialPath : null;
+ *  where it is, and a fresh connect keeps the profile's start folder. A
+ *  `{username}` in it is filled with the link's user name, as a fresh
+ *  connect fills its start folder (`connectStartFolder`): the confirmation
+ *  shows that folder, and an open tab and a fresh connect both open it. */
+export const launchFolderToOpen = (initialPath: string | undefined, username?: string | null): string | null =>
+  resolveUsernameTemplate(initialPath, username);
 
 /** The last segment of a link path that ends without a slash
  *  (`sftp://h/usr/local/etc`). The parser cannot tell a folder from a file

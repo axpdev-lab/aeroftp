@@ -152,6 +152,20 @@ describe('ExternalUrlConfirm', () => {
         expect(lastAnswer(onConfirm)).toEqual({ profileId: 'srv_1', profileStart: null, folder: '/usr/local/nagios', entry: 'etc', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'alice' });
     });
 
+    // Review 6404800188 (architecture): a fresh connect fills `{username}`
+    // in its start folder. The dialog shows and answers that same folder, so
+    // an open tab and a fresh connect open the one the user confirmed.
+    it('shows and answers a link folder with its {username} filled as the connect fills it', async () => {
+        const { onConfirm } = await render({
+            request: sftpRequest({ path: 'sftp://alice@example.com:2222/home/{username}/etc', folder: '/home/{username}', name: 'etc', isDir: false, initialPath: '/home/{username}' }),
+            matchedProfileName: 'Production', matchedProfileId: 'srv_1',
+        });
+        expect(host.textContent).toContain('/home/alice/etc');
+        expect(host.textContent).not.toContain('{username}');
+        await clickOpen();
+        expect(lastAnswer(onConfirm)).toMatchObject({ folder: '/home/alice', entry: 'etc', username: 'alice' });
+    });
+
     it('a link that names no folder shows the matched profile start folder and answers it', async () => {
         const { onConfirm } = await render({
             request: { ...sftpRequest(), initialPath: undefined },

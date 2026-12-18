@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, OpenRequest, ServerProfile } from '../types';
 import { launchEntryStep, launchEntryToOpen, launchFolderMatchesProfile, launchFolderToOpen, launchPathShown, launchProfileEndpoint, launchS3Location, launchS3RegionConflict, launchStartFolder, s3HostSpelledRegion, matchSignInProfile, openSessionMatchesLaunch, redactServerForLog, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
+import { connectStartFolder } from './usernameTemplate';
 
 const profile = (id: string, name: string, protocol: string, username = ''): ServerProfile =>
   ({ id, name, protocol, username, host: '', port: 443 }) as ServerProfile;
@@ -646,6 +647,16 @@ describe('launchFolderToOpen', () => {
     expect(launchFolderToOpen(undefined)).toBeNull();
   });
 
+  // Review 6404800188 (architecture): the folder is filled as a fresh
+  // connect fills its start folder (`connectStartFolder`); a user name that
+  // cannot fill it leaves the placeholder, which that connect refuses.
+  it('fills {username} with the link user name, as the connect does', () => {
+    expect(launchFolderToOpen('/home/{username}', 'alice')).toBe('/home/alice');
+    expect(launchFolderToOpen('/home/{username}', 'alice')).toBe(connectStartFolder('/home/{username}', 'alice'));
+    expect(launchFolderToOpen('/home/{username}', '')).toBe('/home/{username}');
+    expect(launchFolderToOpen('/srv/www', 'alice')).toBe('/srv/www');
+  });
+
   // Both ways a launch reaches its tab, the open one and a fresh connect, go
   // through the helper in App.tsx, so neither can skip a root link again.
   it('is what both launch paths in App.tsx navigate by', () => {
@@ -664,24 +675,34 @@ describe('launchFolderToOpen', () => {
     // with no folder carries none (open_request.rs) and leaves the tab where
     // it is. An OS link opens the folder its dialog showed, in the open tab
     // and on a fresh connect alike.
-    expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
-    expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
+    expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath, req.username);');
+    expect(remote).toMatch(/if \(!switched\) return;\s*if \(launchReady && !launchReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*let connectLanded = false;\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*onLanded: \(\) => \{ connectLanded = true; \},\s*\}\);/);
+    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(reusedTabFolder \?\? undefined, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*const onLanded = launchEntry\s*\? \(folder: string, phase: number\) => \{ void armLaunchEntry\(launchEntry, targetProtocol, phase, \{ landed: folder \}, launchReady\); \}\s*: undefined;\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*onLanded,\s*\}\);/);
     // #1534: a link path without a trailing slash opens its parent, then
     // enters the last segment (or selects it) on every way a launch lands:
     // the open tab, a fresh connect, and a sign-in profile.
     expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
     expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id, landed }, launchReady);');
     expect(remote).toMatch(/const connectPhase = remoteConnectPhaseVersionRef\.current;\s*const ownPhase = urlHandlerAnswer \? connectPhase : null;/);
-    expect(remote).toMatch(/if \(launchEntry && connectLanded\) await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{\}, launchReady\);\s*$/);
-    // Reviews r4972415425 and the reuse architecture note: the connect
-    // reports its tab only once it opened it, the open tab it reuses only
-    // once the launch folder landed there.
+    expect(remote).not.toContain('connectLanded');
+    // Reviews r4972415425, the reuse architecture note and the round 3
+    // review: the connect reports the folder it opened, only once it opened
+    // the one it was asked to, the open tab it reuses only once the launch
+    // folder landed there, each with the connect's own phase.
     const connect = body('connectToFtpImpl');
-    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.onLanded\?\.\(\);\s*\} else if \(\(opts\.launchReady\?\.\(\) \?\? true\)\s*&& await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\) != null\) \{\s*opts\.onLanded\?\.\(\);\s*\}\s*return;/);
-    expect(connect.match(/\) === 'stale'\) return;\s*opts\?\.onLanded\?\.\(\);/g)).toHaveLength(3);
-    expect(connect.match(/onLanded\?\.\(\)/g)).toHaveLength(5);
+    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.onLanded\?\.\(reusable\.remotePath, connectPhase\);\s*\} else if \(opts\.launchReady\?\.\(\) \?\? true\) \{\s*const landed = await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\);\s*if \(landed != null\) opts\.onLanded\?\.\(landed, connectPhase\);\s*\}\s*return;/);
+    for (const site of ['oauthLanding', 'providerLanding', 'ftpLanding']) {
+      expect(connect).toMatch(new RegExp(`\\) === 'stale'\\) return;\\s*if \\(${site} !== null\\) opts\\?\\.onLanded\\?\\.\\(${site}, connectPhase\\);`));
+    }
+    expect(connect.match(/onLanded\?\.\(/g)).toHaveLength(5);
+    expect(connect).toContain("ftpLanding = await changeRemoteDirectory(ftpResolvedRemoteDir, effectiveParams.protocol || 'ftp') ?? null;");
+    expect(connect).toContain('if (oauthResponse && !oauthStartFolder) oauthLanding = listedFolder(oauthResponse);');
+    expect(connect).toContain('const providerLanding = !landsOnAnchor || (startFolder && sameLaunchFolder(providerShown, startFolder)) ? providerShown : null;');
+    // A 2FA challenge hands the launch to the retry, which reports its own landing.
+    expect(connect).toMatch(/if \(tryShowTwoFactorPrompt\(error, effectiveParams, maskedProviderName, logId, launch\)\)/);
+    expect(app).toContain('await connectToFtp(newParams, { ...retryLaunch, existingLogId: retryLogId });');
+    expect(app).toContain('void connectToFtp(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });');
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
     const arm = body('armLaunchEntry');
     expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');

@@ -10,7 +10,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useModalFocusTrap } from '../hooks/useModalFocusTrap';
 import { connectionProtocol } from '../providers/connectionManifest';
 import { PROFILES_CHANGED_EVENT } from '../utils/serverProfileStore';
-import { launchEntryToOpen, launchPathShown, launchS3Location, launchS3RegionConflict } from '../utils/launchUrlProfile';
+import { launchEntryToOpen, launchFolderToOpen, launchPathShown, launchS3Location, launchS3RegionConflict } from '../utils/launchUrlProfile';
 import type { OpenRequest } from '../types';
 
 /** The user's answer to the confirmation. `profileId` is the saved profile
@@ -157,9 +157,12 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
     const hasMatchedProfile = matchedProfileId != null || matchedProfileName != null;
     const isS3 = protocol.toLowerCase() === 's3';
     const showAccessKeyInput = !hasMatchedProfile && isS3 && !request.username;
-    // The folder shown is the folder used: the link's own, else the matched
+    // The user name the connect logs in with: the one typed here or the link's.
+    const username = showAccessKeyInput ? accessKeyId : (request.username || '');
+    // The folder shown is the folder used: the link's own (its `{username}`
+    // filled by that user name, as the connect fills it), else the matched
     // profile's start, else the root, for a fresh connect and an open tab.
-    const folder = request.initialPath || matchedProfileStart || '/';
+    const folder = launchFolderToOpen(request.initialPath, username) || matchedProfileStart || '/';
     // A link path without a trailing slash names its last segment too: the
     // path shown is the whole one the link names.
     const entry = launchEntryToOpen(request);
@@ -180,7 +183,7 @@ export function ExternalUrlConfirm({ request, matchedProfileName, matchedProfile
             // A matched profile supplies its secret from the vault later;
             // never a typed one. Unmatched: only what the user typed.
             password: hasMatchedProfile ? '' : password,
-            username: showAccessKeyInput ? accessKeyId : (request.username || ''),
+            username,
         });
     };
 
