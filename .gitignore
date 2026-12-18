@@ -122,6 +122,7 @@ run-clean.sh
 !/scripts/check-msix-packaging.mjs
 # Exception: CI check of the manifest embedded in the Windows executables
 !/scripts/check-windows-exe-manifest.mjs
+!/scripts/check-windows-exe-manifest.test.mjs
 # Exception: CI-required scripts
 !/scripts/apply-i18n-batch.py
 !/scripts/aerorsync-emit-guard-tests.sh
