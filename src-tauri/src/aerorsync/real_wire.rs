@@ -2694,12 +2694,12 @@ impl AclDecode {
     }
 }
 
-fn encode_acl_perm(perm: u8, field: &'static str, out: &mut Vec<u8>) {
-    assert!(
-        perm <= ACL_ACCESS_MAX,
-        "ACL {field} permission {perm} is outside 0..={ACL_ACCESS_MAX}"
-    );
+fn encode_acl_perm(perm: u8, field: &'static str, out: &mut Vec<u8>) -> Result<(), RealWireError> {
+    require(perm <= ACL_ACCESS_MAX, || {
+        format!("ACL {field} permission {perm} is outside 0..={ACL_ACCESS_MAX}")
+    })?;
     out.extend_from_slice(&encode_varint(i32::from(perm)));
+    Ok(())
 }
 
 fn encode_acl_id(id: u32, out: &mut Vec<u8>) {
@@ -2709,17 +2709,23 @@ fn encode_acl_id(id: u32, out: &mut Vec<u8>) {
 }
 
 /// Encode one rsync ACL. Exact mirror of [`decode_acl_wire`].
-fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) {
+///
+/// An ACL the wire cannot carry (a permission above
+/// [`ACL_ACCESS_MAX`], a reference past the signed varint, more than
+/// [`MAX_ACL_NAMED_ENTRIES`] named entries, a name longer than
+/// [`MAX_ACL_NAME_LEN`]) is refused with
+/// [`RealWireError::FileListEntryRejected`]. `out` may then hold part of
+/// the ACL: the caller drops it with the rest of the entry.
+fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) -> Result<(), RealWireError> {
     match entry {
         AclWireEntry::Reference(index) => {
             let ndx = index
                 .checked_add(1)
-                .expect("ACL reference overflows the wire index");
-            assert!(
-                ndx <= i32::MAX as u32,
-                "ACL reference {index} does not fit a signed varint"
-            );
-            out.extend_from_slice(&encode_varint(ndx as i32));
+                .and_then(|ndx| i32::try_from(ndx).ok())
+                .ok_or_else(|| RealWireError::FileListEntryRejected {
+                    reason: format!("ACL reference {index} does not fit a signed varint"),
+                })?;
+            out.extend_from_slice(&encode_varint(ndx));
         }
         AclWireEntry::Literal(acl) => {
             out.extend_from_slice(&encode_varint(0));
@@ -2741,31 +2747,33 @@ fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) {
             }
             out.push(flags);
             if let Some(perm) = acl.user_obj {
-                encode_acl_perm(perm, "user_obj", out);
+                encode_acl_perm(perm, "user_obj", out)?;
             }
             if let Some(perm) = acl.group_obj {
-                encode_acl_perm(perm, "group_obj", out);
+                encode_acl_perm(perm, "group_obj", out)?;
             }
             if let Some(perm) = acl.mask_obj {
-                encode_acl_perm(perm, "mask_obj", out);
+                encode_acl_perm(perm, "mask_obj", out)?;
             }
             if let Some(perm) = acl.other_obj {
-                encode_acl_perm(perm, "other_obj", out);
+                encode_acl_perm(perm, "other_obj", out)?;
             }
             if !acl.names.is_empty() {
-                assert!(
-                    acl.names.len() <= MAX_ACL_NAMED_ENTRIES,
-                    "ACL named-entry count {} exceeds MAX_ACL_NAMED_ENTRIES",
-                    acl.names.len()
-                );
+                require(acl.names.len() <= MAX_ACL_NAMED_ENTRIES, || {
+                    format!(
+                        "ACL named-entry count {} exceeds MAX_ACL_NAMED_ENTRIES",
+                        acl.names.len()
+                    )
+                })?;
                 out.extend_from_slice(&encode_varint(acl.names.len() as i32));
                 for named in &acl.names {
                     encode_acl_id(named.id, out);
-                    assert!(
-                        named.access <= ACL_ACCESS_MAX,
-                        "ACL named access {} is outside 0..={ACL_ACCESS_MAX}",
-                        named.access
-                    );
+                    require(named.access <= ACL_ACCESS_MAX, || {
+                        format!(
+                            "ACL named access {} is outside 0..={ACL_ACCESS_MAX}",
+                            named.access
+                        )
+                    })?;
                     let mut xflags = 0u8;
                     if named.name.is_some() {
                         xflags |= ACL_NAME_FOLLOWS;
@@ -2775,11 +2783,9 @@ fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) {
                     }
                     out.extend_from_slice(&encode_varint(i32::from((named.access << 2) | xflags)));
                     if let Some(name) = &named.name {
-                        assert!(
-                            name.len() <= MAX_ACL_NAME_LEN,
-                            "ACL name length {} exceeds u8 wire encoding",
-                            name.len()
-                        );
+                        require(name.len() <= MAX_ACL_NAME_LEN, || {
+                            format!("ACL name length {} exceeds u8 wire encoding", name.len())
+                        })?;
                         out.push(name.len() as u8);
                         out.extend_from_slice(name.as_bytes());
                     }
@@ -2787,6 +2793,7 @@ fn encode_acl_wire(entry: &AclWireEntry, out: &mut Vec<u8>) {
             }
         }
     }
+    Ok(())
 }
 
 /// Decode a single file-list entry, or signal end-of-list if the entry
@@ -3331,14 +3338,30 @@ fn compute_flist_name_split<'a>(
 /// and the entry carries [`XATTR_DIGEST_LEN`] digest bytes while the
 /// value travels in the out-of-band section (see
 /// [`encode_xattr_datum_section`]).
-fn encode_xattr_blob(entry: Option<&XattrWireEntry>, out: &mut Vec<u8>) {
+///
+/// A blob the wire cannot carry is refused with
+/// [`RealWireError::FileListEntryRejected`]: a back reference whose marker
+/// (`index + 1`) does not fit the signed varint, a count or a length past
+/// the signed varint, and a [`XattrDatum::Deferred`] value whose declared
+/// length is at most [`MAX_FULL_DATUM`]. The decoder reads that length
+/// as an inline value, so the 16 digest bytes would be read as that many
+/// value bytes and the rest as the next record.
+fn encode_xattr_blob(
+    entry: Option<&XattrWireEntry>,
+    out: &mut Vec<u8>,
+) -> Result<(), RealWireError> {
     let pairs: &[XattrPair] = match entry {
         // `write_varint(ndx + 1)` with `ndx >= 0`: the abbreviated form is
         // the marker alone, no count and no pairs.
-        // `try_encode_file_list_entry` refuses an index past `i32::MAX - 1`.
         Some(XattrWireEntry::Reference(i)) => {
-            out.extend_from_slice(&encode_varint(*i as i32 + 1));
-            return;
+            let marker = i
+                .checked_add(1)
+                .and_then(|marker| i32::try_from(marker).ok())
+                .ok_or_else(|| RealWireError::FileListEntryRejected {
+                    reason: format!("xattr reference {i} does not fit the wire marker"),
+                })?;
+            out.extend_from_slice(&encode_varint(marker));
+            return Ok(());
         }
         Some(XattrWireEntry::Literal(pairs)) => pairs,
         // `ndx == -1`: the full list. `None` under an xattr session means
@@ -3346,13 +3369,37 @@ fn encode_xattr_blob(entry: Option<&XattrWireEntry>, out: &mut Vec<u8>) {
         // `-X` makes the blob mandatory.
         None => &[],
     };
+    let varint_len = |len: usize, what: &str| {
+        i32::try_from(len).map_err(|_| RealWireError::FileListEntryRejected {
+            reason: format!("xattr {what} {len} does not fit a signed varint"),
+        })
+    };
     out.extend_from_slice(&encode_varint(0));
-    out.extend_from_slice(&encode_varint(pairs.len() as i32));
+    out.extend_from_slice(&encode_varint(varint_len(pairs.len(), "count")?));
     for pair in pairs {
+        if let XattrDatum::Deferred { len, .. } = &pair.datum {
+            require(*len > MAX_FULL_DATUM, || {
+                format!(
+                    "xattr {:?} is deferred at length {len}, which the peer reads inline \
+                     (at most {MAX_FULL_DATUM} bytes)",
+                    pair.name
+                )
+            })?;
+        }
         // `name_len` counts the trailing NUL that rsync writes with the
         // name; `XattrPair::name` deliberately does not store it.
-        out.extend_from_slice(&encode_varint(pair.name.len() as i32 + 1));
-        out.extend_from_slice(&encode_varint(pair.datum.len() as i32));
+        let name_len =
+            pair.name
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| RealWireError::FileListEntryRejected {
+                    reason: "xattr name length overflows".to_string(),
+                })?;
+        out.extend_from_slice(&encode_varint(varint_len(name_len, "name length")?));
+        out.extend_from_slice(&encode_varint(varint_len(
+            pair.datum.len(),
+            "value length",
+        )?));
         out.extend_from_slice(pair.name.as_bytes());
         out.push(0);
         match &pair.datum {
@@ -3364,6 +3411,7 @@ fn encode_xattr_blob(entry: Option<&XattrWireEntry>, out: &mut Vec<u8>) {
             XattrDatum::Deferred { digest, .. } => out.extend_from_slice(digest),
         }
     }
+    Ok(())
 }
 
 /// Encode the per-file xattr datum section: the bytes of every value too
@@ -3550,6 +3598,12 @@ pub fn resolve_xattr_datum_section(
 ///   body on the wire is a `first_hlink_ndx`, which this codec does not
 ///   write, and a full entry in its place would make the receiver read the
 ///   file size as that index (group leaders are full entries and encode);
+/// - `XMIT_HLINK_FIRST` without `XMIT_HLINKED`, which shares its bit with
+///   `XMIT_IO_ERROR_ENDLIST` and in classic flags reads as the end of the
+///   list with an I/O error;
+/// - a carried uid or gid outside `0..=u32::MAX`, an ACL the wire cannot
+///   carry (see `encode_acl_wire`), and an xattr list it cannot carry, such
+///   as a deferred value of inline length (see `encode_xattr_blob`);
 /// - a path or a symlink target at or past [`MAXPATHLEN`]
 ///   ([`RealWireError::PathTooLong`]), a protocol below 30
 ///   ([`RealWireError::FileListProtocolUnsupported`]), and a field the
@@ -3585,6 +3639,38 @@ pub fn try_encode_file_list_entry(
             )
         },
     )?;
+    // XMIT_HLINK_FIRST is the bit of XMIT_IO_ERROR_ENDLIST, and it means
+    // a hard-link leader only next to XMIT_HLINKED. Alone it is no entry
+    // rsync sends: in classic flags the encoder adds XMIT_EXTENDED_FLAGS,
+    // and `04 10` is the end of the list with an I/O error, so the peer
+    // would read the name length as the error code.
+    require(
+        entry.flags & XMIT_HLINK_FIRST == 0 || entry.flags & XMIT_HLINKED != 0,
+        || {
+            format!(
+                "entry {:?} sets XMIT_HLINK_FIRST without XMIT_HLINKED, \
+         which the peer reads as the end of the list",
+                entry.path_lossy()
+            )
+        },
+    )?;
+    // A uid or gid goes out as its low 32 bits (`id_on_wire`), and the
+    // peer inherits that value for a later XMIT_SAME_UID or XMIT_SAME_GID.
+    // An id outside `0..=u32::MAX` would leave this state on a value the
+    // peer never saw, so it is refused before anything is written.
+    for (field, id, carried) in [
+        ("uid", entry.uid, options.preserve_uid),
+        ("gid", entry.gid, options.preserve_gid),
+    ] {
+        if let (true, Some(id)) = (carried, id) {
+            require(u32::try_from(id).is_ok(), || {
+                format!(
+                    "entry {:?} has {field} {id}, outside the 32-bit ids the wire carries",
+                    entry.path_lossy()
+                )
+            })?;
+        }
+    }
 
     if entry.flags & XMIT_SAME_MODE != 0 {
         require(entry.mode == state.mode, || {
@@ -3848,7 +3934,7 @@ pub fn try_encode_file_list_entry(
                         entry.path_lossy()
                     ),
                 })?;
-            encode_acl_wire(&acls.access, &mut out);
+            encode_acl_wire(&acls.access, &mut out)?;
             if is_directory_mode(entry.mode) {
                 let default =
                     acls.default
@@ -3859,7 +3945,7 @@ pub fn try_encode_file_list_entry(
                                 entry.path_lossy()
                             ),
                         })?;
-                encode_acl_wire(default, &mut out);
+                encode_acl_wire(default, &mut out)?;
             } else {
                 require(acls.default.is_none(), || {
                     format!(
@@ -3885,12 +3971,7 @@ pub fn try_encode_file_list_entry(
     // (`00 00`), because with `-X` active rsync makes the blob mandatory.
     // Decoding that back therefore yields `Some(vec![])`, not `None`.
     if options.preserve_xattrs {
-        if let Some(XattrWireEntry::Reference(i)) = &entry.xattrs {
-            require(*i < i32::MAX as u32, || {
-                format!("xattr reference {i} does not fit the wire marker")
-            })?;
-        }
-        encode_xattr_blob(entry.xattrs.as_ref(), &mut out);
+        encode_xattr_blob(entry.xattrs.as_ref(), &mut out)?;
     } else {
         // Emitting the blob would desynchronise a peer that never
         // negotiated `-X`; dropping it quietly would lose metadata the
@@ -12017,5 +12098,301 @@ mod tests {
             other => panic!("expected Oob(ErrorExit(0)), got {other:?}"),
         }
         assert!(!r.terminal_seen());
+    }
+
+    // -------------------------------------------------------------------------
+    // CodeRabbit on #1645 (41b715b34): entries the fallible encoder still
+    // accepted although the peer cannot read them back as sent.
+    // -------------------------------------------------------------------------
+
+    /// `try_encode_file_list_entry`, asserting a refusal that names
+    /// `named` and leaves `state` as it was.
+    fn assert_entry_refused(
+        entry: &FileListEntry,
+        opts: &FileListDecodeOptions,
+        state: &FileListCodecState,
+        named: &str,
+        label: &str,
+    ) {
+        let mut after = state.clone();
+        match try_encode_file_list_entry(entry, opts, &mut after) {
+            Err(RealWireError::FileListEntryRejected { reason }) => {
+                assert!(reason.contains(named), "{label}: {reason}");
+            }
+            other => panic!("{label}: expected a refusal naming {named:?}, got {other:?}"),
+        }
+        assert_eq!(&after, state, "{label}: state moved on a refused entry");
+    }
+
+    /// `XMIT_HLINK_FIRST` is the bit of `XMIT_IO_ERROR_ENDLIST`. Alone, in
+    /// classic flags, the encoder adds `XMIT_EXTENDED_FLAGS` and the entry
+    /// opens with `04 10`, the end of the list with an I/O error: the peer
+    /// reads the name length as the error code. It is refused in both flag
+    /// forms, and a group leader (both bits) still round-trips.
+    #[test]
+    fn hlink_first_without_hlinked_is_refused_and_a_leader_still_encodes() {
+        for varint in [false, true] {
+            let mut opts = frozen_oracle_options_for_test();
+            opts.xfer_flags_as_varint = varint;
+            let label = format!("varint flags {varint}");
+            let lone = FileListEntry {
+                flags: XMIT_HLINK_FIRST,
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &lone,
+                &opts,
+                &FileListCodecState::new(),
+                "XMIT_HLINK_FIRST without XMIT_HLINKED",
+                &label,
+            );
+            // Classic flags with a high bit decode with XMIT_EXTENDED_FLAGS
+            // set, so the leader starts from that form.
+            let extended = if varint { 0 } else { XMIT_EXTENDED_FLAGS };
+            let leader = FileListEntry {
+                flags: baseline_entry().flags | XMIT_HLINKED | XMIT_HLINK_FIRST | extended,
+                ..baseline_entry()
+            };
+            assert_flist_entry_round_trip(leader, &opts);
+        }
+    }
+
+    /// An id goes out as its low 32 bits and the peer inherits that value
+    /// for a later SAME flag. An id outside `0..=u32::MAX` is refused with
+    /// the previous id still in `state`, so a following SAME entry with
+    /// that id encodes and decodes to it; `u32::MAX` itself round-trips.
+    #[test]
+    fn an_id_outside_32_bits_is_refused_and_keeps_the_previous_one() {
+        let opts = frozen_oracle_options_for_test();
+        let first = FileListEntry {
+            uid: Some(7),
+            gid: Some(9),
+            ..baseline_entry()
+        };
+        let mut enc_state = FileListCodecState::new();
+        let mut wire = try_encode_file_list_entry(&first, &opts, &mut enc_state)
+            .expect("the first entry encodes");
+        for (field, value) in [
+            ("uid", 1_i64 << 32),
+            ("uid", -1),
+            ("gid", 1_i64 << 32),
+            ("gid", -1),
+        ] {
+            let mut entry = FileListEntry {
+                path: b"second.bin".to_vec(),
+                ..first.clone()
+            };
+            if field == "uid" {
+                entry.uid = Some(value);
+            } else {
+                entry.gid = Some(value);
+            }
+            assert_entry_refused(
+                &entry,
+                &opts,
+                &enc_state,
+                &format!("{field} {value}"),
+                &format!("{field} {value}"),
+            );
+        }
+        let same = FileListEntry {
+            flags: first.flags | XMIT_SAME_UID | XMIT_SAME_GID,
+            path: b"second.bin".to_vec(),
+            ..first.clone()
+        };
+        wire.extend(
+            try_encode_file_list_entry(&same, &opts, &mut enc_state)
+                .expect("a SAME entry inherits the id the peer saw"),
+        );
+        let mut dec_state = FileListCodecState::new();
+        let mut at = 0;
+        for expected in [&first, &same] {
+            let (outcome, consumed) =
+                decode_file_list_entry(&wire[at..], &opts, &mut dec_state).expect("decodes");
+            at += consumed;
+            match outcome {
+                FileListDecodeOutcome::Entry(got) => {
+                    assert_eq!((got.uid, got.gid), (Some(7), Some(9)));
+                    assert_eq!(got.path, expected.path);
+                }
+                other => panic!("expected an entry, got {other:?}"),
+            }
+        }
+        assert_eq!(at, wire.len());
+        assert_flist_entry_round_trip(
+            FileListEntry {
+                uid: Some(i64::from(u32::MAX)),
+                gid: Some(i64::from(u32::MAX)),
+                ..baseline_entry()
+            },
+            &opts,
+        );
+    }
+
+    /// An ACL the wire cannot carry panicked inside the fallible encoder,
+    /// past the driver's error mapping. Each case is now a refusal with
+    /// `state` unchanged, for the access ACL and a directory's default
+    /// ACL; the largest reference that fits still round-trips.
+    #[test]
+    fn an_acl_the_wire_cannot_carry_is_refused() {
+        let opts = acl_options_for_test();
+        let named = |access: u8, name: Option<String>| AclNamedEntry {
+            access,
+            name,
+            ..nobody_named_user()
+        };
+        let literal = AclWireEntry::Literal;
+        let bad: Vec<(&str, AclWireEntry)> = vec![
+            (
+                "user_obj permission 8",
+                literal(RsyncAcl {
+                    user_obj: Some(8),
+                    ..RsyncAcl::empty()
+                }),
+            ),
+            (
+                "other_obj permission 8",
+                literal(RsyncAcl {
+                    other_obj: Some(8),
+                    ..RsyncAcl::empty()
+                }),
+            ),
+            (
+                "named access 8",
+                literal(RsyncAcl {
+                    names: vec![named(8, None)],
+                    ..RsyncAcl::empty()
+                }),
+            ),
+            (
+                "named-entry count 257",
+                literal(RsyncAcl {
+                    names: vec![named(4, None); MAX_ACL_NAMED_ENTRIES + 1],
+                    ..RsyncAcl::empty()
+                }),
+            ),
+            (
+                "name length 256",
+                literal(RsyncAcl {
+                    names: vec![named(4, Some("n".repeat(MAX_ACL_NAME_LEN + 1)))],
+                    ..RsyncAcl::empty()
+                }),
+            ),
+            (
+                "reference 2147483647",
+                AclWireEntry::Reference(i32::MAX as u32),
+            ),
+            ("reference 4294967295", AclWireEntry::Reference(u32::MAX)),
+        ];
+        for (reason, acl) in bad {
+            let file = FileListEntry {
+                acls: Some(FileListAcls {
+                    access: acl.clone(),
+                    default: None,
+                }),
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &file,
+                &opts,
+                &FileListCodecState::new(),
+                reason,
+                &format!("access ACL, {reason}"),
+            );
+            let dir = FileListEntry {
+                mode: 0o040_755,
+                checksum: Vec::new(),
+                acls: Some(FileListAcls {
+                    access: AclWireEntry::Literal(RsyncAcl::empty()),
+                    default: Some(acl),
+                }),
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &dir,
+                &opts,
+                &FileListCodecState::new(),
+                reason,
+                &format!("default ACL, {reason}"),
+            );
+        }
+        assert_flist_entry_round_trip(
+            FileListEntry {
+                acls: Some(FileListAcls {
+                    access: AclWireEntry::Reference(i32::MAX as u32 - 1),
+                    default: None,
+                }),
+                ..baseline_entry()
+            },
+            &opts,
+        );
+    }
+
+    /// A deferred value carries a 16-byte digest, but a declared length of
+    /// at most `MAX_FULL_DATUM` makes the decoder read that many value
+    /// bytes inline and the rest of the digest as the next record. It is
+    /// refused; a deferred value above the threshold and a one-byte inline
+    /// value still round-trip.
+    #[test]
+    fn a_deferred_xattr_of_inline_length_is_refused() {
+        let opts = xattr_options_for_test();
+        let pair = |datum: XattrDatum| XattrPair {
+            name: "user.k".to_string(),
+            datum,
+        };
+        let deferred = |len: usize| XattrDatum::Deferred {
+            len,
+            digest: [0x5a; XATTR_DIGEST_LEN],
+        };
+        for len in [0, 1, MAX_FULL_DATUM] {
+            let entry = FileListEntry {
+                xattrs: Some(XattrWireEntry::Literal(vec![pair(deferred(len))])),
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &entry,
+                &opts,
+                &FileListCodecState::new(),
+                &format!("deferred at length {len}"),
+                &format!("deferred length {len}"),
+            );
+        }
+        for datum in [deferred(MAX_FULL_DATUM + 1), XattrDatum::Inline(vec![0x07])] {
+            assert_flist_entry_round_trip(
+                FileListEntry {
+                    xattrs: Some(XattrWireEntry::Literal(vec![pair(datum)])),
+                    ..baseline_entry()
+                },
+                &opts,
+            );
+        }
+    }
+
+    /// B2: an xattr back reference goes out as the marker `index + 1` in a
+    /// signed varint. An index whose marker does not fit is refused with
+    /// `state` unchanged; the largest that fits round-trips.
+    #[test]
+    fn an_xattr_reference_past_the_marker_is_refused() {
+        let opts = xattr_options_for_test();
+        for index in [i32::MAX as u32, u32::MAX] {
+            let entry = FileListEntry {
+                xattrs: Some(XattrWireEntry::Reference(index)),
+                ..baseline_entry()
+            };
+            assert_entry_refused(
+                &entry,
+                &opts,
+                &FileListCodecState::new(),
+                &format!("xattr reference {index}"),
+                &format!("reference {index}"),
+            );
+        }
+        assert_flist_entry_round_trip(
+            FileListEntry {
+                xattrs: Some(XattrWireEntry::Reference(i32::MAX as u32 - 1)),
+                ..baseline_entry()
+            },
+            &opts,
+        );
     }
 }

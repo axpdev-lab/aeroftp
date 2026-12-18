@@ -8511,13 +8511,27 @@ mod tests {
                         err.detail.contains(field) && err.detail.contains("4096"),
                         "{case}: {err:?}"
                     );
-                    assert!(!sent, "{case}: written to the stream");
+                    assert_only_the_client_preamble(&written, &case);
                     assert!(!d.committed(), "{case}");
                 } else {
                     assert!(sent, "{case}: not sent ({err:?})");
                 }
             }
         }
+    }
+
+    /// A refused upload wrote the client preamble and nothing after it: not
+    /// the entry, and not a frame header for it either, which a search for
+    /// the entry's name alone would miss (CodeRabbit on #1645, 41b715b34).
+    fn assert_only_the_client_preamble(written: &[u8], label: &str) {
+        let client = decode_client_preamble(written)
+            .unwrap_or_else(|err| panic!("{label}: no client preamble ({err:?})"));
+        assert_eq!(
+            encode_client_preamble(&client),
+            written,
+            "{label}: bytes after the client preamble: {:02x?}",
+            &written[client.consumed.min(written.len())..]
+        );
     }
 
     /// CodeRabbit on #1645 (8d80d4001): an upload entry is the caller's, and
@@ -8527,10 +8541,12 @@ mod tests {
     /// (`XMIT_SAME_MODE` over the zeroed start state) are now refused as
     /// `InvalidFrame` with nothing of the entry written, on the regular,
     /// streaming and symlink uploads; the same entry without the flag is
-    /// sent on each.
+    /// sent on each. Since 41b715b34 the review also covers the leader bit
+    /// alone (`XMIT_HLINK_FIRST`, the bit of the I/O-error end marker), and
+    /// "nothing written" is the whole capture equal to the client preamble.
     #[tokio::test]
     async fn driver_upload_refuses_an_entry_the_encoder_cannot_write() {
-        use crate::aerorsync::real_wire::{XMIT_HLINKED, XMIT_SAME_MODE};
+        use crate::aerorsync::real_wire::{XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_SAME_MODE};
         let regular = FileListEntry {
             path: b"victim.bin".to_vec(),
             ..sample_file_list_entry("unused")
@@ -8546,6 +8562,11 @@ mod tests {
             ("valid", 0, ""),
             ("hard-link follower", XMIT_HLINKED, "hard-link follower"),
             ("inherited mode", XMIT_SAME_MODE, "XMIT_SAME_MODE"),
+            (
+                "leader bit alone",
+                XMIT_HLINK_FIRST,
+                "XMIT_HLINK_FIRST without XMIT_HLINKED",
+            ),
         ];
         for upload in ["regular", "streaming", "symlink"] {
             let base = if upload == "symlink" {
@@ -8602,7 +8623,7 @@ mod tests {
                     "{label}: {err:?}"
                 );
                 assert!(err.detail.contains(named), "{label}: {err:?}");
-                assert!(!sent, "{label}: written to the stream");
+                assert_only_the_client_preamble(&written, &label);
                 assert!(!d.committed(), "{label}");
             }
         }
