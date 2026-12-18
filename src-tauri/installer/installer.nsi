@@ -687,14 +687,8 @@ Section Install
 
   ; Associations are opt-in groups applied by AeroFTP's POSTINSTALL hook.
   ; Do not run Tauri APP_ASSOCIATE: it bypasses opt-out and changes defaults.
-
-  ; Register deep links
-  {{#each deep_link_protocols as |protocol| ~}}
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "URL Protocol" ""
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}" "" "URL:${BUNDLEID} protocol"
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
-    WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-  {{/each}}
+  ; URL schemes are registered by the same hook (url-handlers-generated.nsh),
+  ; never here: this template runs before the choice page is applied.
 
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -819,14 +813,8 @@ Section Uninstall
   ; Delete app associations
   ; AeroFTP's PREUNINSTALL removes only owned association data.
 
-  ; Delete deep links
-  {{#each deep_link_protocols as |protocol| ~}}
-    ReadRegStr $R7 SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    ${If} $R7 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-      DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    ${EndIf}
-  {{/each}}
-
+  ; URL handlers are removed by AeroFTP's PREUNINSTALL hook, which matches the
+  ; exact command it wrote and leaves every foreign handler and UserChoice alone.
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"

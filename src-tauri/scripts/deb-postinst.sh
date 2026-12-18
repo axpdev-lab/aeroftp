@@ -79,7 +79,7 @@ find "$(root_path /var/tmp)" -maxdepth 1 -name 'aeroftp-update-*.pkg' -type f -u
 HICOLOR="$(root_path /usr/share/icons/hicolor)"
 ICON_NAMES="application-x-aerovault application-x-aeroftp application-x-aeroftp-keystore application-x-aerozip application-x-aeroftp-script"
 SIZES="16x16 24x24 32x32 48x48 64x64 128x128 256x256 512x512"
-REQUIRED_DESKTOP_MIMES="application/x-aerovault application/x-aeroftp application/x-aeroftp-keystore application/x-aerozip application/x-aeroftp-script application/zip application/x-7z-compressed application/vnd.rar application/x-rar-compressed application/x-tar application/x-compressed-tar application/gzip application/x-xz application/x-bzip2 x-scheme-handler/ftp x-scheme-handler/ftps x-scheme-handler/sftp x-scheme-handler/scp"
+REQUIRED_DESKTOP_MIMES="application/x-aerovault application/x-aeroftp application/x-aeroftp-keystore application/x-aerozip application/x-aeroftp-script application/zip application/x-7z-compressed application/vnd.rar application/x-rar-compressed application/x-tar application/x-compressed-tar application/gzip application/x-xz application/x-bzip2 x-scheme-handler/ftp x-scheme-handler/ftps x-scheme-handler/ftpes x-scheme-handler/sftp x-scheme-handler/scp x-scheme-handler/webdav x-scheme-handler/webdavs x-scheme-handler/dav x-scheme-handler/davs x-scheme-handler/s3"
 
 # Detect active icon themes from all user accounts
 copy_to_theme() {
@@ -110,7 +110,7 @@ for THEME in Yaru Yaru-dark Adwaita elementary Papirus Papirus-Dark Papirus-Ligh
     copy_to_theme "$THEME"
 done
 
-# Patch Tauri-generated desktop file: add MimeType and %f argument
+# Patch Tauri-generated desktop file: add MimeType and the shell-open argument
 # Tauri 2 does not propagate fileAssociations to the .desktop file
 for DESKTOP_FILE in \
     "$(root_path /usr/share/applications/AeroFTP.desktop)" \
@@ -120,10 +120,12 @@ do
     [ -f "$DESKTOP_FILE" ] || continue
 
     # Route desktop launches and file associations through the dispatcher.
+    # --desktop-open marks a shell launch; %U carries file paths and URL
+    # schemes alike (the scheme list mirrors src-tauri/installer/url-schemes.json).
     if grep -q '^Exec=' "$DESKTOP_FILE"; then
-        sed -i 's|^Exec=.*|Exec=/usr/bin/aeroftp %U|' "$DESKTOP_FILE"
+        sed -i 's|^Exec=.*|Exec=/usr/bin/aeroftp --desktop-open %U|' "$DESKTOP_FILE"
     else
-        echo 'Exec=/usr/bin/aeroftp %U' >> "$DESKTOP_FILE"
+        echo 'Exec=/usr/bin/aeroftp --desktop-open %U' >> "$DESKTOP_FILE"
     fi
 
     # Merge required MimeType entries (AeroFTP-owned formats + archive formats

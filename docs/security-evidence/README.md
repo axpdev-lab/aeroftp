@@ -1,7 +1,7 @@
 # Security Evidence
 
 Audit remediation evidence files for AeroFTP, organized by version. These are
-dated records of their stated revision, not a fresh audit of v4.2.5. Some reports
+dated records of their stated revision, not a fresh audit of v4.2.9. Some reports
 retain `docs/dev/...` paths as provenance for internal working notes; those ignored
 files are not public evidence and cannot be followed from this repository. Public
 findings and remediation summaries are in the linked reports themselves.

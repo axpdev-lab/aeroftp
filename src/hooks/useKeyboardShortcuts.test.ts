@@ -141,3 +141,27 @@ it('keys pressed in a modal, on the dialog itself or on a control, never reach t
     press(plain, { key: 'F', shiftKey: true });
     expect(onKey.mock.calls.map(c => c[0])).toEqual(['F2']);
 });
+
+it('runs no shortcut while a lock screen is shown, also from its password field', async () => {
+    await mount();
+    const lock = document.createElement('div');
+    lock.setAttribute('data-focus-lock', 'true');
+    const password = document.createElement('input');
+    password.type = 'password';
+    lock.append(password);
+    document.body.append(lock);
+    try {
+        password.focus();
+        press(password, { key: 'l', ctrlKey: true });
+        press(document.body, { key: 'l', ctrlKey: true });
+        press(document.body, { key: 'k', ctrlKey: true });
+        expect(connectUrl).not.toHaveBeenCalled();
+        expect(otherCtrl).not.toHaveBeenCalled();
+    } finally {
+        lock.remove();
+    }
+    const plain = host.querySelector('#plain') as HTMLInputElement;
+    plain.focus();
+    press(plain, { key: 'l', ctrlKey: true });
+    expect(connectUrl).toHaveBeenCalledTimes(1);
+});

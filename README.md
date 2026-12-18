@@ -4,7 +4,7 @@
 
 # AeroFTP
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-17_
 
 <p align="center">
   The modern FTP client that grew into a complete file management platform. Multi-protocol, 7 integrated product modules, 47 languages, one app.
@@ -77,13 +77,13 @@
 
 ## FTP-First Design
 
-AeroFTP is an FTP client first. Full encryption support with configurable TLS modes (Explicit TLS, Explicit TLS if available, and Implicit TLS). A failed explicit upgrade stops the connection. Certificate verification is configurable. Listings use MLSD/MLST when the server offers them (RFC 3659), and transfers can resume with REST/APPE. It then extends this foundation into a broad multi-protocol file management platform through seven integrated product modules - the **Aero Family**.
+AeroFTP is an FTP client first. Full encryption support with configurable TLS modes (Explicit TLS, Explicit TLS if available, and Implicit TLS). A failed explicit upgrade stops the connection. Certificate verification is configurable. Listings use MLSD/MLST when the server offers them (RFC 3659), and transfers can resume with REST/APPE. Any server address opens directly with **File > Connect to URL** (`Ctrl+L`), with scheme autocomplete and an optional Save to My Servers, or from the command line as a launch link (`sftp://`, `scp://`, `ftp://`, `ftps://`, `webdav://`, `s3://`). It then extends this foundation into a broad multi-protocol file management platform through seven integrated product modules - the **Aero Family**.
 
 ---
 
 ## Integrations
 
-<h3 align="center">63 storage backends, 75 connection methods</h3>
+<h3 align="center">70 storage backends, 78 connection methods</h3>
 
 AeroFTP organizes integrations on three tiers. The figures below are generated into [`docs/PROVIDER-INVENTORY.json`](docs/PROVIDER-INVENTORY.json) from the catalog and the registry, and CI fails when they drift from the code:
 
@@ -100,9 +100,9 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/onedrive" title="Microsoft OneDrive"><img src="public/icons/providers/grid/onedrive.png" width="36" alt="OneDrive" /></a><br><sub>OneDrive</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/dropbox"><img src="public/icons/providers/grid/dropbox.png" width="36" alt="Dropbox" /></a><br><sub>Dropbox</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/mega"><img src="public/icons/providers/grid/mega.png" width="36" alt="MEGA" /></a><br><sub>MEGA</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/box"><img src="public/icons/providers/grid/box.png" width="36" alt="Box" /></a><br><sub>Box</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/box"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/box.png"><img src="public/icons/providers/grid/box-light.png" width="36" alt="Box" /></picture></a><br><sub>Box</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/pcloud"><img src="public/icons/providers/grid/pcloud.png" width="36" alt="pCloud Drive" /></a><br><sub>pCloud Drive</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/filen"><img src="public/icons/providers/grid/filen.png" width="36" alt="Filen" /></a><br><sub>Filen</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/filen"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/filen.png"><img src="public/icons/providers/grid/filen-light.png" width="36" alt="Filen" /></picture></a><br><sub>Filen</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/internxt"><img src="public/icons/providers/grid/internxt.png" width="36" alt="Internxt" /></a><br><sub>Internxt</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/proton-drive"><img src="public/icons/providers/grid/protondrive.png" width="36" alt="Proton Drive" /></a><br><sub>Proton Drive</sub></td>
   </tr>
@@ -121,7 +121,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/4shared"><img src="public/icons/providers/grid/4shared.png" width="36" alt="4shared" /></a><br><sub>4shared</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/backblaze-b2"><img src="public/icons/providers/grid/backblaze.png" width="36" alt="Backblaze B2" /></a><br><sub>Backblaze B2</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/blomp"><img src="public/icons/providers/grid/blomp.png" width="36" alt="Blomp" /></a><br><sub>Blomp</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/aws-s3" title="Amazon Web Services (AWS)"><img src="public/icons/providers/grid/Amazon_Web_Services.png" width="36" alt="AWS S3" /></a><br><sub>AWS S3</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/aws-s3" title="Amazon Web Services (AWS)"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/Amazon_Web_Services.png"><img src="public/icons/providers/grid/Amazon_Web_Services-light.png" width="36" alt="AWS S3" /></picture></a><br><sub>AWS S3</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/google-cloud-storage"><img src="public/icons/providers/grid/googlecloud.png" width="36" alt="Google Cloud Storage" /></a><br><sub>Google Cloud Storage</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/protocols/azure" title="Microsoft Azure Blob"><img src="public/icons/providers/grid/azure.png" width="36" alt="Azure Blob" /></a><br><sub>Azure Blob</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/wasabi"><img src="public/icons/providers/grid/wasabi.png" width="36" alt="Wasabi" /></a><br><sub>Wasabi</sub></td>
@@ -140,20 +140,20 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/neon"><img src="public/icons/providers/grid/neon.png" width="36" alt="Neon Object Storage" /></a><br><sub>Neon Object Storage</sub></td>
   </tr>
   <tr>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/aws-s3"><img src="public/icons/providers/grid/coritan.png" width="36" alt="Coritan" /></a><br><sub>Coritan</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/coritan"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/coritan-dark.png"><img src="public/icons/providers/grid/coritan.png" width="36" alt="Coritan" /></picture></a><br><sub>Coritan</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/minio"><img src="public/icons/providers/grid/minio.png" width="36" alt="MinIO" /></a><br><sub>MinIO</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/protocols/swift"><img src="public/icons/providers/grid/openstack-swift.svg" width="36" alt="OpenStack Swift" /></a><br><sub>OpenStack Swift</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/yandex-object-storage"><img src="public/icons/providers/grid/yandexcloud.png" width="36" alt="Yandex Object Storage" /></a><br><sub>Yandex Object Storage</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/s3drive"><img src="public/icons/providers/grid/s3drive.png" width="36" alt="S3Drive" /></a><br><sub>S3Drive</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/quotaless"><img src="public/icons/providers/grid/quotaless.png" width="36" alt="Quotaless" /></a><br><sub>Quotaless</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/quotaless"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/quotaless.png"><img src="public/icons/providers/grid/quotaless-light.png" width="36" alt="Quotaless" /></picture></a><br><sub>Quotaless</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/ibm-cloud-object-storage" title="IBM Cloud Object Storage"><img src="public/icons/providers/grid/ibm-cloud.png" width="36" alt="IBM COS" /></a><br><sub>IBM COS</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/nextcloud"><img src="public/icons/providers/grid/nextcloud.png" width="36" alt="Nextcloud" /></a><br><sub>Nextcloud</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/felicloud"><img src="public/icons/providers/grid/felicloud.png" width="36" alt="Felicloud" /></a><br><sub>Felicloud</sub></td>
   </tr>
   <tr>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/nextcloud"><img src="public/icons/providers/grid/murena.png" width="36" alt="Murena" /></a><br><sub>Murena</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/murena"><img src="public/icons/providers/grid/murena.png" width="36" alt="Murena" /></a><br><sub>Murena</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/tabdigital"><img src="public/icons/providers/grid/tabdigital.png" width="36" alt="TAB.DIGITAL" /></a><br><sub>TAB.DIGITAL</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/cloudme"><img src="public/icons/providers/grid/cloudme.png" width="36" alt="CloudMe" /></a><br><sub>CloudMe</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/cloudme"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/cloudme.png"><img src="public/icons/providers/grid/cloudme-light.png" width="36" alt="CloudMe" /></picture></a><br><sub>CloudMe</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/puter"><img src="public/icons/providers/grid/puter.png" width="36" alt="Puter" /></a><br><sub>Puter</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/infinicloud"><img src="public/icons/providers/grid/infiniCloud.png" width="36" alt="InfiniCloud" /></a><br><sub>InfiniCloud</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/jianguoyun"><img src="public/icons/providers/grid/jianguoyun.png" width="36" alt="Jianguoyun" /></a><br><sub>Jianguoyun</sub></td>
@@ -164,7 +164,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
   <tr>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/lifetimecloud"><img src="public/icons/providers/grid/lifetimecloud.png" width="36" alt="LifetimeCloud" /></a><br><sub>LifetimeCloud</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/hetzner-storage-box"><img src="public/icons/providers/grid/hetzner.png" width="36" alt="Hetzner Storage Box" /></a><br><sub>Hetzner Storage Box</sub></td>
-    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/github"><img src="public/icons/providers/grid/github.png" width="36" alt="GitHub" /></a><br><sub>GitHub</sub></td>
+    <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/github"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/github.png"><img src="public/icons/providers/grid/github-light.png" width="36" alt="GitHub" /></picture></a><br><sub>GitHub</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/gitlab"><img src="public/icons/providers/grid/gitlab.png" width="36" alt="GitLab" /></a><br><sub>GitLab</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/sourceforge"><img src="public/icons/providers/grid/sourceforge.png" width="36" alt="SourceForge" /></a><br><sub>SourceForge</sub></td>
     <td align="center" width="80"><a href="https://docs.aeroftp.app/providers/immich"><img src="public/icons/providers/grid/immich.png" width="36" alt="Immich" /></a><br><sub>Immich</sub></td>
@@ -280,7 +280,7 @@ AeroFTP bridges server profiles with **15 third-party tools**, bidirectionally (
 
 | Tool | Config / file | Protocols | Credentials |
 |---|---|---|---|
-| **rclone** | `rclone.conf` (INI) | 24 backend types, plus `crypt` and `alias` remotes | Full (AES-256-CTR, published key) |
+| **rclone** | `rclone.conf` (INI) | 25 backend types, plus `crypt` and `alias` remotes | Full (AES-256-CTR, published key) |
 | **WinSCP** | `WinSCP.ini` (INI) | SFTP, SCP, FTP, FTPS, WebDAV, S3 | Full (XOR obfuscation) |
 | **FileZilla** | `sitemanager.xml` (XML) | FTP, FTPS, SFTP, S3 | Full (Base64) |
 | **lftp** | `rc` / bookmarks | FTP, FTPS, SFTP, WebDAV | Limited |
@@ -644,6 +644,7 @@ The rows above are dated runs. The newest one is a scan of `main` at `5baea18e` 
 | **CodeRabbit and Greptile** | Pull-request review. They are not a vulnerability scan and not a substitute for `cargo audit` |
 | **Dependabot** | GitHub-native dependency alerts and auto-PRs cross-referenced against the self-hosted audit list |
 | **Dependency Scanning** | npm/Cargo dependency graphs monitored through the configured CI and advisory workflows; counts depend on the locked revision |
+| **SSH Key Exchange** | Post-quantum hybrids first: ML-KEM (`mlkem768x25519-sha256`, OpenSSH 9.9 and later) and sntrup761 (`sntrup761x25519-sha512`, OpenSSH 9.9 and later, and `sntrup761x25519-sha512@openssh.com`, the name earlier OpenSSH releases use), then Curve25519 and NIST ECDH; hybrid ML-DSA host keys accepted. This applies to SFTP, SCP and the russh delta login; a single delta transfer for a key-file profile uses libssh2's own key exchange list and classical host keys |
 | **Supply Chain** | All GitHub Actions pinned to SHA hashes, Dependabot enabled, [Sigstore](https://sigstore.dev) signing with client-side verification |
 | **Compliance** | Verified against OWASP Top 10, ISO 27001, CIS, NIS2, GDPR - 0 open issues ([March 2026 audit](docs/Security%20Audit%20Report%20axpdev-lab%20-%20March%202026.pdf)) |
 | **Security Audits** | 300+ findings resolved across [9 independent audits](https://docs.aeroftp.app/security/audits) - grade A- |

@@ -1053,10 +1053,15 @@ impl Default for PreambleProfile {
         // matched data excluded from the compression stream (to try to
         // make it more compatible with an external zlib implementation)".
         //
-        // `none` is listed last on purpose. It guarantees the two lists
-        // always intersect, so a peer that offers only codecs we decline
-        // lands on uncompressed literals, which is a working delta
-        // transfer, instead of an empty intersection. That turns the
+        // `none` is listed last on purpose. Every stock rsync builds `none`
+        // into its own list, so against a stock peer the two lists always
+        // intersect and a peer that offers only codecs we decline lands on
+        // uncompressed literals, which is a working delta transfer,
+        // instead of an empty intersection. A peer whose list was narrowed
+        // without `none` (`RSYNC_COMPRESS_LIST`) can still share nothing
+        // with ours: then there is no winner, `literal_compression` falls
+        // to raw literals and the stock peer refuses the negotiation on
+        // its side. That turns the
         // `LiteralCompression::Unsupported` arm into a path the default
         // profile cannot reach; it stays reachable through
         // `AEROFTP_RSYNC_COMPRESS_ALGOS`, which is also the escape hatch
@@ -1289,7 +1294,7 @@ fn validate_command_metadata_flags(
         return Err(AerorsyncError::new(
             AerorsyncErrorKind::NegotiationFailed,
             format!(
-                "effective rsync server flags negotiate o/g/D/A/X as {:?}, but the session codec requested {:?}",
+                "effective rsync server flags negotiate o/g/l/D/A/X as {:?}, but the session codec requested {:?} (an override must keep -l: the file-list codec reads symlink targets only with it)",
                 effective, requested
             ),
         ));
@@ -5796,7 +5801,27 @@ mod tests {
         let error = validate_command_metadata_flags(&spec, &args)
             .expect_err("inserting o/g/D into the product profile must fail before wire open");
         assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
-        assert!(error.detail.contains("o/g/D"));
+        assert!(error.detail.contains("o/g/l/D"));
+    }
+
+    /// CodeRabbit on #1645: the file-list codec now follows `-l` from the
+    /// argv actually sent, so a product override that drops it is refused
+    /// before wire open, and the refusal names `-l`.
+    #[test]
+    fn product_server_flag_override_cannot_drop_links() {
+        let spec = RemoteCommandSpec::upload("/remote/target.bin");
+        let mut args = spec.to_exec_request().args;
+        let bundle = args
+            .iter_mut()
+            .find(|arg| arg.starts_with('-') && !arg.starts_with("--"))
+            .expect("compact bundle");
+        let (short, rest) = bundle.split_once('.').expect("compact bundle with caps");
+        assert!(short.contains('l'), "the product bundle keeps -l: {bundle}");
+        *bundle = format!("{}.{rest}", short.replace('l', ""));
+        let error = validate_command_metadata_flags(&spec, &args)
+            .expect_err("dropping -l from the product profile must fail before wire open");
+        assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
+        assert!(error.detail.contains("must keep -l"), "{}", error.detail);
     }
 
     #[tokio::test]
@@ -7303,6 +7328,19 @@ mod tests {
     async fn zlib_only_peer_lands_on_uncompressed_literals_not_a_typed_error() {
         let (winner, codec) = negotiate_compression_with_default_profile("zlib none").await;
         assert_eq!(winner.as_deref(), Some("none"));
+        assert_eq!(codec, LiteralCompression::None);
+    }
+
+    /// The trailing `none` guarantees an intersection only while the peer
+    /// advertises `none` as well, which every stock rsync does by default.
+    /// A peer whose list was narrowed without it (`RSYNC_COMPRESS_LIST=lz4`)
+    /// shares no name with ours: no winner is negotiated, and the literals
+    /// fall to the raw grammar rather than to a codec we cannot drive. The
+    /// README states this limit; this test keeps the statement true.
+    #[tokio::test]
+    async fn peer_without_none_and_no_common_name_negotiates_no_winner() {
+        let (winner, codec) = negotiate_compression_with_default_profile("lz4").await;
+        assert_eq!(winner, None);
         assert_eq!(codec, LiteralCompression::None);
     }
 

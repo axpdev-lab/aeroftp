@@ -85,6 +85,10 @@ struct MultipartFileRuntime {
     /// Owns a second handle until complete or an awaited abort returns. The
     /// state's take_for_abort consumes its handle before doing any wire I/O.
     abort_guard: std::sync::Mutex<Option<MultipartAbortGuard>>,
+    /// Set by the executor right before dispatching a provider finish whose
+    /// post-dispatch abort is unsafe (e.g. kDrive). Cleared again if the
+    /// finish returns a definite refusal.
+    finish_dispatched: Arc<AtomicBool>,
     /// The local file as it was before any part was read from it. The parts
     /// are read at their own offsets, concurrently, so a file rewritten
     /// meanwhile would be completed as a mixture of two versions; the complete
@@ -111,6 +115,7 @@ impl MultipartFileRuntime {
 /// which the single-file runner also uses for intentionally resumable uploads.
 struct MultipartAbortGuard {
     abort: Option<BoxFuture<'static, ()>>,
+    finish_dispatched: Arc<AtomicBool>,
 }
 
 impl MultipartAbortGuard {
@@ -118,6 +123,7 @@ impl MultipartAbortGuard {
         executor: &Arc<E>,
         entry: &TransferEntry,
         handle: &crate::providers::MultipartHandle,
+        finish_dispatched: Arc<AtomicBool>,
     ) -> Self
     where
         E: TransferExecutor + Send + Sync + 'static,
@@ -129,12 +135,17 @@ impl MultipartAbortGuard {
             abort: Some(Box::pin(async move {
                 executor.multipart_abort(&entry, handle).await;
             })),
+            finish_dispatched,
         }
     }
 }
 
 impl Drop for MultipartAbortGuard {
     fn drop(&mut self) {
+        if self.finish_dispatched.load(Ordering::SeqCst) {
+            let _ = self.abort.take();
+            return;
+        }
         let Some(abort) = self.abort.take() else {
             return;
         };
@@ -990,6 +1001,7 @@ where
                 session_lease: Mutex::new(SessionLeaseSlot::Vacant),
                 governor_lease: Mutex::new(None),
                 abort_guard: std::sync::Mutex::new(None),
+                finish_dispatched: Arc::new(AtomicBool::new(false)),
                 source,
             }))
         } else {
@@ -1671,7 +1683,15 @@ where
             &entry,
             &handle,
             part_number,
-            crate::transfer_multipart::PartBody::disk_slice(entry.local_path.clone(), offset, len),
+            // Every read of the part is tied to the file observed before the
+            // first one, not only the commit check: a path swapped away and
+            // back between two parts would otherwise pass that check.
+            crate::transfer_multipart::PartBody::pinned_disk_slice(
+                entry.local_path.clone(),
+                offset,
+                len,
+                runtime.source.file_id(),
+            ),
         )
         .await
     {
@@ -1716,7 +1736,12 @@ async fn ensure_multipart_begun<E>(
                     // Arm synchronously before install_handle can yield. A
                     // dropped begin node must never lose a returned upload ID.
                     *runtime.abort_guard.lock().expect("abort guard poisoned") =
-                        Some(MultipartAbortGuard::new(executor, entry, &handle));
+                        Some(MultipartAbortGuard::new(
+                            executor,
+                            entry,
+                            &handle,
+                            Arc::clone(&runtime.finish_dispatched),
+                        ));
                     state.install_handle(handle).await;
                 }
                 Err(failure) => {
@@ -1899,7 +1924,10 @@ where
     };
 
     let parts = state.take_sorted_receipts().await;
-    match executor.multipart_complete(entry, handle, parts).await {
+    match executor
+        .multipart_complete_tracked(entry, handle, parts, Arc::clone(&runtime.finish_dispatched))
+        .await
+    {
         Ok(()) => {
             runtime.disarm_abort_guard();
             state.clear_handle_after_complete().await;
@@ -1907,6 +1935,14 @@ where
             TransferOutcome::Success
         }
         Err(failure) => {
+            // A finish that may already have stored the file must not be
+            // cancelled: the DELETE would remove a session kDrive may have
+            // closed onto the written file.
+            if failure.kind == TransferFailureKind::SessionUnconfirmed {
+                runtime.disarm_abort_guard();
+                executor.multipart_emit_file_error(entry, &failure);
+                return TransferOutcome::Failed(failure);
+            }
             // Complete-time failure keeps the handle available for one abort.
             abort_multipart_file(executor, entry, runtime).await;
             executor.multipart_emit_file_error(entry, &failure);
@@ -2026,6 +2062,8 @@ mod tests {
         Abort,
     }
 
+    type PartHook = StdMutex<Option<Box<dyn FnMut(u32) + Send>>>;
+
     /// Scripted whole-file executor with optional multipart wire log.
     struct MockExecutor {
         fail: HashSet<String>,
@@ -2064,6 +2102,10 @@ mod tests {
         /// driving the executor's TaskPanicked engine fault on a multipart file.
         panic_part: StdMutex<Option<(String, u32)>>,
         fail_complete_for: StdMutex<HashSet<String>>,
+        /// Complete returns after counting one finish, as an unconfirmed session.
+        unconfirmed_complete_for: StdMutex<HashSet<String>>,
+        /// Complete returns a custom provider-derived failure after counting one finish.
+        complete_error_for: StdMutex<HashMap<String, TransferFailure>>,
         cancelled: AtomicBool,
         /// Scripted per-entry attempt counts for the DAG-P2-07 retry metric.
         metered_attempts: StdMutex<std::collections::HashMap<String, u32>>,
@@ -2072,6 +2114,9 @@ mod tests {
         /// (the concurrency tests rendezvous here; a serialized scheduler
         /// deadlocks the barrier and the test's timeout fails).
         rendezvous: Option<Arc<Barrier>>,
+        /// Run with each part number once its body has been read, before the
+        /// part is recorded: a test changes the source between parts here.
+        part_hook: PartHook,
         /// Every file error the batch reported, in order.
         file_errors: StdMutex<Vec<TransferFailure>>,
     }
@@ -2109,9 +2154,12 @@ mod tests {
                 fail_part_typed: StdMutex::new(std::collections::HashMap::new()),
                 panic_part: StdMutex::new(None),
                 fail_complete_for: StdMutex::new(HashSet::new()),
+                unconfirmed_complete_for: StdMutex::new(HashSet::new()),
+                complete_error_for: StdMutex::new(HashMap::new()),
                 cancelled: AtomicBool::new(false),
                 metered_attempts: StdMutex::new(std::collections::HashMap::new()),
                 rendezvous: None,
+                part_hook: StdMutex::new(None),
             }
         }
 
@@ -2333,6 +2381,9 @@ mod tests {
                     ));
                 }
             }
+            if let Some(hook) = self.part_hook.lock().unwrap().as_mut() {
+                hook(part_number);
+            }
             let now = self.part_in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
             self.part_peak.fetch_max(now, AtomicOrdering::SeqCst);
             self.part_calls.fetch_add(1, AtomicOrdering::SeqCst);
@@ -2358,6 +2409,31 @@ mod tests {
                 return Err(TransferFailure::new(
                     TransferFailureKind::RemoteIo,
                     "mock complete failure",
+                    false,
+                ));
+            }
+            if let Some(failure) = self
+                .complete_error_for
+                .lock()
+                .unwrap()
+                .get(&entry.id)
+                .cloned()
+            {
+                self.complete_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                return Err(failure);
+            }
+            if self
+                .unconfirmed_complete_for
+                .lock()
+                .unwrap()
+                .contains(&entry.id)
+            {
+                self.complete_calls.fetch_add(1, AtomicOrdering::SeqCst);
+                return Err(TransferFailure::new(
+                    TransferFailureKind::SessionUnconfirmed,
+                    crate::transfer_domain::user_facing_transfer_failure_message(
+                        &TransferFailureKind::SessionUnconfirmed,
+                    ),
                     false,
                 ));
             }
@@ -3609,6 +3685,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multipart_batch_unconfirmed_complete_is_not_aborted() {
+        let chunk = 8u64;
+        let file_size = 16u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+        let exec = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec.unconfirmed_complete_for
+            .lock()
+            .unwrap()
+            .insert("c".to_string());
+        let executor = Arc::new(exec);
+        let result = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("c", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor).await;
+        assert_eq!(result.failed, 1);
+        assert_eq!(executor.complete_calls.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 0);
+        let errors = executor.file_errors.lock().unwrap().clone();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, TransferFailureKind::SessionUnconfirmed);
+    }
+
+    #[tokio::test]
+    async fn multipart_batch_refusal_quoting_marker_still_aborts() {
+        let chunk = 8u64;
+        let file_size = 16u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+
+        // Case 1: a server 422 refusal whose body quotes APPLIED_UNCONFIRMED
+        // must not become SessionUnconfirmed: it must still abort the open
+        // session and preserve its retryability.
+        let refusal_provider = crate::providers::ProviderError::TransferFailed(format!(
+            "Nextcloud assemble failed: 422 {} rejected",
+            crate::providers::APPLIED_UNCONFIRMED
+        ));
+        let refusal_failure =
+            crate::transfer_multipart::transfer_failure_from_provider(&refusal_provider, None);
+        assert_ne!(
+            refusal_failure.kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(refusal_failure.retryable);
+
+        let exec_refusal = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec_refusal
+            .complete_error_for
+            .lock()
+            .unwrap()
+            .insert("r".to_string(), refusal_failure.clone());
+        let executor_refusal = Arc::new(exec_refusal);
+        let result_refusal = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("r", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor_refusal),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor_refusal).await;
+        assert_eq!(result_refusal.failed, 1);
+        assert_eq!(
+            executor_refusal.complete_calls.load(AtomicOrdering::SeqCst),
+            1
+        );
+        assert_eq!(executor_refusal.abort_calls.load(AtomicOrdering::SeqCst), 1);
+        let refusal_errors = executor_refusal.file_errors.lock().unwrap().clone();
+        assert_eq!(refusal_errors.len(), 1);
+        assert_ne!(
+            refusal_errors[0].kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(refusal_errors[0].retryable);
+
+        // Case 2: a genuine marker-prefixed unconfirmed finish must stay
+        // SessionUnconfirmed (non-retryable) and skip abort.
+        let genuine_provider =
+            crate::providers::applied_unconfirmed("finish timed out after sending".to_string());
+        let genuine_failure =
+            crate::transfer_multipart::transfer_failure_from_provider(&genuine_provider, None);
+        assert_eq!(
+            genuine_failure.kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(!genuine_failure.retryable);
+
+        let exec_genuine = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(4, chunk))
+            .with_multipart_wire();
+        exec_genuine
+            .complete_error_for
+            .lock()
+            .unwrap()
+            .insert("g".to_string(), genuine_failure);
+        let executor_genuine = Arc::new(exec_genuine);
+        let result_genuine = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("g", file_size, path.to_str().unwrap())],
+                4,
+            ),
+            Arc::clone(&executor_genuine),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        wait_for_multipart_tasks(&executor_genuine).await;
+        assert_eq!(result_genuine.failed, 1);
+        assert_eq!(
+            executor_genuine.complete_calls.load(AtomicOrdering::SeqCst),
+            1
+        );
+        assert_eq!(executor_genuine.abort_calls.load(AtomicOrdering::SeqCst), 0);
+        let genuine_errors = executor_genuine.file_errors.lock().unwrap().clone();
+        assert_eq!(genuine_errors.len(), 1);
+        assert_eq!(
+            genuine_errors[0].kind,
+            TransferFailureKind::SessionUnconfirmed
+        );
+        assert!(!genuine_errors[0].retryable);
+    }
+
+    #[tokio::test]
     async fn multipart_batch_pre_cancel_no_begin_part_complete_abort() {
         let chunk = 8u64;
         let file_size = 24u64;
@@ -3857,6 +4070,71 @@ mod tests {
         assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 1);
     }
 
+    /// Swap `path` to another file of the same length and time, keeping the
+    /// original aside, or put the original back. Both ends of the swap leave
+    /// size, time and identity of the original, which is the case a check at
+    /// the commit alone cannot see.
+    fn swap_source(path: &std::path::Path, to_other: bool) {
+        let aside = path.with_extension("original");
+        if to_other {
+            let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+            let len = std::fs::metadata(path).unwrap().len() as usize;
+            std::fs::rename(path, &aside).expect("set the original aside");
+            std::fs::write(path, vec![0xEEu8; len]).expect("write the other file");
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        } else {
+            #[cfg(windows)]
+            std::fs::remove_file(path).expect("remove the other file");
+            std::fs::rename(&aside, path).expect("restore the original");
+        }
+    }
+
+    /// A path swapped to another file after the first part and restored
+    /// after the second must not commit a mixture: every part read is pinned
+    /// to the file observed before the first, so the second part is refused
+    /// at its read and is never sent.
+    #[tokio::test]
+    async fn multipart_batch_refuses_a_part_read_from_a_swapped_path() {
+        let chunk = 8u64;
+        let file_size = 24u64;
+        let (_dir, path) = write_temp_file(file_size as usize);
+        let mut mock = MockExecutor::new(4)
+            .with_capabilities(multipart_caps(1, chunk))
+            .with_multipart_wire();
+        let hook_path = path.clone();
+        mock.part_hook = StdMutex::new(Some(Box::new(move |part| match part {
+            1 => swap_source(&hook_path, true),
+            2 => swap_source(&hook_path, false),
+            _ => {}
+        })));
+        let executor = Arc::new(mock);
+        let result = execute_batch_dag(
+            Arc::new(CountingSink::default()) as Arc<dyn TransferEventSink>,
+            upload_batch(
+                vec![entry_with_local("swap", file_size, path.to_str().unwrap())],
+                1,
+            ),
+            Arc::clone(&executor),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+        assert_eq!(result.completed, 0, "{result:?}");
+        assert_eq!(result.failed, 1, "{result:?}");
+        assert_eq!(
+            executor.part_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "the part read from the other file is refused before it is sent"
+        );
+        assert_eq!(executor.complete_calls.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(executor.abort_calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn multipart_batch_progress_once_per_file_bytes_after_complete() {
         let chunk = 8u64;
@@ -4008,6 +4286,7 @@ mod tests {
             session_lease: Mutex::new(SessionLeaseSlot::Vacant),
             governor_lease: Mutex::new(None),
             abort_guard: std::sync::Mutex::new(None),
+            finish_dispatched: Arc::new(AtomicBool::new(false)),
             source: crate::providers::upload_source::UploadSource::observe(&path_str)
                 .await
                 .expect("observe the temp file"),

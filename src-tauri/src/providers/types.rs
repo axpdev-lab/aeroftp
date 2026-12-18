@@ -350,6 +350,154 @@ impl ProviderConfig {
     }
 }
 
+/// Version tag of [`destination_digest`]. A digest recorded under another
+/// version equals nothing the current code computes, so whatever was bound to
+/// it (a bisync history, an opened base) is read as bound to nothing.
+pub const DESTINATION_DIGEST_VERSION: &str = "d1";
+
+/// One opaque, versioned digest of `parts`: the value two connections, or a
+/// connection and a stored history, are compared by. It carries no secret and
+/// no URL in the clear (review on #1712, CR13 round 2, #21 and #22).
+pub fn destination_digest(parts: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "{DESTINATION_DIGEST_VERSION}:{:x}",
+        Sha256::digest(parts.to_string().as_bytes())
+    )
+}
+
+/// Options that say how a connection is made, not where it lands: host-key
+/// trust, the SCP fallback, certificate checks, the PASV address policy and
+/// the key file. The CLI sets them per run from flags (`--trust-host-key`,
+/// `--no-scp-fallback`, `--insecure`, `--key`, ...), so a bisync history or a
+/// bound profile must not read a cron run without a flag as another
+/// destination than the first run made with it.
+const TRANSPORT_POLICY_OPTIONS: [&str; 5] = [
+    "trust_unknown_hosts",
+    "allow_scp_fallback",
+    "verify_cert",
+    "trust_pasv_address",
+    "private_key_path",
+];
+
+/// The options of a connection in one canonical order, the secret ones and
+/// the transport policy ones ([`TRANSPORT_POLICY_OPTIONS`]) left out
+/// ([`crate::ai_tools::is_secret_approval_key`]): what a destination digest
+/// reads of `extra`.
+pub fn non_secret_destination_options(
+    options: &std::collections::HashMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    options
+        .iter()
+        .filter(|(key, _)| !crate::ai_tools::is_secret_approval_key(key))
+        .filter(|(key, _)| !TRANSPORT_POLICY_OPTIONS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+impl ProviderConfig {
+    /// Where a connection built from this configuration lands, as the parts
+    /// of a [`destination_digest`]: the provider, the login, the endpoint and
+    /// the non-secret options (preset, container, ...). The endpoint is what
+    /// the provider really opens, with the scheme and the DNS name folded to
+    /// lower case and the path, query and fragment of a gateway or a
+    /// collection kept letter for letter ([`fold_endpoint_case`]):
+    /// - WebDAV: the URL the provider opens ([`WebDavConfig::opened_url`], the
+    ///   function the provider is built with: the preset's port, the scheme it
+    ///   resolves, a `base_path` spliced only when the host has no path of its
+    ///   own) and what it serves. `serves_single_file` is the connect's
+    ///   answer (`StorageProvider::serves_single_file`): `Some(false)` is a
+    ///   folder, whose trailing slashes are trimmed as every request trims
+    ///   them; `Some(true)` is a single file, whose URL is kept as written,
+    ///   because `/item` serving a file and `/item/` serving a folder are two
+    ///   resources (the MCP binds an apply the same way); `None` is a
+    ///   connection not made yet, whose URL is kept as written and which
+    ///   equals neither known mode.
+    /// - S3: the endpoint, path style, bucket and region the provider really
+    ///   uses ([`S3Config::from_provider_config`], read as the MCP's
+    ///   `connection_target_destination` reads it), so a gateway path or a
+    ///   bucket is part of it and a spelling the provider ignores is not.
+    /// - Every other provider: the host and the effective port.
+    ///
+    /// The start folder is not part of it: the caller adds the base it
+    /// settled on. `None` when the configuration opens nothing (a WebDAV URL
+    /// that cannot be built, an S3 configuration the provider refuses): two
+    /// of them are never the same destination.
+    pub fn destination_parts(&self, serves_single_file: Option<bool>) -> Option<serde_json::Value> {
+        let mut options = non_secret_destination_options(&self.extra);
+        let endpoint = match self.provider_type {
+            ProviderType::WebDav => {
+                options.remove("base_path");
+                options.remove("basePath");
+                let url = fold_endpoint_case(&WebDavConfig::opened_url(self).ok()?);
+                let cut = url.find(['?', '#']).unwrap_or(url.len());
+                let (path, tail) = url.split_at(cut);
+                let (path, serves) = match serves_single_file {
+                    Some(false) => (path.trim_end_matches('/'), "directory"),
+                    Some(true) => (path, "file"),
+                    None => (path, "unproven"),
+                };
+                serde_json::json!({"url": format!("{path}{tail}"), "serves": serves})
+            }
+            ProviderType::S3 => {
+                let s3 = S3Config::from_provider_config(self).ok()?;
+                // Read through the provider's own resolution above: the raw
+                // spellings of the same four values stay out of the options.
+                for key in ["endpoint", "bucket", "region", "path_style"] {
+                    options.remove(key);
+                }
+                serde_json::json!({
+                    "endpoint": s3
+                        .endpoint
+                        .as_deref()
+                        .map(|endpoint| fold_endpoint_case(endpoint).trim_end_matches('/').to_string()),
+                    "pathStyle": s3.path_style,
+                    "bucket": s3.bucket,
+                    "region": s3.region,
+                })
+            }
+            _ => serde_json::json!(format!(
+                "{}:{}",
+                fold_endpoint_case(self.host.trim()).trim_end_matches('/'),
+                self.effective_port()
+            )),
+        };
+        Some(serde_json::json!([
+            "conn",
+            format!("{:?}", self.provider_type),
+            self.username.clone().unwrap_or_default(),
+            endpoint,
+            options,
+        ]))
+    }
+}
+
+/// `raw` read as an endpoint: the scheme and the host name, which URL syntax
+/// and DNS treat as case-insensitive, are lowered; the user information and
+/// everything after the authority (path, query, fragment) are kept letter for
+/// letter, because a gateway or a collection can tell `/Team` from `/team`
+/// (review on #1712, CR13 round 2, #14, #21 and #22). A `://` after a `/`,
+/// `?` or `#` is part of the path or the query, not a scheme.
+fn fold_endpoint_case(raw: &str) -> String {
+    let scheme_end = raw
+        .find("://")
+        .filter(|at| !raw[..*at].contains(['/', '?', '#']));
+    let (scheme, rest) = match scheme_end {
+        Some(at) => (
+            format!("{}://", raw[..at].to_ascii_lowercase()),
+            &raw[at + 3..],
+        ),
+        None => (String::new(), raw),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (userinfo, host) = match authority.rfind('@') {
+        Some(at) => authority.split_at(at + 1),
+        None => ("", authority),
+    };
+    format!("{scheme}{userinfo}{}{tail}", host.to_ascii_lowercase())
+}
+
 impl ProviderConfig {
     /// A3-05: Explicitly zeroize the password field to reduce credential exposure in memory.
     /// Call this after the password has been consumed (e.g., converted to SecretString).
@@ -494,6 +642,16 @@ pub(crate) fn webdav_host_has_own_path(host: &str) -> bool {
         .is_some_and(|idx| !before_query[idx..].trim().trim_matches('/').is_empty())
 }
 
+/// Whether the authority of a WebDAV server field (`[scheme://][user@]host`,
+/// up to its first `/`, `?` or `#`) is an IPv6 address without brackets: a
+/// host name with more than one `:`, which no `host:port` can be.
+fn authority_is_bare_ipv6(host: &str) -> bool {
+    let rest = host.split_once("://").map_or(host, |(_, rest)| rest);
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let name = &authority[authority.rfind('@').map_or(0, |at| at + 1)..];
+    !name.starts_with('[') && name.matches(':').count() > 1
+}
+
 /// Puter's preset id, and the literal user Puter's WebDAV expects for token auth.
 const PUTER_PROVIDER_ID: &str = "puter-webdav";
 const PUTER_TOKEN_USER: &str = "-token";
@@ -549,100 +707,8 @@ pub(crate) fn puter_export_wire_user(provider_id: Option<&str>, username: &str) 
 
 impl WebDavConfig {
     pub fn from_provider_config(config: &ProviderConfig) -> Result<Self, ProviderError> {
-        // Build WebDAV URL from host. Three knobs decide the scheme, in order:
-        //   1. Explicit scheme prefix on `host` (`http://...` / `https://...`)
-        //      always wins.
-        //   2. `extra["tls_mode"]` ("http", "https", "auto"). Default "auto".
-        //   3. Auto rules: port 443 → https, port 80 → http, otherwise infer
-        //      from the host: localhost / 127.0.0.1 / RFC1918 / `*.local` /
-        //      Filen Desktop hostnames default to http (their local servers
-        //      don't speak TLS by default), everything else falls back to
-        //      https. This keeps the public-internet default safe but unblocks
-        //      local network drives such as Filen Desktop's WebDAV bridge
-        //      (port 1900) and MEGAcmd (port 4443).
-        let port = config.effective_port();
-        let tls_mode = config
-            .extra
-            .get("tls_mode")
-            .map(|v| v.to_ascii_lowercase())
-            .unwrap_or_else(|| "auto".to_string());
-
-        let resolved_scheme = match tls_mode.as_str() {
-            "http" => "http",
-            "https" => "https",
-            _ => match port {
-                443 => "https",
-                80 => "http",
-                _ => {
-                    if Self::is_local_or_filen_host(&config.host) {
-                        "http"
-                    } else {
-                        "https"
-                    }
-                }
-            },
-        };
-
-        // Suppress port suffix when it matches the implied default for the
-        // resolved scheme so URLs stay clean for traditional WebDAV servers.
-        let port_suffix = match (resolved_scheme, port) {
-            ("https", 443) | ("http", 80) => String::new(),
-            _ => format!(":{}", port),
-        };
-
-        let trimmed_host = config.host.trim();
-        let mut raw_url = if let Some((scheme, rest)) = trimmed_host.split_once("://") {
-            match scheme.to_ascii_lowercase().as_str() {
-                "http" | "webdav" | "dav" => format!("http://{rest}"),
-                "https" | "webdavs" | "davs" => format!("https://{rest}"),
-                _ => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
-            }
-        } else {
-            let path_sep = trimmed_host.find(['/', '?', '#']);
-            match path_sep {
-                Some(idx) if trimmed_host.as_bytes()[idx] == b'/' => {
-                    let (h, rest_with_slash) = trimmed_host.split_at(idx);
-                    let rest = &rest_with_slash[1..];
-                    if rest.trim_matches('/').is_empty() {
-                        format!("{}://{}{}", resolved_scheme, h, port_suffix)
-                    } else {
-                        format!("{}://{}{}/{}", resolved_scheme, h, port_suffix, rest)
-                    }
-                }
-                Some(idx) => {
-                    let (h, suffix_qf) = trimmed_host.split_at(idx);
-                    format!("{}://{}{}{}", resolved_scheme, h, port_suffix, suffix_qf)
-                }
-                None => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
-            }
-        };
-
-        // Keep {username} placeholders untouched through URL inspection and
-        // `base_path` splicing, then expand URL and path placeholders ONCE.
+        let url = Self::opened_url(config)?;
         let username = config.username.clone().unwrap_or_default();
-        let has_own_path = webdav_host_has_own_path(&raw_url);
-
-        if !has_own_path {
-            if let Some(base) = config
-                .extra
-                .get("base_path")
-                .or_else(|| config.extra.get("basePath"))
-                .map(String::as_str)
-                .filter(|s| !s.trim().trim_matches('/').is_empty())
-            {
-                let suffix = if base.starts_with('/') {
-                    base.to_string()
-                } else {
-                    format!("/{base}")
-                };
-                let qf_idx = raw_url.find(['?', '#']).unwrap_or(raw_url.len());
-                let (base_part, qf_tail) = raw_url.split_at(qf_idx);
-                raw_url = format!("{}{}{}", base_part.trim_end_matches('/'), suffix, qf_tail);
-            }
-        }
-
-        let url = crate::connection_manifest::expand_username_in_url(&raw_url, &username)
-            .map_err(ProviderError::InvalidConfig)?;
         let initial_path = config
             .initial_path
             .as_ref()
@@ -688,6 +754,157 @@ impl WebDavConfig {
         })
     }
 
+    /// The URL a WebDAV provider built from `config` opens: scheme and port
+    /// resolved, `base_path` spliced only when the host carries no path of
+    /// its own, the `{username}` template filled. The one builder of that
+    /// URL: [`Self::from_provider_config`] opens it, and the MCP preview
+    /// binds an apply to it (`ai_core::credential_provider::connection_destination`),
+    /// so the two can never name different collections.
+    pub(crate) fn opened_url(config: &ProviderConfig) -> Result<String, ProviderError> {
+        Self::opened_url_reading(config, true)
+    }
+
+    /// [`Self::opened_url`] as it was before a port written inside a
+    /// schemeless server field was honored: the field kept whole and the
+    /// separate port field deciding the port. Only for the GUI sync target
+    /// (`cloud_provider_factory::gui_target_identity`), which must tell a
+    /// profile that now opens another endpoint from one that opens the same.
+    pub(crate) fn opened_url_before_written_port(
+        config: &ProviderConfig,
+    ) -> Result<String, ProviderError> {
+        Self::opened_url_reading(config, false)
+    }
+
+    fn opened_url_reading(
+        config: &ProviderConfig,
+        honor_written_port: bool,
+    ) -> Result<String, ProviderError> {
+        // Build WebDAV URL from host. Three knobs decide the scheme, in order:
+        //   1. Explicit scheme prefix on `host` (`http://...` / `https://...`)
+        //      always wins.
+        //   2. `extra["tls_mode"]` ("http", "https", "auto"). Default "auto".
+        //   3. Auto rules: port 443 → https, port 80 → http, otherwise infer
+        //      from the host: localhost / 127.0.0.1 / RFC1918 / `*.local` /
+        //      Filen Desktop hostnames default to http (their local servers
+        //      don't speak TLS by default), everything else falls back to
+        //      https. This keeps the public-internet default safe but unblocks
+        //      local network drives such as Filen Desktop's WebDAV bridge
+        //      (port 1900) and MEGAcmd (port 4443).
+        // A port written inside a schemeless host (`192.168.1.5:5005/dav`,
+        // or after its path, `nas/dav:5005`, the form CloudPanel saves) is
+        // the port the URL reaches and wins over the separate field, so it
+        // is the port the scheme is resolved from. The field is read by the
+        // one rule every reader of a server field shares
+        // (`util::endpoint::read_server_field`: AeroCloud, AeroAgent, the AI
+        // worker and the dav folder identity split it the same way), so one
+        // saved profile opens one URL whichever surface built the config
+        // (review on #1712, round 12). A written port 0 is no port: the
+        // default.
+        let trimmed_host = config.host.trim();
+        // An IPv6 address must be bracketed: unbracketed, its last group
+        // reads as a port (`2001:db8::1` as `2001:db8:` on port 1), so it is
+        // refused here, before any request, rather than cut or guessed.
+        if authority_is_bare_ipv6(trimmed_host) {
+            return Err(ProviderError::InvalidConfig(
+                "An IPv6 address in the WebDAV server field must be written in brackets, such as [2001:db8::1]".to_string(),
+            ));
+        }
+        let (schemeless_host, embedded_port) =
+            if !honor_written_port || trimmed_host.contains("://") {
+                (trimmed_host.to_string(), None)
+            } else {
+                crate::util::endpoint::read_server_field(trimmed_host)
+            };
+        let port = match embedded_port {
+            Some(0) => config.default_port(),
+            Some(port) => port,
+            None => config.effective_port(),
+        };
+        let tls_mode = config
+            .extra
+            .get("tls_mode")
+            .map(|v| v.to_ascii_lowercase())
+            .unwrap_or_else(|| "auto".to_string());
+
+        let resolved_scheme = match tls_mode.as_str() {
+            "http" => "http",
+            "https" => "https",
+            _ => match port {
+                443 => "https",
+                80 => "http",
+                _ => {
+                    if Self::is_local_or_filen_host(&config.host) {
+                        "http"
+                    } else {
+                        "https"
+                    }
+                }
+            },
+        };
+
+        // Suppress port suffix when it matches the implied default for the
+        // resolved scheme so URLs stay clean for traditional WebDAV servers.
+        let port_suffix = match (resolved_scheme, port) {
+            ("https", 443) | ("http", 80) => String::new(),
+            _ => format!(":{}", port),
+        };
+
+        let mut raw_url = if let Some((scheme, rest)) = trimmed_host.split_once("://") {
+            match scheme.to_ascii_lowercase().as_str() {
+                "http" | "webdav" | "dav" => format!("http://{rest}"),
+                "https" | "webdavs" | "davs" => format!("https://{rest}"),
+                _ => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
+            }
+        } else {
+            let trimmed_host = schemeless_host.as_str();
+            let path_sep = trimmed_host.find(['/', '?', '#']);
+            match path_sep {
+                Some(idx) if trimmed_host.as_bytes()[idx] == b'/' => {
+                    let (h, rest_with_slash) = trimmed_host.split_at(idx);
+                    let rest = &rest_with_slash[1..];
+                    if rest.trim_matches('/').is_empty() {
+                        format!("{}://{}{}", resolved_scheme, h, port_suffix)
+                    } else {
+                        format!("{}://{}{}/{}", resolved_scheme, h, port_suffix, rest)
+                    }
+                }
+                Some(idx) => {
+                    let (h, suffix_qf) = trimmed_host.split_at(idx);
+                    format!("{}://{}{}{}", resolved_scheme, h, port_suffix, suffix_qf)
+                }
+                None => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
+            }
+        };
+
+        // Keep {username} placeholders untouched through URL inspection and
+        // `base_path` splicing, then expand the URL placeholder ONCE (the
+        // start folder's is expanded by `from_provider_config`).
+        let username = config.username.clone().unwrap_or_default();
+        let has_own_path = webdav_host_has_own_path(&raw_url);
+
+        if !has_own_path {
+            if let Some(base) = config
+                .extra
+                .get("base_path")
+                .or_else(|| config.extra.get("basePath"))
+                .map(String::as_str)
+                .filter(|s| !s.trim().trim_matches('/').is_empty())
+            {
+                let suffix = if base.starts_with('/') {
+                    base.to_string()
+                } else {
+                    format!("/{base}")
+                };
+                let qf_idx = raw_url.find(['?', '#']).unwrap_or(raw_url.len());
+                let (base_part, qf_tail) = raw_url.split_at(qf_idx);
+                raw_url = format!("{}{}{}", base_part.trim_end_matches('/'), suffix, qf_tail);
+            }
+        }
+
+        crate::connection_manifest::expand_username_in_url(&raw_url, &username)
+            .map_err(ProviderError::InvalidConfig)
+    }
+
     /// Returns true when the host targets a local-only WebDAV bridge (Filen
     /// Desktop, MEGAcmd, OpenDrive Desktop, custom localhost gateways) so we
     /// know to default to HTTP on non-standard ports. The decision is based
@@ -712,6 +929,69 @@ impl WebDavConfig {
 #[cfg(test)]
 mod webdav_config_tests {
     use super::*;
+
+    /// The plain HTTP host rule is shared with the GUI's endpoint spelling
+    /// (`isLocalOrFilenHost` in src/utils/legacyStartFolder.ts): both read
+    /// one case table, so a stored Jianguoyun answer means the same endpoint
+    /// on both sides (review on #1712).
+    /// A port written inside a schemeless host resolves the scheme as the
+    /// separate port field does, so the MCP and CLI producer (the host as
+    /// written, no port field) and the AeroCloud producer (the port split
+    /// out by `parse_server_field`) build one URL, the one the dav folder
+    /// identity names (review on #1712).
+    #[test]
+    fn a_port_written_in_a_schemeless_host_resolves_the_scheme() {
+        for (written, scheme, url) in [
+            ("127.0.0.1:1900/dav", None, "http://127.0.0.1:1900/dav"),
+            (
+                "dav.example.org:8443/dav",
+                None,
+                "https://dav.example.org:8443/dav",
+            ),
+            ("127.0.0.1:443/dav", None, "https://127.0.0.1/dav"),
+            // An explicit scheme still wins.
+            (
+                "127.0.0.1:1900/dav",
+                Some("https"),
+                "https://127.0.0.1:1900/dav",
+            ),
+        ] {
+            let as_written = build(written, None, scheme).url;
+            let (split_host, split_port) =
+                crate::cloud_provider_factory::parse_server_field(written);
+            let split = build(&split_host, split_port, scheme).url;
+            assert_eq!(as_written, url, "{written}");
+            assert_eq!(split, url, "{written} split");
+            let mut profile = serde_json::json!({ "host": written });
+            if let Some(scheme) = scheme {
+                profile["options"] = serde_json::json!({ "webdavScheme": scheme });
+            }
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&profile)
+                    .0
+                    .as_deref(),
+                Some(url),
+                "{written} identity"
+            );
+        }
+    }
+
+    #[test]
+    fn the_local_host_rule_matches_the_shared_case_table() {
+        let table: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/shared/local-host-cases.json"))
+                .unwrap();
+        let cases = table["cases"].as_array().unwrap();
+        assert!(cases.len() > 20);
+        for case in cases {
+            let host = case["host"].as_str().unwrap();
+            assert_eq!(
+                WebDavConfig::is_local_or_filen_host(host),
+                case["local"].as_bool().unwrap(),
+                "{host:?}"
+            );
+        }
+    }
 
     fn build(host: &str, port: Option<u16>, tls_mode: Option<&str>) -> WebDavConfig {
         let mut extra = std::collections::HashMap::new();
@@ -1672,11 +1952,16 @@ pub(crate) fn s3_endpoint_and_path_style(config: &ProviderConfig) -> (Option<Str
             None
         }
     });
+    // Only whether each field is set: a server field or an explicit endpoint
+    // can carry a connection-string parameter, which must stay out of the log.
     tracing::debug!(
-        "S3Config: host={:?}, port={:?}, extra_endpoint={:?}",
-        config.host,
+        "S3Config: host_set={}, port={:?}, explicit_endpoint_set={}",
+        !config.host.trim().is_empty(),
         config.port,
-        config.extra.get("endpoint")
+        config
+            .extra
+            .get("endpoint")
+            .is_some_and(|value| !value.trim().is_empty())
     );
     let endpoint = endpoint_raw.map(|host| normalize_s3_endpoint(&host, config.port));
     let path_style = config
@@ -1690,7 +1975,12 @@ pub(crate) fn s3_endpoint_and_path_style(config: &ProviderConfig) -> (Option<Str
 fn normalize_s3_endpoint(endpoint: &str, configured_port: Option<u16>) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
 
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    // A scheme is case-insensitive (RFC 3986): `HTTPS://host` is a URL, not
+    // a host named `https` with a path (review R11 on #1712).
+    let written_scheme = trimmed
+        .split_once("://")
+        .map(|(scheme, _)| scheme.to_ascii_lowercase());
+    if matches!(written_scheme.as_deref(), Some("http" | "https")) {
         if let Ok(mut url) = url::Url::parse(trimmed) {
             if url.port().is_none() {
                 if let Some(port) = configured_port {
@@ -3219,6 +3509,25 @@ impl TransferProgressInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn destination_options_leave_out_transport_policy() {
+        let mut flagged = std::collections::HashMap::new();
+        flagged.insert("preset".to_string(), "x".to_string());
+        let plain = super::non_secret_destination_options(&flagged);
+        for (key, value) in [
+            ("trust_unknown_hosts", "true"),
+            ("allow_scp_fallback", "false"),
+            ("verify_cert", "false"),
+            ("trust_pasv_address", "true"),
+            ("private_key_path", "/home/u/.ssh/id_ed25519"),
+        ] {
+            flagged.insert(key.to_string(), value.to_string());
+        }
+        assert_eq!(super::non_secret_destination_options(&flagged), plain);
+        flagged.insert("container".to_string(), "c".to_string());
+        assert_ne!(super::non_secret_destination_options(&flagged), plain);
+    }
     #[test]
     fn legacy_zero_ports_resolve_the_same_defaults_as_new_profiles() {
         fn config(kind: super::ProviderType, preset: Option<&str>) -> super::ProviderConfig {
@@ -4030,6 +4339,58 @@ mod s3_config_assume_role_tests {
 mod s3_endpoint_port_tests {
     use super::normalize_s3_endpoint;
 
+    /// Resolving the S3 endpoint logs which fields are set, never their text:
+    /// a query parameter in the server field or in the explicit endpoint
+    /// stays out of the debug log.
+    #[test]
+    fn s3_endpoint_resolution_logs_no_server_or_endpoint_text() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'writer> tracing_subscriber::fmt::MakeWriter<'writer> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'writer self) -> Self::Writer {
+                self.clone()
+            }
+        }
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut extra = std::collections::HashMap::new();
+        extra.insert(
+            "endpoint".to_string(),
+            "https://gw.example.test/?sig=endpoint-query-marker".to_string(),
+        );
+        let config = super::ProviderConfig {
+            name: "test".to_string(),
+            provider_type: super::ProviderType::S3,
+            host: "gw.example.test/?token=server-query-marker".to_string(),
+            port: None,
+            username: None,
+            password: None,
+            initial_path: None,
+            extra,
+        };
+        let (endpoint, _) = super::s3_endpoint_and_path_style(&config);
+        assert!(endpoint.is_some());
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("explicit_endpoint_set=true"), "{logged}");
+        assert!(!logged.contains("server-query-marker"), "{logged}");
+        assert!(!logged.contains("endpoint-query-marker"), "{logged}");
+        assert!(!logged.contains("gw.example.test"), "{logged}");
+    }
+
     #[test]
     fn schemeless_s3_endpoint_with_a_path_gets_the_port_in_the_authority() {
         // Appended after `host/path`, the port read as part of the path and
@@ -4045,6 +4406,329 @@ mod s3_endpoint_port_tests {
         assert_eq!(
             normalize_s3_endpoint("s3.example.com", Some(443)),
             "https://s3.example.com"
+        );
+    }
+}
+
+#[cfg(test)]
+mod destination_digest_tests {
+    use super::{
+        destination_digest, fold_endpoint_case, ProviderConfig, ProviderType,
+        DESTINATION_DIGEST_VERSION,
+    };
+    use std::collections::HashMap;
+
+    fn dav(host: &str, port: Option<u16>, extra: &[(&str, &str)]) -> ProviderConfig {
+        ProviderConfig {
+            name: "t".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: host.to_string(),
+            port,
+            username: Some("alice".to_string()),
+            password: Some("pw-one".to_string()),
+            initial_path: Some("/".to_string()),
+            extra: extra
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<HashMap<_, _>>(),
+        }
+    }
+
+    fn digest(config: &ProviderConfig) -> Option<String> {
+        config
+            .destination_parts(Some(false))
+            .map(|p| destination_digest(&p))
+    }
+
+    /// Two collections of one host, with the same login, port and start
+    /// folder, are two destinations; a `base_path` the host's own path makes
+    /// unused changes nothing; a trailing slash changes nothing; a secret is
+    /// not part of it, and no URL or login shows in the digest.
+    #[test]
+    fn a_destination_digest_names_the_collection_and_keeps_secrets_out() {
+        let a = digest(&dav("http://h.example:8080", None, &[("base_path", "/A")])).unwrap();
+        let b = digest(&dav("http://h.example:8080", None, &[("base_path", "/B")])).unwrap();
+        assert_ne!(a, b, "two collections of one host");
+        assert_eq!(
+            a,
+            digest(&dav("http://h.example:8080", None, &[("base_path", "/A/")])).unwrap(),
+            "a trailing slash is the same collection"
+        );
+        assert_eq!(
+            digest(&dav(
+                "http://h.example:8080/dav",
+                None,
+                &[("base_path", "/A")]
+            )),
+            digest(&dav(
+                "http://h.example:8080/dav",
+                None,
+                &[("base_path", "/B")]
+            )),
+            "a base path the host's own path overrides opens nothing else"
+        );
+        let mut other_password = dav("http://h.example:8080", None, &[("base_path", "/A")]);
+        other_password.password = Some("pw-two".to_string());
+        assert_eq!(
+            Some(a.clone()),
+            digest(&other_password),
+            "a password is no destination"
+        );
+        let with_token = dav(
+            "http://h.example:8080",
+            None,
+            &[("base_path", "/A"), ("session_token", "tok-1")],
+        );
+        assert_eq!(
+            Some(a.clone()),
+            digest(&with_token),
+            "a secret option is no destination"
+        );
+        let mut other_login = dav("http://h.example:8080", None, &[("base_path", "/A")]);
+        other_login.username = Some("bob".to_string());
+        assert_ne!(Some(a.clone()), digest(&other_login), "another account");
+        assert!(
+            a.starts_with(&format!("{DESTINATION_DIGEST_VERSION}:")),
+            "{a}"
+        );
+        for leak in ["h.example", "alice", "pw-one", "/A"] {
+            assert!(!a.contains(leak), "{leak} shows in {a}");
+        }
+        // A configuration that opens nothing has no destination.
+        assert!(dav("2001:db8::1", None, &[])
+            .destination_parts(Some(false))
+            .is_none());
+    }
+
+    /// CR13 round 2, #14: the preset's port is the effective port of a
+    /// field left 0 or blank, and the scheme follows it, so on the Filen
+    /// Desktop preset 0 opens `:1900` and 443 opens the TLS port: two
+    /// destinations. 0 and 1900 are one (control), and so are two 443.
+    #[test]
+    fn a_zero_port_on_a_preset_is_the_presets_port() {
+        let filen = |port: Option<u16>| {
+            digest(&dav(
+                "local.webdav.filen.io",
+                port,
+                &[("provider_id", "filen-desktop-webdav")],
+            ))
+        };
+        assert_ne!(filen(Some(0)), filen(Some(443)), "0 is 1900 here, not 443");
+        assert_ne!(filen(None), filen(Some(443)));
+        assert_eq!(
+            filen(Some(0)),
+            filen(Some(1900)),
+            "control: 0 is the preset's 1900"
+        );
+        assert_eq!(filen(Some(443)), filen(Some(443)));
+        assert!(filen(Some(0)).is_some());
+    }
+
+    /// The other providers: a bucket or a container is part of it.
+    #[test]
+    fn a_bucket_is_part_of_the_destination() {
+        let s3 = |bucket: &str| {
+            let mut config = dav("s3.example.test", Some(443), &[("bucket", bucket)]);
+            config.provider_type = ProviderType::S3;
+            digest(&config)
+        };
+        assert_ne!(s3("one"), s3("two"));
+        assert_eq!(s3("one"), s3("one"));
+    }
+
+    /// The non-secret options name where a provider lands beyond its host: an
+    /// Azure container is part of the destination, while a secret option is
+    /// read by nobody and changes nothing (the S3 bucket is pinned through the
+    /// S3 endpoint above, so this pins the options of every other provider).
+    #[test]
+    fn a_container_option_is_part_of_the_destination_and_a_secret_is_not() {
+        let azure = |extra: &[(&str, &str)]| {
+            let mut config = dav("account.blob.example.test", Some(443), extra);
+            config.provider_type = ProviderType::Azure;
+            digest(&config)
+        };
+        let one = azure(&[("container", "one")]);
+        assert!(one.is_some());
+        assert_ne!(one, azure(&[("container", "two")]), "another container");
+        assert_ne!(one, azure(&[]), "no container");
+        assert_eq!(one, azure(&[("container", "one")]), "control");
+        assert_eq!(
+            one,
+            azure(&[("container", "one"), ("access_key_secret", "s1")]),
+            "a secret option is not part of it"
+        );
+    }
+
+    fn s3_at(host: &str, extra: &[(&str, &str)]) -> ProviderConfig {
+        let mut all = vec![("bucket", "archive")];
+        all.extend_from_slice(extra);
+        let mut config = dav(host, Some(443), &all);
+        config.provider_type = ProviderType::S3;
+        config
+    }
+
+    /// CR13 round 2 (second report), B1: an S3 gateway with a path of its own
+    /// is told apart by the case of that path, which the provider keeps
+    /// (`/Team` and `/team` are two gateways); the case of the DNS name, the
+    /// scheme the port implies, a trailing slash and the host an explicit
+    /// endpoint overrides are not part of it. The class: no provider's server
+    /// field loses the case of its path.
+    #[test]
+    fn an_s3_gateway_path_is_part_of_the_destination_and_the_dns_case_is_not() {
+        let at = |host: &str, extra: &[(&str, &str)]| digest(&s3_at(host, extra));
+        let team = at("https://gateway.example/Team", &[]);
+        assert!(team.is_some());
+        assert_ne!(team, at("https://gateway.example/team", &[]), "path case");
+        assert_ne!(team, at("https://gateway.example/Other", &[]), "path");
+        assert_eq!(team, at("https://GATEWAY.Example/Team", &[]), "DNS case");
+        assert_eq!(team, at("HTTPS://gateway.example/Team", &[]), "scheme case");
+        assert_eq!(
+            team,
+            at("gateway.example/Team", &[]),
+            "scheme the port implies"
+        );
+        assert_eq!(
+            team,
+            at("https://gateway.example/Team/", &[]),
+            "trailing slash"
+        );
+        assert_ne!(team, at("https://gateway.example:8443/Team", &[]), "port");
+
+        // An explicit endpoint is what the provider opens: the host field
+        // beside it is not, its own path case is.
+        let explicit = |host: &str, endpoint: &str| at(host, &[("endpoint", endpoint)]);
+        assert_eq!(
+            explicit("one.example", "https://gw.example/Team"),
+            explicit("two.example/Other", "https://gw.example/Team"),
+            "the host an endpoint overrides"
+        );
+        assert_eq!(
+            explicit("x", "https://GW.example/Team"),
+            explicit("x", "https://gw.example/Team"),
+            "control: the endpoint with the DNS case only changed"
+        );
+        assert_ne!(
+            explicit("x", "https://gw.example/Team"),
+            explicit("x", "https://gw.example/team"),
+            "the endpoint's path case"
+        );
+
+        // The effective bucket, region and path style, as the MCP reads them.
+        assert_eq!(
+            team,
+            at("https://gateway.example/Team", &[("region", "us-east-1")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("region", "eu-west-1")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("path_style", "false")])
+        );
+        assert_ne!(
+            team,
+            at("https://gateway.example/Team", &[("bucket", "other")])
+        );
+
+        // A configuration the provider refuses opens nothing.
+        let mut nameless = s3_at("https://gateway.example/Team", &[]);
+        nameless.extra.remove("bucket");
+        assert!(nameless.destination_parts(Some(false)).is_none());
+
+        // The other providers keep the path case of their server field too.
+        let sftp = |host: &str| {
+            let mut config = dav(host, Some(22), &[]);
+            config.provider_type = ProviderType::Sftp;
+            digest(&config)
+        };
+        assert_ne!(sftp("files.example/Team"), sftp("files.example/team"));
+        assert_eq!(sftp("Files.EXAMPLE/Team"), sftp("files.example/Team"));
+        assert_eq!(sftp("files.example/Team/"), sftp("files.example/Team"));
+
+        assert_eq!(
+            fold_endpoint_case("HTTPS://User:Pw@Host.EXAMPLE:8443/Path/Q?A=B#Frag"),
+            "https://User:Pw@host.example:8443/Path/Q?A=B#Frag"
+        );
+        assert_eq!(fold_endpoint_case("Host/Path"), "host/Path");
+        assert_eq!(fold_endpoint_case("host?u=HTTP://X"), "host?u=HTTP://X");
+    }
+
+    /// CR13 round 2 (second report), B2: a WebDAV address is one destination
+    /// only in the mode its connect found. A file at `/item` and a folder at
+    /// `/item/` are two resources although the folder digest trims the slash;
+    /// the same URL in another mode is another destination; two folders one
+    /// slash apart are one; a connection not made yet equals no known mode.
+    #[test]
+    fn a_webdav_address_is_one_destination_only_in_the_mode_it_serves() {
+        let at = |base: &str, mode: Option<bool>| {
+            dav("http://h.example:8080", None, &[("base_path", base)])
+                .destination_parts(mode)
+                .map(|p| destination_digest(&p))
+        };
+        assert!(at("/item", Some(false)).is_some());
+        assert_eq!(
+            at("/item", Some(false)),
+            at("/item/", Some(false)),
+            "folder, folder"
+        );
+        assert_ne!(at("/item", Some(false)), at("/other", Some(false)));
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item/", Some(false)),
+            "file, then folder"
+        );
+        assert_ne!(
+            at("/item/", Some(true)),
+            at("/item", Some(false)),
+            "file at the slash"
+        );
+        assert_ne!(
+            at("/item", Some(false)),
+            at("/item/", Some(true)),
+            "folder, then file"
+        );
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item", Some(false)),
+            "one URL, two modes"
+        );
+        assert_ne!(
+            at("/item", Some(true)),
+            at("/item/", Some(true)),
+            "file, file"
+        );
+        assert_eq!(at("/item", Some(true)), at("/item", Some(true)), "control");
+        assert_ne!(
+            at("/item", None),
+            at("/item/", None),
+            "not made: as written"
+        );
+        assert_eq!(at("/item", None), at("/item", None), "control");
+        assert_ne!(
+            at("/item", None),
+            at("/item", Some(false)),
+            "not made is no mode"
+        );
+        assert_ne!(
+            at("/item", None),
+            at("/item", Some(true)),
+            "not made is no mode"
+        );
+        // A query and a fragment stay as written in every mode.
+        let query = |host: &str, mode: Option<bool>| {
+            dav(host, None, &[])
+                .destination_parts(mode)
+                .map(|p| destination_digest(&p))
+        };
+        assert_ne!(
+            query("http://h.example:8080/dav?view=x/", Some(false)),
+            query("http://h.example:8080/dav?view=x", Some(false))
+        );
+        assert_eq!(
+            query("HTTP://H.example:8080/dav/?view=x", Some(false)),
+            query("http://h.example:8080/dav?view=x", Some(false)),
+            "control: the folder's slash and the DNS case"
         );
     }
 }

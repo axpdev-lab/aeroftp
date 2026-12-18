@@ -1,6 +1,6 @@
 # Multi-User Account Partition
 
-> _Last updated: 2026-06-28_
+> _Last updated: 2026-12-17_
 
 *Introduced in v4.0.0.*
 
@@ -10,7 +10,10 @@ AeroFTP can split its encrypted vault into **per-user partitions** so that sever
 
 - **Encrypted partitions.** Each user owns an isolated partition stored in an additive `user_partitions.db` database (the legacy `vault.db` credential vault is left unchanged). The partition key is derived with **Argon2id** and the partition payload is encrypted with **AES**. A user's data is never readable from another user's session.
 - **Account Lock Screen.** On launch, AeroFTP presents the configured users (avatar, name) and unlocks the selected partition with that user's passphrase. A user with no passphrase uses device-wrapped access (no prompt). The unlock prompts use honest crypto-stack labels (Argon2id key derivation, AES partition encryption).
-- **Partition-aware everywhere.** Server profiles, saved servers, AeroSync settings, export/import, the keystore wizard, and AeroCloud all read and write the active user's partition.
+- **Partition-aware everywhere.** Server profiles, saved servers, AeroSync settings, export/import, the keystore wizard, and AeroCloud all read and write the active user's partition. Since v4.2.9 the same holds for each account's OAuth and API tokens, keystore backups and restores, bridge imports and exports, and Filen API keys: each is bound to the account that owns it, and the CLI resolves the `--user` account once and never falls back to the shared vault when a lookup fails.
+- **Leftover shared copies (v4.2.9).** Older versions could leave a non-owner account's secrets in the shared vault. On update, an idempotent pass moves those copies into their account's partition; shared or orphaned entries stay with the legacy owner.
+- **A Proton Drive session belongs to one account (v4.2.9).** Copy or Move to another account asks for a new sign-in, and signing out revokes the session only when no other account still holds it.
+- **Sign-ins survive concurrent changes (v4.2.9).** A token chain imported or restored while a rotation is pending is not overwritten by that rotation; when a restored Proton session is one the account already holds (same session UID), the saved token pair is kept. A sign-out done in another window is not undone.
 - **Admin role.** An opt-in admin role gates user management and exposes an admin reset-passphrase path. A last-admin guard prevents an installation from locking itself out.
 - **Migration.** An existing v3.8.x single-user keystore is migrated into the first user's partition on first launch, preserving every profile and credential.
 
@@ -55,4 +58,5 @@ aeroftp-cli --user alice sync --profile "Backup" /local /remote
 
 - Passphrases are never persisted; partition keys live in memory only for the duration of an unlocked session and are zeroized on lock/logout.
 - A cross-user deduplication probe uses HMAC keying so the app can tell that a server account is already saved by another user on this device without decrypting that user's profiles or reading their secrets. After a save from the connection form it shows a non-blocking warning with the other account names (and records it in the Activity Log); the save is never refused.
+- Since v4.2.9 a connect from a saved profile (My Servers, a resumed transfer, AeroCloud, a launch link matched to a saved profile) no longer sends the saved password to the webview: Rust reads it from the vault, and a connect never reads another account's password.
 - See [SECURITY.md](../SECURITY.md) and [UNIVERSAL-VAULT.md](./UNIVERSAL-VAULT.md) for the underlying vault architecture.

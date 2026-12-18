@@ -109,6 +109,10 @@ pub static LAUNCH_SCHEMES: &[LaunchScheme] = &[
     server("webdavs", "webdav", WEBDAV_ENV),
     alias("http", "webdav", WEBDAV_ENV),
     alias("https", "webdav", WEBDAV_ENV),
+    // The short WebDAV spellings the installer catalog registers as OS URL
+    // handlers: `dav` is plain HTTP, `davs` HTTPS, a port in either is kept.
+    alias("dav", "webdav", WEBDAV_ENV),
+    alias("davs", "webdav", WEBDAV_ENV),
     LaunchScheme {
         scheme: "s3",
         token: "s3",
@@ -410,8 +414,9 @@ pub fn parse(raw: &str) -> Result<LaunchTarget, String> {
             });
         }
         // An endpoint names a host, never an account: credentials written
-        // into it would reach the logs that print the launch URL.
-        if key == "endpoint" && value.contains('@') {
+        // into it, as a user part or a nested query or fragment, would reach
+        // the logs that print the launch URL and the webview.
+        if key == "endpoint" && endpoint_may_carry_secret(&value) {
             return Err(
                 "The endpoint option names a host, never a user or a password: set the keys in the URL user part or the environment"
                     .to_string(),
@@ -530,14 +535,20 @@ impl LaunchTarget {
         credentials
     }
 
-    /// The region an `s3://` URL's endpoint names through its preset's
-    /// endpoint template in the connection manifest, if it names one.
+    /// The region an `s3://` URL's endpoint names: through its preset's
+    /// endpoint template in the connection manifest, or, for an AWS host,
+    /// through the regional host name (`s3.eu-west-1.amazonaws.com`).
     pub fn s3_endpoint_region(&self) -> Option<String> {
         let endpoint = self
             .options
             .get("endpoint")
             .map_or(self.host.as_str(), String::as_str);
-        crate::profile_loader::s3_region_from_endpoint(self.s3_provider_id(), endpoint)
+        let provider = self.s3_provider_id();
+        crate::profile_loader::s3_region_from_endpoint(provider, endpoint).or_else(|| {
+            (provider == "amazon-s3")
+                .then(|| aws_region_from_host(endpoint))
+                .flatten()
+        })
     }
 
     /// The S3 preset an `s3://` URL's endpoint host belongs to (`wasabi`,
@@ -759,13 +770,30 @@ fn first_env<'a>(vars: impl Iterator<Item = &'a str>) -> Option<String> {
         .find(|value| !value.is_empty())
 }
 
-/// `raw` with its password and every secret-like query value masked, safe to
-/// log or show.
+/// An S3 endpoint is a scheme, a host and a port: a user part, a query or a
+/// fragment in it could carry a credential, so the link is refused.
+fn endpoint_may_carry_secret(value: &str) -> bool {
+    value.contains(['@', '?', '#'])
+}
+
+/// `raw` with its password and every secret-like query value masked and its
+/// fragment removed, safe to log or show.
+///
+/// The fragment names nothing a connection uses ([`parse`] ignores it), but a
+/// link can carry a token there (`#access_token=...`). It is dropped rather
+/// than refused: every copy of a launch URL the app keeps, logs or hands the
+/// webview is this function's output, so one removal here covers every such
+/// surface, and an ordinary link with a harmless fragment still opens.
 pub fn redact(raw: &str) -> String {
     // The password is masked on the raw text first: a raw `?`, `#`, `/` or
     // `@` in it ends the authority early, and the parser then reads part of
-    // the password as a port or a path (an all-digit one even parses).
-    let masked = mask_port_path_at(&mask_raw_password(&mask_bare_credentials(raw)));
+    // the password as a port or a path (an all-digit one even parses). The
+    // fragment goes next, before the port-to-`@` mask: an `@` inside the
+    // fragment would otherwise stretch that mask over the `#` and leave the
+    // fragment's tail behind it, where the parser reads it as the host.
+    let masked = mask_port_path_at(&drop_fragment(&mask_raw_password(&mask_bare_credentials(
+        raw,
+    ))));
     let raw = masked.as_str();
     if let Ok(mut url) = url::Url::parse(raw) {
         if url.password().is_some() {
@@ -775,7 +803,9 @@ pub fn redact(raw: &str) -> String {
             let pairs: Vec<(String, String)> = url
                 .query_pairs()
                 .map(|(key, value)| {
-                    let value = if secret_like(&key) || (key == "endpoint" && value.contains('@')) {
+                    let value = if secret_like(&key)
+                        || (key == "endpoint" && endpoint_may_carry_secret(&value))
+                    {
                         "***".to_string()
                     } else {
                         value.into_owned()
@@ -785,11 +815,29 @@ pub fn redact(raw: &str) -> String {
                 .collect();
             url.query_pairs_mut().clear().extend_pairs(pairs);
         }
+        url.set_fragment(None);
         return url.to_string();
     }
     // Not a URL the parser takes: the password is already masked; drop the
     // query and the fragment, which may hold a secret too.
     raw.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
+/// `text` (a URL with its password already masked) without its fragment:
+/// from the first `#` after the user part, as [`user_part_end`] finds it, to
+/// the end. A `#` before that `@` belongs to a password (masked by then, or
+/// refused by [`parse`]); every later one starts the fragment, as the URL
+/// parser reads it. A text without `://` is left to the caller's fallback.
+fn drop_fragment(text: &str) -> String {
+    let Some(start) = text.find("://").map(|index| index + 3) else {
+        return text.to_string();
+    };
+    let rest = &text[start..];
+    let host_start = user_part_end(rest).map_or(0, |at| at + 1);
+    match rest[host_start..].find('#') {
+        Some(hash) => text[..start + host_start + hash].to_string(),
+        None => text.to_string(),
+    }
 }
 
 /// Where the user part of `rest` (the text after `://`) ends: the index of
@@ -910,6 +958,47 @@ fn mask_raw_password(raw: &str) -> String {
         return raw.to_string();
     }
     format!("{}{}:***{}", &raw[..start], &rest[..colon], &rest[at..])
+}
+
+/// The region an AWS S3 host name spells: `s3.<region>.amazonaws.com`,
+/// `s3-<region>.amazonaws.com`, `s3.dualstack.<region>.amazonaws.com`, the
+/// same behind a virtual-hosted bucket, and the `.amazonaws.com.cn` hosts.
+/// The global `s3.amazonaws.com` names none. The region is read from the
+/// labels right before the service suffix, so a bucket label that looks like
+/// an endpoint (`s3-us-west-2.s3.eu-west-1...`, `s3.photos.s3...`) is never
+/// taken for one.
+fn aws_region_from_host(endpoint: &str) -> Option<String> {
+    let host = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest)
+        .split(['/', ':'])
+        .next()?
+        .to_ascii_lowercase();
+    let stem = host
+        .strip_suffix(".amazonaws.com")
+        .or_else(|| host.strip_suffix(".amazonaws.com.cn"))?;
+    let mut labels = stem.rsplit('.');
+    let last = labels.next()?;
+    let region = match last.strip_prefix("s3-") {
+        Some(region) => region,
+        None => match labels.next()? {
+            "s3" => last,
+            "dualstack" if labels.next()? == "s3" => last,
+            _ => return None,
+        },
+    };
+    let parts: Vec<&str> = region.split('-').collect();
+    let valid = parts.len() >= 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        && parts
+            .last()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    valid.then(|| region.to_string())
 }
 
 #[cfg(test)]
@@ -1036,6 +1125,33 @@ mod tests {
     }
 
     #[test]
+    fn an_aws_host_names_its_region() {
+        for (host, region) in [
+            ("s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3-eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3.dualstack.ap-south-1.amazonaws.com", Some("ap-south-1")),
+            ("photos.s3.us-west-2.amazonaws.com", Some("us-west-2")),
+            ("s3-us-west-2.s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3.photos.s3.eu-west-1.amazonaws.com", Some("eu-west-1")),
+            ("s3-us-west-2.s3.amazonaws.com", None),
+            (
+                "https://s3.us-gov-west-1.amazonaws.com:443/x",
+                Some("us-gov-west-1"),
+            ),
+            ("s3.cn-north-1.amazonaws.com.cn", Some("cn-north-1")),
+            ("S3.EU-WEST-1.AMAZONAWS.COM", Some("eu-west-1")),
+            ("s3.amazonaws.com", None),
+            ("s3-external-1.amazonaws.com", None),
+            ("s3.amazonaws.com.evil.example", None),
+            ("s3.eu-west-1.example.com", None),
+        ] {
+            assert_eq!(aws_region_from_host(host).as_deref(), region, "{host}");
+        }
+        let target = parse("s3://AKID@s3.eu-west-1.amazonaws.com/?bucket=b1").unwrap();
+        assert_eq!(target.s3_endpoint_region().as_deref(), Some("eu-west-1"));
+    }
+
+    #[test]
     fn an_s3_endpoint_never_carries_credentials() {
         let raw = "s3://AKID@host/?bucket=b&endpoint=https://u:hunter2@minio.example.com";
         let error = parse(raw).unwrap_err();
@@ -1054,6 +1170,16 @@ mod tests {
             Some("https://minio.example.com:9000")
         );
         assert!(redact(raw).contains("minio.example.com"));
+        // A query or a fragment nested in the endpoint can carry a token too.
+        for raw in [
+            "s3://AKID@host/?bucket=b&endpoint=https%3A%2F%2Fminio.example.com%2F%3Ftoken%3Dsentinel",
+            "s3://AKID@host/?bucket=b&endpoint=https%3A%2F%2Fminio.example.com%2F%23sentinel",
+        ] {
+            let error = parse(raw).unwrap_err();
+            assert!(!error.contains("sentinel"), "{error}");
+            let masked = redact(raw);
+            assert!(!masked.contains("sentinel"), "{masked}");
+        }
     }
 
     #[test]
@@ -1126,6 +1252,26 @@ mod tests {
             target.options.get("tls_mode").map(String::as_str),
             Some("explicit")
         );
+    }
+
+    #[test]
+    fn dav_and_davs_are_webdav_aliases_that_keep_their_port() {
+        let dav = parse("dav://user@dav.example.com:8080/remote.php/dav/").unwrap();
+        assert_eq!(dav.token(), "webdav");
+        assert_eq!(dav.scheme.scheme, "dav");
+        assert!(dav.scheme.alias);
+        assert_eq!(dav.port, Some(8080));
+        assert_eq!(port_rule(dav.scheme), Some(PortRule::Native));
+        // `davs` is HTTPS: a nonstandard port on it is kept, not folded.
+        let davs = parse("davs://dav.example.com:8443/").unwrap();
+        assert_eq!(davs.token(), "webdav");
+        assert_eq!(davs.scheme.scheme, "davs");
+        assert_eq!(davs.port, Some(8443));
+        assert_eq!(parse("davs://dav.example.com/").unwrap().port, None);
+        assert!(is_launch_url("DAVS://dav.example.com/"));
+        // Aliases stay out of the listed schemes, like http and https.
+        assert!(!listed_schemes().contains(&"dav"));
+        assert!(!listed_schemes().contains(&"davs"));
     }
 
     #[test]
@@ -1443,6 +1589,27 @@ mod tests {
             "{masked}"
         );
         assert_eq!(redact("sftp://u@h/p"), "sftp://u@h/p");
+        // The fragment of a URL that parses is dropped too: it may hold a
+        // token, and the link it came from still opens the same place.
+        assert_eq!(
+            redact("sftp://alice@example.com/#access_token=sentinel"),
+            "sftp://alice@example.com/"
+        );
+        assert_eq!(
+            redact("ftp://h/pub/?bucket=b#section"),
+            "ftp://h/pub/?bucket=b"
+        );
+        let with = parse("sftp://alice@example.com/srv/#access_token=sentinel").unwrap();
+        let without = parse("sftp://alice@example.com/srv/").unwrap();
+        assert_eq!(
+            (&with.host, &with.username, &with.path, with.path_given),
+            (
+                &without.host,
+                &without.username,
+                &without.path,
+                without.path_given
+            )
+        );
         // Not parseable: the user part is still masked and the query dropped.
         let masked = redact("sftp://u:hunter2@[bad/?token=x");
         assert!(
@@ -1549,6 +1716,45 @@ mod tests {
         let masked = redact("ftp://u:12/x/y@host/");
         assert_eq!(masked, "ftp://u:***@host/");
         assert!(!masked.contains("12/x/y"), "{masked}");
+        // An `@` in a fragment is not the end of that cut-short password:
+        // the fragment is dropped before the port-to-`@` mask, so its tail is
+        // never read back as a host, on a first or a second pass. The link
+        // itself opens its destination, the fragment ignored.
+        for (raw, kept) in [
+            (
+                "sftp://example.com:2222/srv/data/#user@fragment-sentinel.example",
+                "sftp://example.com:2222/srv/data/",
+            ),
+            (
+                "sftp://example.com:2222/srv/data/#a@b@fragment-sentinel.example/x",
+                "sftp://example.com:2222/srv/data/",
+            ),
+            (
+                "sftp://example.com:2222/photos/a@2x.png#fragment-sentinel@x",
+                "sftp://example.com:***@2x.png",
+            ),
+            (
+                "sftp://u:pw@example.com:2222/srv/#fragment-sentinel@x",
+                "sftp://u:***@example.com:2222/srv/",
+            ),
+        ] {
+            let once = redact(raw);
+            assert_eq!(once, kept, "{raw}");
+            assert_eq!(redact(&once), once, "{raw}");
+            assert!(!once.contains("fragment-sentinel"), "{raw}: {once}");
+            let (without, _) = raw.split_once('#').unwrap();
+            let (target, plain) = (parse(raw).unwrap(), parse(without).unwrap());
+            assert_eq!(
+                (target.host, target.port, target.path),
+                (plain.host, plain.port, plain.path),
+                "{raw}"
+            );
+        }
+        // An `@` in the first name after a port ends a user part (the rule's
+        // limit above), so a `#` before it is part of that password: the
+        // link is refused, and the password is masked in the log.
+        assert!(parse("sftp://h:2222/#a@host/").is_err());
+        assert_eq!(redact("sftp://h:2222/#a@host/"), "sftp://h:***@host/");
         // A port without an `@` after it, or a user part, is logged as is.
         assert_eq!(redact("sftp://h:2222/var/log"), "sftp://h:2222/var/log");
         assert_eq!(

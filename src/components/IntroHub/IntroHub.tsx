@@ -65,6 +65,7 @@ export interface IntroHubProps {
     isAeroCloudConnected?: boolean;
     isAeroCloudPaused?: boolean;
     onOpenCloudPanel?: () => void;
+    onConnectToUrl?: () => void;
     onOpenCrossProfile?: (opts?: { sourceId?: string; sourcePath?: string; destId?: string; destPath?: string }) => void;
     onOpenMountManager?: () => void;
     hasExistingSessions?: boolean;
@@ -115,6 +116,7 @@ export function IntroHub(props: IntroHubProps) {
         isAeroCloudConnected,
         isAeroCloudPaused,
         onOpenCloudPanel,
+        onConnectToUrl,
         onOpenCrossProfile,
         onOpenMountManager,
         hasExistingSessions,
@@ -477,6 +479,7 @@ export function IntroHub(props: IntroHubProps) {
                             // List and account reload together (one scoped read).
                             void reloadPalette();
                         }}
+                        onConnectToUrl={onConnectToUrl}
                         onOpenCrossProfile={onOpenCrossProfile}
                         onOpenMountManager={onOpenMountManager}
                         activeProfileIds={activeProfileIds}

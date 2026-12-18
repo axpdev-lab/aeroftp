@@ -1,6 +1,6 @@
 # Security Policy
 
-> _Last updated: 2026-10-26_
+> _Last updated: 2026-12-17_
 
 ## Supported Versions
 
@@ -74,7 +74,7 @@ AeroFTP supports 8 transport protocols and 26 native provider integrations with 
 | **TLS/HTTPS** | S3, WebDAV, Azure Blob, pCloud, FileLu, Jottacloud, OpenDrive, Yandex Disk |
 | **API Token over HTTPS** | GitHub, GitLab (PAT / Project Access Token, API v4) |
 | **API Key over HTTPS (media)** | ImageKit (private key, HTTP Basic), Uploadcare (public + secret), Cloudinary (cloudname + key + secret), Immich (`x-api-key`) |
-| **SSH** | SFTP and SCP, with TOFU host key verification |
+| **SSH** | SFTP and SCP, with TOFU host key verification. Key exchange offers the post-quantum hybrids `mlkem768x25519-sha256` and then `sntrup761x25519-sha512` before curve25519 |
 | **Configurable TLS** | FTP/FTPS: None, Explicit TLS, Explicit TLS if available, or Implicit TLS. A failed explicit upgrade stops the connection |
 
 Plain FTP connections display a prominent insecure warning badge. WebDAV supports RFC 2617 Digest Authentication with automatic detection. SFTP uses Trust On First Use host key verification with visual fingerprint dialog and MITM change detection.
@@ -98,6 +98,8 @@ All release artifacts are signed with Sigstore Cosign via GitHub Actions OIDC ke
 
 - **Client-side verification**: The app verifies `.sigstore.json` bundles against the CI workflow identity before installing updates. As of v4.1.0 (sigstore 0.14) the in-app check parses GitHub's current v0.3 signing bundles and returns a real verified result. A bundle that does not verify is `VerificationFailed`: the updater deletes the artifact and the bundle and does not install
 - **Linux hardening**: The privileged update helper re-verifies SHA-256 before executing `dpkg`/`rpm`
+- **Signed `.rpm` packages**: Since v4.2.9 released `.rpm` packages are signed with the project's OpenPGP key (`src-tauri/resources/RPM-GPG-KEY-aeroftp.asc`), and the update helper imports the key before installing
+- **AppImage libraries**: Since v4.2.9 every library bundled in the AppImage is verified against the signed Ubuntu archive indexes, and the exact source versions are archived
 - **Plugin registry**: Remote installation disabled until cryptographic registry authentication is implemented (fail-closed)
 - **Build gates**: the Checks workflow runs `cargo audit --deny warnings` on pull requests, on pushes to `main`, and on the Monday schedule. On a pull request the whole step is non-blocking. A push to `main` and the Monday run fail the job. A clean audit and complete CI on the exact release source are separate pre-tag requirements. The tag publication workflow gates signing and publication on its validation/build jobs; it does not depend on the separate Checks audit job
 

@@ -6763,6 +6763,16 @@
             "signInNeedsProfileTitle": "{provider} benötigt die gespeicherte Anmeldung",
             "signInNeedsProfile": "{provider} meldet sich über eine eigene Autorisierung im Browser an, die ein Link nicht übertragen kann. Fügen Sie das Konto unter Meine Server hinzu und autorisieren Sie es, öffnen Sie dann {scheme}://<Profilname>/Ordner/.",
             "signInNameTheProfile": "Es sind mehrere {provider}-Konten gespeichert. Nennen Sie das zu öffnende: {scheme}://<Profilname>/Ordner/."
+        },
+        "urlHandlers": {
+            "title": "Protokolllinks",
+            "confirm": "Eine andere Anwendung möchte diesen Link öffnen",
+            "insecure": "Diese Verbindung ist möglicherweise unverschlüsselt",
+            "enabled": "Links akzeptieren",
+            "saved": "Gespeicherte Anmeldedaten verwenden",
+            "makeDefault": "Als Standard festlegen",
+            "enableFirst": "Aktivieren Sie zuerst „Links akzeptieren“, um AeroFTP als Standard festzulegen",
+            "regionConflict": "Der Host befindet sich in der Region {hostRegion}, aber der Link verlangt die Region {region}"
         }
     }
 }

@@ -61,6 +61,10 @@ pub enum TransferErrorKind {
     ResourceAcquire,
     /// Unclassified failure.
     Unknown,
+    /// Finish was sent and the answer does not say whether the file is
+    /// stored. Never retried and never cancelled: either could write or
+    /// remove the file a second time.
+    SessionUnconfirmed,
 }
 
 /// Scope at which the failure is meaningful for policy (retry, abort, AIMD).
@@ -231,6 +235,11 @@ impl TransferError {
             // The text of these variants can be a server's answer. Only the
             // typed `ProviderError::TargetChanged` above names an owner
             // change: the marker inside a string never does.
+            ProviderError::TransferFailed(s)
+                if s.starts_with(crate::providers::APPLIED_UNCONFIRMED) =>
+            {
+                TransferErrorKind::SessionUnconfirmed
+            }
             ProviderError::ConnectionFailed(s)
             | ProviderError::ServerError(s)
             | ProviderError::TransferFailed(s)
@@ -289,7 +298,8 @@ fn default_retry_for(kind: TransferErrorKind) -> RetryDirective {
         | TransferErrorKind::PermissionDenied
         | TransferErrorKind::QuotaExceeded
         | TransferErrorKind::FileTooLarge
-        | TransferErrorKind::ResourceAcquire => RetryDirective::Never,
+        | TransferErrorKind::ResourceAcquire
+        | TransferErrorKind::SessionUnconfirmed => RetryDirective::Never,
         TransferErrorKind::RateLimited | TransferErrorKind::ServiceUnavailable => {
             RetryDirective::AfterHint
         }
@@ -314,6 +324,7 @@ fn default_idempotent_for(kind: TransferErrorKind) -> bool {
             | TransferErrorKind::FileTooLarge
             | TransferErrorKind::NotFound
             | TransferErrorKind::Cancelled
+            | TransferErrorKind::SessionUnconfirmed
     )
 }
 

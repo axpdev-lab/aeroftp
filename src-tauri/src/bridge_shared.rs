@@ -1194,7 +1194,10 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
         // remote is usable. Zoho also carries `region` and `root_folder_id`.
         // Drime, Cloudinary and ImageKit export the API keys AeroFTP signs
         // with (ImageKit only when the profile also holds the public key rclone
-        // requires). Proton Drive exports the native client's session as
+        // requires). kDrive exports its static API token as rclone's `token`
+        // blob with `drive_id` and `root_folder_id = 1`; a profile without a
+        // numeric drive ID or a usable static token is skipped by the exporter
+        // with the reason. Proton Drive exports the native client's session as
         // rclone's cached login (`client_*`); a CLI profile or one not signed
         // in is skipped by the exporter with the reason. FileLu has an rclone
         // backend that needs a secret the vault does not hold:
@@ -1226,6 +1229,7 @@ pub fn bridge_supported_protocols(src: &str) -> &'static [&'static str] {
             "yandexdisk",
             "zohoworkdrive",
             "drime",
+            "kdrive",
             "cloudinary",
             "imagekit",
             "proton",
@@ -1935,13 +1939,43 @@ impl ExportReport for crate::rclone_import::RcloneExportOutcome {
             .into_iter()
             .map(|s| (s.name, s.reason))
             .collect();
-        (self.profiles, refused, Vec::new(), None)
+        let warnings = self
+            .warnings
+            .into_iter()
+            .map(|s| (s.name, s.reason))
+            .collect();
+        (self.profiles, refused, warnings, None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rclone export's warnings reach both surfaces: dropped here, the
+    /// GUI and `export bridge` reported an omitted start folder as a clean
+    /// export.
+    #[test]
+    fn an_rclone_export_hands_its_warnings_to_the_surfaces() {
+        let skip = |name: &str, reason: &str| crate::rclone_import::RcloneExportSkip {
+            name: name.into(),
+            reason: reason.into(),
+        };
+        let outcome = crate::rclone_import::RcloneExportOutcome {
+            exported: 2,
+            profiles: 1,
+            skipped: vec![skip("gh", "not an rclone backend")],
+            warnings: vec![skip("kd", "start folder not exported")],
+        };
+        let (profiles, refused, warnings, path) = outcome.into_export_parts();
+        assert_eq!(profiles, 1);
+        assert_eq!(refused, vec![("gh".into(), "not an rclone backend".into())]);
+        assert_eq!(
+            warnings,
+            vec![("kd".into(), "start folder not exported".into())]
+        );
+        assert!(path.is_none());
+    }
 
     #[test]
     fn an_endpoint_refusal_never_quotes_the_address() {

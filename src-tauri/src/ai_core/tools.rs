@@ -164,6 +164,24 @@ pub fn check_cancelled(ctx: &dyn ToolCtx) -> Result<(), ToolError> {
     }
 }
 
+/// Run a tool's blocking step on the blocking pool unless the turn was
+/// stopped before the step starts: Stop drops the waiting future, and a
+/// queued closure would otherwise run later. A step that has started runs
+/// to its end (it cannot be interrupted).
+pub async fn run_blocking_unless_cancelled<T: Send + 'static>(
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    step: impl FnOnce() -> Result<T, ToolError> + Send + 'static,
+) -> Result<T, ToolError> {
+    tokio::task::spawn_blocking(move || {
+        if cancel.as_ref().is_some_and(|token| token.is_cancelled()) {
+            return Err(ToolError::Cancelled);
+        }
+        step()
+    })
+    .await
+    .map_err(|e| ToolError::Exec(format!("Blocking task failed: {e}")))?
+}
+
 /// Errori del dispatcher. `thiserror` già presente in Cargo.
 #[derive(thiserror::Error, Debug)]
 pub enum ToolError {
@@ -1736,13 +1754,14 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
         entry(|| {
             ToolDef {
             name: "aeroftp_cleanup",
-            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. Mirrors `aeroftp cleanup` from the CLI.",
+            description: "Find and optionally remove orphan `.aerotmp` files left by interrupted uploads (proftpd / sftp atomic-write pattern). With `dry_run=true` (default) returns the list of orphan paths and total bytes; with `dry_run=false` deletes them and reports `cleaned`/`bytes_freed`. Hard cap: 100k entries scanned. On Backblaze B2 it also lists, and with dry_run false cancels, unfinished large-file uploads at least min_age_hours old. Mirrors `aeroftp cleanup` from the CLI.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "server": {"type": "string", "description": "Server name or ID"},
                     "path": {"type": "string", "description": "Remote root directory to scan (default: '/')"},
-                    "dry_run": {"type": "boolean", "description": "List orphans without deleting (default: true)"}
+                    "dry_run": {"type": "boolean", "description": "List orphans without deleting (default: true)"},
+                    "min_age_hours": {"type": "number", "description": "Minimum age in hours of an unfinished large-file upload before cleanup may cancel it (default: 24). Uploads with an unknown start time are reported but never cancelled."}
                 },
                 "required": ["server"],
             }),
@@ -1758,7 +1777,8 @@ pub static TOOL_DEFINITIONS: LazyLock<Vec<ToolDef>> = LazyLock::new(|| {
                 "properties": {
                     "server": {"type": "string"},
                     "path": {"type": "string"},
-                    "dry_run": {"type": "boolean"}
+                    "dry_run": {"type": "boolean"},
+                    "min_age_hours": {"type": "number"}
                 },
                 "required": ["server"],
             }),
@@ -4325,5 +4345,55 @@ mod tests {
             assert_eq!(std::fs::read(&output).unwrap(), b"original archive");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         }
+    }
+
+    #[test]
+    fn queued_blocking_step_does_not_run_after_cancellation() {
+        use std::future::Future;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started_tx.send(()).expect("started");
+                release_rx.recv().expect("release");
+            });
+            started_rx.recv().expect("blocker running");
+
+            let token = tokio_util::sync::CancellationToken::new();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_flag = Arc::clone(&ran);
+            let mut fut = Box::pin(run_blocking_unless_cancelled(
+                Some(token.clone()),
+                move || {
+                    ran_flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            ));
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(fut.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            assert!(pending, "step must queue behind the busy blocking thread");
+
+            token.cancel();
+            drop(fut);
+            release_tx.send(()).expect("unblock");
+            blocker.await.expect("blocker join");
+            tokio::task::spawn_blocking(|| ()).await.expect("drain");
+
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "cancelled queued blocking step must never execute"
+            );
+        });
     }
 }

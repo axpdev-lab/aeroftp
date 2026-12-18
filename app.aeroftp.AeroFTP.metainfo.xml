@@ -146,6 +146,19 @@
   </languages>
 
   <releases>
+    <release version="4.2.9" date="2026-12-17">
+      <description>
+        <p>AeroFTP 4.2.9 lets your system open ftp, sftp, scp, WebDAV and S3 links in AeroFTP, adds File, Connect to URL, uploads large files to kDrive in verified chunks and copies whole folders on S3, pCloud and every other provider. Each account on a shared computer now keeps its own tokens and keys.</p>
+        <ul>
+          <li>Links from a browser or another app open in AeroFTP and connect only after you confirm the destination.</li>
+          <li>File, Connect to URL opens any supported address and can save it to My Servers.</li>
+          <li>kDrive uploads files over 64 MiB in verified chunks, and folder copies work on S3, pCloud and providers without a native folder copy.</li>
+          <li>New Coritan S3 and Murena WebDAV presets, Puter API token sign-in, and WebDAV connects to the port you typed.</li>
+          <li>Tokens, profiles and API keys stay with the account that owns them, and AeroAgent Git tools no longer run a repository's own hooks or filters.</li>
+          <li>Post-quantum SSH key exchange with OpenSSH 9.x, signed RPM packages, and eleven translations reviewed entry by entry.</li>
+        </ul>
+      </description>
+    </release>
     <release version="4.2.8" date="2026-11-24">
       <description>
         <p>AeroFTP 4.2.8 makes connecting and managing remote files faster and more dependable. Open remote links and saved profiles straight into a connected tab, connect to four newly added cloud services (Puter, LifetimeCloud, Neon Object Storage and Blomp) or import profiles from INI templates, browse file version history on Nextcloud and MEGA, and refresh Find Duplicates results without running a full rescan. This release also restores local network access on macOS 15+, expands SFTP server compatibility, and hardens transfers, sync and encrypted folders so active work always stays on the right server and account.</p>

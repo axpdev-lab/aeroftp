@@ -536,6 +536,21 @@ describe('saved profile write rejection in production handlers', () => {
         expect(f.context.setDeleteTarget).not.toHaveBeenCalled();
     });
 
+    it('IntroHub duplicate saves a copy that keeps the Jianguoyun dav answer under a new id (review on #1712, N1)', async () => {
+        const f = fixture('none');
+        f.servers[0] = { ...f.servers[0], providerId: 'jianguoyun', protocol: 'webdav', jianguoyunDavFolder: 'present' } as typeof f.servers[0];
+        const fn = await execute(hub, ['handleDuplicate'], f.context);
+        await fn.handleDuplicate(f.servers[0]);
+        expect(f.store).toHaveBeenCalledOnce();
+        const written = f.store.mock.calls[0][0] as ServerProfile[];
+        const copy = written.find(p => p.id !== 'old' && p.id !== 'other');
+        expect(copy?.id).toMatch(/^srv_/);
+        expect(copy?.jianguoyunDavFolder).toBe('present');
+        // The list the panel shows is the stored one, copy included.
+        expect(f.context.setServers).toHaveBeenCalledWith(written);
+        expect(written.find(p => p.id === 'old')?.jianguoyunDavFolder).toBe('present');
+    });
+
     it('IntroHub purges the secrets of the account the profile list was read for', async () => {
         const deleted = fixture('none');
         const fn = await execute(hub, ['confirmDelete'], deleted.context);
