@@ -42,7 +42,9 @@ for (const file of files) {
     ok = false;
     continue;
   }
-  const missing = checks.filter(([, re]) => !re.test(manifests[0])).map(([name]) => name);
+  // A commented-out declaration must not count: match the markup only.
+  const markup = manifests[0].replace(/<!--[\s\S]*?-->/g, '');
+  const missing = checks.filter(([, re]) => !re.test(markup)).map(([name]) => name);
   if (missing.length > 0) {
     console.error(`FAIL: ${file}: embedded manifest lacks ${missing.join(', ')}`);
     ok = false;
