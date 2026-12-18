@@ -617,7 +617,10 @@ enum ReceiveWork {
 /// (MRSYNC01 D-DL-QUAD, review R1).
 ///
 /// The zstd context lives as long as this decoder, which is one file
-/// of a single-file session, so it IS the session context. Deflate is
+/// of a single-file session, so it IS the session context; the tree
+/// driver, whose zstd frame spans many files, hands its session context
+/// in with [`Self::with_zstd`] and takes it back with
+/// [`Self::into_zstd`]. Deflate is
 /// per file as in rsync (`inflateReset` at `token.c:520-521`): the
 /// inflater is created lazily on the first literal record and dropped
 /// with the decoder.
@@ -625,7 +628,7 @@ enum ReceiveWork {
 /// Splitting a run into many `EngineDeltaOp::Literal` pieces changes
 /// nothing downstream: `apply_delta_streaming` writes literal bytes in
 /// order, and the receive statistics count copied blocks only.
-struct DeltaReceiveDecoder {
+pub(super) struct DeltaReceiveDecoder {
     compression: LiteralCompression,
     zstd_rx: Option<ZstdSessionDecoder>,
     deflate_rx: Option<DeflateLiteralDecoder>,
@@ -639,9 +642,18 @@ struct DeltaReceiveDecoder {
 
 impl DeltaReceiveDecoder {
     fn new(compression: LiteralCompression) -> Self {
+        Self::with_zstd(compression, None)
+    }
+
+    /// A decoder continuing a session-wide zstd context (`None` starts
+    /// one on the first zstd literal).
+    pub(super) fn with_zstd(
+        compression: LiteralCompression,
+        zstd_rx: Option<ZstdSessionDecoder>,
+    ) -> Self {
         Self {
             compression,
-            zstd_rx: None,
+            zstd_rx,
             deflate_rx: None,
             run_open: false,
             queue: std::collections::VecDeque::new(),
@@ -649,9 +661,14 @@ impl DeltaReceiveDecoder {
         }
     }
 
+    /// The session-wide zstd context, to carry into the next file.
+    pub(super) fn into_zstd(self) -> Option<ZstdSessionDecoder> {
+        self.zstd_rx
+    }
+
     /// Queue one decoded wire op. An unsupported compressor fails on
     /// the first literal, before any byte of it is applied.
-    fn push(&mut self, op: DeltaOp) -> Result<(), AerorsyncError> {
+    pub(super) fn push(&mut self, op: DeltaOp) -> Result<(), AerorsyncError> {
         match op {
             DeltaOp::Literal { compressed_payload } => {
                 if let LiteralCompression::Unsupported(name) = &self.compression {
@@ -689,7 +706,7 @@ impl DeltaReceiveDecoder {
 
     /// Close the trailing literal run once the delta stream is
     /// finished. Drain [`Self::next_engine_op`] afterwards.
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         self.close_run();
     }
 
@@ -706,7 +723,7 @@ impl DeltaReceiveDecoder {
     /// The next engine op, or `None` when everything queued so far has
     /// been handed out. Each call does at most a bounded amount of
     /// decompression work per output op.
-    fn next_engine_op(&mut self) -> Result<Option<EngineDeltaOp>, AerorsyncError> {
+    pub(super) fn next_engine_op(&mut self) -> Result<Option<EngineDeltaOp>, AerorsyncError> {
         loop {
             let Some(front) = self.queue.front_mut() else {
                 return Ok(None);
@@ -4549,15 +4566,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// literal, which silently mis-scaled the engine plan whenever the
     /// server split (for anything > ~16 KiB of compressed payload).
     ///
-    /// The single-file receive paths go through the fused
-    /// [`Self::pump_delta_stream`]; the tree driver still calls this
-    /// batch form in production with the session-wide zstd decoder,
-    /// so it stays `pub(super)`.
-    pub(super) fn delta_wire_to_engine_ops(
+    /// Test-only: the receive paths go through the fused
+    /// [`Self::pump_delta_stream`]; this batch form stays as the oracle
+    /// the equivalence tests compare it against.
+    #[cfg(test)]
+    fn delta_wire_to_engine_ops(
         &self,
         wire_ops: &[DeltaOp],
         compression: &LiteralCompression,
-        zstd_rx: &mut Option<ZstdSessionDecoder>,
     ) -> Result<Vec<EngineDeltaOp>, AerorsyncError> {
         // Pass 1: coalesce consecutive DeltaOp::Literal chunks into
         // per-run blobs. Each run represents one logical literal; the
@@ -4589,13 +4605,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             literal_run_blobs
         } else {
             match compression {
-                LiteralCompression::Zstd => {
-                    // The zstd frame spans the whole session, so the DCtx
-                    // is carried in `zstd_rx` and reused across files.
-                    let dec = zstd_rx.get_or_insert_with(ZstdSessionDecoder::new);
-                    dec.decompress_boundaries(&run_slices)
-                        .map_err(|e| map_realwire_error(e, "zstd decompress delta literals"))?
-                }
+                LiteralCompression::Zstd => ZstdSessionDecoder::new()
+                    .decompress_boundaries(&run_slices)
+                    .map_err(|e| map_realwire_error(e, "zstd decompress delta literals"))?,
                 LiteralCompression::Deflate => {
                     crate::aerorsync::real_wire::decompress_deflate_literal_stream_boundaries(
                         &run_slices,
@@ -12007,7 +12019,7 @@ mod tests {
 
             let d = make_driver(mock_transport());
             let batch = d
-                .delta_wire_to_engine_ops(&wire_ops, &compression, &mut None)
+                .delta_wire_to_engine_ops(&wire_ops, &compression)
                 .expect("batch conversion");
 
             let mut dec = DeltaReceiveDecoder::new(compression.clone());
@@ -12033,9 +12045,7 @@ mod tests {
             compressed_payload: vec![0x01],
         }];
         let d = make_driver(mock_transport());
-        assert!(d
-            .delta_wire_to_engine_ops(&wire_ops, &unsupported, &mut None)
-            .is_err());
+        assert!(d.delta_wire_to_engine_ops(&wire_ops, &unsupported).is_err());
         let mut dec = DeltaReceiveDecoder::new(unsupported);
         assert!(dec.push(wire_ops[0].clone()).is_err());
     }

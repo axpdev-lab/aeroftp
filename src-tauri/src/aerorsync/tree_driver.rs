@@ -36,17 +36,18 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::aerorsync::engine_adapter::EngineDeltaOp;
 use crate::aerorsync::events::EventSink;
 use crate::aerorsync::native_driver::{
-    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, LiteralCompression, TreeFrame,
-    ITEM_REPORT_XATTR,
+    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, DeltaReceiveDecoder,
+    LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
-    decode_delta_stream, decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx,
-    encode_varint, is_device_mode, is_directory_mode, is_regular_mode, is_special_mode,
-    is_symlink_mode, resolve_xattr_datum_section, FileListCodecState, FileListDecodeOutcome,
-    FileListEntry, FileListStreamDecoder, IdNameList, RealWireError, XattrPair,
-    MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
+    decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_varint,
+    is_device_mode, is_directory_mode, is_regular_mode, is_special_mode, is_symlink_mode,
+    resolve_xattr_datum_section, DeltaStreamDecoder, DeltaStreamGrammar, FileListCodecState,
+    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList, RealWireError,
+    XattrPair, MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
 use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables};
 use crate::aerorsync::transport::RawRemoteShellTransport;
@@ -374,6 +375,9 @@ pub enum TreePathError {
     NulByte,
     /// The joined path exceeds [`PATH_MAX_BYTES`].
     TooLong,
+    /// On Windows, a name Win32 reads as something else than a file of
+    /// that name ([`is_windows_path_syntax`]).
+    WindowsPathSyntax,
 }
 
 impl fmt::Display for TreePathError {
@@ -385,6 +389,9 @@ impl fmt::Display for TreePathError {
             TreePathError::EmptyComponent => "file-list name with an empty component",
             TreePathError::NulByte => "file-list name with a NUL byte",
             TreePathError::TooLong => "joined local path exceeds PATH_MAX",
+            TreePathError::WindowsPathSyntax => {
+                "file-list name Windows reads as a separator, drive, stream, device or another name"
+            }
         };
         f.write_str(msg)
     }
@@ -403,10 +410,36 @@ impl From<TreePathError> for AerorsyncError {
     }
 }
 
+/// Whether Win32 reads `name` as something else than the file it names,
+/// all of it legal on Unix: `\\` is a separator (`..\\..\\x` climbs), `:`
+/// makes a drive prefix (`C:\\x`) or an alternate data stream, a component
+/// ending in `.` or ` ` is trimmed (`.. ` becomes `..`), and a reserved
+/// device name (`CON`, `NUL`, `COM1`, with or without an extension) opens
+/// the device.
+pub fn is_windows_path_syntax(name: &[u8]) -> bool {
+    const DEVICES: [&[u8]; 4] = [b"CON", b"PRN", b"AUX", b"NUL"];
+    if name.iter().any(|b| *b == b'\\' || *b == b':') {
+        return true;
+    }
+    name.split(|b| *b == b'/').any(|part| {
+        if matches!(part.last(), Some(b'.') | Some(b' ')) {
+            return true;
+        }
+        let stem = part.split(|b| *b == b'.').next().unwrap_or(part);
+        let stem = stem.trim_ascii_end();
+        DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+            || (stem.len() == 4
+                && (stem[..3].eq_ignore_ascii_case(b"COM")
+                    || stem[..3].eq_ignore_ascii_case(b"LPT"))
+                && (b'1'..=b'9').contains(&stem[3]))
+    })
+}
+
 /// Map one peer-chosen file-list name to a local path under `dest_root`.
-/// Pure: no filesystem access. Refuses empty names, absolute names, `.` /
-/// `..` / empty components, NUL bytes and joined paths over
-/// [`PATH_MAX_BYTES`]. The returned path stays under `dest_root` by
+/// Pure: no filesystem access. The name `.` alone is the root itself (the
+/// first entry of a list sent from `src/`). Refuses empty names, absolute
+/// names, `.` / `..` / empty components, NUL bytes, on Windows the bytes of
+/// [`is_windows_path_syntax`], and joined paths over [`PATH_MAX_BYTES`]. The returned path stays under `dest_root` by
 /// construction; the no-symlink-component rule is enforced at creation
 /// time (step 1's second rule).
 pub fn tree_entry_local_path(
@@ -421,6 +454,12 @@ pub fn tree_entry_local_path(
     }
     if name.contains(&0u8) {
         return Err(TreePathError::NulByte);
+    }
+    if name == b"." {
+        return Ok(dest_root.to_path_buf());
+    }
+    if cfg!(windows) && is_windows_path_syntax(name) {
+        return Err(TreePathError::WindowsPathSyntax);
     }
     for part in name.split(|b| *b == b'/') {
         if part.is_empty() {
@@ -600,6 +639,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         }
                         .into());
                     }
+                    // `.` names the download root itself: only a directory
+                    // may be it, or a link or file would replace the root.
+                    if entry.path == b"." && !is_directory_mode(entry.mode) {
+                        return Err(AerorsyncError::invalid_frame(
+                            "file-list entry . is not a directory",
+                        ));
+                    }
                     let resolved = state.tables.resolve_entry(&entry).map_err(|e| {
                         AerorsyncError::new(
                             AerorsyncErrorKind::InvalidFrame,
@@ -727,6 +773,19 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 struct SignedBasis {
     bytes: Vec<u8>,
     block_size: usize,
+    /// `sum_head.count` of the request: the sender echoes the head it was
+    /// sent (`sender.c` `write_sum_head`), and its copy tokens index these
+    /// blocks.
+    count: i32,
+}
+
+/// A directory whose mode and mtime are applied after its children.
+struct PendingDir {
+    ndx: i32,
+    path: PathBuf,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: Option<i32>,
 }
 
 /// Options for [`AerorsyncDriver::drive_download_tree`]: the list limits
@@ -736,8 +795,6 @@ pub struct TreeDownloadOptions {
     pub limits: TreeListLimits,
     pub preserve_acls: bool,
     pub preserve_xattrs: bool,
-    pub preserve_uid: bool,
-    pub preserve_gid: bool,
     pub fail_on_metadata_loss: bool,
 }
 
@@ -792,29 +849,184 @@ fn encode_xattr_request_section(pairs: &[XattrPair]) -> Vec<u8> {
     out
 }
 
-fn ingest_segment(
-    seg: &DirSegment,
-    by_ndx: &mut std::collections::HashMap<i32, TreeEntry>,
-    total_size: &mut i64,
-) {
+/// `NDX_DEL_STATS` reaches a receiver only as the sender's echo of the
+/// statistics the receiver's own generator wrote (`rsync.c:337-340`,
+/// `am_sender && am_server`; written at `generator.c:2374` and `:2419`).
+/// This receiver never writes them, so an echo is a protocol error; its
+/// payload is not read and the stream cannot be followed past it.
+fn del_stats_unexpected() -> AerorsyncError {
+    AerorsyncError::invalid_frame("NDX_DEL_STATS echoed to a receiver that sent none")
+}
+
+/// Add a segment's file sizes to the list total checked against the
+/// sender's summary.
+fn ingest_segment(seg: &DirSegment, total_size: &mut i64) {
     for e in &seg.entries {
         if !is_directory_mode(e.entry.mode) {
             *total_size += e.entry.size.max(0);
         }
-        by_ndx.insert(e.ndx, e.clone());
     }
 }
 
-/// Refuse if any intermediate component of `local` under `root` is a
-/// symlink (checked with `symlink_metadata`, never followed). A symlink
-/// component is a stream error: the peer chose a name that escapes the
-/// tree we are building.
-async fn ensure_no_symlink_components(root: &Path, local: &Path) -> Result<(), AerorsyncError> {
+/// A tree symlink target is safe when it stays under the download root
+/// lexically ([`symlink_target_is_safe_in_root`]) AND every `..` comes
+/// before its first normal component. A `..` after a normal component
+/// can climb out through another symlink of the same session (`d/up ->
+/// ..` then `x -> d/up/..`, the chain rsync 3.4.0 closed with
+/// CVE-2024-12088), while a leading `..` climbs only the link's own
+/// parents, which [`ensure_no_symlink_parents`] keeps real directories.
+///
+/// [`symlink_target_is_safe_in_root`]: crate::aerorsync::delta_transport_impl::symlink_target_is_safe_in_root
+#[cfg(unix)]
+fn tree_symlink_target_is_safe(link_rel: &Path, target: &str) -> bool {
+    use std::path::Component;
+    if !crate::aerorsync::delta_transport_impl::symlink_target_is_safe_in_root(link_rel, target) {
+        return false;
+    }
+    let mut seen_normal = false;
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(_) => seen_normal = true,
+            Component::ParentDir if seen_normal => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Create the symlink `local -> target`, replacing a symlink or a file
+/// already there (a second download into the same tree) without following
+/// it. Nothing there: the link is made in place. Something to replace: the
+/// link is made under a temporary name in the same directory (unique per
+/// process and call, so concurrent downloads do not share one) and renamed
+/// over `local`. An existing directory is left alone and the entry fails.
+#[cfg(unix)]
+async fn place_tree_symlink(target: &str, local: &Path) -> EntryResult {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    match tokio::fs::symlink_metadata(local).await {
+        Ok(md) if md.file_type().is_symlink() => {
+            if tokio::fs::read_link(local).await.ok().as_deref() == Some(Path::new(target)) {
+                return EntryResult::Committed;
+            }
+        }
+        Ok(md) if md.is_dir() => return EntryResult::Failed(EntryFailure::LocalIo),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match tokio::fs::symlink(target, local).await {
+                Ok(()) => EntryResult::Committed,
+                Err(_) => EntryResult::Failed(EntryFailure::LocalIo),
+            };
+        }
+        Err(_) => return EntryResult::Failed(EntryFailure::LocalIo),
+    }
+    let Some(name) = local.file_name() else {
+        return EntryResult::Failed(EntryFailure::LocalIo);
+    };
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(
+        ".aerorsync-link-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let temp = local.with_file_name(temp_name);
+    if tokio::fs::symlink(target, &temp).await.is_err() {
+        return EntryResult::Failed(EntryFailure::LocalIo);
+    }
+    match tokio::fs::rename(&temp, local).await {
+        Ok(()) => EntryResult::Committed,
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            EntryResult::Failed(EntryFailure::LocalIo)
+        }
+    }
+}
+
+/// The local basis of a tree file: its bytes when `local` is a regular
+/// file reached through real directories, empty otherwise. The basis is
+/// local data whose block signatures go to the peer, so it is never read
+/// through a symlink: a parent symlink is a stream error, and a symlink
+/// at `local` itself counts as no basis.
+async fn read_tree_basis(root: &Path, local: &Path) -> Result<Vec<u8>, AerorsyncError> {
+    ensure_no_symlink_parents(root, local).await?;
+    Ok(match tokio::fs::symlink_metadata(local).await {
+        Ok(md) if md.file_type().is_file() => tokio::fs::read(local).await.unwrap_or_default(),
+        _ => Vec::new(),
+    })
+}
+
+/// The ACLs handed to the writer: the entry's resolved literals (its wire
+/// ACLs may be back-references into the session table), `None` when the
+/// session does not preserve ACLs or the entry carries none.
+fn writer_acls(
+    resolved: &ResolvedMetadata,
+    preserve_acls: bool,
+) -> Option<crate::aerorsync::real_wire::FileListAcls> {
+    use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls};
+    if !preserve_acls {
+        return None;
+    }
+    resolved.acl_access.clone().map(|access| FileListAcls {
+        access: AclWireEntry::Literal(access),
+        default: resolved.acl_default.clone().map(AclWireEntry::Literal),
+    })
+}
+
+/// Apply the deferred directory modes and mtimes, deepest first, so a
+/// read-only parent is set after its read-only children (rsync creates
+/// directories with the owner's rwx bits and fixes the mode last). A
+/// failed set marks that directory's row `Failed(LocalIo)` (D4).
+async fn apply_pending_dirs(mut pending: Vec<PendingDir>, results: &mut [(i32, EntryResult)]) {
+    let rows: std::collections::HashMap<i32, usize> = results
+        .iter()
+        .enumerate()
+        .map(|(i, (ndx, _))| (*ndx, i))
+        .collect();
+    pending.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
+    for dir in &pending {
+        #[cfg(unix)]
+        let mode_set = {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(
+                &dir.path,
+                std::fs::Permissions::from_mode(dir.mode & 0o0777),
+            )
+            .await
+            .is_ok()
+        };
+        #[cfg(not(unix))]
+        let mode_set = {
+            let _ = dir.mode;
+            true
+        };
+        if !mode_set
+            || set_mtime(&dir.path, dir.mtime, dir.mtime_nsec)
+                .await
+                .is_err()
+        {
+            if let Some(&i) = rows.get(&dir.ndx) {
+                results[i].1 = EntryResult::Failed(EntryFailure::LocalIo);
+            }
+        }
+    }
+}
+
+/// Refuse if any parent component of `local` under `root` is a symlink
+/// (checked with `symlink_metadata`, never followed). A symlink parent is
+/// a stream error: the peer chose a name that escapes the tree we are
+/// building. The last component is the entry itself and is not checked
+/// here: a file is renamed over it and a symlink entry replaces it (both
+/// replace a link, never follow it), a directory entry refuses anything
+/// but a directory, and the basis read does not follow it.
+async fn ensure_no_symlink_parents(root: &Path, local: &Path) -> Result<(), AerorsyncError> {
     let rel = local
         .strip_prefix(root)
         .map_err(|_| AerorsyncError::invalid_frame("tree entry path escapes the download root"))?;
     let mut cur = root.to_path_buf();
-    for comp in rel.components() {
+    let components: Vec<_> = rel.components().collect();
+    let parents = components.len().saturating_sub(1);
+    for comp in components.into_iter().take(parents) {
         use std::path::Component;
         match comp {
             Component::Normal(os) => {
@@ -874,12 +1086,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let start = self.receive_initial_tree_list(options.limits, sink).await?;
         let mut state = start.state;
         let mut segments: Vec<DirSegment> = vec![start.initial];
-        let mut by_ndx: std::collections::HashMap<i32, TreeEntry> =
-            std::collections::HashMap::new();
         let mut total_size: i64 = 0;
-        ingest_segment(&segments[0], &mut by_ndx, &mut total_size);
+        ingest_segment(&segments[0], &mut total_size);
         let mut results: Vec<(i32, EntryResult)> = Vec::new();
-        let mut pending_dirs: Vec<(i32, PathBuf, i64, Option<i32>)> = Vec::new();
+        let mut pending_dirs: Vec<PendingDir> = Vec::new();
         let mut seg_idx = 0usize;
         let mut entry_idx = 0usize;
         let mut need_gap_req = false;
@@ -898,7 +1108,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         gap,
                         &mut state,
                         &mut segments,
-                        &mut by_ndx,
                         &mut total_size,
                         &mut done_echoes,
                         &mut list_done,
@@ -948,15 +1157,16 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         let seg = self
                             .receive_tree_segment(ndx, &mut state, options.limits, sink)
                             .await?;
-                        ingest_segment(&seg, &mut by_ndx, &mut total_size);
+                        ingest_segment(&seg, &mut total_size);
                         segments.push(seg);
                     }
                     TreeNdx::Done => {
                         done_echoes += 1;
                     }
-                    TreeNdx::FlistEof | TreeNdx::DelStats => {
+                    TreeNdx::FlistEof => {
                         list_done = true;
                     }
+                    TreeNdx::DelStats => return Err(del_stats_unexpected()),
                     TreeNdx::Item(n) => {
                         return Err(AerorsyncError::invalid_frame(format!(
                             "item ndx {n} arrived without a request"
@@ -987,7 +1197,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                             entry.ndx,
                             &mut state,
                             &mut segments,
-                            &mut by_ndx,
                             &mut total_size,
                             &mut done_echoes,
                             &mut list_done,
@@ -1039,7 +1248,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     want,
                     &mut state,
                     &mut segments,
-                    &mut by_ndx,
                     &mut total_size,
                     &mut done_echoes,
                     &mut list_done,
@@ -1117,15 +1325,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
         self.emit_ndx_done_marker().await?;
         self.read_trailing_ndx_done(sink).await?;
-        // Directory mtimes last, after their children, like rsync. A failed
-        // set marks that directory's row Failed(LocalIo) (D4).
-        for (ndx, path, mtime, nsec) in &pending_dirs {
-            if set_mtime(path, *mtime, *nsec).await.is_err() {
-                if let Some(row) = results.iter_mut().find(|(n, _)| n == ndx) {
-                    row.1 = EntryResult::Failed(EntryFailure::LocalIo);
-                }
-            }
-        }
+        // Directory modes and mtimes last, after their children, like rsync.
+        apply_pending_dirs(pending_dirs, &mut results).await;
         Ok(TreeDownloadOutcome {
             results,
             summary,
@@ -1156,10 +1357,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ) -> Result<SignedBasis, AerorsyncError> {
         use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumBlock, SumHead};
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
-        let baseline: Vec<u8> = match tokio::fs::metadata(&local).await {
-            Ok(md) if md.is_file() => tokio::fs::read(&local).await.unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        let baseline = read_tree_basis(dest_root, &local).await?;
         let (head, sum_blocks) = if baseline.is_empty() {
             (
                 SumHead {
@@ -1229,6 +1427,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(SignedBasis {
             bytes: baseline,
             block_size,
+            count: head.count,
         })
     }
 
@@ -1246,7 +1445,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         want: i32,
         state: &mut TreeListState,
         segments: &mut Vec<DirSegment>,
-        by_ndx: &mut std::collections::HashMap<i32, TreeEntry>,
         total_size: &mut i64,
         done_echoes: &mut i32,
         list_done: &mut bool,
@@ -1297,14 +1495,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     let seg = self
                         .receive_tree_segment(ndx, state, options.limits, sink)
                         .await?;
-                    ingest_segment(&seg, by_ndx, total_size);
+                    ingest_segment(&seg, total_size);
                     segments.push(seg);
                 }
-                TreeNdx::FlistEof | TreeNdx::DelStats => {
+                TreeNdx::FlistEof => {
                     // the whole list may arrive before the first item echo
                     // (lookahead): mark it and keep waiting for the echo
                     *list_done = true;
                 }
+                TreeNdx::DelStats => return Err(del_stats_unexpected()),
             }
         }
     }
@@ -1344,23 +1543,34 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
     }
 
-    /// Serve a directory entry: mkdir (path rules of step 1), mode now,
-    /// mtime deferred to the end (after its children, like rsync).
+    /// Serve a directory entry: mkdir (path rules of step 1) with the
+    /// owner's rwx bits on, so its children can be written whatever its
+    /// mode; the real mode and the mtime are applied at the end, after the
+    /// children (rsync creates with `S_IRWXU` and fixes the mode last).
     async fn serve_tree_dir(
         &mut self,
         dest_root: &Path,
         entry: &TreeEntry,
-        pending_dirs: &mut Vec<(i32, PathBuf, i64, Option<i32>)>,
+        pending_dirs: &mut Vec<PendingDir>,
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
-        ensure_no_symlink_components(dest_root, &local).await?;
+        ensure_no_symlink_parents(dest_root, &local).await?;
         match tokio::fs::create_dir(&local).await {
             Ok(()) => {}
-            // Only a directory already there is this entry; anything else
-            // (a regular file) is left untouched, mode and dates included.
+            // A directory already there is this entry. A symlink is
+            // replaced, never followed, as rsync does (the remote turned a
+            // link into a directory). Anything else (a regular file) is
+            // left untouched, mode and dates included.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 match tokio::fs::symlink_metadata(&local).await {
                     Ok(meta) if meta.is_dir() => {}
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if tokio::fs::remove_file(&local).await.is_err()
+                            || tokio::fs::create_dir(&local).await.is_err()
+                        {
+                            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+                        }
+                    }
                     Ok(_) => {
                         return Ok(EntryResult::Failed(EntryFailure::NotADirectoryLocally));
                     }
@@ -1377,11 +1587,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             use std::os::unix::fs::PermissionsExt;
             let _ = tokio::fs::set_permissions(
                 &local,
-                std::fs::Permissions::from_mode(entry.entry.mode & 0o0777),
+                std::fs::Permissions::from_mode((entry.entry.mode & 0o0777) | 0o0700),
             )
             .await;
         }
-        pending_dirs.push((entry.ndx, local, entry.entry.mtime, entry.entry.mtime_nsec));
+        pending_dirs.push(PendingDir {
+            ndx: entry.ndx,
+            path: local,
+            mode: entry.entry.mode,
+            mtime: entry.entry.mtime,
+            mtime_nsec: entry.entry.mtime_nsec,
+        });
         Ok(EntryResult::Committed)
     }
 
@@ -1394,7 +1610,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         entry: &TreeEntry,
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
-        ensure_no_symlink_components(dest_root, &local).await?;
+        ensure_no_symlink_parents(dest_root, &local).await?;
         let Some(target_bytes) = entry.entry.symlink_target.as_deref() else {
             return Ok(EntryResult::Failed(EntryFailure::LocalIo));
         };
@@ -1404,14 +1620,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let rel = local.strip_prefix(dest_root).unwrap_or(&local);
         #[cfg(unix)]
         {
-            if !crate::aerorsync::delta_transport_impl::symlink_target_is_safe_in_root(rel, target)
-            {
+            if !tree_symlink_target_is_safe(rel, target) {
                 return Ok(EntryResult::Failed(EntryFailure::UnsafeSymlink));
             }
-            return match tokio::fs::symlink(target, &local).await {
-                Ok(()) => Ok(EntryResult::Committed),
-                Err(_) => Ok(EntryResult::Failed(EntryFailure::LocalIo)),
-            };
+            return Ok(place_tree_symlink(target, &local).await);
         }
         #[cfg(not(unix))]
         {
@@ -1439,7 +1651,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         sink: &mut dyn EventSink,
     ) -> Result<EntryResult, AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
-        ensure_no_symlink_components(dest_root, &local).await?;
+        ensure_no_symlink_parents(dest_root, &local).await?;
         let file_checksum_len = self.negotiated_file_checksum_len()?;
         // The delta grammar follows the session's negotiated compression
         // (the same state the single-file path reads), never the test argv.
@@ -1514,16 +1726,23 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 },
             }
         }
-        // The sender's answer carries its own sum_head after the iflags
-        // (already consumed by wait_tree_echo): skip it before the delta.
-        // The count feeds decode_delta_stream below as Some(head.count).
-        let sum_head_count: Option<i32> = loop {
+        // The sender's answer carries the sum_head of the request after the
+        // iflags (already consumed by wait_tree_echo): the echo must name
+        // the blocks the request signed, and the copy tokens are checked
+        // against the request's own count.
+        loop {
             self.check_cancel("tree file sum_head")?;
             if !state.buffered.is_empty() {
                 match crate::aerorsync::real_wire::decode_sum_head(&state.buffered) {
                     Ok((head, consumed)) => {
                         state.buffered.drain(..consumed);
-                        break Some(head.count);
+                        if head.count != basis.count {
+                            return Err(AerorsyncError::invalid_frame(format!(
+                                "tree file sum_head echo has {} blocks, the request signed {}",
+                                head.count, basis.count
+                            )));
+                        }
+                        break;
                     }
                     Err(RealWireError::TruncatedBuffer { .. }) => {}
                     Err(e) => return Err(map_realwire_error(e, "tree file sum_head")),
@@ -1531,43 +1750,80 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             }
             let p = self.next_data_frame(sink).await?;
             state.buffered.extend_from_slice(&p);
+        }
+        // The single-file incremental decoders: each frame is fed once and
+        // decoded from where the last one stopped, and literals are
+        // decompressed one bounded step at a time. What the delta builds is
+        // counted as it comes out (a copied block at the block size, a
+        // literal at its plaintext length): past the announced size the
+        // ops are dropped and the stream is still read to its end, so a
+        // file that grew on the sender fails this entry only
+        // (SizeMismatch), while no sender can make the receiver hold more
+        // than the announced size, whatever it copies or decompresses.
+        let stream_grammar = match grammar {
+            TreeDeltaGrammar::Compressed => DeltaStreamGrammar::Compressed,
+            TreeDeltaGrammar::Raw => DeltaStreamGrammar::Raw,
         };
-        let (ops, file_checksum) = loop {
-            self.check_cancel("tree file delta")?;
-            if !state.buffered.is_empty() {
-                let decoded = match grammar {
-                    // Compressed sessions share the single-file decoder;
-                    // there is no second copy of the grammar here.
-                    TreeDeltaGrammar::Compressed => {
-                        decode_delta_stream(&state.buffered, file_checksum_len, sum_head_count)
-                            .map(|(report, consumed)| (report.ops, report.file_checksum, consumed))
+        let announced = u64::try_from(entry.entry.size).unwrap_or(0);
+        let basis_shape = (basis.bytes.len() as u64, basis.block_size as u64);
+        let mut decoder =
+            DeltaStreamDecoder::new(stream_grammar, file_checksum_len, Some(basis.count));
+        decoder.feed(&std::mem::take(&mut state.buffered));
+        let mut receive = DeltaReceiveDecoder::with_zstd(compression, state.zstd_rx.take());
+        let mut engine_ops: Vec<EngineDeltaOp> = Vec::new();
+        let mut produced: u64 = 0;
+        let decoded: Result<(), AerorsyncError> = async {
+            loop {
+                self.check_cancel("tree file delta")?;
+                match decoder.next_op() {
+                    Ok(Some(op)) => {
+                        receive.push(op)?;
+                        drain_tree_engine_ops(
+                            &mut receive,
+                            &mut engine_ops,
+                            &mut produced,
+                            announced,
+                            basis_shape,
+                        )?;
                     }
-                    TreeDeltaGrammar::Raw => {
-                        decode_delta_stream_raw(&state.buffered, file_checksum_len)
-                    }
-                };
-                match decoded {
-                    Ok((ops, csum, consumed)) => {
-                        state.buffered.drain(..consumed);
-                        break (ops, csum);
-                    }
+                    Ok(None) => break,
                     Err(RealWireError::DeltaTokenTruncated { .. })
-                    | Err(RealWireError::TruncatedBuffer { .. }) => {}
+                    | Err(RealWireError::TruncatedBuffer { .. }) => {
+                        let p = self.next_data_frame(sink).await?;
+                        decoder.feed(&p);
+                    }
                     Err(e) => return Err(map_realwire_error(e, "tree file delta")),
                 }
             }
-            let p = self.next_data_frame(sink).await?;
-            state.buffered.extend_from_slice(&p);
-        };
+            receive.finish();
+            drain_tree_engine_ops(
+                &mut receive,
+                &mut engine_ops,
+                &mut produced,
+                announced,
+                basis_shape,
+            )
+        }
+        .await;
+        state.zstd_rx = receive.into_zstd();
+        decoded?;
+        let file_checksum = decoder.file_checksum().to_vec();
+        state.buffered = decoder.take_leftover();
+        if produced > announced {
+            return Ok(EntryResult::Failed(EntryFailure::SizeMismatch {
+                announced: entry.entry.size,
+                received: produced,
+            }));
+        }
         // The sender's copy tokens name blocks of the basis the request was
         // signed from, at its block size: the local file is not read again,
         // so one replaced in between cannot change what they point at. A
         // token that still does not apply fails this file only.
-        let engine_ops = self.delta_wire_to_engine_ops(&ops, &compression, &mut state.zstd_rx)?;
         let Ok(reconstructed) = adapter.apply_delta(&basis.bytes, &engine_ops, basis.block_size)
         else {
             return Ok(EntryResult::Failed(EntryFailure::DeltaNotApplicable));
         };
+        drop(engine_ops);
         drop(basis);
         let received = reconstructed.len() as u64;
         if i64::try_from(received).ok() != Some(entry.entry.size) {
@@ -1614,11 +1870,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // The pairs as resolved above (the OOB section may have filled in
         // the over-threshold values).
         let xattrs = xattr_pairs;
-        let acls = if options.preserve_acls {
-            entry.entry.acls.clone()
-        } else {
-            None
-        };
+        let acls = writer_acls(&entry.resolved, options.preserve_acls);
         match writer
             .finalize(
                 Some(entry.entry.mode),
@@ -1638,24 +1890,61 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 }
 
-/// Decode an uncompressed (no `-z`) delta token stream: int32 LE tokens,
-/// `0` = end of file data, `> 0` = literal of that many raw bytes,
-/// `< 0` = single-block match `-(tag + 1)`, then the `checksum_len`-byte
-/// whole-file checksum. Measured on the b0c0 no-`-z` captures
-/// (`capture/decode_rsync_wire.py`: `tok = int32; 0 end; >0 literal; <0 match`).
-/// Returns the ops, the file checksum and the consumed byte count.
 /// Which delta grammar the sender uses in this session. The choice comes
 /// from the negotiated compression alone, read through
 /// `AerorsyncDriver::literal_compression` (native_driver.rs:4123, over
 /// `negotiated_compression_algo` at native_driver.rs:4111), never from test
 /// argv: with a negotiated compressor the tokens follow the compressed
-/// grammar and the tree path shares the single-file decoder; without
-/// compression the tokens are raw int32 LE and `decode_delta_stream_raw`
-/// reads them.
+/// grammar; without compression the tokens are raw int32 LE (`0` end,
+/// `> 0` literal of that many bytes, `< 0` block match `-(tag + 1)`, as
+/// measured on the b0c0 no-`-z` captures). Both are read by the
+/// single-file incremental decoder, `DeltaStreamDecoder`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeDeltaGrammar {
     Compressed,
     Raw,
+}
+
+/// The length a copy of block `index` adds: the block's own length in a
+/// basis of `basis_len` bytes cut at `block_size` (the last block may be
+/// shorter); a block past the basis counts a whole block, so even tokens
+/// that will not apply cannot pile up uncounted.
+fn tree_copy_len(index: u32, basis_len: u64, block_size: u64) -> u64 {
+    let start = u64::from(index).saturating_mul(block_size);
+    if start >= basis_len {
+        block_size
+    } else {
+        (basis_len - start).min(block_size)
+    }
+}
+
+/// Move every engine op the receive decoder can produce now into `ops`,
+/// adding what each builds to `produced` (a copied block at its length, a
+/// literal at its plaintext length). Once `produced` passes `announced`
+/// the ops are dropped and only the count goes on, so memory stays within
+/// the announced size.
+fn drain_tree_engine_ops(
+    receive: &mut DeltaReceiveDecoder,
+    ops: &mut Vec<EngineDeltaOp>,
+    produced: &mut u64,
+    announced: u64,
+    basis: (u64, u64),
+) -> Result<(), AerorsyncError> {
+    let (basis_len, block_size) = basis;
+    while let Some(op) = receive.next_engine_op()? {
+        *produced = produced.saturating_add(match &op {
+            EngineDeltaOp::CopyBlock(index) => tree_copy_len(*index, basis_len, block_size),
+            EngineDeltaOp::Literal(bytes) => bytes.len() as u64,
+        });
+        if *produced > announced {
+            if !ops.is_empty() {
+                *ops = Vec::new();
+            }
+        } else {
+            ops.push(op);
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {
@@ -1663,58 +1952,6 @@ pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaG
         LiteralCompression::None | LiteralCompression::Unsupported(_) => TreeDeltaGrammar::Raw,
         LiteralCompression::Zstd | LiteralCompression::Deflate => TreeDeltaGrammar::Compressed,
     }
-}
-
-fn decode_delta_stream_raw(
-    buf: &[u8],
-    checksum_len: usize,
-) -> Result<(Vec<crate::aerorsync::real_wire::DeltaOp>, Vec<u8>, usize), RealWireError> {
-    use crate::aerorsync::real_wire::DeltaOp;
-    let mut cursor = 0usize;
-    let mut ops = Vec::new();
-    loop {
-        if buf.len() < cursor + 4 {
-            return Err(RealWireError::DeltaTokenTruncated {
-                at: "raw_token",
-                needed: 4,
-                available: buf.len() - cursor,
-            });
-        }
-        let tag = i32::from_le_bytes(buf[cursor..cursor + 4].try_into().unwrap());
-        cursor += 4;
-        if tag == 0 {
-            break;
-        }
-        if tag > 0 {
-            let len = tag as usize;
-            if buf.len() < cursor + len {
-                return Err(RealWireError::DeltaTokenTruncated {
-                    at: "raw_literal",
-                    needed: len,
-                    available: buf.len() - cursor,
-                });
-            }
-            ops.push(DeltaOp::Literal {
-                compressed_payload: buf[cursor..cursor + len].to_vec(),
-            });
-            cursor += len;
-        } else {
-            ops.push(DeltaOp::CopyRun {
-                start_token_index: -(tag + 1),
-                run_length: 1,
-            });
-        }
-    }
-    if buf.len() < cursor + checksum_len {
-        return Err(RealWireError::TruncatedBuffer {
-            at: "raw_checksum",
-            needed: checksum_len,
-            available: buf.len() - cursor,
-        });
-    }
-    let file_checksum = buf[cursor..cursor + checksum_len].to_vec();
-    cursor += checksum_len;
-    Ok((ops, file_checksum, cursor))
 }
 
 /// Best-effort mtime set (seconds + nanoseconds), like the single-file path.
@@ -1919,6 +2156,94 @@ mod tests {
         );
     }
 
+    /// Independent review of B3a: `.` is the download root, so only a
+    /// directory may be it; a `.` file, link or device stops the list.
+    #[tokio::test]
+    async fn a_dot_entry_must_be_a_directory() {
+        let o = opts();
+        for (mode, ok) in [(0o040_755, true), (0o100_644, false), (0o120_777, false)] {
+            let mut entry = sample_entry(".");
+            entry.mode = mode;
+            entry.size = 0;
+            if mode == 0o120_777 {
+                entry.symlink_target = Some(b"elsewhere".to_vec());
+            }
+            let mut payload = encode_file_list_entry(&entry, &o, &mut FileListCodecState::new());
+            payload.extend_from_slice(&encode_file_list_terminator(&o));
+            let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
+            let res = d
+                .receive_initial_tree_list(
+                    TreeListLimits::default(),
+                    &mut CollectingSink::default(),
+                )
+                .await;
+            match res {
+                Ok(_) => assert!(ok, "mode {mode:o} must be refused"),
+                Err(e) => {
+                    assert!(!ok, "mode {mode:o}: {e:?}");
+                    assert!(
+                        e.to_string()
+                            .contains("file-list entry . is not a directory"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Independent review of B3a: a list sent from `src/` opens with `.`,
+    /// the root itself, which maps to `dest_root` instead of stopping the
+    /// session; `.` inside a longer name is still refused.
+    #[test]
+    fn a_lone_dot_is_the_download_root() {
+        let root = std::path::Path::new("/dest");
+        assert_eq!(tree_entry_local_path(root, b".").unwrap(), root);
+        assert_eq!(
+            tree_entry_local_path(root, b"./a"),
+            Err(TreePathError::DotComponent)
+        );
+    }
+
+    /// Independent review of B3a: on Windows `\\` separates, `:` makes a
+    /// drive or a stream, a trailing `.` or space is trimmed and device
+    /// names open devices, so a peer name with any of them is refused
+    /// there. The predicate is the same on every platform.
+    #[test]
+    fn windows_path_syntax_is_recognised() {
+        for name in [
+            &b"..\\..\\x"[..],
+            b"C:\\x",
+            b"a:stream",
+            b"a\\b",
+            b"a/.. /b",
+            b"d/x.",
+            b"NUL",
+            b"d/con.txt",
+            b"COM1",
+            b"lpt9.log",
+            b"aux .txt",
+        ] {
+            assert!(is_windows_path_syntax(name), "{name:?}");
+        }
+        for name in [
+            &b"a/b"[..],
+            b"caf\xc3\xa9",
+            b".hidden",
+            b"console",
+            b"COM0",
+            b"nul2",
+            b"a.b/c",
+        ] {
+            assert!(!is_windows_path_syntax(name), "{name:?}");
+        }
+        if cfg!(windows) {
+            assert_eq!(
+                tree_entry_local_path(std::path::Path::new("C:\\dest"), b"..\\x"),
+                Err(TreePathError::WindowsPathSyntax)
+            );
+        }
+    }
+
     /// C3: an end-of-list I/O error accumulates in the state instead of
     /// aborting the tree. Red with the old shape that returned Err.
     #[tokio::test]
@@ -1937,5 +2262,229 @@ mod tests {
             .expect("an io_error terminator must not abort the tree");
         assert_eq!(start.initial.entries.len(), 1);
         assert_eq!(start.state.io_error, 2);
+    }
+
+    /// Independent review of B3a, chained targets: a `..` after a normal
+    /// component can climb out through another link of the same tree
+    /// (CVE-2024-12088's class), a leading `..` only climbs real parents.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_symlink_target_climbing_after_a_name_is_refused() {
+        let link = Path::new("d/x");
+        assert!(tree_symlink_target_is_safe(link, "y"));
+        assert!(tree_symlink_target_is_safe(link, "../y"));
+        assert!(tree_symlink_target_is_safe(Path::new("a/b/x"), "../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "up/../y"));
+        assert!(!tree_symlink_target_is_safe(link, "../d/up/../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "/etc/passwd"));
+    }
+
+    /// Independent review of B3a, a second download into the same tree:
+    /// an existing link with the same target is this entry, one with
+    /// another target or a file is replaced without being followed, and a
+    /// directory is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tree_symlink_replaces_an_existing_link_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let local = dir.path().join("l");
+        std::os::unix::fs::symlink("t", &local).unwrap();
+        assert_eq!(
+            place_tree_symlink("t", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("t"));
+        std::fs::remove_file(&local).unwrap();
+        std::os::unix::fs::symlink(&victim, &local).unwrap();
+        assert_eq!(
+            place_tree_symlink("u", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("u"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_file(&local).unwrap();
+        std::fs::write(&local, b"old").unwrap();
+        assert_eq!(
+            place_tree_symlink("v", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("v"));
+        std::fs::remove_file(&local).unwrap();
+        std::fs::create_dir(&local).unwrap();
+        assert_eq!(
+            place_tree_symlink("w", &local).await,
+            EntryResult::Failed(EntryFailure::LocalIo)
+        );
+        assert!(std::fs::symlink_metadata(&local).unwrap().is_dir());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("l")]);
+        // A name near NAME_MAX with nothing there is made in place: a
+        // temporary name would not fit.
+        let long = dir.path().join("n".repeat(250));
+        assert_eq!(place_tree_symlink("t", &long).await, EntryResult::Committed);
+        assert_eq!(std::fs::read_link(&long).unwrap(), Path::new("t"));
+    }
+
+    /// Independent review of B3a: only the parents must be real
+    /// directories; the entry's own name may already be a link (it is
+    /// replaced, never followed).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_parents_must_be_real_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::os::unix::fs::symlink("d", root.join("s")).unwrap();
+        assert!(ensure_no_symlink_parents(root, &root.join("s"))
+            .await
+            .is_ok());
+        assert!(ensure_no_symlink_parents(root, &root.join("d/x"))
+            .await
+            .is_ok());
+        assert!(ensure_no_symlink_parents(root, &root.join("s/x"))
+            .await
+            .is_err());
+    }
+
+    /// Independent review of B3a: the basis is never read through a link,
+    /// so a file outside the root is never signed for the peer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_basis_is_never_read_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, b"secret").unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("f"), b"basis").unwrap();
+        assert_eq!(
+            read_tree_basis(root, &root.join("f")).await.unwrap(),
+            b"basis"
+        );
+        std::os::unix::fs::symlink(&secret, root.join("l")).unwrap();
+        assert!(read_tree_basis(root, &root.join("l"))
+            .await
+            .unwrap()
+            .is_empty());
+        std::os::unix::fs::symlink(outside.path(), root.join("p")).unwrap();
+        assert!(read_tree_basis(root, &root.join("p/secret")).await.is_err());
+        assert!(read_tree_basis(root, &root.join("missing"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    /// Independent review of B3a: the writer gets the resolved ACL
+    /// literals, never the wire's table references.
+    #[test]
+    fn the_writer_gets_the_resolved_acls() {
+        use crate::aerorsync::real_wire::{AclWireEntry, RsyncAcl};
+        let access = RsyncAcl {
+            user_obj: Some(7),
+            ..RsyncAcl::empty()
+        };
+        let default = RsyncAcl {
+            other_obj: Some(5),
+            ..RsyncAcl::empty()
+        };
+        let resolved = ResolvedMetadata {
+            acl_access: Some(access.clone()),
+            acl_default: Some(default.clone()),
+            xattrs: None,
+        };
+        let acls = writer_acls(&resolved, true).expect("acls");
+        assert_eq!(acls.access, AclWireEntry::Literal(access));
+        assert_eq!(acls.default, Some(AclWireEntry::Literal(default)));
+        assert!(writer_acls(&resolved, false).is_none());
+        assert!(writer_acls(&ResolvedMetadata::default(), true).is_none());
+    }
+
+    /// Independent review of B3a: directory modes are applied after the
+    /// children, deepest first. The parent here loses its search bit, so
+    /// its child can be reached only if the child is set first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_modes_are_applied_last_and_deepest_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("p");
+        let child = parent.join("c");
+        std::fs::create_dir_all(&child).unwrap();
+        let pending = vec![
+            PendingDir {
+                ndx: 1,
+                path: parent.clone(),
+                mode: 0o040600,
+                mtime: 1_000_000,
+                mtime_nsec: None,
+            },
+            PendingDir {
+                ndx: 2,
+                path: child.clone(),
+                mode: 0o040500,
+                mtime: 2_000_000,
+                mtime_nsec: None,
+            },
+        ];
+        let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
+        apply_pending_dirs(pending, &mut results).await;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mtime = |p: &Path| {
+            std::fs::metadata(p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert_eq!(results[0].1, EntryResult::Committed);
+        assert_eq!(results[1].1, EntryResult::Committed);
+        assert_eq!(mode(&parent), 0o600);
+        assert_eq!(mtime(&parent), 1_000_000);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&child), 0o500);
+        assert_eq!(mtime(&child), 2_000_000);
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Independent review of B3a: what a delta builds is counted at the
+    /// real length of each copied block (the last one is shorter), and
+    /// past the announced size the ops are dropped, so a stream of copies
+    /// cannot grow the receiver's memory however long it runs.
+    #[test]
+    fn copies_past_the_announced_size_are_counted_and_dropped() {
+        use crate::aerorsync::real_wire::DeltaOp;
+        assert_eq!(tree_copy_len(0, 1000, 700), 700);
+        assert_eq!(tree_copy_len(1, 1000, 700), 300);
+        assert_eq!(tree_copy_len(2, 1000, 700), 700);
+        let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
+        let mut ops = Vec::new();
+        let mut produced = 0u64;
+        receive
+            .push(DeltaOp::CopyRun {
+                start_token_index: 0,
+                run_length: 2,
+            })
+            .unwrap();
+        drain_tree_engine_ops(&mut receive, &mut ops, &mut produced, 1000, (1000, 700)).unwrap();
+        assert_eq!(produced, 1000);
+        assert_eq!(ops.len(), 2);
+        receive
+            .push(DeltaOp::CopyRun {
+                start_token_index: 0,
+                run_length: 10_000,
+            })
+            .unwrap();
+        drain_tree_engine_ops(&mut receive, &mut ops, &mut produced, 1000, (1000, 700)).unwrap();
+        assert!(produced > 1000);
+        assert!(ops.is_empty());
     }
 }
