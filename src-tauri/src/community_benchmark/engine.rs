@@ -465,7 +465,7 @@ pub async fn run(
                 stopper.abort();
                 let _ = bounded(provider.disconnect()).await;
                 return Err(format!(
-                    "benchmark cannot create its base folder '{bench_base}': {first}. Nothing was written; run it again once the server answers."
+                    "benchmark cannot create its base folder '{bench_base}': {first}. Its creation could not be confirmed and nothing else was attempted, so the folder may exist; run it again once the server answers."
                 ));
             }
             Some(Err(first)) => {

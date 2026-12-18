@@ -856,6 +856,10 @@ mod engine_runs {
                     }
                 }
             };
+            if transport == Some("created-then-lost") {
+                self.0.lock().unwrap().dirs.insert(p.into());
+                return Err(ProviderError::NetworkError("response lost".into()));
+            }
             match transport {
                 Some("timeout") => return Err(ProviderError::Timeout),
                 Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
@@ -1416,6 +1420,11 @@ mod engine_runs {
     /// rclone-crypt keys in `off` mode with a `.bin` suffix: a folder keeps
     /// its name on the wire and a file gets `.bin`.
     fn off_mode_overlay(state: &Arc<Mutex<Remote>>) -> Box<dyn StorageProvider> {
+        off_mode_overlay_over(Box::new(MemRemote(state.clone())))
+    }
+
+    /// The same keys over `inner`.
+    fn off_mode_overlay_over(inner: Box<dyn StorageProvider>) -> Box<dyn StorageProvider> {
         use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
         use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
         let (name_key, data_key, name_tweak) =
@@ -1428,11 +1437,7 @@ mod engine_runs {
             off_suffix: ".bin".into(),
             directory_name_encryption: false,
         });
-        Box::new(CryptOverlayProvider::new(
-            Box::new(MemRemote(state.clone())),
-            keys,
-            "/",
-        ))
+        Box::new(CryptOverlayProvider::new(inner, keys, "/"))
     }
 
     /// Onda R3 on #1745: behind rclone-crypt `off` with a `.bin` suffix the
@@ -1442,7 +1447,9 @@ mod engine_runs {
     /// with and without a captured identity.
     #[tokio::test]
     async fn a_folder_purge_behind_an_overlay_never_takes_a_file_of_its_name() {
-        for with_ids in [false, true] {
+        // Crypt alone, then compression outside it, which must forward the
+        // folder calls instead of the generic ones.
+        for (with_ids, compressed) in [(false, false), (true, false), (false, true), (true, true)] {
             let state = Arc::new(Mutex::new(Remote::default()));
             {
                 let mut r = state.lock().unwrap();
@@ -1453,6 +1460,11 @@ mod engine_runs {
                 r.trash.insert("/data/aeroftp-bench.bin".into());
             }
             let mut overlay = off_mode_overlay(&state);
+            if compressed {
+                overlay = Box::new(
+                    crate::compress_overlay_provider::CompressOverlayProvider::new(overlay, 3),
+                );
+            }
             let (mut errors, mut notes) = (Vec::new(), Vec::new());
             let gone = super::super::engine::remove_empty_folder(
                 &mut overlay,
@@ -1463,13 +1475,17 @@ mod engine_runs {
                 &Silent,
             )
             .await;
-            assert!(gone, "{with_ids}: {errors:?}");
+            assert!(gone, "{with_ids} {compressed}: {errors:?}");
             let r = state.lock().unwrap();
-            assert_eq!(r.purges, vec!["/data/aeroftp-bench"], "ids {with_ids}");
+            assert_eq!(
+                r.purges,
+                vec!["/data/aeroftp-bench"],
+                "ids {with_ids}, compressed {compressed}"
+            );
             assert_eq!(
                 r.trash,
                 BTreeSet::from(["/data/aeroftp-bench.bin".to_string()]),
-                "ids {with_ids}"
+                "ids {with_ids}, compressed {compressed}"
             );
         }
     }
@@ -1515,7 +1531,7 @@ mod engine_runs {
     /// when the existence checks answer afterwards.
     #[tokio::test]
     async fn a_transport_error_on_the_base_creates_nothing_and_stops() {
-        for kind in ["network", "timeout"] {
+        for kind in ["network", "timeout", "created-then-lost"] {
             let (state, provider) = remote();
             {
                 let mut r = state.lock().unwrap();
@@ -1527,13 +1543,17 @@ mod engine_runs {
                 Err(error) => error,
                 Ok(_) => panic!("{kind}: the run went on"),
             };
+            // The server may have made the folder before the answer was
+            // lost: the message does not say nothing was written.
             assert!(
-                error.contains("cannot create its base folder"),
+                error.contains("cannot create its base folder")
+                    && error.contains("could not be confirmed")
+                    && !error.contains("Nothing was written"),
                 "{kind}: {error}"
             );
             let r = state.lock().unwrap();
             assert_eq!(r.mkdirs, vec!["Enc/aeroftp-bench"], "{kind}");
-            assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{kind}");
+            assert!(!r.dirs.contains("Enc"), "{kind}: {:?}", r.dirs);
         }
     }
 
