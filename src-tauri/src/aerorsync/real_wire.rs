@@ -2157,149 +2157,193 @@ fn decode_flist_flags(
 /// the transfer. A blob that straddles a frame boundary is normal, so it
 /// must land in the recoverable set; a structurally impossible length is
 /// not, so it must not.
+#[cfg(test)]
 fn decode_xattr_blob(buf: &[u8]) -> Result<(Vec<XattrPair>, usize), RealWireError> {
-    let mut cursor = 0usize;
+    let mut decode = XattrDecode::default();
+    let consumed = decode.resume(buf)?;
+    Ok((decode.pairs, consumed))
+}
 
-    // `send_xattr` opens with `write_varint(ndx + 1)`: `ndx` is the index
-    // of an identical xattr list already sent, or -1 when the list is
-    // new, so a fresh list writes 0. A non-zero value selects the
-    // abbreviated form, whose payload is an index rather than a list.
-    let (marker, consumed) = decode_varint(&buf[cursor..])?;
-    cursor += consumed;
-    if marker != 0 {
-        return Err(RealWireError::XattrAbbrevUnsupported { reference: marker });
-    }
+/// An xattr blob decoded record by record. A stream that stops inside the
+/// blob keeps the records already decoded, and the next attempt starts at
+/// the record that stopped, not at the blob's first byte: CodeRabbit on
+/// #1645, a list of many records fed in small pieces would otherwise be
+/// parsed again from its start at every field boundary, quadratic in the
+/// number of records.
+#[derive(Debug, Default)]
+struct XattrDecode {
+    /// Bytes of the blob taken by the header and the records decoded so far.
+    cursor: usize,
+    /// The declared record count, once the header is decoded.
+    count: Option<usize>,
+    pairs: Vec<XattrPair>,
+    /// Sum of the declared value lengths of `pairs`.
+    total_declared_bytes: usize,
+}
 
-    let (count, consumed) = decode_varint(&buf[cursor..])?;
-    cursor += consumed;
-    if count < 0 {
-        return Err(RealWireError::InvalidXattrField {
-            field: "count",
-            declared: count,
-            available: buf.len().saturating_sub(cursor),
-        });
-    }
-    let count = count as usize;
-    if count > MAX_XATTR_PAIRS {
-        return Err(RealWireError::InvalidXattrField {
-            field: "count",
-            declared: count as i64,
-            available: buf.len().saturating_sub(cursor),
-        });
-    }
+impl XattrDecode {
+    /// Continue on `buf`, the blob from its first byte (the same bytes as
+    /// the last call, possibly with more after them). `Ok(consumed)` once
+    /// the whole blob is decoded.
+    fn resume(&mut self, buf: &[u8]) -> Result<usize, RealWireError> {
+        let count = match self.count {
+            Some(count) => count,
+            None => {
+                let mut cursor = 0usize;
+                // `send_xattr` opens with `write_varint(ndx + 1)`: `ndx` is
+                // the index of an identical xattr list already sent, or -1
+                // when the list is new, so a fresh list writes 0. A non-zero
+                // value selects the abbreviated form, whose payload is an
+                // index rather than a list.
+                let (marker, consumed) = decode_varint(&buf[cursor..])?;
+                cursor += consumed;
+                if marker != 0 {
+                    return Err(RealWireError::XattrAbbrevUnsupported { reference: marker });
+                }
 
-    // Deliberately no `Vec::with_capacity(count)`: `count` is peer-supplied
-    // and a bogus large value would reserve memory before a single one of
-    // its bytes has been validated. Growing on push costs nothing at the
-    // handful of xattrs a real file carries.
-    let mut pairs: Vec<XattrPair> = Vec::new();
-
-    let mut total_declared_bytes = 0usize;
-    for _ in 0..count {
-        let (name_len, consumed) = decode_varint(&buf[cursor..])?;
-        cursor += consumed;
-        let (datum_len, consumed) = decode_varint(&buf[cursor..])?;
-        cursor += consumed;
-        let available = buf.len().saturating_sub(cursor);
-
-        // `name_len` counts the trailing NUL, so the shortest well-formed
-        // name field is 1 byte (an empty name plus its NUL).
-        if name_len < 1 {
-            return Err(RealWireError::InvalidXattrField {
-                field: "name_len",
-                declared: name_len,
-                available,
-            });
-        }
-        if datum_len < 0 {
-            return Err(RealWireError::InvalidXattrField {
-                field: "datum_len",
-                declared: datum_len,
-                available,
-            });
-        }
-        let name_len = name_len as usize;
-        let datum_len = datum_len as usize;
-        if name_len - 1 > MAX_XATTR_NAME_LEN {
-            return Err(RealWireError::InvalidXattrField {
-                field: "name_len",
-                declared: name_len as i64,
-                available,
-            });
-        }
-        total_declared_bytes = total_declared_bytes.checked_add(datum_len).ok_or(
-            RealWireError::InvalidXattrField {
-                field: "total_datum_len",
-                declared: i64::MAX,
-                available,
-            },
-        )?;
-        if total_declared_bytes > MAX_XATTR_TOTAL_BYTES {
-            return Err(RealWireError::InvalidXattrField {
-                field: "total_datum_len",
-                declared: i64::try_from(total_declared_bytes).unwrap_or(i64::MAX),
-                available,
-            });
-        }
-
-        // Above the threshold the entry does NOT carry the value: it
-        // carries a 16-byte MD5 and the bytes follow in the out-of-band
-        // section. `datum_len` stays the real length either way, so the
-        // number of bytes to actually read here is not `datum_len`.
-        let on_wire_len = if datum_len > MAX_FULL_DATUM {
-            XATTR_DIGEST_LEN
-        } else {
-            datum_len
-        };
-
-        // Checked add: on a 32-bit target two large-but-legal varints
-        // could otherwise wrap and pass the bounds test below.
-        let need = name_len
-            .checked_add(on_wire_len)
-            .ok_or(RealWireError::InvalidXattrField {
-                field: "name_len+datum_len",
-                declared: i64::MAX,
-                available,
-            })?;
-        // Not enough bytes for a name+datum whose declared lengths are
-        // themselves well-formed: on a streaming file-list that is a
-        // frame boundary, not an attack. Reporting it as a truncation
-        // puts it in the driver's recoverable set, where the whole blob
-        // is retried once the next `MSG_DATA` frame has landed.
-        if need > available {
-            return Err(RealWireError::TruncatedBuffer {
-                at: "flist_xattr_payload",
-                needed: need,
-                available,
-            });
-        }
-
-        // The NUL is a wire artifact: validate it, then keep it out of the
-        // Rust-side name so `name.len() + 1` reconstructs `name_len`.
-        if buf[cursor + name_len - 1] != 0 {
-            return Err(RealWireError::XattrNameNotNulTerminated { name_len });
-        }
-        let name = read_utf8_slice(buf, cursor, name_len - 1)?;
-        cursor += name_len;
-
-        let datum = if datum_len > MAX_FULL_DATUM {
-            let mut digest = [0u8; XATTR_DIGEST_LEN];
-            digest.copy_from_slice(&buf[cursor..cursor + XATTR_DIGEST_LEN]);
-            cursor += XATTR_DIGEST_LEN;
-            XattrDatum::Deferred {
-                len: datum_len,
-                digest,
+                let (count, consumed) = decode_varint(&buf[cursor..])?;
+                cursor += consumed;
+                if count < 0 {
+                    return Err(RealWireError::InvalidXattrField {
+                        field: "count",
+                        declared: count,
+                        available: buf.len().saturating_sub(cursor),
+                    });
+                }
+                let count = count as usize;
+                if count > MAX_XATTR_PAIRS {
+                    return Err(RealWireError::InvalidXattrField {
+                        field: "count",
+                        declared: count as i64,
+                        available: buf.len().saturating_sub(cursor),
+                    });
+                }
+                // Deliberately no `Vec::with_capacity(count)`: `count` is
+                // peer-supplied and a bogus large value would reserve memory
+                // before a single one of its bytes has been validated.
+                // Growing on push costs nothing at the handful of xattrs a
+                // real file carries.
+                self.count = Some(count);
+                self.cursor = cursor;
+                count
             }
-        } else {
-            let v = buf[cursor..cursor + datum_len].to_vec();
-            cursor += datum_len;
-            XattrDatum::Inline(v)
         };
 
-        pairs.push(XattrPair { name, datum });
-    }
+        while self.pairs.len() < count {
+            #[cfg(test)]
+            count_parse_work(0, 1);
+            let mut cursor = self.cursor;
+            let (name_len, consumed) = decode_varint(&buf[cursor..])?;
+            cursor += consumed;
+            let (datum_len, consumed) = decode_varint(&buf[cursor..])?;
+            cursor += consumed;
+            let available = buf.len().saturating_sub(cursor);
 
-    Ok((pairs, cursor))
+            // `name_len` counts the trailing NUL, so the shortest
+            // well-formed name field is 1 byte (an empty name plus its NUL).
+            if name_len < 1 {
+                return Err(RealWireError::InvalidXattrField {
+                    field: "name_len",
+                    declared: name_len,
+                    available,
+                });
+            }
+            if datum_len < 0 {
+                return Err(RealWireError::InvalidXattrField {
+                    field: "datum_len",
+                    declared: datum_len,
+                    available,
+                });
+            }
+            let name_len = name_len as usize;
+            let datum_len = datum_len as usize;
+            if name_len - 1 > MAX_XATTR_NAME_LEN {
+                return Err(RealWireError::InvalidXattrField {
+                    field: "name_len",
+                    declared: name_len as i64,
+                    available,
+                });
+            }
+            // Added to the running total only once the record is decoded,
+            // so a record that stops short and is decoded again later is
+            // counted once.
+            let total_declared_bytes = self.total_declared_bytes.checked_add(datum_len).ok_or(
+                RealWireError::InvalidXattrField {
+                    field: "total_datum_len",
+                    declared: i64::MAX,
+                    available,
+                },
+            )?;
+            if total_declared_bytes > MAX_XATTR_TOTAL_BYTES {
+                return Err(RealWireError::InvalidXattrField {
+                    field: "total_datum_len",
+                    declared: i64::try_from(total_declared_bytes).unwrap_or(i64::MAX),
+                    available,
+                });
+            }
+
+            // Above the threshold the entry does NOT carry the value: it
+            // carries a 16-byte MD5 and the bytes follow in the out-of-band
+            // section. `datum_len` stays the real length either way, so the
+            // number of bytes to actually read here is not `datum_len`.
+            let on_wire_len = if datum_len > MAX_FULL_DATUM {
+                XATTR_DIGEST_LEN
+            } else {
+                datum_len
+            };
+
+            // Checked add: on a 32-bit target two large-but-legal varints
+            // could otherwise wrap and pass the bounds test below.
+            let need =
+                name_len
+                    .checked_add(on_wire_len)
+                    .ok_or(RealWireError::InvalidXattrField {
+                        field: "name_len+datum_len",
+                        declared: i64::MAX,
+                        available,
+                    })?;
+            // Not enough bytes for a name+datum whose declared lengths are
+            // themselves well-formed: on a streaming file-list that is a
+            // frame boundary, not an attack. Reporting it as a truncation
+            // puts it in the driver's recoverable set, where the record is
+            // retried once the next `MSG_DATA` frame has landed.
+            if need > available {
+                return Err(RealWireError::TruncatedBuffer {
+                    at: "flist_xattr_payload",
+                    needed: need,
+                    available,
+                });
+            }
+
+            // The NUL is a wire artifact: validate it, then keep it out of
+            // the Rust-side name so `name.len() + 1` reconstructs `name_len`.
+            if buf[cursor + name_len - 1] != 0 {
+                return Err(RealWireError::XattrNameNotNulTerminated { name_len });
+            }
+            let name = read_utf8_slice(buf, cursor, name_len - 1)?;
+            cursor += name_len;
+
+            let datum = if datum_len > MAX_FULL_DATUM {
+                let mut digest = [0u8; XATTR_DIGEST_LEN];
+                digest.copy_from_slice(&buf[cursor..cursor + XATTR_DIGEST_LEN]);
+                cursor += XATTR_DIGEST_LEN;
+                XattrDatum::Deferred {
+                    len: datum_len,
+                    digest,
+                }
+            } else {
+                let v = buf[cursor..cursor + datum_len].to_vec();
+                cursor += datum_len;
+                XattrDatum::Inline(v)
+            };
+
+            self.pairs.push(XattrPair { name, datum });
+            self.total_declared_bytes = total_declared_bytes;
+            self.cursor = cursor;
+        }
+
+        Ok(self.cursor)
+    }
 }
 
 fn invalid_acl(field: &'static str, declared: i64, available: usize) -> RealWireError {
@@ -2334,148 +2378,196 @@ fn decode_acl_perm(
 /// Reserved flag bits, out-of-range access, a negative index, and a
 /// named-entry count above [`MAX_ACL_NAMED_ENTRIES`] are
 /// [`RealWireError::InvalidAclField`].
+#[cfg(test)]
 fn decode_acl_wire(buf: &[u8]) -> Result<(AclWireEntry, usize), RealWireError> {
-    let mut cursor = 0usize;
-    let (ndx, consumed) = decode_varint(&buf[cursor..])?;
-    cursor += consumed;
-    if ndx < 0 {
-        return Err(invalid_acl("ndx", ndx, buf.len().saturating_sub(cursor)));
-    }
-    if ndx > 0 {
-        return Ok((AclWireEntry::Reference((ndx as u32) - 1), cursor));
-    }
+    let mut decode = AclDecode::default();
+    let consumed = decode.resume(buf)?;
+    let entry = decode
+        .done
+        .expect("resume returned Ok, so the ACL is complete");
+    Ok((entry, consumed))
+}
 
-    if cursor >= buf.len() {
-        return Err(RealWireError::TruncatedBuffer {
-            at: "flist_acl_flags",
-            needed: 1,
-            available: 0,
-        });
-    }
-    let flags = buf[cursor];
-    cursor += 1;
-    if flags & !ACL_XMIT_FLAGS_MASK != 0 {
-        return Err(invalid_acl(
-            "flags",
-            i64::from(flags),
-            buf.len().saturating_sub(cursor),
-        ));
-    }
+/// One ACL decoded named entry by named entry, for the reason given on
+/// [`XattrDecode`]: a stream that stops inside the named list resumes at
+/// the entry that stopped.
+#[derive(Debug, Default)]
+struct AclDecode {
+    /// Bytes of the ACL taken by the header and the named entries decoded
+    /// so far, or by the whole ACL once `done`.
+    cursor: usize,
+    /// A literal whose header is decoded: the named entries so far, and the
+    /// declared count.
+    literal: Option<(RsyncAcl, usize)>,
+    /// The whole ACL, once decoded.
+    done: Option<AclWireEntry>,
+}
 
-    let user_obj = if flags & ACL_XMIT_USER_OBJ != 0 {
-        Some(decode_acl_perm(buf, &mut cursor, "user_obj")?)
-    } else {
-        None
-    };
-    let group_obj = if flags & ACL_XMIT_GROUP_OBJ != 0 {
-        Some(decode_acl_perm(buf, &mut cursor, "group_obj")?)
-    } else {
-        None
-    };
-    let mask_obj = if flags & ACL_XMIT_MASK_OBJ != 0 {
-        Some(decode_acl_perm(buf, &mut cursor, "mask_obj")?)
-    } else {
-        None
-    };
-    let other_obj = if flags & ACL_XMIT_OTHER_OBJ != 0 {
-        Some(decode_acl_perm(buf, &mut cursor, "other_obj")?)
-    } else {
-        None
-    };
-
-    let mut names = Vec::new();
-    if flags & ACL_XMIT_NAME_LIST != 0 {
-        let (count, consumed) = decode_varint(&buf[cursor..])?;
-        cursor += consumed;
-        if count < 0 {
-            return Err(invalid_acl(
-                "count",
-                count,
-                buf.len().saturating_sub(cursor),
-            ));
+impl AclDecode {
+    /// Continue on `buf`, the ACL from its first byte (the same bytes as the
+    /// last call, possibly with more after them). `Ok(consumed)` once the
+    /// whole ACL is decoded; it is then in `done`.
+    fn resume(&mut self, buf: &[u8]) -> Result<usize, RealWireError> {
+        if self.done.is_some() {
+            return Ok(self.cursor);
         }
-        let count = count as usize;
-        if count > MAX_ACL_NAMED_ENTRIES {
-            return Err(invalid_acl(
-                "count",
-                count as i64,
-                buf.len().saturating_sub(cursor),
-            ));
-        }
-        for _ in 0..count {
-            let (id, consumed) = decode_varint(&buf[cursor..])?;
+        if self.literal.is_none() {
+            let mut cursor = 0usize;
+            let (ndx, consumed) = decode_varint(&buf[cursor..])?;
             cursor += consumed;
-            // rsync's `id_t` is `unsigned int`, but `read_varint` returns
-            // `int32`. Values in the upper half therefore arrive negative
-            // and are intentionally reinterpreted as their u32 bit pattern.
-            let id = id as i32 as u32;
-            let (xbits, consumed) = decode_varint(&buf[cursor..])?;
-            cursor += consumed;
-            if xbits < 0 || xbits > i64::from(ACL_XBITS_MAX) {
+            if ndx < 0 {
+                return Err(invalid_acl("ndx", ndx, buf.len().saturating_sub(cursor)));
+            }
+            if ndx > 0 {
+                self.done = Some(AclWireEntry::Reference((ndx as u32) - 1));
+                self.cursor = cursor;
+                return Ok(cursor);
+            }
+
+            if cursor >= buf.len() {
+                return Err(RealWireError::TruncatedBuffer {
+                    at: "flist_acl_flags",
+                    needed: 1,
+                    available: 0,
+                });
+            }
+            let flags = buf[cursor];
+            cursor += 1;
+            if flags & !ACL_XMIT_FLAGS_MASK != 0 {
                 return Err(invalid_acl(
-                    "xbits",
-                    xbits,
+                    "flags",
+                    i64::from(flags),
                     buf.len().saturating_sub(cursor),
                 ));
             }
-            let xbits = xbits as u8;
-            let access = xbits >> 2;
-            let xflags = xbits & ACL_XBITS_FLAGS_MASK;
-            let principal = if xflags & ACL_NAME_IS_USER != 0 {
-                AclPrincipal::User
-            } else {
-                AclPrincipal::Group
-            };
-            let name = if xflags & ACL_NAME_FOLLOWS != 0 {
-                if cursor >= buf.len() {
-                    return Err(RealWireError::TruncatedBuffer {
-                        at: "flist_acl_name_len",
-                        needed: 1,
-                        available: 0,
-                    });
-                }
-                let name_len = buf[cursor] as usize;
-                cursor += 1;
-                if name_len > MAX_ACL_NAME_LEN {
-                    return Err(invalid_acl(
-                        "name_len",
-                        name_len as i64,
-                        buf.len().saturating_sub(cursor),
-                    ));
-                }
-                let available = buf.len().saturating_sub(cursor);
-                if name_len > available {
-                    return Err(RealWireError::TruncatedBuffer {
-                        at: "flist_acl_name",
-                        needed: name_len,
-                        available,
-                    });
-                }
-                let s = read_utf8_slice(buf, cursor, name_len)?;
-                cursor += name_len;
-                Some(s)
+
+            let user_obj = if flags & ACL_XMIT_USER_OBJ != 0 {
+                Some(decode_acl_perm(buf, &mut cursor, "user_obj")?)
             } else {
                 None
             };
-            names.push(AclNamedEntry {
-                id,
-                principal,
-                access,
-                name,
-            });
-        }
-    }
+            let group_obj = if flags & ACL_XMIT_GROUP_OBJ != 0 {
+                Some(decode_acl_perm(buf, &mut cursor, "group_obj")?)
+            } else {
+                None
+            };
+            let mask_obj = if flags & ACL_XMIT_MASK_OBJ != 0 {
+                Some(decode_acl_perm(buf, &mut cursor, "mask_obj")?)
+            } else {
+                None
+            };
+            let other_obj = if flags & ACL_XMIT_OTHER_OBJ != 0 {
+                Some(decode_acl_perm(buf, &mut cursor, "other_obj")?)
+            } else {
+                None
+            };
 
-    Ok((
-        AclWireEntry::Literal(RsyncAcl {
-            user_obj,
-            group_obj,
-            mask_obj,
-            other_obj,
-            names,
-        }),
-        cursor,
-    ))
+            let count = if flags & ACL_XMIT_NAME_LIST != 0 {
+                let (count, consumed) = decode_varint(&buf[cursor..])?;
+                cursor += consumed;
+                if count < 0 {
+                    return Err(invalid_acl(
+                        "count",
+                        count,
+                        buf.len().saturating_sub(cursor),
+                    ));
+                }
+                let count = count as usize;
+                if count > MAX_ACL_NAMED_ENTRIES {
+                    return Err(invalid_acl(
+                        "count",
+                        count as i64,
+                        buf.len().saturating_sub(cursor),
+                    ));
+                }
+                count
+            } else {
+                0
+            };
+            let acl = RsyncAcl {
+                user_obj,
+                group_obj,
+                mask_obj,
+                other_obj,
+                names: Vec::new(),
+            };
+            self.literal = Some((acl, count));
+            self.cursor = cursor;
+        }
+
+        if let Some((acl, count)) = self.literal.as_mut() {
+            while acl.names.len() < *count {
+                #[cfg(test)]
+                count_parse_work(0, 1);
+                let mut cursor = self.cursor;
+                let (id, consumed) = decode_varint(&buf[cursor..])?;
+                cursor += consumed;
+                // rsync's `id_t` is `unsigned int`, but `read_varint` returns
+                // `int32`. Values in the upper half therefore arrive negative
+                // and are intentionally reinterpreted as their u32 bit pattern.
+                let id = id as i32 as u32;
+                let (xbits, consumed) = decode_varint(&buf[cursor..])?;
+                cursor += consumed;
+                if xbits < 0 || xbits > i64::from(ACL_XBITS_MAX) {
+                    return Err(invalid_acl(
+                        "xbits",
+                        xbits,
+                        buf.len().saturating_sub(cursor),
+                    ));
+                }
+                let xbits = xbits as u8;
+                let access = xbits >> 2;
+                let xflags = xbits & ACL_XBITS_FLAGS_MASK;
+                let principal = if xflags & ACL_NAME_IS_USER != 0 {
+                    AclPrincipal::User
+                } else {
+                    AclPrincipal::Group
+                };
+                let name = if xflags & ACL_NAME_FOLLOWS != 0 {
+                    if cursor >= buf.len() {
+                        return Err(RealWireError::TruncatedBuffer {
+                            at: "flist_acl_name_len",
+                            needed: 1,
+                            available: 0,
+                        });
+                    }
+                    let name_len = buf[cursor] as usize;
+                    cursor += 1;
+                    if name_len > MAX_ACL_NAME_LEN {
+                        return Err(invalid_acl(
+                            "name_len",
+                            name_len as i64,
+                            buf.len().saturating_sub(cursor),
+                        ));
+                    }
+                    let available = buf.len().saturating_sub(cursor);
+                    if name_len > available {
+                        return Err(RealWireError::TruncatedBuffer {
+                            at: "flist_acl_name",
+                            needed: name_len,
+                            available,
+                        });
+                    }
+                    let s = read_utf8_slice(buf, cursor, name_len)?;
+                    cursor += name_len;
+                    Some(s)
+                } else {
+                    None
+                };
+                acl.names.push(AclNamedEntry {
+                    id,
+                    principal,
+                    access,
+                    name,
+                });
+                self.cursor = cursor;
+            }
+        }
+        if let Some((acl, _)) = self.literal.take() {
+            self.done = Some(AclWireEntry::Literal(acl));
+        }
+        Ok(self.cursor)
+    }
 }
 
 fn encode_acl_perm(perm: u8, field: &'static str, out: &mut Vec<u8>) {
@@ -2586,6 +2678,22 @@ pub fn decode_file_list_entry(
     options: &FileListDecodeOptions,
     state: &mut FileListCodecState,
 ) -> Result<(FileListDecodeOutcome, usize), RealWireError> {
+    let (outcome, consumed) = EntryProgress::default().resume(buf, options, state)?;
+    if let FileListDecodeOutcome::Entry(entry) = &outcome {
+        state.advance(entry, options);
+    }
+    Ok((outcome, consumed))
+}
+
+/// Sections 1 to 9 of [`decode_file_list_entry`]: everything before the
+/// ACLs and the xattr blob. `state` is only read.
+fn decode_entry_head(
+    buf: &[u8],
+    options: &FileListDecodeOptions,
+    state: &FileListCodecState,
+) -> Result<EntryHead, RealWireError> {
+    #[cfg(test)]
+    count_parse_work(1, 0);
     let mut cursor = 0;
 
     if options.protocol < 30 {
@@ -2617,7 +2725,10 @@ pub fn decode_file_list_entry(
         } else {
             0
         };
-        return Ok((FileListDecodeOutcome::EndOfList { io_error }, cursor));
+        return Ok(EntryHead::End {
+            io_error,
+            consumed: cursor,
+        });
     }
 
     // --- 2. Name length + name ---------------------------------------------
@@ -2895,47 +3006,6 @@ pub fn decode_file_list_entry(
         Vec::new()
     };
 
-    // --- 9.5 ACL (`-A` negotiated, skipped on symlinks) -------------------
-    // `flist.c::send_file_entry` calls `send_acl` after the checksum and
-    // before `send_xattr`. `receive_acl` skips `S_ISLNK` and always reads
-    // a default ACL for `S_ISDIR`. With `-A` off this branch consumes
-    // nothing, so every byte-pinned capture stays identical. Under
-    // XMIT_SAME_MODE the directory test runs on the inherited mode.
-    let acls = if options.preserve_acls && !is_symlink_mode(mode) {
-        let (access, consumed) = decode_acl_wire(&buf[cursor..])?;
-        cursor += consumed;
-        let default = if is_directory_mode(mode) {
-            let (entry, consumed) = decode_acl_wire(&buf[cursor..])?;
-            cursor += consumed;
-            Some(entry)
-        } else {
-            None
-        };
-        Some(FileListAcls { access, default })
-    } else {
-        None
-    };
-
-    // --- 10. Xattr blob (`-X` negotiated) ---------------------------------
-    // Last field of the entry, sitting AFTER checksum and ACL: measured
-    // on the wire (`04-xattr-wire-evidence.md` §2) and matching
-    // `flist.c::send_file_entry`, which calls `send_xattr` at the very end
-    // of the entry. Gated on the option alone, never on `mode` or on the
-    // entry contents: with `-X` active even a file with no extended
-    // attribute carries the two-byte empty-list blob, and a file-list
-    // decoder that skipped it would swallow the list terminator and
-    // desynchronise the stream.
-    //
-    // With `-X` off this branch consumes nothing, so every byte-pinned
-    // capture decodes exactly as it did before this codec existed.
-    let xattrs = if options.preserve_xattrs {
-        let (pairs, consumed) = decode_xattr_blob(&buf[cursor..])?;
-        cursor += consumed;
-        Some(pairs)
-    } else {
-        None
-    };
-
     let entry = FileListEntry {
         flags,
         path,
@@ -2950,11 +3020,140 @@ pub fn decode_file_list_entry(
         checksum,
         symlink_target,
         rdev,
-        xattrs,
-        acls,
+        xattrs: None,
+        acls: None,
     };
-    state.advance(&entry, options);
-    Ok((FileListDecodeOutcome::Entry(entry), cursor))
+    Ok(EntryHead::Entry(Box::new(entry), cursor))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Parse work started on this thread: entry heads, and ACL named
+    /// entries plus xattr records. Counted where the parsing starts, so a
+    /// decode that starts again from an earlier byte shows up here.
+    static PARSE_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn count_parse_work(heads: usize, records: usize) {
+    PARSE_WORK.with(|work| {
+        let (h, r) = work.get();
+        work.set((h + heads, r + records));
+    });
+}
+
+/// `(heads, records)` parses started on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn take_parse_work() -> (usize, usize) {
+    PARSE_WORK.with(|work| work.replace((0, 0)))
+}
+
+/// Sections 1 to 9 of an entry, or the end-of-list marker.
+#[derive(Debug)]
+enum EntryHead {
+    End {
+        io_error: i32,
+        consumed: usize,
+    },
+    /// The entry without its ACLs and xattrs, and the bytes its head took.
+    Entry(Box<FileListEntry>, usize),
+}
+
+/// One entry decoded across attempts on a growing buffer, as
+/// [`FileListStreamDecoder`] does. The head (sections 1 to 9) is decoded
+/// once, and each ACL and the xattr blob resume at the record that stopped
+/// (see [`XattrDecode`]), so an attempt parses only what follows the last
+/// decoded record. The head itself is a fixed set of fields, so decoding it
+/// again until it completes costs a bounded number of attempts.
+#[derive(Debug, Default)]
+pub(crate) struct EntryProgress {
+    head: Option<(FileListEntry, usize)>,
+    access_acl: AclDecode,
+    default_acl: AclDecode,
+    xattrs: XattrDecode,
+}
+
+impl EntryProgress {
+    /// Continue the entry at the start of `buf` (the same bytes as the last
+    /// call, possibly with more after them) against `state`, the previous
+    /// entry, which this does not change. On success the progress is reset
+    /// for the next entry; on an error it keeps what is decoded.
+    fn resume(
+        &mut self,
+        buf: &[u8],
+        options: &FileListDecodeOptions,
+        state: &FileListCodecState,
+    ) -> Result<(FileListDecodeOutcome, usize), RealWireError> {
+        let (mut entry, head) = match self.head.take() {
+            Some(head) => head,
+            None => match decode_entry_head(buf, options, state)? {
+                EntryHead::End { io_error, consumed } => {
+                    return Ok((FileListDecodeOutcome::EndOfList { io_error }, consumed));
+                }
+                EntryHead::Entry(entry, head) => (*entry, head),
+            },
+        };
+        let tail = match self.resume_tail(&buf[head..], entry.mode, options) {
+            Ok(tail) => tail,
+            Err(err) => {
+                self.head = Some((entry, head));
+                return Err(err);
+            }
+        };
+        let done = std::mem::take(self);
+        if options.preserve_acls && !is_symlink_mode(entry.mode) {
+            entry.acls = Some(FileListAcls {
+                access: done
+                    .access_acl
+                    .done
+                    .expect("resume_tail returned Ok, so the access ACL is complete"),
+                default: done.default_acl.done,
+            });
+        }
+        if options.preserve_xattrs {
+            entry.xattrs = Some(done.xattrs.pairs);
+        }
+        Ok((FileListDecodeOutcome::Entry(entry), head + tail))
+    }
+
+    /// The ACLs and the xattr blob, from the first byte after the head.
+    fn resume_tail(
+        &mut self,
+        buf: &[u8],
+        mode: u32,
+        options: &FileListDecodeOptions,
+    ) -> Result<usize, RealWireError> {
+        let mut cursor = 0;
+        // --- 9.5 ACL (`-A` negotiated, skipped on symlinks) ---------------
+        // `flist.c::send_file_entry` calls `send_acl` after the checksum and
+        // before `send_xattr`. `receive_acl` skips `S_ISLNK` and always reads
+        // a default ACL for `S_ISDIR`. With `-A` off this branch consumes
+        // nothing, so every byte-pinned capture stays identical. Under
+        // XMIT_SAME_MODE the directory test runs on the inherited mode.
+        if options.preserve_acls && !is_symlink_mode(mode) {
+            cursor += self.access_acl.resume(&buf[cursor..])?;
+            if is_directory_mode(mode) {
+                cursor += self.default_acl.resume(&buf[cursor..])?;
+            }
+        }
+
+        // --- 10. Xattr blob (`-X` negotiated) -----------------------------
+        // Last field of the entry, sitting AFTER checksum and ACL: measured
+        // on the wire (`04-xattr-wire-evidence.md` §2) and matching
+        // `flist.c::send_file_entry`, which calls `send_xattr` at the very
+        // end of the entry. Gated on the option alone, never on `mode` or on
+        // the entry contents: with `-X` active even a file with no extended
+        // attribute carries the two-byte empty-list blob, and a file-list
+        // decoder that skipped it would swallow the list terminator and
+        // desynchronise the stream.
+        //
+        // With `-X` off this branch consumes nothing, so every byte-pinned
+        // capture decodes exactly as it did before this codec existed.
+        if options.preserve_xattrs {
+            cursor += self.xattrs.resume(&buf[cursor..])?;
+        }
+        Ok(cursor)
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -3799,6 +3998,13 @@ fn may_be_file_list_terminator(buf: &[u8], options: &FileListDecodeOptions) -> b
 /// entries is bounded by the caller's `max_entries`. Decoded entries are handed out
 /// one at a time and never kept.
 ///
+/// Work is linear in the bytes fed, however small the chunks. An attempt
+/// on an incomplete entry records the bytes it needs at least and the
+/// next attempt waits for them, and what the attempt decoded is kept: the
+/// head of the entry once complete, and every ACL named entry and xattr
+/// record (see [`EntryProgress`]). The next attempt parses only from the
+/// record that stopped.
+///
 /// The decoder covers one list, up to and including its end-of-list
 /// marker. [`FileListStreamDecoder::into_parts`] then returns the codec
 /// state, which the next segment of the same session direction must
@@ -3816,6 +4022,8 @@ pub struct FileListStreamDecoder {
     /// Buffered bytes the next attempt needs, from the last attempt that
     /// stopped short (see [`incomplete_entry_needs`]); 0 when none did.
     resume_at: usize,
+    /// What earlier attempts decoded of the incomplete entry.
+    progress: EntryProgress,
     #[cfg(test)]
     attempts: usize,
 }
@@ -3839,6 +4047,7 @@ impl FileListStreamDecoder {
             entries: 0,
             finished: false,
             resume_at: 0,
+            progress: EntryProgress::default(),
             #[cfg(test)]
             attempts: 0,
         }
@@ -3923,8 +4132,8 @@ impl FileListStreamDecoder {
         }
         // The last attempt showed how many bytes the entry needs at least:
         // with fewer, a new attempt would stop at the same field. Waiting
-        // for them keeps a stream fed in small chunks from parsing the
-        // same entry again for every chunk, which is quadratic in its size.
+        // for them keeps a stream fed in small chunks from attempting the
+        // same entry again for every chunk.
         if self.buffered() < self.resume_at {
             self.check_incomplete_ceiling()?;
             return Ok(None);
@@ -3934,17 +4143,17 @@ impl FileListStreamDecoder {
             self.attempts += 1;
         }
         let buf = &self.pending[self.start..];
-        // Decoded against a copy of the state: an entry refused by a limit
-        // leaves the cursor, the count and the inherited state where they
-        // were, so `into_parts` still returns its bytes. Both limits hold
-        // however the sender split the stream: a complete entry is measured
-        // by what it consumed, as an incomplete one is by what is buffered.
-        let mut next = self.state.clone();
-        match decode_file_list_entry(buf, &self.options, &mut next) {
+        // The state moves on only once both limits pass: an entry refused by
+        // a limit leaves the cursor, the count and the inherited state where
+        // they were, so `into_parts` still returns its bytes. Both limits
+        // hold however the sender split the stream: a complete entry is
+        // measured by what it consumed, as an incomplete one is by what is
+        // buffered.
+        match self.progress.resume(buf, &self.options, &self.state) {
             Ok((outcome, consumed)) => {
-                match outcome {
+                match &outcome {
                     FileListDecodeOutcome::EndOfList { .. } => self.finished = true,
-                    FileListDecodeOutcome::Entry(_) => {
+                    FileListDecodeOutcome::Entry(entry) => {
                         if consumed > self.max_entry_bytes {
                             return Err(RealWireError::FileListEntryTooLarge {
                                 limit: self.max_entry_bytes,
@@ -3957,10 +4166,10 @@ impl FileListStreamDecoder {
                             });
                         }
                         self.entries += 1;
+                        self.state.advance(entry, &self.options);
                     }
                 }
                 self.start += consumed;
-                self.state = next;
                 self.resume_at = 0;
                 Ok(Some(outcome))
             }

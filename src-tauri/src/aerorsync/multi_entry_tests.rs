@@ -19,7 +19,7 @@ use crate::aerorsync::real_wire::{
     decode_file_list_entry, decode_id_list, decode_ndx, decode_varint, encode_file_list_entry,
     encode_file_list_terminator, encode_id_list, encode_varint, encode_varlong,
     incomplete_entry_needs, is_directory_mode, is_incomplete_entry, reassemble_msg_data,
-    AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls, FileListCodecState,
+    take_parse_work, AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls, FileListCodecState,
     FileListDecodeOptions, FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList,
     MuxPoll, MuxStreamReader, NdxState, Rdev, RealWireError, RsyncAcl, XattrPair, MAXPATHLEN,
     MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM,
@@ -1446,12 +1446,11 @@ fn b1_streaming_entry_count_ceiling_is_enforced() {
     );
 }
 
-/// The ceiling never refuses a legal entry: a directory with every field
-/// at the codec's own limits (longest path, two full ACLs of the longest
-/// names, the most xattrs with the longest names and the largest inline
-/// values) encodes under half of it, and streams through it intact.
-#[test]
-fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+/// A directory with every field at the codec's own limits: the longest
+/// path, two full ACLs of the longest names, the most xattrs with the
+/// longest names and the largest inline values. 768 ACL named entries and
+/// xattr records in all.
+fn largest_legal_entry() -> (FileListEntry, FileListDecodeOptions) {
     let named = |i: usize| AclNamedEntry {
         id: u32::MAX - i as u32,
         principal: AclPrincipal::User,
@@ -1498,6 +1497,16 @@ fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
         preserve_xattrs: true,
         ..options(true, false)
     };
+    (entry, opts)
+}
+
+/// The ceiling never refuses a legal entry: a directory with every field
+/// at the codec's own limits (longest path, two full ACLs of the longest
+/// names, the most xattrs with the longest names and the largest inline
+/// values) encodes under half of it, and streams through it intact.
+#[test]
+fn b1_streaming_largest_legal_entry_fits_the_ceiling() {
+    let (entry, opts) = largest_legal_entry();
     let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
     assert!(
         bytes.len() * 2 < MAX_FILE_LIST_ENTRY_BYTES,
@@ -1964,6 +1973,54 @@ fn b1_a_stream_fed_byte_by_byte_does_not_reparse_every_byte() {
         "{bytewise_attempts} attempts for {} bytes fed one at a time",
         bytes.len()
     );
+}
+
+/// CodeRabbit on #1645, after the resume bound above: an attempt still
+/// parsed the entry from its first byte, so an entry with many ACL named
+/// entries and xattr records, fed in small pieces, was parsed again from
+/// its first record at every record boundary, quadratic in the number of
+/// records. The head and every decoded record are now kept across
+/// attempts. The largest legal entry, 768 records, is fed whole, in 4 KiB
+/// chunks, in 7-byte chunks and one byte at a time: it decodes the same,
+/// its head is parsed a fixed number of times whatever the records, and
+/// each attempt starts at most one record that it does not finish, counted
+/// where the parsing starts rather than from the decoder's own
+/// bookkeeping. This entry's head has 13 fields, and an attempt can stop
+/// twice in one (the first byte of a varint, then its rest), so the head
+/// is parsed at most 2 x 13 times short, once whole, and once more when the
+/// poll after the entry starts on an empty buffer: 28. One byte at a time
+/// it is parsed 21 times.
+#[test]
+fn b1_records_decoded_by_an_attempt_are_not_parsed_again() {
+    let (entry, opts) = largest_legal_entry();
+    let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+    let records = 2 * MAX_ACL_NAMED_ENTRIES + MAX_XATTR_PAIRS;
+    for chunk in [bytes.len(), 4096, 7, 1] {
+        let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1);
+        let mut decoded = None;
+        take_parse_work();
+        for piece in bytes.chunks(chunk) {
+            decoder.feed(piece);
+            while let Some(outcome) = decoder.next_outcome().expect("a legal entry") {
+                decoded = Some(outcome);
+            }
+        }
+        let (heads, parsed) = take_parse_work();
+        let attempts = decoder.decode_attempts();
+        assert_eq!(
+            decoded,
+            Some(FileListDecodeOutcome::Entry(entry.clone())),
+            "chunk {chunk}"
+        );
+        assert!(
+            heads <= 2 * 13 + 2,
+            "chunk {chunk}: the head was parsed {heads} times in {attempts} attempts"
+        );
+        assert!(
+            parsed <= records + attempts,
+            "chunk {chunk}: {parsed} record parses for {records} records in {attempts} attempts"
+        );
+    }
 }
 
 /// The wait above is safe only if the bound it waits for never passes the
