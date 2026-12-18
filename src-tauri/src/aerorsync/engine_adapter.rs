@@ -925,6 +925,12 @@ impl FileBaseline {
         })
     }
 
+    /// A source over an already open file of `len` bytes, such as a
+    /// private copy the caller made; `path` is diagnostic only.
+    pub(crate) fn from_file(file: tokio::fs::File, len: u64, path: PathBuf) -> Self {
+        Self { file, len, path }
+    }
+
     /// Path the source was opened from. Diagnostic only: the source does
     /// not re-open this path on retry.
     pub fn path(&self) -> &Path {

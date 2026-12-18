@@ -5125,6 +5125,33 @@ mod b3_2_reactive {
             assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
         }
 
+        /// Independent review of B3a: on Windows the trailing-dot rule
+        /// refused `.` itself, so a list sent from `src/` failed its root
+        /// and every child. The root entry commits on every platform.
+        #[tokio::test]
+        async fn a_dot_root_entry_commits() {
+            let content = b"under the root".to_vec();
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("."),
+                file_entry("a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                file_answer(1, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session(false, events, 3).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(row(&outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+        }
+
         /// Independent review of B3a: `.` maps to the download root, and a
         /// root that is the user's symlink to a directory was replaced by
         /// an empty directory (the symlink rule for entries inside the
@@ -5215,7 +5242,7 @@ mod b3_2_reactive {
         /// path. A `zlibx` session downloads a file whose whole content is
         /// one deflated run.
         #[tokio::test]
-        async fn a_deflated_file_is_closed_and_lands_whole() {
+        async fn a_deflated_file_lands_whole() {
             use crate::aerorsync::real_wire::{
                 compress_deflate_literal_stream, encode_delta_op, DeltaOp, DeltaStreamState,
             };
@@ -5358,6 +5385,13 @@ mod b3_2_reactive {
                 content_a
             );
             assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
+            // The signed copy of the basis is anonymous: nothing of it stays.
+            let mut names: Vec<_> = std::fs::read_dir(s.dest.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["a.bin", "b.bin"]);
         }
 
         #[tokio::test]
