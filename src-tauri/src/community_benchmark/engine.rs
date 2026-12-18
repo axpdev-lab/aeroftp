@@ -1558,9 +1558,18 @@ async fn remove_folders_before_run(
 ) {
     let (mut left, mut kept) = (Vec::new(), Vec::new());
     match base {
-        Some(base) => {
+        // The shared base may predate this run and the run never started in
+        // it, so it goes only where the server itself refuses a folder that
+        // is not empty; elsewhere it stays, and the folders above it too
+        // (CodeRabbit on #1745).
+        Some(base) if provider.rmdir_is_final_and_empty_only() => {
             if remove_empty_folder(provider, base, true, &mut left, &mut kept, observer).await {
                 remove_created_folders(provider, created, &mut left, &mut kept, observer).await;
+            }
+        }
+        Some(_) => {
+            if !created.is_empty() {
+                kept.push(start_folders_left_note(created));
             }
         }
         None => remove_created_folders(provider, created, &mut left, &mut kept, observer).await,
@@ -1615,7 +1624,7 @@ fn start_folders_left_note(created: &[String]) -> String {
         ("these folders created by the run stay", "them")
     };
     format!(
-        "{what} on the server: {}. This provider cannot remove a folder only while it is empty, so a file written there meanwhile would go with it; remove {them} if you do not need {them}",
+        "{what} on the server: {}. The benchmark cannot confirm that this provider removes a folder only while it is empty, because it may keep a trash or list before it deletes; remove {them} if you do not need {them}",
         created.join(", ")
     )
 }

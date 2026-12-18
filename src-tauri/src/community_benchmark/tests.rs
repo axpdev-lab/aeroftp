@@ -1182,6 +1182,47 @@ mod engine_runs {
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
+    /// CodeRabbit on #1745: a refused scratch folder leaves the shared
+    /// `aeroftp-bench` base alone where removal lists and then deletes: the
+    /// base may predate the run, and a file written there after the check
+    /// would go with it. Where the server refuses a folder that is not
+    /// empty, the empty base goes.
+    #[tokio::test]
+    async fn a_refused_scratch_folder_leaves_the_shared_base_where_removal_lists_first() {
+        for lists_first in [true, false] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.refuse_deep_mkdir = true;
+                r.rmdir_lists_first = lists_first;
+                r.dirs.insert("/data/aeroftp-bench".into());
+            }
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            assert!(run(provider, "/data", opts, &Silent).await.is_err());
+            let r = state.lock().unwrap();
+            assert_eq!(
+                r.dirs.contains("/data/aeroftp-bench"),
+                lists_first,
+                "{lists_first}: {:?}",
+                r.dirs
+            );
+            if lists_first {
+                assert!(
+                    !r.ops
+                        .iter()
+                        .any(|op| op.starts_with("rmdir /data/aeroftp-bench")),
+                    "{:?}",
+                    r.ops
+                );
+                assert!(
+                    r.recursive_removals.is_empty(),
+                    "{:?}",
+                    r.recursive_removals
+                );
+            }
+        }
+    }
+
     /// A refused scratch folder under a relative start folder names that
     /// folder as the profile has it: `team ` and a name of spaces are folders
     /// of their own, not `team` and the root.
@@ -1927,7 +1968,7 @@ mod engine_runs {
         let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
         assert!(
             outcome.report.notes.iter().any(|n| n.starts_with(
-                "this folder created by the run stays on the server: Enc. This provider cannot remove"
+                "this folder created by the run stays on the server: Enc. The benchmark cannot confirm that this provider removes a folder only while it is empty"
             )),
             "{:?}",
             outcome.report.notes

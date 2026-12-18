@@ -960,9 +960,7 @@ impl GoogleDriveProvider {
         self.trash_item(path, false).await
     }
 
-    /// [`Self::trash_file`], of a folder only when `folders_only`: Drive
-    /// keeps a file and a folder of one name side by side, and `rmdir` must
-    /// trash the folder it checked, never the file beside it.
+    /// [`Self::trash_file`], of a folder only when `folders_only`.
     async fn trash_item(&mut self, path: &str, folders_only: bool) -> Result<(), ProviderError> {
         let original_path = path;
         let path_is_absolute = path.starts_with('/');
@@ -979,8 +977,13 @@ impl GoogleDriveProvider {
             .find_by_name_of(file_name, &parent_id, folders_only)
             .await?
             .ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
+        self.trash_id(&file.id, original_path).await
+    }
 
-        let url = format!("{}/files/{}", self.drive_api(), file.id);
+    /// Move the item `id`, found at `original_path`, to the trash.
+    async fn trash_id(&mut self, id: &str, original_path: &str) -> Result<(), ProviderError> {
+        let path = original_path.trim_matches('/');
+        let url = format!("{}/files/{}", self.drive_api(), id);
         let body = serde_json::json!({ "trashed": true });
 
         let response = self
@@ -1321,26 +1324,21 @@ impl GoogleDriveProvider {
         )))
     }
 
-    /// The live folder id at `path`, `None` when there is no such folder.
+    /// The id of the folder at `path`, resolved as `list` and `rmdir`
+    /// resolve it (through the folder cache).
+    async fn folder_id_at(&mut self, path: &str) -> Result<String, ProviderError> {
+        self.parent_folder_id(path.starts_with('/'), path.trim_matches('/'))
+            .await
+    }
+
+    /// The folder id `rmdir` would take at `path`, `None` when there is no
+    /// folder there.
     async fn live_folder_id(&mut self, path: &str) -> Result<Option<String>, ProviderError> {
-        let path_is_absolute = path.starts_with('/');
-        let trimmed = path.trim_matches('/');
-        let (parent_path, name) = match trimmed.rfind('/') {
-            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
-            None => ("", trimmed),
-        };
-        if name.is_empty() {
-            return Ok(None);
+        match self.folder_id_at(path).await {
+            Ok(id) => Ok(Some(id)),
+            Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => Ok(None),
+            Err(e) => Err(e),
         }
-        let parent_id = match self.parent_folder_id(path_is_absolute, parent_path).await {
-            Ok(id) => id,
-            Err(ProviderError::NotFound(_)) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        Ok(self
-            .find_folder_by_name(name, &parent_id)
-            .await?
-            .map(|folder| folder.id))
     }
 
     /// The purge of [`StorageProvider::delete_permanent`], of a folder only
@@ -2472,8 +2470,18 @@ impl StorageProvider for GoogleDriveProvider {
         // Round 2 of the 4.2.1 review: the API's delete takes a folder's
         // content along, so a folder that lists anything is refused here and
         // only one that listed empty reaches it.
-        self.refuse_non_empty_dir(path).await?;
-        self.trash_item(path, true).await
+        //
+        // The folder is resolved once, and that one id is the folder listed
+        // empty, the folder trashed and the identity the purge takes
+        // (`live_folder_id` resolves it the same way): Drive keeps a file and
+        // folders of one name side by side, and a fresh lookup by name could
+        // pick another of them (CodeRabbit on #1745).
+        let id = self.folder_id_at(path).await?;
+        let children = self.list_folder(&id).await?;
+        if !children.is_empty() {
+            return Err(super::directory_not_empty(path, children.len()));
+        }
+        self.trash_id(&id, path).await
     }
 
     async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -5250,6 +5258,40 @@ mod tests {
             changes.lock().unwrap().is_empty(),
             "{:?}",
             changes.lock().unwrap()
+        );
+    }
+
+    /// CodeRabbit on #1745: with two folders of one name, the empty one `D`
+    /// cached and a non-empty `OLD` first in a name search, the identity,
+    /// the emptiness check and the trash all take `D`; `OLD` and its file
+    /// are never touched.
+    #[tokio::test]
+    async fn a_folder_removal_checks_and_trashes_the_one_resolved_folder() {
+        let (mut p, changes) = provider_on_drive(&[
+            ("N", "new", "root"),
+            ("OLD", "x", "N"),
+            ("file:K", "keep.txt", "OLD"),
+            ("D", "x", "N"),
+        ])
+        .await;
+        for (path, id) in [("/new", "N"), ("/new/x", "D")] {
+            p.folder_cache.insert(path.to_string(), (id.to_string(), 0));
+        }
+        let captured = p
+            .capture_dir_trash_identities(&["/new/x".to_string()])
+            .await;
+        assert!(
+            matches!(captured.as_slice(), [Ok(Some(id))] if id == "D"),
+            "{captured:?}"
+        );
+        p.rmdir("/new/x").await.expect("rmdir");
+        let seen = changes.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|c| c.starts_with("D "))
+                && !seen
+                    .iter()
+                    .any(|c| c.starts_with("OLD") || c.starts_with("file:K")),
+            "{seen:?}"
         );
     }
 
