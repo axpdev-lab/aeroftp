@@ -245,7 +245,7 @@ describe('the start folder of a connect', () => {
         const code = (text: string) => text.replace(/\/\/[^\n]*/g, '');
         const helper = appSource.indexOf('const startFolderFor = (');
         const helperEnd = appSource.indexOf(';', helper);
-        expect(code(appSource.slice(helper, helperEnd))).toMatch(/opts\?\.initialRemotePath !== undefined\s*\?\s*launchConnectFolder\(opts\.initialRemotePath, username\)\s*:\s*connectStartFolder\(remoteDirInput, username\)/);
+        expect(code(appSource.slice(helper, helperEnd))).toMatch(/opts\?\.initialRemotePath !== undefined\s*\?\s*launchConnectFolder\(opts\.initialRemotePath\)\s*:\s*connectStartFolder\(remoteDirInput, username\)/);
         const calls = [...appSource.matchAll(/\bstartFolderFor\(|connectStartFolder\(/g)].map(m => m.index!)
             .filter(i => !appSource.slice(i - 30, i).includes('import') && !(i > helper && i < helperEnd));
         // Every connect branch declares its kind, in source order: a new one

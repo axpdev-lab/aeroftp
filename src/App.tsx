@@ -303,7 +303,7 @@ import type { UpdateVerificationInfo } from './utils/updateVerification';
 import { UpdateVerificationPanel } from './components/UpdateVerificationPanel';
 import { safePickerStartDir } from './utils/safePickerDir';
 import { loginRelativeForm, normalizeOverlayAnchor } from './utils/overlayScope';
-import { connectStartFolder } from './utils/usernameTemplate';
+import { connectStartFolder, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './utils/usernameTemplate';
 import { isLoginRelativeScope, knownCryptScope, placeRemotePath, placeUnderLoginFolder, profileOverlayScope, normCryptScope, normLandingPath, restoredTransferCryptScope, restoredTransferRequiresOverlay, connectLandsOutsideOverlay, isWithinCryptScope, resolveBoundCryptScope, resolveUsernameTemplate, shouldAutoUnlockOverlayOnConnect } from './utils/cryptScope';
 import { migrateFilenApiKeysToVault } from './utils/filenApiKeyMigration';
 import { CustomTitlebar } from './components/CustomTitlebar';
@@ -9057,6 +9057,21 @@ const App: React.FC = () => {
     return true;
   });
 
+  /** A 2FA retry's connect. An OS link's retry is recorded as the link's own
+   *  connect was (`launchConnectPhaseRef`), so a lock while it runs
+   *  supersedes it (`supersedeLaunchConnect`) as it would the first attempt. */
+  const connectLaunchRetry = useLatestCallback(async (params: ConnectionParams, retryOpts: LaunchConnectOpts & { isAutoRetry?: boolean; existingLogId?: string }) => {
+    const connecting = connectToFtp(params, retryOpts);
+    // The connect took its phase synchronously.
+    const ownPhase = retryOpts.launchReady ? remoteConnectPhaseVersionRef.current : null;
+    if (ownPhase !== null) launchConnectPhaseRef.current = ownPhase;
+    try {
+      await connecting;
+    } finally {
+      if (ownPhase !== null && launchConnectPhaseRef.current === ownPhase) launchConnectPhaseRef.current = null;
+    }
+  });
+
   /** Modal callback. Closes the prompt; if the retry triggers another 2FA
    *  failure, the catch handler will reopen the prompt with the new error. */
   const handleTwoFactorSubmit = async (code: string) => {
@@ -9081,7 +9096,7 @@ const App: React.FC = () => {
       // success, or flips back to the calm "enter your code" line on a wrong
       // code, without ever leaving a stranded log entry behind (#128). A
       // launch's folder and landing go on with the retry.
-      await connectToFtp(newParams, { ...retryLaunch, existingLogId: retryLogId });
+      await connectLaunchRetry(newParams, { ...retryLaunch, existingLogId: retryLogId });
     } finally {
       setConnectingProfileId(null);
     }
@@ -9100,7 +9115,7 @@ const App: React.FC = () => {
         totpRetryCountRef.current = 0;
         return;
       }
-      void connectToFtp(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });
+      void connectLaunchRetry(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });
       return;
     }
     const id = window.setTimeout(() => {
@@ -9224,10 +9239,9 @@ const App: React.FC = () => {
     let effectiveParams = overrideParams || connectionParams;
     const remoteDirInput = opts?.initialRemotePath ?? quickConnectDirs.remoteDir;
     // The folder this connect opens. A launch hands the one it already filled
-    // and showed (`launchConnectFolder`): filling it again would turn a
-    // `{username}` the user name produced into another folder.
+    // and showed (`launchConnectFolder`), which is never filled twice.
     const startFolderFor = (username: string | null | undefined) => opts?.initialRemotePath !== undefined
-      ? launchConnectFolder(opts.initialRemotePath, username)
+      ? launchConnectFolder(opts.initialRemotePath)
       : connectStartFolder(remoteDirInput, username);
     // A bare host:port in the form is split. An override keeps that split
     // off the Quick Connect form, so a failed tab cannot mix the next
@@ -20526,7 +20540,14 @@ const App: React.FC = () => {
     // After either branch, the open tab or the fresh connect: `/` is a folder
     // the link asks for too; a link that names none leaves the tab where it
     // is, or on the profile's start folder.
-    const folder = launchFolderToOpen(initialPath);
+    // Its `{username}` is filled with the profile's user name, as the
+    // profile's connect fills it; one still left after the fill opens nothing.
+    const filledFolder = launchFolderToOpen(initialPath, matched.username);
+    if (hasUnresolvedUsernameTemplate(filledFolder)) {
+      notify.error(t('connection.connectionFailed'), USERNAME_TEMPLATE_UNRESOLVED);
+      return;
+    }
+    const folder = filledFolder;
     // The phase the tab was opened under, read before the navigation awaits.
     const landingPhase = remoteConnectPhaseVersionRef.current;
     const landed = folder ? await navigateAfterLaunch(folder, matched.protocol, targetSessionId) : null;
@@ -20819,6 +20840,15 @@ const App: React.FC = () => {
     // same folder when the connect below finds an open tab itself (one that
     // connected while the dialog was open).
     const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath, req.username);
+    // A folder that still holds `{username}` once filled (a user name that
+    // cannot fill it, or one that writes it back) is refused before any tab
+    // changes, as every connect refuses it: the backend fills a start folder
+    // again, so neither the open tab nor a fresh connect could open the
+    // folder the link showed.
+    if (hasUnresolvedUsernameTemplate(reusedTabFolder)) {
+      notify.error(t('connection.connectionFailed'), USERNAME_TEMPLATE_UNRESOLVED);
+      return;
+    }
     // The last segment of a link path without a trailing slash, entered or
     // selected once its parent is listed: the one the dialog showed.
     const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);

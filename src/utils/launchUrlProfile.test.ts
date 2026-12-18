@@ -658,17 +658,18 @@ describe('launchFolderToOpen', () => {
   });
 
   // Review r4973851207: the folder a launch filled and showed is the folder
-  // its connect opens, filled once; a `{username}` the user name cannot fill
-  // is refused as every connect refuses it.
+  // its connect opens, never filled twice; one still holding `{username}`
+  // (a user name that writes it back or cannot fill it) is refused, as every
+  // connect refuses it, since the backend fills a start folder again.
   it('is the folder the fresh connect opens, filled once', () => {
     const shown = launchFolderToOpen('/{{username}name}', 'user');
     expect(shown).toBe('/{username}');
     expect(launchPathShown(shown!, 'etc')).toBe('/{username}/etc');
-    expect(launchConnectFolder(shown, 'user')).toBe('/{username}');
-    expect(launchConnectFolder(launchFolderToOpen('/home/{username}', 'alice'), 'alice')).toBe('/home/alice');
-    expect(launchConnectFolder('/srv/www', '')).toBe('/srv/www');
-    expect(launchConnectFolder(undefined, 'alice')).toBeNull();
-    expect(() => launchConnectFolder(launchFolderToOpen('/home/{username}', ''), '')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    expect(() => launchConnectFolder(shown)).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    expect(launchConnectFolder(launchFolderToOpen('/home/{username}', 'alice'))).toBe('/home/alice');
+    expect(launchConnectFolder('/srv/www')).toBe('/srv/www');
+    expect(launchConnectFolder(undefined)).toBeNull();
+    expect(() => launchConnectFolder(launchFolderToOpen('/home/{username}', ''))).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
     expect(() => connectStartFolder('/home/{username}', '')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
   });
 
@@ -684,7 +685,7 @@ describe('launchFolderToOpen', () => {
     const saved = body('openSavedProfile');
     expect(saved).toContain('if (await activateSavedSession(matched.id) !== true) return;');
     expect(saved).toContain('profileConnector.current(matched.id, scope)');
-    expect(saved).toMatch(/const folder = launchFolderToOpen\(initialPath\);\s*(?:\/\/[^\n]*\n\s*)*const landingPhase = remoteConnectPhaseVersionRef\.current;\s*const landed = folder \? await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\) : null;\s*if \(entry && landed != null\) \{\s*await armLaunchEntry\(entry, matched\.protocol as ProviderType, landingPhase, \{/);
+    expect(saved).toMatch(/const filledFolder = launchFolderToOpen\(initialPath, matched\.username\);\s*if \(hasUnresolvedUsernameTemplate\(filledFolder\)\) \{\s*notify\.error\(t\('connection\.connectionFailed'\), USERNAME_TEMPLATE_UNRESOLVED\);\s*return;\s*\}\s*const folder = filledFolder;\s*(?:\/\/[^\n]*\n\s*)*const landingPhase = remoteConnectPhaseVersionRef\.current;\s*const landed = folder \? await navigateAfterLaunch\(folder, matched\.protocol, targetSessionId\) : null;\s*if \(entry && landed != null\) \{\s*await armLaunchEntry\(entry, matched\.protocol as ProviderType, landingPhase, \{/);
     const remote = body('openRemoteUrlSession');
     // The open tab reads the link's own path on a trusted launch: a link
     // with no folder carries none (open_request.rs) and leaves the tab where
@@ -725,9 +726,9 @@ describe('launchFolderToOpen', () => {
     expect(connect).toMatch(/if \(tryShowTwoFactorPrompt\(error, effectiveParams, maskedProviderName, logId, launch\)\)/);
     // Review r4973851189: a retry whose launch a lock cancelled starts nothing.
     expect(app).toMatch(/setTwoFactorPrompt\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) return;/);
-    expect(app).toMatch(/setTotpAutoRetry\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) \{\s*totpRetryCountRef\.current = 0;\s*return;\s*\}\s*void connectToFtp\(retryParams,/);
-    expect(app).toContain('await connectToFtp(newParams, { ...retryLaunch, existingLogId: retryLogId });');
-    expect(app).toContain('void connectToFtp(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });');
+    expect(app).toMatch(/setTotpAutoRetry\(null\);\s*if \(launchRetryCancelled\(retryLaunch, retryLogId\)\) \{\s*totpRetryCountRef\.current = 0;\s*return;\s*\}\s*void connectLaunchRetry\(retryParams,/);
+    expect(app).toContain('await connectLaunchRetry(newParams, { ...retryLaunch, existingLogId: retryLogId });');
+    expect(app).toContain('void connectLaunchRetry(retryParams, { ...retryLaunch, isAutoRetry: true, existingLogId: retryLogId });');
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
     const arm = body('armLaunchEntry');
     expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');

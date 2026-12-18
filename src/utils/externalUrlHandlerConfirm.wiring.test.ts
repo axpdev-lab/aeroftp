@@ -5,7 +5,7 @@ import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
 import { launchConnectFolder, launchEntryToOpen, launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
-import { connectStartFolder } from './usernameTemplate';
+import { connectStartFolder, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 import {
     CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
     isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
@@ -36,7 +36,9 @@ function slice(name: string, end = '\n  };\n'): string {
 
 async function load<T>(name: string, context: Record<string, unknown>): Promise<T> {
     const { code } = await transformWithOxc(slice(name), `${name}.ts`);
-    return new Function(...Object.keys(context), `${code}\nreturn ${name};`)(...Object.values(context));
+    // App's own template helpers, which several launch steps read.
+    const scope = { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED, ...context };
+    return new Function(...Object.keys(scope), `${code}\nreturn ${name};`)(...Object.values(scope));
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
@@ -70,6 +72,7 @@ const baseContext = (overrides: Record<string, unknown> = {}) => {
     latestOpenRequestsReady: () => true, launchProfileEndpoint,
     launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() }, latestActiveSessionId: () => null,
     openRequestScope: () => new ConnectScope(),
+    hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED, notify: { error: vi.fn() }, t: (key: string) => key,
     ...overrides,
     };
     // App's launchReadiness with no lock meanwhile: the readiness, read live.
@@ -985,6 +988,31 @@ describe('a lock stops an OS link between its consent and its connection', () =>
         expect(plain.connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ existingLogId: 'log-1' }));
     });
 
+    // Review 6406809946 (App.tsx:9075): an OS link's 2FA retry is recorded as
+    // its first connect was, so a lock while the retry connects supersedes it;
+    // a retry with no OS link is not recorded and runs on.
+    it('a lock while an OS link 2FA retry connects supersedes that connect', async () => {
+        const kit = lockKit({ current: 5 }, { value: true });
+        const lock = await loadLock(kit);
+        const run = async (launchReady: (() => boolean) | undefined) => {
+            let finish!: () => void;
+            const connectToFtp = vi.fn(() => {
+                kit.remoteConnectPhaseVersionRef.current += 1; // asConnectPhase
+                return new Promise<void>(resolve => { finish = resolve; });
+            });
+            const retry = await loadLaunchRetry({ connectToFtp, remoteConnectPhaseVersionRef: kit.remoteConnectPhaseVersionRef, launchConnectPhaseRef: kit.launchConnectPhaseRef });
+            const running = retry({ protocol: 'mega' }, { initialRemotePath: '/docs', launchReady, existingLogId: 'log-1' });
+            const retryPhase = kit.remoteConnectPhaseVersionRef.current;
+            lock.dropOpenRequestWork();
+            const superseded = kit.remoteConnectPhaseVersionRef.current !== retryPhase;
+            finish();
+            await running;
+            return { superseded, recorded: kit.launchConnectPhaseRef.current };
+        };
+        expect(await run(lock.launchReadiness())).toEqual({ superseded: true, recorded: null });
+        expect(await run(undefined)).toEqual({ superseded: false, recorded: null });
+    });
+
     // Review 6404800188 (architecture): the open tab's parent navigation is
     // still running when the user locks and unlocks. The readiness the link
     // took stays false after the unlock, so the navigation's return arms
@@ -1317,15 +1345,22 @@ async function autoRetryEffect(context: Record<string, unknown>) {
 
 const noTimers = { setTimeout: () => 0, clearTimeout: () => undefined };
 
-// App's launchRetryCancelled, a `useLatestCallback` taken as the function it wraps.
-async function loadRetryCancelled(context: Record<string, unknown>) {
-    const { code } = await transformWithOxc(slice('launchRetryCancelled', '\n  });\n'), 'launchRetryCancelled.ts');
-    return new Function('useLatestCallback', ...Object.keys(context), `${code}\nreturn launchRetryCancelled;`)((f: unknown) => f, ...Object.values(context)) as (...args: unknown[]) => boolean;
+// An App `useLatestCallback`, taken as the function it wraps.
+async function loadLatest<T>(name: string, context: Record<string, unknown>): Promise<T> {
+    const { code } = await transformWithOxc(slice(name, '\n  });\n'), `${name}.ts`);
+    return new Function('useLatestCallback', ...Object.keys(context), `${code}\nreturn ${name};`)((f: unknown) => f, ...Object.values(context)) as T;
 }
+const loadRetryCancelled = (context: Record<string, unknown>) => loadLatest<(...args: unknown[]) => boolean>('launchRetryCancelled', context);
+// App's connectLaunchRetry over the given connect and phase refs.
+const loadLaunchRetry = (context: Record<string, unknown>) => loadLatest<(...args: unknown[]) => Promise<void>>('connectLaunchRetry', {
+    remoteConnectPhaseVersionRef: { current: 1 }, launchConnectPhaseRef: { current: null }, ...context,
+});
 
 // A 2FA retry as App starts it, by hand (the prompt's submit) or by the
 // saved-secret countdown, through the given connect.
-async function runRetry(kind: 'manual' | 'automatic', state: { prompt: unknown; autoRetry: unknown }, kit: Record<string, unknown>) {
+async function runRetry(kind: 'manual' | 'automatic', state: { prompt: unknown; autoRetry: unknown }, given: Record<string, unknown>) {
+    const { connectToFtp, ...rest } = given;
+    const kit = { connectLaunchRetry: await loadLaunchRetry({ connectToFtp }), ...rest };
     if (kind === 'manual') {
         const submit = await load<(code: string) => Promise<void>>('handleTwoFactorSubmit', {
             twoFactorPrompt: state.prompt, setTwoFactorPrompt: vi.fn(), setConnectingProfileId: vi.fn(), ...kit,

@@ -6,7 +6,7 @@ import { resolveProfileS3Location, s3RegionFromPresetHost } from '../providers/r
 import { resolveUsernameTemplate } from './cryptScope';
 import { isLocalOrFilenHost } from './legacyStartFolder';
 import { joinRemotePath } from './transferQueueJournal';
-import { expandUsernameInPath, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
+import { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 import type { ConnectionParams, OpenRequest, RemoteFile, ServerProfile } from '../types';
 
 /** A bare `host:port` from the connect form. A URL, a path, and an
@@ -504,16 +504,15 @@ export const launchFolderToOpen = (initialPath: string | undefined, username?: s
   resolveUsernameTemplate(initialPath, username);
 
 /** The start folder a launch's connect opens: the folder the launch already
- *  filled (`launchFolderToOpen`, `launchStartFolder`) and showed, as it is.
- *  Filling it once more would open another folder than the confirmed one
- *  when the user name produced a `{username}` (`/{{username}name}` filled
- *  with `user` reads `/{username}`). A `{username}` the user name cannot
- *  fill is refused as every connect refuses it (`connectStartFolder`). */
-export const launchConnectFolder = (folder: string | null | undefined, username: string | null | undefined): string | null => {
+ *  filled (`launchFolderToOpen`, `launchStartFolder`) and showed, as it is,
+ *  never filled twice. One that still holds `{username}` (a user name that
+ *  cannot fill it, or one that writes it back: `/{{username}name}` filled
+ *  with `user` reads `/{username}`) is refused as every connect refuses it,
+ *  since the backend fills a start folder again and would open another
+ *  folder than the one shown. */
+export const launchConnectFolder = (folder: string | null | undefined): string | null => {
   if (!folder) return null;
-  if (hasUnresolvedUsernameTemplate(folder) && expandUsernameInPath(folder, username) === folder) {
-    throw new Error(USERNAME_TEMPLATE_UNRESOLVED);
-  }
+  if (hasUnresolvedUsernameTemplate(folder)) throw new Error(USERNAME_TEMPLATE_UNRESOLVED);
   return folder;
 };
 

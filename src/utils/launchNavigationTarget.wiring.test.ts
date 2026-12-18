@@ -5,6 +5,7 @@ import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import app from '../App.tsx?raw';
 import { launchConnectFolder, launchEntryStep, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, sameLaunchFolder, savedProfileMatchesLaunch } from './launchUrlProfile';
+import { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
 
 // The production launch paths of App.tsx, run with stand-ins for what they
 // call: a launch opens its folder only on the tab it made active, never on
@@ -22,7 +23,10 @@ async function load<T>(name: string, context: Record<string, unknown>, end?: str
     return new Function(...Object.keys(context), `${code}\nreturn ${name};`)(...Object.values(context));
 }
 
-const panels = { setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn() };
+const panels = {
+    setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn(),
+    hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED, notify: { error: vi.fn() }, t: (key: string) => key,
+};
 const tabB = { id: 'B', savedServerId: 'profile-b', connectionParams: { protocol: 'sftp', server: 'b.example', port: 22, savedServerId: 'profile-b' } };
 
 // #1534: a link path without a trailing slash opens the parent of its last
@@ -344,18 +348,45 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(navigateAfterLaunch).toHaveBeenCalledWith('/home/alice', 'sftp', 'S1');
         await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([])))(link);
         expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/home/alice', reusedTabFolder: '/home/alice' }));
-        // Review r4973851207: a user name that writes `{username}` back
-        // (`/{{username}name}` with `user` reads `/{username}`) is filled once:
-        // the open tab and the fresh connect open the folder the link showed.
-        const nested = { ...link, username: 'user', initialPath: '/{{username}name}' };
-        navigateAfterLaunch.mockClear();
-        connectToFtp.mockClear();
-        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([{ ...tab1, connectionParams: { ...tab1.connectionParams, username: 'user' } }])))(nested);
-        expect(navigateAfterLaunch).toHaveBeenCalledWith('/{username}', 'sftp', 'S1');
-        await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', context([])))(nested);
-        expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/{username}', reusedTabFolder: '/{username}' }));
-        const { initialRemotePath } = (connectToFtp.mock.calls[0] as unknown as [unknown, { initialRemotePath: string }])[1];
-        expect(launchConnectFolder(initialRemotePath, 'user')).toBe('/{username}');
+        // Review r4973851207: a folder still holding `{username}` once filled,
+        // whether the user name writes it back (`/{{username}name}` with `user`
+        // reads `/{username}`) or cannot fill it, opens nothing on either path:
+        // the backend would fill it again, so no tab could show the folder the
+        // link showed. Every connect refuses it the same way.
+        for (const refused of [{ username: 'user', initialPath: '/{{username}name}' }, { username: '', initialPath: '/home/{username}' }]) {
+            const nested = { ...link, ...refused };
+            const tab = { ...tab1, connectionParams: { ...tab1.connectionParams, username: refused.username } };
+            for (const sessions of [[tab], []]) {
+                navigateAfterLaunch.mockClear();
+                connectToFtp.mockClear();
+                const notify = { error: vi.fn() };
+                await (await load<(req: object) => Promise<void>>('openRemoteUrlSession', { ...context(sessions), notify }))(nested);
+                expect(navigateAfterLaunch).not.toHaveBeenCalled();
+                expect(connectToFtp).not.toHaveBeenCalled();
+                expect(notify.error).toHaveBeenCalledWith('connection.connectionFailed', USERNAME_TEMPLATE_UNRESOLVED);
+            }
+        }
+        expect(() => launchConnectFolder('/{username}')).toThrow(USERNAME_TEMPLATE_UNRESOLVED);
+    });
+
+    // Review r4973851207, the sign-in path: its folder is filled with the
+    // profile's user name, and one still holding `{username}` opens nothing.
+    it('a sign-in profile fills its folder once and refuses one it cannot fill', async () => {
+        const navigateAfterLaunch = vi.fn(async (path: string) => path);
+        const run = async (username: string, path: string) => {
+            navigateAfterLaunch.mockClear();
+            const notify = { error: vi.fn() };
+            const openSavedProfile = await load<(profile: object, path?: string, entry?: string | null) => Promise<void>>('openSavedProfile', {
+                ...panels, notify, sessions: [tabB], activateSavedSession: async () => true, remoteConnectPhaseVersionRef: { current: 5 },
+                profileConnector: { current: null }, launchFolderToOpen, navigateAfterLaunch, armLaunchEntry: vi.fn(),
+            });
+            await openSavedProfile({ id: 'profile-b', protocol: 'dropbox', username }, path, null);
+            return notify.error;
+        };
+        expect(await run('alice', '/home/{username}')).not.toHaveBeenCalled();
+        expect(navigateAfterLaunch.mock.calls).toEqual([['/home/alice', 'dropbox', 'B']]);
+        expect(await run('user', '/{{username}name}')).toHaveBeenCalledWith('connection.connectionFailed', USERNAME_TEMPLATE_UNRESOLVED);
+        expect(navigateAfterLaunch).not.toHaveBeenCalled();
     });
 
     it('a sign-in profile arms the entry on its own tab after its folder', async () => {
