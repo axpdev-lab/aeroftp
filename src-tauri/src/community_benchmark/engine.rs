@@ -434,12 +434,26 @@ pub async fn run(
     // one that existed is never touched.
     let mut created_by_run: Vec<String> = Vec::new();
     let mut start_folder_note: Option<String> = None;
+    // A connection failure, a provider timeout or a changed destination on
+    // any check or mkdir of the setup: the request that failed, its error,
+    // and whether it was a mkdir (which may have made the folder).
+    let mut setup_failure: Option<(String, ProviderError, bool)> = None;
     if opts.test_root_prefix.is_some() {
         let mut last_error: Option<ProviderError> = None;
         for dir in benchmark_mkdir_ladder(&bench_base) {
-            let existed = until_stopped(&stop, provider.exists(&dir)).await;
+            let existed = match until_stopped(&stop, provider.exists(&dir)).await {
+                Some(Err(e)) if benchmark_transport_error(&e) => {
+                    setup_failure = Some((dir, e, false));
+                    break;
+                }
+                other => other,
+            };
             match until_stopped(&stop, provider.mkdir(&dir)).await {
                 None => break,
+                Some(Err(e)) if benchmark_transport_error(&e) => {
+                    setup_failure = Some((dir, e, true));
+                    break;
+                }
                 Some(Ok(())) => {
                     last_error = None;
                     if matches!(existed, Some(Ok(false))) {
@@ -450,7 +464,7 @@ pub async fn run(
                 Some(Err(e)) => last_error = Some(e),
             }
         }
-        if let Some(e) = last_error {
+        if let Some(e) = last_error.filter(|_| setup_failure.is_none()) {
             observer.event(BenchmarkEvent::BaseDirNotCreated {
                 path: &bench_base,
                 error: &e.to_string(),
@@ -462,11 +476,7 @@ pub async fn run(
             // The connection failed or the destination changed: nothing says
             // where a write would land now, so the run writes nothing more.
             Some(Err(first)) if benchmark_transport_error(&first) => {
-                stopper.abort();
-                let _ = bounded(provider.disconnect()).await;
-                return Err(format!(
-                    "benchmark cannot create its base folder '{bench_base}': {first}. Its creation could not be confirmed and nothing else was attempted, so the folder may exist; run it again once the server answers."
-                ));
+                setup_failure = Some((bench_base.clone(), first, true));
             }
             Some(Err(first)) => {
                 // The folder the base sits in may be missing: a start folder
@@ -480,10 +490,16 @@ pub async fn run(
                 let ladder = benchmark_mkdir_ladder(&bench_base);
                 let parents = &ladder[..ladder.len().saturating_sub(1)];
                 let parent_missing = match parents.last() {
-                    Some(parent) if benchmark_parent_missing_error(&first) => matches!(
-                        until_stopped(&stop, provider.exists(parent)).await,
-                        Some(Ok(false))
-                    ),
+                    Some(parent) if benchmark_parent_missing_error(&first) => {
+                        match until_stopped(&stop, provider.exists(parent)).await {
+                            Some(Ok(false)) => true,
+                            Some(Err(e)) if benchmark_transport_error(&e) => {
+                                setup_failure = Some((parent.clone(), e, false));
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 };
                 if parent_missing {
@@ -491,15 +507,23 @@ pub async fn run(
                         match until_stopped(&stop, provider.exists(dir)).await {
                             Some(Ok(true)) => continue,
                             Some(Ok(false)) => {}
+                            Some(Err(e)) if benchmark_transport_error(&e) => {
+                                setup_failure = Some((dir.clone(), e, false));
+                                break;
+                            }
                             _ => break,
                         }
                         match until_stopped(&stop, provider.mkdir(dir)).await {
                             Some(Ok(())) => created_by_run.push(dir.clone()),
+                            Some(Err(e)) if benchmark_transport_error(&e) => {
+                                setup_failure = Some((dir.clone(), e, true));
+                                break;
+                            }
                             _ => break,
                         }
                     }
                 }
-                let retried = if created_by_run.is_empty() {
+                let retried = if created_by_run.is_empty() || setup_failure.is_some() {
                     None
                 } else {
                     until_stopped(&stop, provider.mkdir(&bench_base)).await
@@ -511,13 +535,34 @@ pub async fn run(
                             created_by_run[0]
                         ));
                     }
-                    _ => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                    Some(Err(e)) if benchmark_transport_error(&e) => {
+                        setup_failure = Some((bench_base.clone(), e, true));
+                    }
+                    _ if setup_failure.is_some() => {}
+                    // The retry's own refusal, when there was one, is the
+                    // cause worth showing.
+                    Some(Err(e)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                        path: &bench_base,
+                        error: &e.to_string(),
+                    }),
+                    None => observer.event(BenchmarkEvent::BaseDirNotCreated {
                         path: &bench_base,
                         error: &first.to_string(),
                     }),
                 }
             }
         }
+    }
+    // Nothing says where a write or a removal would land now: no request
+    // follows on this session, and the folders it may have made are named.
+    if let Some((failed, error, was_mkdir)) = setup_failure {
+        stopper.abort();
+        let mut may_remain = created_by_run.clone();
+        if was_mkdir && !may_remain.contains(&failed) {
+            may_remain.push(failed.clone());
+        }
+        let _ = bounded(provider.disconnect()).await;
+        return Err(setup_transport_stop(&failed, &error, &may_remain));
     }
     // Create the base, then `test_root` in it. Some WebDAV servers (pCloud,
     // issue #368) refuse a folder whose parent collection does not yet exist,
@@ -529,7 +574,22 @@ pub async fn run(
     )
     .await
     {
-        Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => true,
+        Some(Ok(())) | Some(Err((_, ProviderError::AlreadyExists(_)))) => true,
+        // A connection failure, a provider timeout or a changed destination,
+        // unlike the benchmark's own timeout below: no removal is sent on
+        // this session, the folders that may exist are named.
+        Some(Err((failed, e))) if benchmark_transport_error(&e) => {
+            stopper.abort();
+            let mut may_remain = created_by_run.clone();
+            if opts.test_root_prefix.is_none() {
+                may_remain.push(bench_base.clone());
+            }
+            if !may_remain.contains(&failed) {
+                may_remain.push(failed.clone());
+            }
+            let _ = bounded(provider.disconnect()).await;
+            return Err(setup_transport_stop(&failed, &e, &may_remain));
+        }
         // Stopped before the run began: nothing to measure, nothing made.
         None if !timed_out.load(Ordering::SeqCst) => false,
         None => {
@@ -554,7 +614,7 @@ pub async fn run(
             let _ = bounded(provider.disconnect()).await;
             return Err(message);
         }
-        Some(Err(e)) => {
+        Some(Err((_, e))) => {
             stopper.abort();
             // The folders this run made before the refusal go too (#368,
             // FileLu left one).
@@ -1505,11 +1565,37 @@ async fn mkdir_scratch(
     provider: &mut Box<dyn StorageProvider>,
     bench_base: &str,
     test_root: &str,
-) -> Result<(), ProviderError> {
+) -> Result<(), (String, ProviderError)> {
+    // A refused base is answered by the run folder's own mkdir; a transport
+    // error is not, and stops here with the path it failed on.
     if bench_base != "/" {
-        let _ = provider.mkdir(bench_base).await;
+        if let Err(e) = provider.mkdir(bench_base).await {
+            if benchmark_transport_error(&e) {
+                return Err((bench_base.to_string(), e));
+            }
+        }
     }
-    provider.mkdir(test_root).await
+    provider
+        .mkdir(test_root)
+        .await
+        .map_err(|e| (test_root.to_string(), e))
+}
+
+/// The error for a setup stopped by a connection failure, a provider timeout
+/// or a changed destination. No request follows on that session, not even a
+/// removal, so the folders the run may have made are named instead.
+fn setup_transport_stop(failed: &str, error: &ProviderError, may_remain: &[String]) -> String {
+    let mut message = format!(
+        "benchmark cannot create its base folder: the request on '{failed}' failed ({error}) and its result could not be confirmed. Nothing else was attempted, not even a cleanup"
+    );
+    if !may_remain.is_empty() {
+        message.push_str(&format!(
+            "; these folders may exist and can be removed by hand once empty: {}",
+            may_remain.join(", ")
+        ));
+    }
+    message.push_str("; run it again once the server answers.");
+    message
 }
 
 /// Whether a refused mkdir can mean "the parent is missing": a not-found

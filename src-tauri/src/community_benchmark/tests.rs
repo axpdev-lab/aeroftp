@@ -717,6 +717,11 @@ mod engine_runs {
         /// The first mkdir of this folder fails with a transport error
         /// (`network` or `timeout`), as a connection that dropped.
         transport_error_once: Option<(String, &'static str)>,
+        /// Matching mkdirs let through before `transport_error_once` fires.
+        transport_skip: usize,
+        /// The first existence check of this path answers that the
+        /// destination changed.
+        target_changed_on_exists: Option<String>,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -849,6 +854,11 @@ mod engine_runs {
             let transport = {
                 let mut r = self.0.lock().unwrap();
                 match r.transport_error_once.take() {
+                    Some((dir, kind)) if dir == p && r.transport_skip > 0 => {
+                        r.transport_skip -= 1;
+                        r.transport_error_once = Some((dir, kind));
+                        None
+                    }
                     Some((dir, kind)) if dir == p => Some(kind),
                     other => {
                         r.transport_error_once = other;
@@ -862,6 +872,7 @@ mod engine_runs {
             }
             match transport {
                 Some("timeout") => return Err(ProviderError::Timeout),
+                Some("target") => return Err(ProviderError::TargetChanged),
                 Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
                 None => {}
             }
@@ -953,7 +964,11 @@ mod engine_runs {
             if self.0.lock().unwrap().hang_exists {
                 std::future::pending::<()>().await;
             }
-            let r = self.0.lock().unwrap();
+            let mut r = self.0.lock().unwrap();
+            if r.target_changed_on_exists.as_deref() == Some(p) {
+                r.target_changed_on_exists = None;
+                return Err(ProviderError::TargetChanged);
+            }
             if r.fail_exists {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
             }
@@ -1554,6 +1569,111 @@ mod engine_runs {
             let r = state.lock().unwrap();
             assert_eq!(r.mkdirs, vec!["Enc/aeroftp-bench"], "{kind}");
             assert!(!r.dirs.contains("Enc"), "{kind}: {:?}", r.dirs);
+        }
+    }
+
+    /// Onda R4 on #1745: a connection failure, a provider timeout or a
+    /// changed destination on any later step of the setup stops it too: the
+    /// mkdir of the start folder, the retry of the base, the base mkdir
+    /// before the run folder, a check of the start folder, and a folder of
+    /// an explicit prefix. The last request sent is the one that failed, no
+    /// removal follows, and the error keeps its cause and names what may
+    /// exist.
+    #[tokio::test]
+    async fn a_transport_error_anywhere_in_the_setup_stops_every_later_request() {
+        let base = "Enc/aeroftp-bench";
+        for kind in ["network", "timeout", "target"] {
+            let cause = match kind {
+                "network" => ProviderError::NetworkError("connection reset".into()),
+                "timeout" => ProviderError::Timeout,
+                _ => ProviderError::TargetChanged,
+            }
+            .to_string();
+            // (step, start folder, prefix, path, matching mkdirs let through,
+            // expected mkdirs, folders named as possibly left)
+            let cases: [(&str, &str, Option<&str>, &str, usize, Vec<&str>, Vec<&str>); 5] = [
+                (
+                    "start folder",
+                    "Enc",
+                    None,
+                    "Enc",
+                    0,
+                    vec![base, "Enc"],
+                    vec!["Enc"],
+                ),
+                (
+                    "base retry",
+                    "Enc",
+                    None,
+                    base,
+                    1,
+                    vec![base, "Enc", base],
+                    vec!["Enc", base],
+                ),
+                (
+                    "scratch base",
+                    "Enc",
+                    None,
+                    base,
+                    2,
+                    vec![base, "Enc", base, base],
+                    vec!["Enc", base],
+                ),
+                ("check", "Enc", None, "Enc", 0, vec![base], vec![]),
+                (
+                    "prefix",
+                    "/data",
+                    Some("/data/live-tests"),
+                    "/data/live-tests",
+                    0,
+                    vec!["/data", "/data/live-tests"],
+                    vec!["/data/live-tests"],
+                ),
+            ];
+            for (step, start, prefix, path, skip, mkdirs, named) in cases {
+                let (state, provider) = remote();
+                {
+                    let mut r = state.lock().unwrap();
+                    r.require_parent = prefix.is_none();
+                    if step == "check" {
+                        r.target_changed_on_exists = Some(path.into());
+                    } else {
+                        r.transport_error_once = Some((path.into(), kind));
+                        r.transport_skip = skip;
+                    }
+                }
+                let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+                opts.test_root_prefix = prefix.map(str::to_string);
+                let error = match run(provider, start, opts, &Silent).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("{kind} on {step}: the run went on"),
+                };
+                let cause = if step == "check" {
+                    ProviderError::TargetChanged.to_string()
+                } else {
+                    cause.clone()
+                };
+                assert!(
+                    error.contains(&format!("'{path}' failed ({cause})"))
+                        && error.contains("could not be confirmed"),
+                    "{kind} on {step}: {error}"
+                );
+                for folder in &named {
+                    assert!(error.contains(folder), "{kind} on {step}: {error}");
+                }
+                if named.is_empty() {
+                    assert!(!error.contains("may exist"), "{kind} on {step}: {error}");
+                }
+                let r = state.lock().unwrap();
+                assert_eq!(r.mkdirs, mkdirs, "{kind} on {step}");
+                assert!(
+                    r.rmdirs.is_empty() && r.recursive_removals.is_empty() && r.purges.is_empty(),
+                    "{kind} on {step}: {:?} {:?} {:?}",
+                    r.rmdirs,
+                    r.recursive_removals,
+                    r.purges
+                );
+            }
         }
     }
 
