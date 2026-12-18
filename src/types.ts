@@ -606,7 +606,8 @@ export interface OpenRequest {
   path: string;
   /** The folder AeroFile shows: the parent of a file, a folder itself. */
   folder: string;
-  /** The entry to select in `folder`; empty for a folder. */
+  /** The entry to select in `folder`; empty for a folder. A remote link
+   *  enters it instead when the listing shows a folder (#1534). */
   name: string;
   isDir: boolean;
   protocol?: ProviderType;

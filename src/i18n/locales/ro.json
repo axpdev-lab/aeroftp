@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Acest câmp necesită adresa de e-mail a contului dumneavoastră",
             "fieldNotEmail": "Folosiți aici numele de utilizator, nu adresa de e-mail",
             "fieldAwsAccessKeyId": "Un access key ID AWS începe cu AKIA sau ASIA și are 20 de caractere",
-            "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale"
+            "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale",
+            "launchFolderUnavailable": "Folderul linkului {folder} nu a putut fi deschis, așa că se afișează {shown}."
         },
         "connectUrl": {
             "title": "Conectare la URL",

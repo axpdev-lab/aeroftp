@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Ово поље очекује е-пошту вашег налога",
             "fieldNotEmail": "Овде унесите корисничко име, не е-пошту",
             "fieldAwsAccessKeyId": "ID приступног кључа за AWS почиње са AKIA или ASIA и има 20 знакова",
-            "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака"
+            "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака",
+            "launchFolderUnavailable": "Фасцикла везе {folder} није могла да се отвори, па се уместо ње приказује {shown}."
         },
         "connectUrl": {
             "title": "Повежи се на URL",

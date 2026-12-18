@@ -555,7 +555,10 @@ describe('the GUI connects', () => {
             'resolvedSavedInitialPath',
             'targetSession.remotePath || null',
         ]);
-        expect([...appSource.matchAll(/(?<!\w)startAndScope\(/g)]).toHaveLength(2);
+        // The third reads, by the same rule, the folder a launch falls back to
+        // when its own folder cannot be listed (review 6405880415).
+        expect([...appSource.matchAll(/(?<!\w)startAndScope\(/g)]).toHaveLength(3);
+        expect(appSource).toMatch(/const ordinaryStart = startAndScope\(\s*connectStartFolder\(effectiveParams\.savedServerId \? effectiveParams\.profileStart \?\? '' : '', effectiveParams\.username\),\s*null,/);
     });
 
     it('reads the saved profiles through the strict reader in both settle callers, so an unreadable store rejects', () => {
@@ -602,7 +605,7 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(appSource).toMatch(/providerReplacedAt,\n\s*tabScanCapture,\n/);
         expect(appSource).toMatch(/savedProviderReplacedAt,\n\s*savedTabScanCapture,\n/);
         // A Quick Connect with no id keeps its login folder too.
-        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = !resolvedRemoteDir\n          ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, \'/\')), start: response.current_path }\n          : providerScanCapture;');
+        expect(appSource).toContain('const tabScanCapture: ScanCapture | null = launchFellBack\n          ? { ...scanCaptureOf(effectiveParams, startFolder || \'/\'), start: response.current_path }\n          : !resolvedRemoteDir\n            ? { ...(providerScanCapture ?? scanCaptureOf(effectiveParams, \'/\')), start: response.current_path }\n            : providerScanCapture;');
         expect(appSource).toContain('const savedTabScanCapture: ScanCapture | null = savedScanCapture && !resolvedSavedInitialPath\n                      ? { ...savedScanCapture, start: response.current_path }\n                      : savedScanCapture;');
         const sw = appSource.slice(appSource.indexOf('  const switchSession = async'), appSource.indexOf('  const closeSession = useLatestCallback'));
         const store = sw.indexOf('remotePath: response.current_path, scanCapture, connectionParams: tabParams }');

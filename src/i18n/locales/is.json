@@ -369,7 +369,8 @@
             "fieldExpectsEmail": "Þessi reitur væntir netfangsins á reikningnum þínum",
             "fieldNotEmail": "Notaðu notandanafnið þitt hér, ekki netfang",
             "fieldAwsAccessKeyId": "Aðgangslykils-ID fyrir AWS byrjar á AKIA eða ASIA og er 20 stafa langt",
-            "fieldR2AccountId": "Reikningsauðkenni Cloudflare er 32 stafir í sextándakerfi"
+            "fieldR2AccountId": "Reikningsauðkenni Cloudflare er 32 stafir í sextándakerfi",
+            "launchFolderUnavailable": "Ekki tókst að opna möppu tengilsins {folder}, því er {shown} sýnd í staðinn."
         },
         "connectUrl": {
             "title": "Tengjast URL",
