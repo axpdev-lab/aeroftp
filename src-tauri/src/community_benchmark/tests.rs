@@ -2112,6 +2112,42 @@ mod engine_runs {
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
+    /// Onda R2 on #1745: a URL that runs through the run folder lost only
+    /// its head, because the run folder became `<run-folder>` first and the
+    /// URL match stopped at its `<`; the file name and the signed query
+    /// stayed in the report. Single run and comparison, as the CLI writes
+    /// them to the file, the JSON output and the publish block.
+    #[tokio::test]
+    async fn a_url_through_the_run_folder_leaves_nothing_of_it_in_the_json() {
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            let (state, provider) = remote();
+            state.lock().unwrap().dirs.insert("Enc".into());
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let mut report = run(provider, "Enc", opts, &Silent).await.unwrap().report;
+            let run_folder = report
+                .private_paths
+                .iter()
+                .map(|(path, _)| path.clone())
+                .max_by_key(String::len)
+                .expect("the run records its folders");
+            report.summary.errors.push(format!(
+                "download failed for url (https://example.test/{run_folder}/FILE42?sig=SYNTH77)"
+            ));
+            reports.push(report);
+        }
+        let single = sanitized_reports_json(&reports[0], &[&reports[0]]).unwrap();
+        let all: Vec<&BenchmarkReport> = reports.iter().collect();
+        let compare = sanitized_reports_json(&all, &all).unwrap();
+        for json in [single, compare] {
+            serde_json::from_str::<serde_json::Value>(&json).unwrap();
+            assert!(json.contains("<redacted-url>"), "{json}");
+            for leak in ["FILE42", "SYNTH77", "example.test", "Enc/"] {
+                assert!(!json.contains(leak), "{leak}: {json}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_json_of_a_run_names_none_of_its_remote_paths() {
         let (_state, provider) = remote();

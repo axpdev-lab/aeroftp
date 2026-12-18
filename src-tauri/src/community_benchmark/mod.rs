@@ -1040,6 +1040,15 @@ pub(crate) fn redact_ipv6(text: &str) -> String {
         .into_owned()
 }
 
+/// Every URL in `text` replaced by `<redacted-url>`, whole: host, path,
+/// query.
+fn redact_urls(text: String) -> String {
+    match regex::Regex::new(BENCHMARK_URL_PATTERN) {
+        Ok(re) => re.replace_all(&text, "<redacted-url>").into_owned(),
+        Err(_) => text,
+    }
+}
+
 /// Replacement pass: substitutes any PII match with a fixed placeholder so
 /// the rest of the report (provider hint, error strings, summary) stays
 /// usable. Errors emitted by remote providers often contain the username
@@ -1050,10 +1059,7 @@ pub fn benchmark_sanitize(serialized: String) -> String {
     // Whole URLs first: a placeholder another pattern put inside a URL (an
     // IPv4 host, a token in the path) ends the URL match at its `<`, and the
     // rest of the URL (path, file id, signed query) stayed in clear (#368).
-    let mut out = match regex::Regex::new(BENCHMARK_URL_PATTERN) {
-        Ok(re) => re.replace_all(&serialized, "<redacted-url>").into_owned(),
-        Err(_) => serialized,
-    };
+    let mut out = redact_urls(serialized);
     // IPv6 next, so an address with an IPv4 tail (`::ffff:192.0.2.1`) goes
     // whole rather than losing only its tail to the IPv4 pattern.
     out = redact_ipv6(&out);
@@ -1159,7 +1165,10 @@ fn sanitized_report_json_scrubbing<T: Serialize + ?Sized>(
 ) -> Result<String, String> {
     let serialized = serde_json::to_string_pretty(value)
         .map_err(|e| format!("could not serialize report: {}", e))?;
-    let serialized = scrub_private_paths(serialized, private_paths);
+    // URLs go whole before the run's paths: a path placeholder put inside a
+    // URL (`<run-folder>`) ends the URL match at its `<`, and the rest of the
+    // URL, a file name and a signed query, stayed in clear (#368).
+    let serialized = scrub_private_paths(redact_urls(serialized), private_paths);
     // First pass: substitute any PII (emails, IPs, OS path prefixes, cloud
     // tokens) with placeholders. Provider error strings frequently embed the
     // account email or a server IP that has no place in a public benchmark
