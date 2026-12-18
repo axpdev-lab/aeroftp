@@ -45,7 +45,7 @@ The maintainer decides when to release and which version number to use. Before a
 
 1. `main` is pushed, the full local gate (`npm run ci:pre-push`, which also checks that every file declaring the version agrees) passes, and CI must be green on Linux, Windows and macOS.
 2. A pre-tag audit reviews every commit since the previous tag. A defect found before the tag is fixed in the release in flight.
-3. Only then is the tag created. CI builds the release and publishes it to GitHub Releases, which gates the winget and FlatPark updates. The Snap Store upload is best-effort: if it fails, the `.snap` attached to the GitHub Release is uploaded by hand. FlatPark is notified and picks up the release on its own schedule.
+3. Only then is the tag created. CI builds the release and publishes it to GitHub Releases; the winget and FlatPark steps run only after that upload succeeds. The Snap Store upload and the FlatPark notification are best-effort and can fail without failing the release run: a failed Snap Store upload is redone by hand from the `.snap` attached to the GitHub Release, and FlatPark picks up the release on its own schedule.
 
 Each release is recorded in the [CHANGELOG](CHANGELOG.md), including its pre-tag audit result, and its tracker is closed when the next one opens.
 
