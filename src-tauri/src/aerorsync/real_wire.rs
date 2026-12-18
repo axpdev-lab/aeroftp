@@ -298,6 +298,14 @@ pub enum RealWireError {
     FileListIoErrorUnsupported {
         io_error: i32,
     },
+    /// An entry the encoder refuses before writing a byte: it breaks a
+    /// precondition of the wire (a hard-link follower, a `XMIT_SAME_*` flag
+    /// whose value differs from the previous entry, a field the session
+    /// does not put on the wire, and so on). `reason` names the entry and
+    /// the precondition. See [`try_encode_file_list_entry`].
+    FileListEntryRejected {
+        reason: String,
+    },
 }
 
 impl fmt::Display for RealWireError {
@@ -492,8 +500,11 @@ impl fmt::Display for RealWireError {
             RealWireError::FileListIoErrorUnsupported { io_error } => {
                 write!(
                     f,
-                    "file list cannot end with I/O error {io_error}: CF_SAFE_FLIST was not negotiated"
+                    "file list cannot end with I/O error {io_error}: the session has no safe file list (protocol 30 without CF_SAFE_FLIST)"
                 )
+            }
+            RealWireError::FileListEntryRejected { reason } => {
+                write!(f, "file-list entry cannot be encoded: {reason}")
             }
         }
     }
@@ -1619,14 +1630,19 @@ pub struct FileListDecodeOptions {
     /// `-D` / `--specials`: below protocol 31 a fifo or socket entry
     /// carries a device number too; from 31 on it never does.
     pub preserve_specials: bool,
-    /// [`CF_SAFE_FLIST`] was negotiated. Only then may a sender end a list
-    /// with a nonzero I/O error: `flist.c::send_file_list` writes the error
-    /// into the end marker only when `use_safe_inc_flist` is set, and the
-    /// receiver exits on that marker otherwise ("Invalid flist flag").
-    /// [`encode_file_list_terminator_with_io_error`] refuses without it.
-    /// The decoder reads the marker whatever this says: reading it is
-    /// harmless, only writing it to a peer that did not negotiate it
-    /// breaks the session.
+    /// [`CF_SAFE_FLIST`] was negotiated. A sender may end a list with a
+    /// nonzero I/O error only in a session with a safe file list:
+    /// `flist.c::send_file_list` writes the error into the end marker only
+    /// when `use_safe_inc_flist` is set, and the receiver exits on that
+    /// marker otherwise ("Invalid flist flag"). rsync sets it from this bit
+    /// or from protocol 31 on (`compat.c::setup_protocol`:
+    /// `(compat_flags & CF_SAFE_FLIST) || protocol_version >= 31`, the same
+    /// line in 3.1.3, 3.2.7 and 3.5.2), so
+    /// [`FileListDecodeOptions::has_safe_file_list`] reads both and
+    /// [`encode_file_list_terminator_with_io_error`] refuses only when
+    /// neither holds. The decoder reads the marker whatever this says:
+    /// reading it is harmless, only writing it to a peer without a safe
+    /// file list breaks the session.
     pub safe_file_list: bool,
     /// Refuse a path or a symlink target that is not UTF-8 as soon as the
     /// field is complete, with [`RealWireError::NonUtf8Name`]. The product
@@ -1639,6 +1655,13 @@ pub struct FileListDecodeOptions {
 }
 
 impl FileListDecodeOptions {
+    /// Whether the session has a safe file list, rsync's
+    /// `use_safe_inc_flist`: [`Self::safe_file_list`] or protocol 31 and
+    /// later.
+    pub fn has_safe_file_list(&self) -> bool {
+        self.safe_file_list || self.protocol >= 31
+    }
+
     /// Defaults tailored for the S8a frozen oracle capture: rsync 3.2.7
     /// with protocol 32, `--checksum` active, xxh128 negotiated,
     /// `CF_VARINT_FLIST_FLAGS` on, and the `-logD` of its flag string.
@@ -2104,12 +2127,9 @@ pub fn is_directory_mode(mode: u32) -> bool {
     (mode & S_IFMT) == S_IFDIR
 }
 
-/// Read `len` bytes from `buf[offset..]` and interpret them as UTF-8.
-/// Rsync guarantees ASCII for paths and owner/group names in the wild;
-/// accepting UTF-8 is a strict superset that tolerates the occasional
-/// non-ASCII filename without a silent replacement.
 /// [`FileListDecodeOptions::require_utf8_names`]: refuse a complete path or
-/// symlink target that is not UTF-8, at the field.
+/// symlink target that is not UTF-8, at the field. With the option off the
+/// bytes pass as rsync sent them.
 fn check_utf8_name(bytes: &[u8], options: &FileListDecodeOptions) -> Result<(), RealWireError> {
     if !options.require_utf8_names {
         return Ok(());
@@ -2121,6 +2141,8 @@ fn check_utf8_name(bytes: &[u8], options: &FileListDecodeOptions) -> Result<(), 
         })
 }
 
+/// Read `len` bytes from `buf[offset..]` and interpret them as UTF-8, for
+/// a field that is text on the wire (an owner or group name, an ACL name).
 fn read_utf8_slice(buf: &[u8], offset: usize, len: usize) -> Result<String, RealWireError> {
     let end = offset
         .checked_add(len)
@@ -3457,69 +3479,83 @@ pub fn resolve_xattr_datum_section(
 /// given the path.
 ///
 /// Zero flags are mapped the way rsync maps them (see the flags section
-/// below). A SAME_MODE / SAME_TIME / SAME_UID / SAME_GID flag whose value
-/// differs from `state` is a caller bug and panics: the peer would silently apply
-/// the previous entry's value, which is metadata loss. A `None` uid or gid
-/// under its SAME flag means "inherit" and passes. A hard-link follower
-/// (`XMIT_HLINKED` without `XMIT_HLINK_FIRST`) is a caller bug too and
-/// panics before any byte is written or `state` moves: its body on the wire
-/// is a `first_hlink_ndx`, which this codec does not write, and a full
-/// entry in its place would make the receiver read the file size as that
-/// index. Group leaders are full entries and encode. The entry then becomes
-/// the new `state`, exactly as on the decoding side.
-pub fn encode_file_list_entry(
+/// below). An entry that breaks a precondition of the wire is refused with
+/// a typed error, with nothing written and `state` unchanged:
+/// - a SAME_MODE / SAME_TIME / SAME_UID / SAME_GID / SAME_RDEV_MAJOR flag
+///   whose value differs from `state`, because the peer would silently apply
+///   the previous entry's value, which is metadata loss (a `None` uid or gid
+///   under its SAME flag means "inherit" and passes);
+/// - a hard-link follower (`XMIT_HLINKED` without `XMIT_HLINK_FIRST`): its
+///   body on the wire is a `first_hlink_ndx`, which this codec does not
+///   write, and a full entry in its place would make the receiver read the
+///   file size as that index (group leaders are full entries and encode);
+/// - a path or a symlink target at or past [`MAXPATHLEN`]
+///   ([`RealWireError::PathTooLong`]), a protocol below 30
+///   ([`RealWireError::FileListProtocolUnsupported`]), and a field the
+///   session does not put on the wire or a negotiated one that is missing
+///   ([`RealWireError::FileListEntryRejected`]).
+///
+/// Otherwise the entry becomes the new `state`, exactly as on the decoding
+/// side. [`encode_file_list_entry`] is the same encoder for entries whose
+/// preconditions the caller guarantees.
+pub fn try_encode_file_list_entry(
     entry: &FileListEntry,
     options: &FileListDecodeOptions,
     state: &mut FileListCodecState,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, RealWireError> {
     let mut out = Vec::with_capacity(64);
 
-    assert!(
-        options.protocol >= 30,
-        "the file-list codec supports protocol 30 and later, not {}",
-        options.protocol
-    );
-    assert!(
-        entry.path.len() < MAXPATHLEN,
-        "entry path of {} bytes reaches MAXPATHLEN {MAXPATHLEN}",
-        entry.path.len()
-    );
-    assert!(
+    if options.protocol < 30 {
+        return Err(RealWireError::FileListProtocolUnsupported {
+            protocol: options.protocol,
+        });
+    }
+    check_path_len("path", &entry.path)?;
+    if let Some(target) = entry.symlink_target.as_deref() {
+        check_path_len("symlink_target", target)?;
+    }
+    require(
         entry.flags & XMIT_HLINKED == 0 || entry.flags & XMIT_HLINK_FIRST != 0,
-        "entry {:?} is a hard-link follower (XMIT_HLINKED without XMIT_HLINK_FIRST): \
+        || {
+            format!(
+                "entry {:?} is a hard-link follower (XMIT_HLINKED without XMIT_HLINK_FIRST): \
          hard links are not supported in this version",
-        entry.path_lossy()
-    );
+                entry.path_lossy()
+            )
+        },
+    )?;
 
     if entry.flags & XMIT_SAME_MODE != 0 {
-        assert_eq!(
-            entry.mode,
-            state.mode,
-            "entry {:?} sets XMIT_SAME_MODE but its mode differs from the previous entry",
-            entry.path_lossy()
-        );
+        require(entry.mode == state.mode, || {
+            format!(
+                "entry {:?} sets XMIT_SAME_MODE but its mode differs from the previous entry",
+                entry.path_lossy()
+            )
+        })?;
     }
     if entry.flags & XMIT_SAME_TIME != 0 {
-        assert_eq!(
-            entry.mtime,
-            state.mtime,
-            "entry {:?} sets XMIT_SAME_TIME but its mtime differs from the previous entry",
-            entry.path_lossy()
-        );
+        require(entry.mtime == state.mtime, || {
+            format!(
+                "entry {:?} sets XMIT_SAME_TIME but its mtime differs from the previous entry",
+                entry.path_lossy()
+            )
+        })?;
     }
     if options.preserve_uid && entry.flags & XMIT_SAME_UID != 0 {
-        assert!(
-            entry.uid.is_none() || entry.uid == Some(state.uid),
-            "entry {:?} sets XMIT_SAME_UID but its uid differs from the previous entry",
-            entry.path_lossy()
-        );
+        require(entry.uid.is_none() || entry.uid == Some(state.uid), || {
+            format!(
+                "entry {:?} sets XMIT_SAME_UID but its uid differs from the previous entry",
+                entry.path_lossy()
+            )
+        })?;
     }
     if options.preserve_gid && entry.flags & XMIT_SAME_GID != 0 {
-        assert!(
-            entry.gid.is_none() || entry.gid == Some(state.gid),
-            "entry {:?} sets XMIT_SAME_GID but its gid differs from the previous entry",
-            entry.path_lossy()
-        );
+        require(entry.gid.is_none() || entry.gid == Some(state.gid), || {
+            format!(
+                "entry {:?} sets XMIT_SAME_GID but its gid differs from the previous entry",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // The name suffix decides XMIT_LONG_NAME, which goes out with the flags:
@@ -3572,12 +3608,12 @@ pub fn encode_file_list_entry(
         // trace, so it is a caller bug like the encoder's other asserts
         // (an assert, not a debug_assert: release builds must not ship the
         // truncation either).
-        assert!(
-            flags <= 0xFFFF,
-            "entry {:?} has flags {:#x}, wider than the classic two-byte encoding",
-            entry.path,
-            flags
-        );
+        require(flags <= 0xFFFF, || {
+            format!(
+                "entry {:?} has flags {:#x}, wider than the classic two-byte encoding",
+                entry.path, flags
+            )
+        })?;
         let mut xflags = flags;
         if xflags == 0 && !is_directory_mode(entry.mode) {
             xflags |= XMIT_TOP_DIR;
@@ -3633,11 +3669,9 @@ pub fn encode_file_list_entry(
         out.extend_from_slice(&encode_varint(id_on_wire(uid_value)));
         if (entry.flags & XMIT_USER_NAME_FOLLOWS) != 0 {
             let name = entry.uid_name.as_deref().unwrap_or("");
-            assert!(
-                name.len() <= u8::MAX as usize,
-                "uid_name length {} exceeds u8 wire encoding",
-                name.len()
-            );
+            require(name.len() <= u8::MAX as usize, || {
+                format!("uid_name length {} exceeds u8 wire encoding", name.len())
+            })?;
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
@@ -3649,11 +3683,9 @@ pub fn encode_file_list_entry(
         out.extend_from_slice(&encode_varint(id_on_wire(gid_value)));
         if (entry.flags & XMIT_GROUP_NAME_FOLLOWS) != 0 {
             let name = entry.gid_name.as_deref().unwrap_or("");
-            assert!(
-                name.len() <= u8::MAX as usize,
-                "gid_name length {} exceeds u8 wire encoding",
-                name.len()
-            );
+            require(name.len() <= u8::MAX as usize, || {
+                format!("gid_name length {} exceeds u8 wire encoding", name.len())
+            })?;
             out.push(name.len() as u8);
             out.extend_from_slice(name.as_bytes());
         }
@@ -3664,28 +3696,30 @@ pub fn encode_file_list_entry(
     // a missing one it does, is a caller bug: one would desynchronise the
     // peer, the other would give the device a number it never had.
     if carries_rdev(entry.mode, options) {
-        let rdev = entry.rdev.unwrap_or_else(|| {
-            panic!(
-                "device entry {:?} negotiated -D but carries no device number",
-                entry.path_lossy()
-            )
-        });
+        let rdev = entry
+            .rdev
+            .ok_or_else(|| RealWireError::FileListEntryRejected {
+                reason: format!(
+                    "device entry {:?} negotiated -D but carries no device number",
+                    entry.path_lossy()
+                ),
+            })?;
         if entry.flags & XMIT_SAME_RDEV_MAJOR != 0 {
-            assert_eq!(
-                rdev.major, state.rdev_major,
-                "entry {:?} sets XMIT_SAME_RDEV_MAJOR but its major differs from the previous device",
-                entry.path_lossy()
-            );
+            require(rdev.major == state.rdev_major, || {
+                format!("entry {:?} sets XMIT_SAME_RDEV_MAJOR but its major differs from the previous device",
+                entry.path_lossy())
+            })?;
         } else {
             out.extend_from_slice(&encode_varint(rdev.major as i32));
         }
         out.extend_from_slice(&encode_varint(rdev.minor as i32));
     } else {
-        assert!(
-            entry.rdev.is_none(),
-            "entry {:?} carries a device number the session does not put on the wire",
-            entry.path_lossy()
-        );
+        require(entry.rdev.is_none(), || {
+            format!(
+                "entry {:?} carries a device number the session does not put on the wire",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // --- 8.5 Symlink target (proto >= 30, `-l` and S_ISLNK(mode)) ----------
@@ -3693,19 +3727,15 @@ pub fn encode_file_list_entry(
     // bytes, only for symlink entries of a `-l` session.
     if options.preserve_links && is_symlink_mode(entry.mode) {
         let target = entry.symlink_target.as_deref().unwrap_or(b"");
-        assert!(
-            target.len() < MAXPATHLEN,
-            "symlink target of {} bytes reaches MAXPATHLEN {MAXPATHLEN}",
-            target.len()
-        );
         out.extend_from_slice(&encode_varint(target.len() as i32));
         out.extend_from_slice(target);
     } else {
-        assert!(
-            entry.symlink_target.is_none(),
-            "entry {:?} carries a symlink target the session does not put on the wire",
-            entry.path_lossy()
-        );
+        require(entry.symlink_target.is_none(), || {
+            format!(
+                "entry {:?} carries a symlink target the session does not put on the wire",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // --- 9. Checksum (always_checksum) ------------------------------------
@@ -3713,20 +3743,24 @@ pub fn encode_file_list_entry(
     // `flist.c::send_file_entry` sends the flist checksum only for
     // `S_ISREG(mode)`, never for a directory or a symlink.
     if options.always_checksum && options.csum_len > 0 && is_regular_mode(entry.mode) {
-        assert_eq!(
-            entry.checksum.len(),
-            options.csum_len,
-            "checksum length mismatch: entry has {} bytes, options.csum_len = {}",
-            entry.checksum.len(),
-            options.csum_len
-        );
+        require(entry.checksum.len() == options.csum_len, || {
+            format!(
+                "checksum length mismatch: entry has {} bytes, options.csum_len = {}",
+                entry.checksum.len(),
+                options.csum_len
+            )
+        })?;
         out.extend_from_slice(&entry.checksum);
     } else {
-        assert!(
+        require(
             entry.checksum.is_empty() || !options.always_checksum,
-            "non-regular entry {:?} carries a checksum that rsync never puts on the wire",
-            entry.path_lossy()
-        );
+            || {
+                format!(
+                    "non-regular entry {:?} carries a checksum that rsync never puts on the wire",
+                    entry.path_lossy()
+                )
+            },
+        )?;
     }
 
     // --- 9.5 ACL (`-A` negotiated, skipped on symlinks) -------------------
@@ -3737,41 +3771,50 @@ pub fn encode_file_list_entry(
     // Symlinks emit zero ACL bytes even when the session negotiated `-A`.
     if options.preserve_acls {
         if is_symlink_mode(entry.mode) {
-            assert!(
-                entry.acls.is_none(),
-                "symlink entry {:?} carries ACL bytes, which rsync never puts on the wire",
-                entry.path_lossy()
-            );
-        } else {
-            let acls = entry.acls.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "entry {:?} negotiated -A but carries no access ACL",
+            require(entry.acls.is_none(), || {
+                format!(
+                    "symlink entry {:?} carries ACL bytes, which rsync never puts on the wire",
                     entry.path_lossy()
                 )
-            });
+            })?;
+        } else {
+            let acls = entry
+                .acls
+                .as_ref()
+                .ok_or_else(|| RealWireError::FileListEntryRejected {
+                    reason: format!(
+                        "entry {:?} negotiated -A but carries no access ACL",
+                        entry.path_lossy()
+                    ),
+                })?;
             encode_acl_wire(&acls.access, &mut out);
             if is_directory_mode(entry.mode) {
-                let default = acls.default.as_ref().unwrap_or_else(|| {
-                    panic!(
-                        "directory entry {:?} negotiated -A but carries no default ACL",
-                        entry.path_lossy()
-                    )
-                });
+                let default =
+                    acls.default
+                        .as_ref()
+                        .ok_or_else(|| RealWireError::FileListEntryRejected {
+                            reason: format!(
+                                "directory entry {:?} negotiated -A but carries no default ACL",
+                                entry.path_lossy()
+                            ),
+                        })?;
                 encode_acl_wire(default, &mut out);
             } else {
-                assert!(
-                    acls.default.is_none(),
-                    "non-directory entry {:?} carries a default ACL that rsync would not send",
-                    entry.path_lossy()
-                );
+                require(acls.default.is_none(), || {
+                    format!(
+                        "non-directory entry {:?} carries a default ACL that rsync would not send",
+                        entry.path_lossy()
+                    )
+                })?;
             }
         }
     } else {
-        assert!(
-            entry.acls.is_none(),
-            "entry {:?} carries ACL data but the session did not negotiate -A",
-            entry.path_lossy()
-        );
+        require(entry.acls.is_none(), || {
+            format!(
+                "entry {:?} carries ACL data but the session did not negotiate -A",
+                entry.path_lossy()
+            )
+        })?;
     }
 
     // --- 10. Xattr blob (`-X` negotiated) ---------------------------------
@@ -3787,16 +3830,53 @@ pub fn encode_file_list_entry(
         // negotiated `-X`; dropping it quietly would lose metadata the
         // caller explicitly attached. Both are wrong, so the mismatch is
         // a caller bug and says so.
-        assert!(
-            entry.xattrs.is_none(),
-            "entry {:?} carries {} xattr(s) but the session did not negotiate -X",
-            entry.path_lossy(),
-            entry.xattrs.as_ref().map_or(0, Vec::len)
-        );
+        require(entry.xattrs.is_none(), || {
+            format!(
+                "entry {:?} carries {} xattr(s) but the session did not negotiate -X",
+                entry.path_lossy(),
+                entry.xattrs.as_ref().map_or(0, Vec::len)
+            )
+        })?;
     }
 
     state.advance(entry, options);
-    out
+    Ok(out)
+}
+
+/// [`try_encode_file_list_entry`] for an entry whose preconditions the
+/// caller guarantees (a fixture, an oracle re-encode): a broken
+/// precondition is a bug in the caller and panics with the refusal.
+/// Code that encodes an entry it did not build itself, such as the
+/// driver's upload of a caller's entry, uses the fallible form.
+pub fn encode_file_list_entry(
+    entry: &FileListEntry,
+    options: &FileListDecodeOptions,
+    state: &mut FileListCodecState,
+) -> Vec<u8> {
+    try_encode_file_list_entry(entry, options, state).unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// `Ok` when `holds`, otherwise the encoder's refusal of the entry, with
+/// the reason built only on that path.
+fn require(holds: bool, reason: impl FnOnce() -> String) -> Result<(), RealWireError> {
+    if holds {
+        Ok(())
+    } else {
+        Err(RealWireError::FileListEntryRejected { reason: reason() })
+    }
+}
+
+/// Refuse a name field at or past [`MAXPATHLEN`], with the error the
+/// decoder gives for the same field.
+fn check_path_len(field: &'static str, bytes: &[u8]) -> Result<(), RealWireError> {
+    if bytes.len() >= MAXPATHLEN {
+        return Err(RealWireError::PathTooLong {
+            field,
+            declared: bytes.len(),
+            max: MAXPATHLEN - 1,
+        });
+    }
+    Ok(())
 }
 
 /// Encode the end-of-list marker of a list that met no I/O error: `00 00`
@@ -3818,8 +3898,8 @@ pub fn encode_file_list_terminator(options: &FileListDecodeOptions) -> Vec<u8> {
 /// | varint | not 0 | `varint(0) varint(io_error)` |
 /// | classic | not 0 | `04 10 varint(io_error)` (`XMIT_EXTENDED_FLAGS \| XMIT_IO_ERROR_ENDLIST`) |
 ///
-/// A nonzero error needs [`FileListDecodeOptions::safe_file_list`]: without
-/// it stock rsync writes the plain marker and rejects the extended one, so
+/// A nonzero error needs [`FileListDecodeOptions::has_safe_file_list`]:
+/// without it stock rsync writes the plain marker and rejects the extended one, so
 /// the error is refused here with
 /// [`RealWireError::FileListIoErrorUnsupported`] instead of being written
 /// to a peer that cannot read it or silently dropped.
@@ -3830,7 +3910,7 @@ pub fn encode_file_list_terminator_with_io_error(
     if io_error == 0 {
         return Ok(encode_file_list_terminator(options));
     }
-    if !options.safe_file_list {
+    if !options.has_safe_file_list() {
         return Err(RealWireError::FileListIoErrorUnsupported { io_error });
     }
     let mut out = if options.xfer_flags_as_varint {
@@ -4039,20 +4119,49 @@ pub(crate) fn incomplete_entry_needs(err: &RealWireError, buffered: usize) -> us
     bound.max(buffered + 1)
 }
 
-/// Longest end-of-list marker: the flags (one varint byte, or the classic
-/// two-byte short `XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`), then the
-/// I/O error as a varint of at most five bytes.
-const MAX_FILE_LIST_TERMINATOR_BYTES: usize = 2 + 5;
+/// Longest varint [`decode_varint`] accepts: a marker byte and four more.
+const MAX_VARINT_BYTES: usize = 1 + 4;
+
+/// Longest end-of-list marker the decoder accepts: the flags, then the I/O
+/// error as a varint. Varint flags are a varint zero, which `read_varint`
+/// accepts in any width up to five bytes (`80 00` is zero as well as
+/// `00`); classic flags are the two-byte short
+/// `XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`.
+fn max_file_list_terminator_bytes(options: &FileListDecodeOptions) -> usize {
+    let flags = if options.xfer_flags_as_varint {
+        MAX_VARINT_BYTES
+    } else {
+        2
+    };
+    flags + MAX_VARINT_BYTES
+}
 
 /// Whether `buf`, an incomplete start of the next item, can still be an
-/// end-of-list marker. A classic marker without an I/O error is the single
-/// byte `00`, never incomplete; with one it starts `04 10`.
+/// end-of-list marker, by the same rules the decoder ends a list with.
+/// With varint flags that is any prefix of a varint zero: `00`, or a marker
+/// byte whose value bits are zero followed by zero bytes, then the I/O
+/// error. A classic marker without an I/O error is the single byte `00`,
+/// never incomplete; with one it starts `04 10`.
 fn may_be_file_list_terminator(buf: &[u8], options: &FileListDecodeOptions) -> bool {
-    if buf.len() > MAX_FILE_LIST_TERMINATOR_BYTES {
+    if buf.len() > max_file_list_terminator_bytes(options) {
         return false;
     }
     if options.xfer_flags_as_varint {
-        return buf.first().is_none_or(|&b| b == 0);
+        let Some(&first) = buf.first() else {
+            return true;
+        };
+        let extra = INT_BYTE_EXTRA[(first / 4) as usize] as usize;
+        if extra > 4 {
+            return false;
+        }
+        // The first byte's value bits below its marker run; with four
+        // extra bytes `decode_varint` drops them, so any value passes.
+        let value_bits = match extra {
+            0 => first,
+            4 => 0,
+            _ => first & ((1u8 << (8 - extra)) - 1),
+        };
+        return value_bits == 0 && buf.iter().skip(1).take(extra).all(|&b| b == 0);
     }
     let marker = (XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST).to_le_bytes();
     buf.iter().take(2).zip(marker.iter()).all(|(a, b)| a == b)
@@ -4181,7 +4290,8 @@ impl FileListStreamDecoder {
     /// the same refusal.
     fn check_incomplete_needs(&self, needs: usize) -> Result<(), RealWireError> {
         let ceiling = if may_be_file_list_terminator(&self.pending[self.start..], &self.options) {
-            self.max_entry_bytes.max(MAX_FILE_LIST_TERMINATOR_BYTES)
+            self.max_entry_bytes
+                .max(max_file_list_terminator_bytes(&self.options))
         } else {
             self.max_entry_bytes
         };

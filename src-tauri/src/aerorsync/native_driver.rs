@@ -64,16 +64,16 @@ use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
     decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
     decode_sum_head, decode_summary_frame, decode_varint, encode_client_negotiated_strings,
-    encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_entry,
-    encode_file_list_terminator, encode_item_flags, encode_ndx, encode_protocol_version,
-    encode_sum_block, encode_sum_head, encode_summary_frame, encode_xattr_datum_section,
-    is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralDecoder,
-    DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
-    DeltaStreamReport, DeltaStreamState, FileListCodecState, FileListDecodeOptions,
-    FileListDecodeOutcome, FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState,
-    PreambleCompression, RealWireError, SumBlock, SumHead, SummaryFrame, ZstdLiteralStreamEncoder,
-    ZstdSessionDecoder, CF_SAFE_FLIST, CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAXPATHLEN,
-    MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF, TOKEN_END_FLAG,
+    encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_terminator,
+    encode_item_flags, encode_ndx, encode_protocol_version, encode_sum_block, encode_sum_head,
+    encode_summary_frame, encode_xattr_datum_section, is_symlink_mode, resolve_xattr_datum_section,
+    try_encode_file_list_entry, ClientPreamble, DeflateLiteralDecoder, DeflateLiteralStreamEncoder,
+    DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar, DeltaStreamReport, DeltaStreamState,
+    FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry, MuxHeader,
+    MuxPoll, MuxStreamReader, MuxTag, NdxState, PreambleCompression, RealWireError, SumBlock,
+    SumHead, SummaryFrame, ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_SAFE_FLIST,
+    CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF,
+    TOKEN_END_FLAG,
 };
 use crate::aerorsync::remote_command::{
     always_checksum_from_args, metadata_flags_from_args, preamble_compression_from_args,
@@ -2673,23 +2673,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         entry: &FileListEntry,
     ) -> Result<(), AerorsyncError> {
         self.phase = AerorsyncSessionPhase::FileListSending;
-        // The encoder asserts rsync's `MAXPATHLEN` on both fields; a
-        // caller-built entry past it is refused here, as a typed error,
-        // before anything is written.
-        for (field, bytes) in std::iter::once(("path", &entry.path))
-            .chain(entry.symlink_target.iter().map(|t| ("symlink_target", t)))
-        {
-            if bytes.len() >= MAXPATHLEN {
-                return Err(map_realwire_error(
-                    RealWireError::PathTooLong {
-                        field,
-                        declared: bytes.len(),
-                        max: MAXPATHLEN - 1,
-                    },
-                    "file list entry",
-                ));
-            }
-        }
         let opts = self.build_flist_options(entry.checksum.len());
         // B.2: coalesce entry + terminator + NDX_FLIST_EOF into a single
         // MSG_DATA frame. The frozen oracle's first MSG_DATA payload is
@@ -2697,7 +2680,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // 16 B + terminator 2 B + NDX_FLIST_EOF marker 2 B). Split
         // frames break stock rsync's expectation that the whole flist
         // arrives before the sender starts waiting on the receiver.
-        let mut payload = encode_file_list_entry(entry, &opts, &mut FileListCodecState::new());
+        // The entry is the caller's: one that breaks a precondition of the
+        // wire (a name at `MAXPATHLEN`, a hard-link follower, a SAME flag
+        // the first entry cannot inherit, a field the session does not
+        // carry) is refused here, as a typed error, before anything of the
+        // list is written. This is the one send boundary of the regular,
+        // streaming and symlink uploads.
+        let mut payload = try_encode_file_list_entry(entry, &opts, &mut FileListCodecState::new())
+            .map_err(|e| map_realwire_error(e, "file list entry"))?;
         payload.extend_from_slice(&encode_file_list_terminator(&opts));
         payload.extend_from_slice(&encode_ndx(NDX_FLIST_EOF, &mut self.outbound_ndx_state));
         self.write_data_frame(&payload).await?;
@@ -5174,7 +5164,8 @@ mod tests {
     };
     use crate::aerorsync::real_wire::{
         decode_client_preamble, decode_delta_stream, encode_client_preamble,
-        encode_server_preamble, reassemble_msg_data, ClientPreamble, ServerPreamble,
+        encode_file_list_entry, encode_server_preamble, reassemble_msg_data, ClientPreamble,
+        ServerPreamble, MAXPATHLEN,
     };
 
     /// Mock adapter used by A2.2/A2.3 tests. Returns a configurable
@@ -8283,7 +8274,7 @@ mod tests {
         }
     }
 
-    /// CodeRabbit on #1645 (a5a42577e): the encoder asserts rsync's
+    /// CodeRabbit on #1645 (a5a42577e): the encoder holds rsync's
     /// `MAXPATHLEN` on a path and on a symlink target, and an upload entry
     /// is built by the caller. One at the limit is refused with a typed
     /// error before anything of it is written; one byte shorter is sent.
@@ -8340,6 +8331,94 @@ mod tests {
                 } else {
                     assert!(sent, "{case}: not sent ({err:?})");
                 }
+            }
+        }
+    }
+
+    /// CodeRabbit on #1645 (8d80d4001): an upload entry is the caller's, and
+    /// one that breaks a precondition of the wire panicked in the encoder,
+    /// past the driver's `Err` path. A hard-link follower (`XMIT_HLINKED`
+    /// without `XMIT_HLINK_FIRST`) and a first entry that inherits a mode
+    /// (`XMIT_SAME_MODE` over the zeroed start state) are now refused as
+    /// `InvalidFrame` with nothing of the entry written, on the regular,
+    /// streaming and symlink uploads; the same entry without the flag is
+    /// sent on each.
+    #[tokio::test]
+    async fn driver_upload_refuses_an_entry_the_encoder_cannot_write() {
+        use crate::aerorsync::real_wire::{XMIT_HLINKED, XMIT_SAME_MODE};
+        let regular = FileListEntry {
+            path: b"victim.bin".to_vec(),
+            ..sample_file_list_entry("unused")
+        };
+        let symlink = FileListEntry {
+            path: b"victim.lnk".to_vec(),
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(b"target".to_vec()),
+            ..sample_file_list_entry("unused")
+        };
+        let cases = [
+            ("valid", 0, ""),
+            ("hard-link follower", XMIT_HLINKED, "hard-link follower"),
+            ("inherited mode", XMIT_SAME_MODE, "XMIT_SAME_MODE"),
+        ];
+        for upload in ["regular", "streaming", "symlink"] {
+            let base = if upload == "symlink" {
+                &symlink
+            } else {
+                &regular
+            };
+            for (case, extra_flags, named) in cases {
+                let entry = FileListEntry {
+                    flags: base.flags | extra_flags,
+                    ..base.clone()
+                };
+                let transport = mock_transport_with_raw_inbound(canonical_server_preamble_bytes());
+                let outbound = transport.last_raw_outbound.clone();
+                let mut d = make_driver(transport);
+                let mut sink = CollectingSink::default();
+                let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+                let adapter = MockSigAdapter::default();
+                let result = match upload {
+                    "regular" => d.drive_upload(spec, entry, &[], &adapter, &mut sink).await,
+                    "streaming" => {
+                        d.drive_upload_through_delta_streaming(
+                            spec,
+                            entry,
+                            tokio::io::empty(),
+                            0,
+                            &adapter,
+                            &mut sink,
+                        )
+                        .await
+                    }
+                    _ => d.drive_upload_symlink(spec, entry, &mut sink).await,
+                };
+                let written = outbound
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("raw stream opened")
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let sent = written
+                    .windows(base.path.len())
+                    .any(|w| w == base.path.as_slice());
+                let label = format!("{upload} upload, {case}");
+                if extra_flags == 0 {
+                    assert!(sent, "{label}: not sent ({result:?})");
+                    continue;
+                }
+                let err = result.expect_err(&label);
+                assert_eq!(
+                    err.kind,
+                    AerorsyncErrorKind::InvalidFrame,
+                    "{label}: {err:?}"
+                );
+                assert!(err.detail.contains(named), "{label}: {err:?}");
+                assert!(!sent, "{label}: written to the stream");
+                assert!(!d.committed(), "{label}");
             }
         }
     }

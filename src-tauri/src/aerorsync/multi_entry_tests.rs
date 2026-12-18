@@ -2176,11 +2176,13 @@ fn b1_an_entry_that_cannot_fit_the_ceiling_is_refused_before_it_completes() {
 
 /// The early refusal reads a lower bound on the entry's length from the
 /// fields seen so far, and a bound that overshot would refuse a legal
-/// entry. An entry exactly as long as the ceiling decodes however it is
-/// split, one byte at a time included: a small regular file, and the
-/// largest legal entry ([`largest_legal_entry`]).
+/// entry. An entry exactly as long as the ceiling decodes when fed in
+/// chunks of 1, 7 and 4096 bytes and whole: a small regular file, and the
+/// largest legal entry ([`largest_legal_entry`]). One byte at a time
+/// reaches every buffered length, so a bound that overshot at any of them
+/// fails here.
 #[test]
-fn b1_an_entry_exactly_at_the_ceiling_decodes_at_every_split() {
+fn b1_an_entry_exactly_at_the_ceiling_decodes_in_selected_chunk_sizes() {
     let (large, large_opts) = largest_legal_entry();
     let cases = [
         (
@@ -2286,44 +2288,110 @@ fn b1_a_required_utf8_name_is_refused_at_the_field() {
     }
 }
 
-/// CodeRabbit on a5a42577e: rsync writes a nonzero I/O error into the end
-/// marker only in a session that negotiated CF_SAFE_FLIST, and a receiver
-/// without it exits on the extended marker. The encoder refuses the error
-/// there instead of writing it; with CF_SAFE_FLIST it round-trips, and a
-/// list without an error ends the same way in both.
+/// CodeRabbit on a5a42577e and 8d80d4001: rsync writes a nonzero I/O error
+/// into the end marker only in a session with a safe file list, which it
+/// sets from CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
+/// `compat.c`), and a receiver without one exits on the extended marker. The
+/// encoder refuses the error only at protocol 30 without the bit; at
+/// protocol 31 with the bit clear it round-trips in both flag encodings. A
+/// list without an error ends the same way in every case.
 #[test]
 fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
-    for varint in [true, false] {
-        for safe in [true, false] {
-            let mut opts = options(false, false);
-            opts.xfer_flags_as_varint = varint;
-            opts.safe_file_list = safe;
-            let case = format!("varint {varint}, safe list {safe}");
-            assert_eq!(
-                encode_file_list_terminator_with_io_error(&opts, 0),
-                Ok(encode_file_list_terminator(&opts)),
-                "{case}"
-            );
-            let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
-            if safe {
-                let marker = with_error.expect("a safe list carries the error");
-                let decoded =
-                    decode_file_list_entry(&marker, &opts, &mut FileListCodecState::new());
+    for protocol in [30, 31] {
+        for varint in [true, false] {
+            for bit in [true, false] {
+                let mut opts = options(false, false);
+                opts.protocol = protocol;
+                opts.xfer_flags_as_varint = varint;
+                opts.safe_file_list = bit;
+                let case = format!("protocol {protocol}, varint {varint}, CF_SAFE_FLIST {bit}");
                 assert_eq!(
-                    decoded,
-                    Ok((
-                        FileListDecodeOutcome::EndOfList { io_error: 23 },
-                        marker.len()
-                    )),
+                    encode_file_list_terminator_with_io_error(&opts, 0),
+                    Ok(encode_file_list_terminator(&opts)),
                     "{case}"
                 );
-            } else {
-                assert_eq!(
-                    with_error,
-                    Err(RealWireError::FileListIoErrorUnsupported { io_error: 23 }),
-                    "{case}"
-                );
+                let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
+                if bit || protocol >= 31 {
+                    let marker = with_error
+                        .unwrap_or_else(|e| panic!("{case}: a safe list carries the error: {e}"));
+                    let decoded =
+                        decode_file_list_entry(&marker, &opts, &mut FileListCodecState::new());
+                    assert_eq!(
+                        decoded,
+                        Ok((
+                            FileListDecodeOutcome::EndOfList { io_error: 23 },
+                            marker.len()
+                        )),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(
+                        with_error,
+                        Err(RealWireError::FileListIoErrorUnsupported { io_error: 23 }),
+                        "{case}"
+                    );
+                }
             }
         }
     }
+}
+
+/// CodeRabbit on 8d80d4001: `read_varint` reads `80 00` as zero just as it
+/// reads `00`, so with varint flags `80 00 00` ends a list. The check that
+/// refuses an entry which cannot fit the ceiling must see every prefix of
+/// such a marker as a possible end, or the same bytes end the list when fed
+/// whole and are refused when `80` arrives alone. Each zero width ends the
+/// list fed whole and fed in every chunk size under a one-byte ceiling,
+/// the canonical `00 00` included; a first byte with a value bit set is
+/// not a marker and is still refused at once.
+#[test]
+fn b1_an_end_marker_ends_the_list_whole_or_split() {
+    let opts = options(false, false);
+    assert!(opts.xfer_flags_as_varint);
+    let markers: [&[u8]; 5] = [
+        &[0x00, 0x00],
+        &[0x80, 0x00, 0x00],
+        &[0xC0, 0x00, 0x00, 0x00],
+        &[0xE0, 0x00, 0x00, 0x00, 0x00],
+        &[0xF7, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ];
+    for marker in markers {
+        assert_eq!(
+            decode_file_list_entry(marker, &opts, &mut FileListCodecState::new()),
+            Ok((
+                FileListDecodeOutcome::EndOfList { io_error: 0 },
+                marker.len()
+            )),
+            "marker {marker:02x?} whole"
+        );
+        for chunk in 1..=marker.len() {
+            let mut decoder = FileListStreamDecoder::new(opts, FileListCodecState::new(), 1)
+                .with_max_entry_bytes(1);
+            let mut end = None;
+            for piece in marker.chunks(chunk) {
+                decoder.feed(piece);
+                let outcome = decoder
+                    .next_outcome()
+                    .unwrap_or_else(|e| panic!("marker {marker:02x?}, chunk {chunk}: {e}"));
+                if outcome.is_some() {
+                    end = outcome;
+                }
+            }
+            assert_eq!(
+                end,
+                Some(FileListDecodeOutcome::EndOfList { io_error: 0 }),
+                "marker {marker:02x?}, chunk {chunk}"
+            );
+        }
+    }
+    let mut decoder =
+        FileListStreamDecoder::new(opts, FileListCodecState::new(), 1).with_max_entry_bytes(1);
+    decoder.feed(&[0x81]);
+    assert_eq!(
+        decoder.next_outcome(),
+        Err(RealWireError::FileListEntryTooLarge {
+            limit: 1,
+            buffered: 1
+        })
+    );
 }

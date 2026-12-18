@@ -597,12 +597,15 @@ where
     {
         let target_os = fs::read_link(local_path).await.map_err(TransferError::Io)?;
         let Some(target) = target_os.to_str().map(str::to_owned) else {
-            // The proto-31 flist codec transports the target as UTF-8;
-            // a non-UTF-8 target cannot round-trip, and degrading to the
-            // classic path would materialise the target content instead.
+            // The file-list codec carries a target as raw bytes, but
+            // AeroFTP uploads and creates links from UTF-8 targets only
+            // (the download side refuses the same names, see
+            // `create_symlink_atomic`). The refusal is a product policy,
+            // and it stays hard: degrading to the classic path would
+            // materialise the target's content instead of the link.
             return Err(TransferError::Hard {
                 detail: format!(
-                    "symlink target of {} is not valid UTF-8; cannot transport it on the wire",
+                    "symlink target of {} is not valid UTF-8; AeroFTP uploads symlinks with UTF-8 targets only",
                     local_path.display()
                 ),
             });
@@ -3527,6 +3530,50 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #1645 (8d80d4001): the driver refuses a non-UTF-8 target
+    /// before commit, so its tests never reach this branch. Fed directly, a
+    /// nonempty non-UTF-8 target is refused with the UTF-8 error, and an
+    /// existing destination is left as it was with no temporary beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn create_symlink_atomic_refuses_a_non_utf8_target_and_keeps_the_destination() {
+        let dir = fresh_tempdir();
+        let dest = dir.path().join("keep-me.lnk");
+        std::fs::write(&dest, b"existing content").unwrap();
+        let entry = crate::aerorsync::real_wire::FileListEntry {
+            flags: 1 << 13,
+            path: b"keep-me.lnk".to_vec(),
+            size: 6,
+            mtime: 0,
+            mtime_nsec: Some(0),
+            mode: 0o120_777,
+            uid: None,
+            uid_name: None,
+            gid: None,
+            gid_name: None,
+            checksum: vec![],
+            symlink_target: Some(b"\xff\xfe-tgt".to_vec()),
+            rdev: None,
+            xattrs: None,
+            acls: None,
+        };
+        let err = create_symlink_atomic(&entry, &dest, "/remote/keep-me.lnk")
+            .await
+            .unwrap_err();
+        let TransferError::Hard { detail } = &err else {
+            panic!("a non-UTF-8 target must be a hard refusal, got {err:?}");
+        };
+        assert!(detail.contains("not UTF-8"), "{detail}");
+        let meta = std::fs::symlink_metadata(&dest).unwrap();
+        assert!(meta.file_type().is_file(), "destination replaced");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"existing content");
+        assert_eq!(
+            temporaries_of(&dest),
+            Vec::<std::ffi::OsString>::new(),
+            "no temp may be left behind on refusal"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn create_symlink_atomic_replaces_existing_file_and_leaves_no_temp() {
@@ -3849,9 +3896,12 @@ mod tests {
         )
         .await
         .unwrap_err();
+        let TransferError::Hard { detail } = &err else {
+            panic!("non-UTF-8 target must fail closed, got {err:?}");
+        };
         assert!(
-            matches!(err, TransferError::Hard { .. }),
-            "non-UTF-8 target must fail closed, got {err:?}"
+            detail.contains("AeroFTP uploads symlinks with UTF-8 targets only"),
+            "the refusal names the product policy, not the wire: {detail}"
         );
     }
 
