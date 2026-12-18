@@ -23,15 +23,15 @@ use crate::aerorsync::real_wire::{
     decode_file_list_entry, decode_id_list, decode_ndx, decode_varint, encode_file_list_entry,
     encode_file_list_terminator, encode_file_list_terminator_with_io_error, encode_id_list,
     encode_varint, encode_varlong, incomplete_entry_needs, is_directory_mode, is_incomplete_entry,
-    reassemble_msg_data, take_parse_work, AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls,
-    FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry,
-    FileListStreamDecoder, IdNameList, MuxPoll, MuxStreamReader, NdxState, Rdev, RealWireError,
-    RsyncAcl, XattrPair, XattrWireEntry, CF_SAFE_FLIST, MAXPATHLEN, MAX_ACL_NAMED_ENTRIES,
-    MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM, MAX_XATTR_NAME_LEN,
-    MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS, XMIT_GROUP_NAME_FOLLOWS,
-    XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_LONG_NAME, XMIT_MOD_NSEC, XMIT_SAME_GID, XMIT_SAME_MODE,
-    XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME, XMIT_SAME_UID, XMIT_TOP_DIR,
-    XMIT_USER_NAME_FOLLOWS,
+    reassemble_msg_data, take_parse_work, try_encode_file_list_entry, AclNamedEntry, AclPrincipal,
+    AclWireEntry, FileListAcls, FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome,
+    FileListEntry, FileListStreamDecoder, IdNameList, MuxPoll, MuxStreamReader, NdxState, Rdev,
+    RealWireError, RsyncAcl, XattrPair, XattrWireEntry, CF_SAFE_FLIST, MAXPATHLEN,
+    MAX_ACL_NAMED_ENTRIES, MAX_ACL_NAME_LEN, MAX_FILE_LIST_ENTRY_BYTES, MAX_FULL_DATUM,
+    MAX_XATTR_NAME_LEN, MAX_XATTR_PAIRS, NDX_FLIST_EOF, NDX_FLIST_OFFSET, XMIT_EXTENDED_FLAGS,
+    XMIT_GROUP_NAME_FOLLOWS, XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_LONG_NAME, XMIT_MOD_NSEC,
+    XMIT_SAME_GID, XMIT_SAME_MODE, XMIT_SAME_NAME, XMIT_SAME_RDEV_MAJOR, XMIT_SAME_TIME,
+    XMIT_SAME_UID, XMIT_TOP_DIR, XMIT_USER_NAME_FOLLOWS,
 };
 use crate::aerorsync::session_state::{
     AclTable, SessionTable, SessionTableError, SessionTables, MAX_SESSION_ACLS,
@@ -500,12 +500,12 @@ fn check_point2(run: &str, owner: &str) {
     let (gids, gid_len) = decode_id_list(&app[gid_at..], true).expect("gid list");
     assert_eq!(gids, expected, "{run}: gid list");
     assert_eq!(
-        encode_id_list(&uids, true),
+        encode_id_list(&uids, true).expect("uid list encodes"),
         app[list.end..gid_at],
         "{run}: uid list re-encodes"
     );
     assert_eq!(
-        encode_id_list(&gids, true),
+        encode_id_list(&gids, true).expect("gid list encodes"),
         app[gid_at..gid_at + gid_len],
         "{run}: gid list re-encodes"
     );
@@ -895,7 +895,7 @@ fn b1_constructed_entries_round_trip_in_both_flag_encodings() {
 /// A directory never carries the `-c` checksum; handing one to the
 /// encoder would silently drop it, so it panics instead.
 #[test]
-#[should_panic(expected = "carries a checksum that rsync never puts on the wire")]
+#[should_panic(expected = "carries a checksum the session does not put on the wire")]
 fn b1_encoder_refuses_a_checksum_on_a_directory() {
     let entry = FileListEntry {
         checksum: vec![0; 16],
@@ -1715,7 +1715,7 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
         ],
         id0_name: None,
     };
-    let bytes = encode_id_list(&list, false);
+    let bytes = encode_id_list(&list, false).expect("list encodes");
     let mut expected = encode_varint(i32::MIN);
     expected.extend_from_slice(&[3, b'b', b'i', b'g']);
     expected.extend_from_slice(&encode_varint(-1));
@@ -1740,58 +1740,82 @@ fn b1_ids_at_or_above_2_pow_31_cross_the_wire_unsigned() {
     assert_eq!(dec, enc);
 }
 
-/// CodeRabbit CLI on #1645: an entry with `-o` and no uid sends 0, and 0 is
-/// what the next entry inherits; the encoder used to keep the uid before it,
-/// so a later XMIT_SAME_UID entry carrying that uid passed its check while
-/// the peer inherited 0. Both ends now hold the same state after every
-/// entry. Same for the gid.
+/// CodeRabbit CLI on #1645: an entry with `-o` and no uid used to send 0
+/// while the encoder kept the uid before it, so the two ends inherited
+/// different ids. Independent review of #1646: a missing uid or gid now goes
+/// out as nothing at all, never as 0 (root): the entry is refused before a
+/// byte is written, both ends keep the state they had, and a later
+/// XMIT_SAME_UID / XMIT_SAME_GID entry inherits the id the peer saw last.
 #[test]
-fn b1_an_explicit_missing_id_is_the_one_inherited_next() {
+fn b1_an_explicit_missing_id_is_refused_and_the_previous_one_is_inherited() {
     let opts = options(true, false);
-    let entries = [
-        FileListEntry {
-            path: b"a".to_vec(),
-            uid: Some(1000),
-            gid: Some(1000),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
-        },
-        FileListEntry {
-            path: b"b".to_vec(),
-            ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
-        },
-        FileListEntry {
-            path: b"c".to_vec(),
-            ..regular_entry(
-                FILE_MODE,
-                MTIME,
-                XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
-            )
-        },
-    ];
+    let first = FileListEntry {
+        path: b"a".to_vec(),
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(FILE_MODE, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     let mut enc = FileListCodecState::new();
     let mut dec = FileListCodecState::new();
+    let mut wire = encode_file_list_entry(&first, &opts, &mut enc);
+    let (_, consumed) = decode_file_list_entry(&wire, &opts, &mut dec).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(
+        dec, enc,
+        "both ends hold the same state after the first entry"
+    );
+    let mut dec = FileListCodecState::new();
+    for (id, missing) in [
+        (
+            "uid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                gid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+        (
+            "gid",
+            FileListEntry {
+                path: b"b".to_vec(),
+                uid: Some(1000),
+                ..regular_entry(FILE_MODE, MTIME, XMIT_SAME_MODE | XMIT_SAME_TIME)
+            },
+        ),
+    ] {
+        let before = enc.clone();
+        match try_encode_file_list_entry(&missing, &opts, &mut enc) {
+            Err(RealWireError::FileListEntryRejected { reason }) => assert!(
+                reason.contains(&format!("carries no {id},")),
+                "{id}: {reason}"
+            ),
+            other => panic!("{id}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(enc, before, "{id}: state moved on a refused entry");
+    }
+    let same = FileListEntry {
+        path: b"c".to_vec(),
+        ..regular_entry(
+            FILE_MODE,
+            MTIME,
+            XMIT_SAME_MODE | XMIT_SAME_TIME | XMIT_SAME_UID | XMIT_SAME_GID,
+        )
+    };
+    wire.extend(encode_file_list_entry(&same, &opts, &mut enc));
     let mut inherited = Vec::new();
-    for entry in &entries {
-        let bytes = encode_file_list_entry(entry, &opts, &mut enc);
-        let (outcome, _) = decode_file_list_entry(&bytes, &opts, &mut dec).unwrap();
+    let mut at = 0;
+    while at < wire.len() {
+        let (outcome, consumed) = decode_file_list_entry(&wire[at..], &opts, &mut dec).unwrap();
+        at += consumed;
         let FileListDecodeOutcome::Entry(decoded) = outcome else {
             panic!("an entry");
         };
         inherited.push((decoded.uid, decoded.gid));
-        assert_eq!(
-            dec,
-            enc,
-            "{:?}: both ends hold the same state",
-            entry.path_lossy()
-        );
     }
+    assert_eq!(dec, enc, "both ends hold the same state");
     assert_eq!(
         inherited,
-        vec![
-            (Some(1000), Some(1000)),
-            (Some(0), Some(0)),
-            (Some(0), Some(0))
-        ]
+        vec![(Some(1000), Some(1000)), (Some(1000), Some(1000))]
     );
 }
 
@@ -2114,7 +2138,11 @@ fn b1_encoder_refuses_an_rdev_without_devices() {
 #[test]
 #[should_panic(expected = "negotiated -D but carries no device number")]
 fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
-    let entry = regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS);
+    let entry = FileListEntry {
+        uid: Some(1000),
+        gid: Some(1000),
+        ..regular_entry(0o020_666, MTIME, XMIT_EXTENDED_FLAGS)
+    };
     encode_file_list_entry(
         &entry,
         &options(true, false),
@@ -2127,6 +2155,8 @@ fn b1_encoder_refuses_a_device_without_rdev_under_devices() {
 fn b1_encoder_refuses_a_same_rdev_major_flag_that_lies() {
     let entry = FileListEntry {
         rdev: Some(Rdev { major: 1, minor: 3 }),
+        uid: Some(1000),
+        gid: Some(1000),
         ..regular_entry(0o020_666, MTIME, XMIT_SAME_RDEV_MAJOR)
     };
     encode_file_list_entry(
@@ -2746,13 +2776,16 @@ fn b1_a_required_utf8_name_is_refused_at_the_field() {
     }
 }
 
-/// CodeRabbit on a5a42577e and 8d80d4001: rsync writes a nonzero I/O error
-/// into the end marker only in a session with a safe file list, which it
-/// sets from CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
-/// `compat.c`), and a receiver without one exits on the extended marker. The
-/// encoder refuses the error only at protocol 30 without the bit; at
-/// protocol 31 with the bit clear it round-trips in both flag encodings. A
-/// list without an error ends the same way in every case.
+/// CodeRabbit on a5a42577e and 8d80d4001: rsync's receiver exits on the
+/// classic extended marker (`XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`)
+/// unless the session has a safe file list, which it sets from
+/// CF_SAFE_FLIST or from protocol 31 on (`use_safe_inc_flist` in
+/// `compat.c`). CodeRabbit on #1646 (7f65fda77): with varint flags the
+/// receiver reads the error after the zero flags in any session
+/// (`flist.c::recv_file_list`), so only the classic marker needs it. The
+/// encoder refuses the error only with classic flags at protocol 30 without
+/// the bit; every other case round-trips. A list without an error ends the
+/// same way in every case.
 #[test]
 fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
     for protocol in [30, 31] {
@@ -2769,7 +2802,7 @@ fn b1_an_io_error_end_marker_needs_a_safe_file_list() {
                     "{case}"
                 );
                 let with_error = encode_file_list_terminator_with_io_error(&opts, 23);
-                if bit || protocol >= 31 {
+                if varint || bit || protocol >= 31 {
                     let marker = with_error
                         .unwrap_or_else(|e| panic!("{case}: a safe list carries the error: {e}"));
                     let decoded =
