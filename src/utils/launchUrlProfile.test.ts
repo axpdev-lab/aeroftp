@@ -664,14 +664,14 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
     expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*const activeBeforeConnect = latestActiveSessionId\(\);\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
     // #1534: a link path without a trailing slash opens its parent, then
     // enters the last segment (or selects it) on every way a launch lands:
     // the open tab, a fresh connect, and a sign-in profile.
     expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
     expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id }, launchReady);');
     expect(remote).toMatch(/const connectPhase = remoteConnectPhaseVersionRef\.current;\s*const ownPhase = urlHandlerAnswer \? connectPhase : null;/);
-    expect(remote).toMatch(/if \(launchEntry\) await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{ isTarget: isLaunchSession \}, launchReady\);\s*$/);
+    expect(remote).toMatch(/if \(launchEntry\) \{\s*await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{\s*isTarget: s => s\.id !== activeBeforeConnect && isLaunchSession\(s\),\s*\}, launchReady\);\s*\}\s*$/);
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
     const arm = body('armLaunchEntry');
     expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');

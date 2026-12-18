@@ -20760,6 +20760,10 @@ const App: React.FC = () => {
     // stops it.
     if (urlHandlerAnswer && !latestOpenRequestsReady()) return;
     const connectFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchStartFolder(req.initialPath, matchedProfile);
+    // The tab active before the connect: a connect that returns without
+    // connecting (a refused host key) leaves it active, even when it is on
+    // the link's own destination (an open tab this launch does not reuse).
+    const activeBeforeConnect = latestActiveSessionId();
     const connecting = connectToFtp(params, {
       initialRemotePath: connectFolder,
       reusedTabFolder,
@@ -20778,8 +20782,12 @@ const App: React.FC = () => {
     }
     // Only on the connection this launch made (or the open tab the connect
     // reused) and still in its phase: a refused host key or a superseded
-    // connect returns normally and leaves another tab active.
-    if (launchEntry) await armLaunchEntry(launchEntry, targetProtocol, connectPhase, { isTarget: isLaunchSession }, launchReady);
+    // connect returns normally and leaves the tab that was active before it.
+    if (launchEntry) {
+      await armLaunchEntry(launchEntry, targetProtocol, connectPhase, {
+        isTarget: s => s.id !== activeBeforeConnect && isLaunchSession(s),
+      }, launchReady);
+    }
   };
 
   const handleOpenRequests = async (requests: OpenRequest[]) => {

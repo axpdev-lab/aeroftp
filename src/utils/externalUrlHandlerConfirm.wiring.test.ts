@@ -67,7 +67,7 @@ const baseContext = (overrides: Record<string, unknown> = {}) => ({
     openSignInUrlSession: vi.fn(async () => {}),
     enqueueExternalUrlConfirm: vi.fn(async () => answer()),
     latestOpenRequestsReady: () => true, launchProfileEndpoint,
-    launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() },
+    launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() }, latestActiveSessionId: () => null,
     openRequestScope: () => new ConnectScope(),
     ...overrides,
 });
@@ -708,7 +708,7 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             savedProfileMatchesLaunch, openSessionMatchesLaunch, launchStartFolder, launchFolderToOpen, launchEntryToOpen, launchS3Location, launchProfileEndpoint,
             savedPasswordStaysInRust: () => true, getCredentialWithRetry: vi.fn(),
             switchSession, navigateAfterLaunch, connectToFtp,
-            launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() },
+            launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() }, latestActiveSessionId: () => null,
             openRequestScope: () => new ConnectScope(),
         });
         return { open, connectToFtp, switchSession, navigateAfterLaunch };

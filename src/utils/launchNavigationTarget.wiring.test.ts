@@ -167,17 +167,28 @@ describe('a link path without a trailing slash, its last segment', () => {
         expect(waitRef.current).toMatchObject({ entry: 'etc', sessionId: 'S1', phase: 7 });
     });
 
-    // Review r4971288070: tab B on another host lists the same parent and
-    // entry. A connect for host A that returns without connecting (a refused
-    // host key) or after a newer connect took over arms nothing on tab B; a
-    // connect that opens host A's tab arms the entry there.
+    // Review r4971288070: the tab active before the connect lists the same
+    // parent and entry, on another host (B1) or on the link's own destination
+    // (A0, an open tab a relative start folder does not reuse). A connect
+    // that returns without connecting (a refused host key) or after a newer
+    // connect took over arms nothing on it; a connect that opens host A's
+    // tab arms the entry there.
+    const hostA = { protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice' };
+    const tabB1: Tab = { id: 'B1', connectionParams: { ...hostA, server: 'host-b.example' } };
+    const tabA0: Tab = { id: 'A0', connectionParams: hostA };
+    const refused = () => {};
+    const superseded = (phaseRef: { current: number }) => { phaseRef.current++; };
+    const connected = (_phaseRef: { current: number }, open: (t: Tab) => void) => open({ id: 'A1', connectionParams: hostA });
     it.each([
-        ['a refused host key', () => {}, false],
-        ['a superseded connect', (phaseRef: { current: number }) => { phaseRef.current++; }, false],
-        ['a successful connect', (_phaseRef: { current: number }, open: (t: Tab) => void) => open({ id: 'A1', connectionParams: { protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice' } }), true],
-    ] as const)('a fresh connect: %s', async (_label, outcome, arms) => {
+        ['a refused host key', tabB1, '/parent', refused, false],
+        ['a superseded connect', tabB1, '/parent', superseded, false],
+        ['a successful connect', tabB1, '/parent', connected, true],
+        ['a refused host key on the same destination', tabA0, 'parent', refused, false],
+        ['a superseded connect on the same destination', tabA0, 'parent', superseded, false],
+        ['a successful connect beside the same destination', tabA0, 'parent', connected, true],
+    ] as const)('a fresh connect: %s', async (_label, before, initialPath, outcome, arms) => {
         const phaseRef = { current: 7 };
-        let active: Tab = { id: 'B1', connectionParams: { protocol: 'sftp', server: 'host-b.example', port: 22, username: 'alice' } };
+        let active: Tab = before;
         const { arm, waitRef } = await armWith(phaseRef, () => ({ session: active, path: '/parent' }));
         const connectToFtp = vi.fn((): Promise<void> => {
             phaseRef.current++; // asConnectPhase takes the connect's phase synchronously.
@@ -187,9 +198,9 @@ describe('a link path without a trailing slash, its last segment', () => {
             ...panels, sessions: [active], manifestDefaultPort: () => 22, openSessionMatchesLaunch,
             remoteConnectPhaseVersionRef: phaseRef, loadSavedServerProfiles: async () => [], launchStartFolder: (p?: string) => p || '/',
             launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(), connectToFtp, armLaunchEntry: arm,
-            launchConnectPhaseRef: { current: null },
+            launchConnectPhaseRef: { current: null }, latestActiveSessionId: () => active.id,
         });
-        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', password: 'pw', initialPath: '/parent', name: 'child', isDir: false });
+        await open({ kind: 'remoteUrl', protocol: 'sftp', server: 'host-a.example', port: 22, username: 'alice', password: 'pw', initialPath, name: 'child', isDir: false });
         expect(connectToFtp).toHaveBeenCalled();
         if (arms) expect(waitRef.current).toMatchObject({ entry: 'child', sessionId: 'A1', landing: '/parent' });
         else expect(waitRef.current).toBeNull();
