@@ -493,6 +493,7 @@ where
         acls,
         EffectiveMetadataFlags::product(preserve_acls, preserve_xattrs),
     );
+    check_source_xattrs(local_path, &source_entry)?;
 
     let mut driver = AerorsyncDriver::new(transport, cancel)
         .with_preamble_profile(preamble_profile)
@@ -621,6 +622,7 @@ where
             None,
             EffectiveMetadataFlags::product(false, preserve_xattrs),
         );
+        check_source_xattrs(local_path, &source_entry)?;
 
         let mut driver = AerorsyncDriver::new(transport, cancel)
             .with_preamble_profile(preamble_profile)
@@ -1819,6 +1821,29 @@ impl AerorsyncBatch {
 }
 
 // --- helpers -------------------------------------------------------------
+
+/// Refuse, before the session opens, an upload whose `user.*` xattrs
+/// exceed what the file-list codec carries (see
+/// `xattr_fs::check_xattrs_for_send`). A hard error like an ACL over its
+/// limits: the classic path would drop the attributes the user asked to
+/// keep.
+fn check_source_xattrs(local_path: &Path, entry: &FileListEntry) -> Result<(), TransferError> {
+    // A back reference points at a set already sent, so only a literal
+    // list carries pairs to check.
+    if let Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(pairs)) = &entry.xattrs {
+        crate::aerorsync::xattr_fs::check_xattrs_for_send(pairs).map_err(|e| {
+            TransferError::Hard {
+                detail: format!(
+                    "{}: {e}; AeroFTP preserves at most {} user xattrs of {} bytes in all",
+                    local_path.display(),
+                    crate::aerorsync::xattr_fs::MAX_XATTR_PAIRS,
+                    crate::aerorsync::xattr_fs::MAX_XATTR_TOTAL_BYTES
+                ),
+            }
+        })?;
+    }
+    Ok(())
+}
 
 /// Build the single-file `FileListEntry` for the upload path. The flag
 /// shape mirrors the frozen oracle's first MSG_DATA (oracle bytes
@@ -3301,6 +3326,45 @@ mod tests {
             std::fs::File::create(path).expect("create test file");
         }
         std::fs::metadata(path).expect("metadata on freshly created file")
+    }
+
+    /// An upload whose xattrs exceed the codec's ceilings is a hard error
+    /// that names the file and the limit, raised before the session opens
+    /// (both upload paths call this right after `build_source_entry`); an
+    /// entry within them, or with xattrs off, passes.
+    #[test]
+    fn upload_xattrs_over_the_codec_ceilings_are_a_hard_error() {
+        use crate::aerorsync::real_wire::{XattrPair, MAX_XATTR_PAIRS};
+        let dir = fresh_tempdir();
+        let path = dir.path().join("many.bin");
+        let meta = metadata_for(&path);
+        let base = build_source_entry(
+            &path,
+            1,
+            &meta,
+            xxh128_digest_bytes(&[]),
+            None,
+            None,
+            EffectiveMetadataFlags::capture(false, false),
+        );
+        assert_eq!(base.xattrs, None);
+        assert!(check_source_xattrs(&path, &base).is_ok());
+        let entry = |n: usize| FileListEntry {
+            xattrs: Some(crate::aerorsync::real_wire::XattrWireEntry::Literal(
+                (0..n)
+                    .map(|i| XattrPair::inline(format!("user.{i}"), vec![1u8]))
+                    .collect(),
+            )),
+            ..base.clone()
+        };
+        assert!(check_source_xattrs(&path, &entry(MAX_XATTR_PAIRS)).is_ok());
+        match check_source_xattrs(&path, &entry(MAX_XATTR_PAIRS + 1)) {
+            Err(TransferError::Hard { detail }) => {
+                assert!(detail.contains("many.bin"), "{detail}");
+                assert!(detail.contains("pair count 257 exceeds 256"), "{detail}");
+            }
+            other => panic!("expected a hard error, got {other:?}"),
+        }
     }
 
     #[test]
