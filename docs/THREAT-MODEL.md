@@ -252,7 +252,7 @@ defaults. Unset, they change no bytes.
 |----------|-----------------|
 | `AEROFTP_RSYNC_CSUM_ALGOS` | Replaces the advertised checksum list (`native_driver.rs` `PreambleProfile::with_env_overrides`). Default is `xxh128 xxh3 xxh64 md5 md4`; `sha1` is a supported override-only winner. The override can change the supported winner priority, but an unsupported or `none` winner is rejected pre-commit (`NegotiationFailed`) and cannot disable verification in the integrated product. |
 | `AEROFTP_RSYNC_COMPRESS_ALGOS` | Replaces the advertised compressor list. Default is `zstd zlibx none`. Announcing a codec AeroRsync cannot drive (for example stock `lz4` or `zlib`) makes that name eligible as the negotiated winner; if it wins, the driver rejects the unsupported codec instead of attempting to decode it. |
-| `AEROFTP_RSYNC_SERVER_FLAGS` | Replaces the measured compact rsync `--server` flag bundle (`remote_command.rs`). Production is `-ltp...` (no owner/group/devices). An override that inserts `o`, `g`, or `D`, or that adds/strips `A`/`X` against the session codec, is rejected before any wire bytes are consumed. |
+| `AEROFTP_RSYNC_SERVER_FLAGS` | Replaces the measured compact rsync `--server` flag bundle (`remote_command.rs`). Production is `-ltp...` (no owner/group/devices). An override that inserts `o`, `g`, or `D`, removes `l` (the file-list codec reads symlink targets only with it), or adds/strips `A`/`X` against the session codec, is rejected before any wire bytes are consumed. |
 | `AEROFTP_WIRE_DUMP_DIR` | Appends annotated preamble dumps, plain remote command lines and raw channel bytes under that directory. The artifacts may expose transferred file content. Best-effort, no-op when unset. |
 
 **Attack**: A local process or wrapper that can set the AeroFTP environment
@@ -262,7 +262,7 @@ shared dump directory.
 **Defense layers**:
 1. Defaults stay byte-pinned; empty values are ignored
 2. `AEROFTP_RSYNC_SERVER_FLAGS` cannot widen `o/g/D/A/X` beyond the
-   product policy; mismatches are rejected before wire open
+   product policy or drop `l`; mismatches are rejected before wire open
    (`validate_command_metadata_flags`)
 3. An unsupported or `none` checksum winner is rejected after preamble and
    before file-list bytes (`resolved_file_checksum_kind`)

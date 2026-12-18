@@ -215,10 +215,11 @@ class DecoderTests(unittest.TestCase):
 
 
     def test_every_frozen_b1_capture_decodes(self):
-        # The B1 addendum (b1_wire_campaign.py) against a 3.2 server: devices,
-        # specials, a symlink without -l, LONG_NAME, non-UTF-8 names and io_error.
+        # The B1 addendum (b1_wire_campaign.py): devices, specials, a symlink
+        # without -l, LONG_NAME, non-UTF-8 names, io_error, and the classic
+        # flags and unnegotiated preamble of a 3.1.3 server.
         runs = sorted(p for p in (FROZEN / "b1").iterdir() if p.is_dir())
-        self.assertEqual(len(runs), 10)
+        self.assertEqual(len(runs), 18)
         for run in runs:
             with self.subTest(run=run.name):
                 r = self.decode(run)
@@ -257,8 +258,11 @@ def vstring(s: str) -> bytes:
 
 
 class SyntheticWireTests(unittest.TestCase):
-    """Every frozen capture negotiated CF_VARINT_FLIST_FLAGS, so the classic
-    paths and the hard-linked device sequence are built here byte by byte."""
+    """Cases built byte by byte. No frozen capture holds a hard-linked device,
+    so that sequence exists only here. The classic terminator and the
+    unnegotiated preamble also run on the 3.1.3 captures (b1-313-ioerr-dl,
+    every b1-313-*); here they are pinned with their exact values and next
+    to their varint controls."""
 
     @classmethod
     def setUpClass(cls):

@@ -64,14 +64,14 @@ use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
     decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
     decode_sum_head, decode_summary_frame, decode_varint, encode_client_negotiated_strings,
-    encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_entry,
-    encode_file_list_terminator, encode_item_flags, encode_ndx, encode_protocol_version,
-    encode_sum_block, encode_sum_head, encode_summary_frame, encode_xattr_datum_section,
-    is_symlink_mode, resolve_xattr_datum_section, ClientPreamble, DeflateLiteralDecoder,
-    DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
-    DeltaStreamReport, DeltaStreamState, FileListDecodeOptions, FileListDecodeOutcome,
-    FileListEntry, MuxHeader, MuxPoll, MuxStreamReader, MuxTag, NdxState, PreambleCompression,
-    RealWireError, SumBlock, SumHead, SummaryFrame, ZstdLiteralStreamEncoder, ZstdSessionDecoder,
+    encode_client_preamble, encode_delta_op, encode_delta_stream, encode_file_list_terminator,
+    encode_item_flags, encode_ndx, encode_protocol_version, encode_sum_block, encode_sum_head,
+    encode_summary_frame, encode_xattr_datum_section, is_symlink_mode, resolve_xattr_datum_section,
+    try_encode_file_list_entry, ClientPreamble, DeflateLiteralDecoder, DeflateLiteralStreamEncoder,
+    DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar, DeltaStreamReport, DeltaStreamState,
+    FileListCodecState, FileListDecodeOptions, FileListDecodeOutcome, FileListEntry, MuxHeader,
+    MuxPoll, MuxStreamReader, MuxTag, NdxState, PreambleCompression, RealWireError, SumBlock,
+    SumHead, SummaryFrame, ZstdLiteralStreamEncoder, ZstdSessionDecoder, CF_SAFE_FLIST,
     CF_VARINT_FLIST_FLAGS, DEFLATE_SYNC_FLUSH_TAIL, MAX_DELTA_LITERAL_LEN, NDX_DONE, NDX_FLIST_EOF,
     TOKEN_END_FLAG,
 };
@@ -1294,7 +1294,7 @@ fn validate_command_metadata_flags(
         return Err(AerorsyncError::new(
             AerorsyncErrorKind::NegotiationFailed,
             format!(
-                "effective rsync server flags negotiate o/g/D/A/X as {:?}, but the session codec requested {:?}",
+                "effective rsync server flags negotiate o/g/l/D/A/X as {:?}, but the session codec requested {:?} (an override must keep -l: the file-list codec reads symlink targets only with it)",
                 effective, requested
             ),
         ));
@@ -2637,7 +2637,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// width because download receives must use the negotiated width while
     /// upload sends use the width of the checksum already computed in the
     /// source entry.
-    fn build_flist_options(&self, csum_len: usize) -> FileListDecodeOptions<'static> {
+    fn build_flist_options(&self, csum_len: usize) -> FileListDecodeOptions {
         FileListDecodeOptions {
             protocol: self.protocol_version,
             // Varint flags only when the peer set CF_VARINT_FLIST_FLAGS.
@@ -2654,7 +2654,18 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             preserve_gid: self.effective_metadata.preserve_group,
             preserve_acls: self.effective_metadata.preserve_acls,
             preserve_xattrs: self.effective_metadata.preserve_xattrs,
-            previous_name: None,
+            // `-D` is `--devices --specials`; the bundle carries no other
+            // spelling of either.
+            preserve_links: self.effective_metadata.preserve_links,
+            preserve_devices: self.effective_metadata.preserve_devices,
+            preserve_specials: self.effective_metadata.preserve_devices,
+            safe_file_list: self.compat_flags & CF_SAFE_FLIST != 0,
+            // The product writes UTF-8 names only: the codec refuses any
+            // other path or symlink target at the field, on a received
+            // entry (so a connection lost later in the entry cannot turn
+            // that hard refusal into a truncation the fallback would retry)
+            // and on an entry about to be sent, before a byte of it.
+            require_utf8_names: true,
         }
     }
 
@@ -2670,7 +2681,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // 16 B + terminator 2 B + NDX_FLIST_EOF marker 2 B). Split
         // frames break stock rsync's expectation that the whole flist
         // arrives before the sender starts waiting on the receiver.
-        let mut payload = encode_file_list_entry(entry, &opts);
+        // The entry is the caller's: one that breaks a precondition of the
+        // wire (a name at `MAXPATHLEN`, a hard-link follower, a SAME flag
+        // the first entry cannot inherit, a field the session does not
+        // carry) is refused here, as a typed error, before anything of the
+        // list is written. This is the one send boundary of the regular,
+        // streaming and symlink uploads.
+        let mut payload = try_encode_file_list_entry(entry, &opts, &mut FileListCodecState::new())
+            .map_err(|e| map_realwire_error(e, "file list entry"))?;
         payload.extend_from_slice(&encode_file_list_terminator(&opts));
         payload.extend_from_slice(&encode_ndx(NDX_FLIST_EOF, &mut self.outbound_ndx_state));
         self.write_data_frame(&payload).await?;
@@ -2693,6 +2711,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // MSG_DATA frame.
         let opts = self.build_flist_options(self.negotiated_file_checksum_len()?);
         let mut flist_buf: Vec<u8> = Vec::new();
+        let mut flist_state = FileListCodecState::new();
         let mut entry_seen = false;
         let mut waiting_for_more = false;
         loop {
@@ -2701,9 +2720,22 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             // currently buffered bytes. Only fall through to another
             // Data frame when we run out of material.
             if !flist_buf.is_empty() {
-                match decode_file_list_entry(&flist_buf, &opts) {
+                match decode_file_list_entry(&flist_buf, &opts, &mut flist_state) {
                     Ok((FileListDecodeOutcome::Entry(entry), consumed)) => {
                         flist_buf.drain(..consumed);
+                        // One file was asked for, and everything after the
+                        // list (metadata, symlink target, commit) reads the
+                        // first entry: a second one is refused before any of
+                        // it, not left for `.first()` to ignore.
+                        if entry_seen {
+                            return Err(AerorsyncError::invalid_frame(
+                                "a single-file download received more than one file-list entry",
+                            ));
+                        }
+                        // A name that is not UTF-8 never gets here: the
+                        // options ask the codec to refuse it at the field
+                        // (`require_utf8_names`), before commit, as a hard
+                        // error with no fallback.
                         self.file_list.push(entry);
                         entry_seen = true;
                         continue;
@@ -2751,8 +2783,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     // swallow those would turn a hostile blob into an
                     // unbounded frame-pull loop.
                     // Retrying is safe because decoding restarts from the
-                    // front of `flist_buf` and the codec keeps no state
-                    // across calls.
+                    // front of `flist_buf` and a failed decode leaves
+                    // `flist_state` untouched.
                     Err(RealWireError::TruncatedBuffer { .. })
                     | Err(RealWireError::InvalidNameLen { .. })
                     | Err(RealWireError::InvalidAlgoListLen { .. }) => {
@@ -4329,7 +4361,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let remote_name = self
                 .file_list
                 .first()
-                .map(|e| e.path.clone())
+                .map(|e| e.path_lossy().into_owned())
                 .unwrap_or_else(|| "<unknown>".to_string());
             return Err(AerorsyncError::new(
                 AerorsyncErrorKind::RemoteError,
@@ -5133,7 +5165,8 @@ mod tests {
     };
     use crate::aerorsync::real_wire::{
         decode_client_preamble, decode_delta_stream, encode_client_preamble,
-        encode_server_preamble, reassemble_msg_data, ClientPreamble, ServerPreamble,
+        encode_file_list_entry, encode_server_preamble, reassemble_msg_data, ClientPreamble,
+        ServerPreamble, MAXPATHLEN,
     };
 
     /// Mock adapter used by A2.2/A2.3 tests. Returns a configurable
@@ -5294,11 +5327,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut answer = encode_ndx(A2_2_FIRST_FILE_NDX, &mut NdxState::new());
@@ -5734,7 +5775,27 @@ mod tests {
         let error = validate_command_metadata_flags(&spec, &args)
             .expect_err("inserting o/g/D into the product profile must fail before wire open");
         assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
-        assert!(error.detail.contains("o/g/D"));
+        assert!(error.detail.contains("o/g/l/D"));
+    }
+
+    /// CodeRabbit on #1645: the file-list codec now follows `-l` from the
+    /// argv actually sent, so a product override that drops it is refused
+    /// before wire open, and the refusal names `-l`.
+    #[test]
+    fn product_server_flag_override_cannot_drop_links() {
+        let spec = RemoteCommandSpec::upload("/remote/target.bin");
+        let mut args = spec.to_exec_request().args;
+        let bundle = args
+            .iter_mut()
+            .find(|arg| arg.starts_with('-') && !arg.starts_with("--"))
+            .expect("compact bundle");
+        let (short, rest) = bundle.split_once('.').expect("compact bundle with caps");
+        assert!(short.contains('l'), "the product bundle keeps -l: {bundle}");
+        *bundle = format!("{}.{rest}", short.replace('l', ""));
+        let error = validate_command_metadata_flags(&spec, &args)
+            .expect_err("dropping -l from the product profile must fail before wire open");
+        assert_eq!(error.kind, AerorsyncErrorKind::NegotiationFailed);
+        assert!(error.detail.contains("must keep -l"), "{}", error.detail);
     }
 
     #[tokio::test]
@@ -5850,17 +5911,24 @@ mod tests {
             csum_len: checksum_len,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (entry, mut cursor) =
-            match decode_file_list_entry(&app, &opts).expect("decode outbound file-list entry") {
+            match decode_file_list_entry(&app, &opts, &mut FileListCodecState::new())
+                .expect("decode outbound file-list entry")
+            {
                 (FileListDecodeOutcome::Entry(entry), consumed) => (entry, consumed),
                 other => panic!("expected outbound file-list entry, got {other:?}"),
             };
         let (_, consumed) =
-            decode_file_list_entry(&app[cursor..], &opts).expect("decode file-list terminator");
+            decode_file_list_entry(&app[cursor..], &opts, &mut FileListCodecState::new())
+                .expect("decode file-list terminator");
         cursor += consumed;
 
         let mut ndx_state = NdxState::default();
@@ -5885,26 +5953,27 @@ mod tests {
     /// The flags include `XMIT_LONG_NAME` so the suffix length is encoded
     /// as a varint: which the path length (9 chars) still fits in.
     fn sample_file_list_entry(path: &str) -> FileListEntry {
-        // Flags: XMIT_LONG_NAME (0x0040) | XMIT_SAME_MODE (0x0002) |
-        //        XMIT_SAME_TIME (0x0080) | XMIT_SAME_UID (0x0008) |
-        //        XMIT_SAME_GID (0x0010)
-        //: the "all same" upload case where only the name and size are
-        // transmitted. Matches a minimum-viable shape; the 16-byte
+        // Flags: XMIT_LONG_NAME (0x0040) | XMIT_SAME_TIME (0x0080) |
+        //        XMIT_SAME_UID (0x0008) | XMIT_SAME_GID (0x0010)
+        //: the upload case where only the name, size and mode are
+        // transmitted. SAME_TIME, SAME_UID and SAME_GID are what rsync
+        // sends for a first entry whose mtime and ids equal its zero start
+        // state; SAME_MODE is not, because a mode of zero is not a regular
+        // file and a regular file is what carries the checksum. The 16-byte
         // checksum is required because capture constructors keep `-c` for
         // byte-identical frozen oracles. Product dispatch uses `-I` and clears
         // this placeholder before encoding the file list.
-        const XMIT_SAME_MODE: u32 = 0x0002;
         const XMIT_SAME_UID: u32 = 0x0008;
         const XMIT_SAME_GID: u32 = 0x0010;
         const XMIT_LONG_NAME: u32 = 0x0040;
         const XMIT_SAME_TIME: u32 = 0x0080;
         FileListEntry {
-            flags: XMIT_LONG_NAME | XMIT_SAME_MODE | XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_TIME,
-            path: path.to_string(),
+            flags: XMIT_LONG_NAME | XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_TIME,
+            path: path.as_bytes().to_vec(),
             size: 4096,
             mtime: 0,
             mtime_nsec: None,
-            mode: 0,
+            mode: 0o100_644,
             uid: None,
             uid_name: None,
             gid: None,
@@ -5913,6 +5982,7 @@ mod tests {
             // validated against file content in unit tests.
             checksum: vec![0xAA; 16],
             symlink_target: None,
+            rdev: None,
             xattrs: None,
             acls: None,
         }
@@ -6124,7 +6194,7 @@ mod tests {
             .as_secs() as i64;
         FileListEntry {
             flags: XMIT_MOD_NSEC,
-            path: path.to_string(),
+            path: path.as_bytes().to_vec(),
             size: 4096,
             mtime,
             mtime_nsec: Some(0),
@@ -6135,6 +6205,7 @@ mod tests {
             gid_name: None,
             checksum: vec![0xAA; 16],
             symlink_target: None,
+            rdev: None,
             xattrs: None,
             acls: None,
         }
@@ -6154,7 +6225,7 @@ mod tests {
             .as_secs() as i64;
         FileListEntry {
             flags: XMIT_MOD_NSEC,
-            path: path.to_string(),
+            path: path.as_bytes().to_vec(),
             size: target.len() as i64,
             mtime,
             mtime_nsec: Some(0),
@@ -6164,7 +6235,8 @@ mod tests {
             gid: Some(1000),
             gid_name: None,
             checksum: vec![],
-            symlink_target: Some(target.to_string()),
+            symlink_target: Some(target.as_bytes().to_vec()),
+            rdev: None,
             xattrs: None,
             acls: None,
         }
@@ -7693,13 +7765,18 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let mut expected_entry = sample_file_list_entry("target.bin");
         expected_entry.checksum = FileChecksumKind::Md5.digest(&[]);
-        let entry_bytes = encode_file_list_entry(&expected_entry, &opts);
+        let entry_bytes =
+            encode_file_list_entry(&expected_entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
         let mut ndx_state = NdxState::default();
         let ndx_bytes = encode_ndx(NDX_FLIST_EOF, &mut ndx_state);
@@ -7896,12 +7973,16 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = sample_file_list_entry("target.bin");
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
         // A2.3: drive_download now proceeds into the delta phase. Append
@@ -7937,7 +8018,7 @@ mod tests {
         assert_eq!(err.kind, AerorsyncErrorKind::UnsupportedVersion);
         assert_eq!(d.phase(), AerorsyncSessionPhase::Stub);
         assert_eq!(d.file_list().len(), 1);
-        assert_eq!(d.file_list()[0].path, "target.bin");
+        assert_eq!(d.file_list()[0].path, b"target.bin");
         assert_eq!(d.file_list()[0].size, 4096);
         assert!(!d.committed());
     }
@@ -7959,9 +8040,13 @@ mod tests {
                 csum_len: 16,
                 preserve_uid: true,
                 preserve_gid: true,
-                previous_name: None,
                 preserve_acls: false,
                 preserve_xattrs: false,
+                preserve_links: true,
+                preserve_devices: false,
+                preserve_specials: false,
+                safe_file_list: true,
+                require_utf8_names: false,
             };
             let mut inbound = if legacy {
                 encode_server_preamble(&ServerPreamble {
@@ -7979,7 +8064,7 @@ mod tests {
                 let entry = sample_file_list_entry("target.bin");
                 inbound.extend_from_slice(&mux_frame(
                     MuxTag::Data,
-                    &encode_file_list_entry(&entry, &opts),
+                    &encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new()),
                 ));
             }
             let terminator: &[u8] = if legacy {
@@ -8012,6 +8097,473 @@ mod tests {
         }
     }
 
+    /// Download twin of `do_upload_rejects_non_utf8_symlink_target_hard`.
+    /// The codec now carries names as bytes, as rsync sends them; the
+    /// product still writes UTF-8 names only. A non-UTF-8 path or symlink
+    /// target from the server is refused before commit with the same typed
+    /// error the codec used to raise (InvalidFrame, a hard error), and is
+    /// never kept in the file list.
+    #[tokio::test]
+    async fn driver_download_refuses_a_non_utf8_name_before_commit() {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
+        };
+        let regular = FileListEntry {
+            path: b"caf\xe9.bin".to_vec(),
+            ..sample_file_list_entry("unused")
+        };
+        let symlink = FileListEntry {
+            path: b"link".to_vec(),
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(b"t\xff".to_vec()),
+            ..sample_file_list_entry("unused")
+        };
+        for entry in [regular, symlink] {
+            let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+            let mut inbound = canonical_server_preamble_bytes();
+            inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
+            inbound.extend_from_slice(&mux_frame(
+                MuxTag::Data,
+                &encode_file_list_terminator(&opts),
+            ));
+            let transport = mock_transport_with_raw_inbound(inbound);
+            let mut d = make_driver(transport);
+            let mut sink = CollectingSink::default();
+            let err = d
+                .drive_download(
+                    RemoteCommandSpec::capture_download("/remote/target.bin"),
+                    &[],
+                    &MockSigAdapter::default(),
+                    &mut sink,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+            assert!(err.detail.contains("non-UTF8"), "{err:?}");
+            assert!(d.file_list().is_empty());
+            assert!(!d.committed());
+            assert_eq!(
+                classify_fallback(&err, d.committed()),
+                FallbackVerdict::HardError
+            );
+        }
+    }
+
+    /// CodeRabbit on #1645 (a5a42577e): the refusal of a non-UTF-8 name must
+    /// not depend on the rest of the entry arriving. The stream stops right
+    /// after the field (a regular file's path, before its size; a symlink's
+    /// target, before the xattr blob `-X` adds) and the download still ends
+    /// in the hard InvalidFrame, never in a transport error the fallback
+    /// would retry. The control cuts a valid name at the same place, sends
+    /// the rest in a second frame, and the entry decodes.
+    #[tokio::test]
+    async fn driver_download_refuses_a_non_utf8_name_before_the_entry_completes() {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+        let regular = |path: &[u8]| FileListEntry {
+            path: path.to_vec(),
+            ..sample_file_list_entry("unused")
+        };
+        let symlink = |target: &[u8]| FileListEntry {
+            path: b"link".to_vec(),
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(target.to_vec()),
+            xattrs: Some(Vec::new()),
+            ..sample_file_list_entry("unused")
+        };
+        let cases = [
+            ("path", false, regular(b"caf\xe9.bin"), regular(b"cafe.bin")),
+            ("symlink target", true, symlink(b"t\xff"), symlink(b"tg")),
+        ];
+        for (field, xattrs, bad, good) in cases {
+            let opts = FileListDecodeOptions {
+                protocol: 31,
+                xfer_flags_as_varint: true,
+                always_checksum: true,
+                csum_len: 16,
+                preserve_uid: true,
+                preserve_gid: true,
+                preserve_acls: false,
+                preserve_xattrs: xattrs,
+                preserve_links: true,
+                preserve_devices: false,
+                preserve_specials: false,
+                safe_file_list: true,
+                require_utf8_names: false,
+            };
+            for (entry, is_bad) in [(bad, true), (good, false)] {
+                let name = entry
+                    .symlink_target
+                    .clone()
+                    .unwrap_or_else(|| entry.path.clone());
+                let bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
+                let cut = bytes
+                    .windows(name.len())
+                    .rposition(|w| w == name.as_slice())
+                    .expect("the name is on the wire")
+                    + name.len();
+                assert!(cut < bytes.len(), "{field}: a field follows the name");
+                let mut inbound = canonical_server_preamble_bytes();
+                inbound.extend_from_slice(&mux_frame(MuxTag::Data, &bytes[..cut]));
+                if !is_bad {
+                    inbound.extend_from_slice(&mux_frame(MuxTag::Data, &bytes[cut..]));
+                    inbound.extend_from_slice(&mux_frame(
+                        MuxTag::Data,
+                        &encode_file_list_terminator(&opts),
+                    ));
+                }
+                let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+                let mut sink = CollectingSink::default();
+                let err = d
+                    .drive_download(
+                        RemoteCommandSpec::capture_download("/remote/target.bin")
+                            .with_xattrs(xattrs),
+                        &[],
+                        &MockSigAdapter::default(),
+                        &mut sink,
+                    )
+                    .await
+                    .unwrap_err();
+                if is_bad {
+                    assert_eq!(
+                        err.kind,
+                        AerorsyncErrorKind::InvalidFrame,
+                        "{field}: {err:?}"
+                    );
+                    assert!(err.detail.contains("non-UTF8"), "{field}: {err:?}");
+                    assert!(d.file_list().is_empty(), "{field}");
+                    assert!(!d.committed(), "{field}");
+                    assert_eq!(
+                        classify_fallback(&err, d.committed()),
+                        FallbackVerdict::HardError,
+                        "{field}"
+                    );
+                } else {
+                    assert_eq!(d.file_list().len(), 1, "{field}: {err:?}");
+                    let got = &d.file_list()[0];
+                    let got_name = got.symlink_target.as_ref().unwrap_or(&got.path);
+                    assert_eq!(got_name, &name, "{field}");
+                }
+            }
+        }
+    }
+
+    /// The product options read CF_SAFE_FLIST from the server's compat flags
+    /// and always ask the codec for UTF-8 names.
+    #[test]
+    fn product_file_list_options_follow_safe_flist_and_require_utf8_names() {
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        for compat in [0, CF_SAFE_FLIST] {
+            d.compat_flags = compat;
+            let opts = d.build_flist_options(16);
+            assert_eq!(opts.safe_file_list, compat != 0, "compat {compat:#x}");
+            assert!(opts.require_utf8_names, "compat {compat:#x}");
+        }
+    }
+
+    /// CodeRabbit on #1645 (a5a42577e): the encoder holds rsync's
+    /// `MAXPATHLEN` on a path and on a symlink target, and an upload entry
+    /// is built by the caller. One at the limit is refused with a typed
+    /// error before anything of it is written; one byte shorter is sent.
+    #[tokio::test]
+    async fn driver_upload_refuses_a_name_at_maxpathlen_before_sending_it() {
+        let name = |n: usize| vec![b'p'; n];
+        for field in ["path", "symlink_target"] {
+            for n in [MAXPATHLEN - 1, MAXPATHLEN] {
+                let transport = mock_transport_with_raw_inbound(canonical_server_preamble_bytes());
+                let outbound = transport.last_raw_outbound.clone();
+                let mut d = make_driver(transport);
+                let mut sink = CollectingSink::default();
+                let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+                let err = if field == "path" {
+                    let entry = FileListEntry {
+                        path: name(n),
+                        ..sample_file_list_entry("unused")
+                    };
+                    d.drive_upload(spec, entry, &[], &MockSigAdapter::default(), &mut sink)
+                        .await
+                } else {
+                    let entry = FileListEntry {
+                        path: b"link".to_vec(),
+                        mode: 0o120_777,
+                        checksum: Vec::new(),
+                        symlink_target: Some(name(n)),
+                        ..sample_file_list_entry("unused")
+                    };
+                    d.drive_upload_symlink(spec, entry, &mut sink).await
+                }
+                .unwrap_err();
+                let written = outbound
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("raw stream opened")
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let sent = written.windows(n).any(|w| w == name(n).as_slice());
+                let case = format!("{field} of {n} bytes");
+                if n == MAXPATHLEN {
+                    assert_eq!(
+                        err.kind,
+                        AerorsyncErrorKind::InvalidFrame,
+                        "{case}: {err:?}"
+                    );
+                    assert!(
+                        err.detail.contains(field) && err.detail.contains("4096"),
+                        "{case}: {err:?}"
+                    );
+                    assert_only_the_client_preamble(&written, &case);
+                    assert!(!d.committed(), "{case}");
+                } else {
+                    assert!(sent, "{case}: not sent ({err:?})");
+                }
+            }
+        }
+    }
+
+    /// A refused upload wrote the client preamble and nothing after it: not
+    /// the entry, and not a frame header for it either, which a search for
+    /// the entry's name alone would miss (CodeRabbit on #1645, 41b715b34).
+    fn assert_only_the_client_preamble(written: &[u8], label: &str) {
+        let client = decode_client_preamble(written)
+            .unwrap_or_else(|err| panic!("{label}: no client preamble ({err:?})"));
+        assert_eq!(
+            encode_client_preamble(&client),
+            written,
+            "{label}: bytes after the client preamble: {:02x?}",
+            &written[client.consumed.min(written.len())..]
+        );
+    }
+
+    /// CodeRabbit on #1645 (8d80d4001): an upload entry is the caller's, and
+    /// one that breaks a precondition of the wire panicked in the encoder,
+    /// past the driver's `Err` path. A hard-link follower (`XMIT_HLINKED`
+    /// without `XMIT_HLINK_FIRST`) and a first entry that inherits a mode
+    /// (`XMIT_SAME_MODE` over the zeroed start state) are now refused as
+    /// `InvalidFrame` with nothing of the entry written, on the regular,
+    /// streaming and symlink uploads; the same entry without the flag is
+    /// sent on each. Since 41b715b34 the review also covers the leader bit
+    /// alone (`XMIT_HLINK_FIRST`, the bit of the I/O-error end marker), and
+    /// "nothing written" is the whole capture equal to the client preamble.
+    #[tokio::test]
+    async fn driver_upload_refuses_an_entry_the_encoder_cannot_write() {
+        use crate::aerorsync::real_wire::{XMIT_HLINKED, XMIT_HLINK_FIRST, XMIT_SAME_MODE};
+        let regular = FileListEntry {
+            path: b"victim.bin".to_vec(),
+            ..sample_file_list_entry("unused")
+        };
+        let symlink = FileListEntry {
+            path: b"victim.lnk".to_vec(),
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(b"target".to_vec()),
+            ..sample_file_list_entry("unused")
+        };
+        let cases = [
+            ("valid", 0, ""),
+            ("hard-link follower", XMIT_HLINKED, "hard-link follower"),
+            ("inherited mode", XMIT_SAME_MODE, "XMIT_SAME_MODE"),
+            (
+                "leader bit alone",
+                XMIT_HLINK_FIRST,
+                "XMIT_HLINK_FIRST without XMIT_HLINKED",
+            ),
+        ];
+        for upload in ["regular", "streaming", "symlink"] {
+            let base = if upload == "symlink" {
+                &symlink
+            } else {
+                &regular
+            };
+            for (case, extra_flags, named) in cases {
+                let entry = FileListEntry {
+                    flags: base.flags | extra_flags,
+                    ..base.clone()
+                };
+                let transport = mock_transport_with_raw_inbound(canonical_server_preamble_bytes());
+                let outbound = transport.last_raw_outbound.clone();
+                let mut d = make_driver(transport);
+                let mut sink = CollectingSink::default();
+                let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+                let adapter = MockSigAdapter::default();
+                let result = match upload {
+                    "regular" => d.drive_upload(spec, entry, &[], &adapter, &mut sink).await,
+                    "streaming" => {
+                        d.drive_upload_through_delta_streaming(
+                            spec,
+                            entry,
+                            tokio::io::empty(),
+                            0,
+                            &adapter,
+                            &mut sink,
+                        )
+                        .await
+                    }
+                    _ => d.drive_upload_symlink(spec, entry, &mut sink).await,
+                };
+                let written = outbound
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .expect("raw stream opened")
+                    .lock()
+                    .unwrap()
+                    .clone();
+                let sent = written
+                    .windows(base.path.len())
+                    .any(|w| w == base.path.as_slice());
+                let label = format!("{upload} upload, {case}");
+                if extra_flags == 0 {
+                    assert!(sent, "{label}: not sent ({result:?})");
+                    continue;
+                }
+                let err = result.expect_err(&label);
+                assert_eq!(
+                    err.kind,
+                    AerorsyncErrorKind::InvalidFrame,
+                    "{label}: {err:?}"
+                );
+                assert!(err.detail.contains(named), "{label}: {err:?}");
+                assert_only_the_client_preamble(&written, &label);
+                assert!(!d.committed(), "{label}");
+            }
+        }
+    }
+
+    /// CodeRabbit on #1645 (612caf320): `require_utf8_names` was enforced on
+    /// decode only, so a caller's entry with a non-UTF-8 path or symlink
+    /// target reached the stream. Both are now refused as `InvalidFrame`
+    /// with only the client preamble written and nothing committed.
+    #[tokio::test]
+    async fn driver_upload_refuses_a_non_utf8_name_before_sending_it() {
+        for case in ["path", "symlink target"] {
+            let transport = mock_transport_with_raw_inbound(canonical_server_preamble_bytes());
+            let outbound = transport.last_raw_outbound.clone();
+            let mut d = make_driver(transport);
+            let mut sink = CollectingSink::default();
+            let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+            let err = if case == "path" {
+                let entry = FileListEntry {
+                    path: b"caf\xe9.bin".to_vec(),
+                    ..sample_file_list_entry("unused")
+                };
+                d.drive_upload(spec, entry, &[], &MockSigAdapter::default(), &mut sink)
+                    .await
+            } else {
+                let entry = FileListEntry {
+                    path: b"link".to_vec(),
+                    mode: 0o120_777,
+                    checksum: Vec::new(),
+                    symlink_target: Some(b"t\xff".to_vec()),
+                    ..sample_file_list_entry("unused")
+                };
+                d.drive_upload_symlink(spec, entry, &mut sink).await
+            }
+            .expect_err(case);
+            let written = outbound
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("raw stream opened")
+                .lock()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                err.kind,
+                AerorsyncErrorKind::InvalidFrame,
+                "{case}: {err:?}"
+            );
+            assert!(err.detail.contains("non-UTF8"), "{case}: {err:?}");
+            assert_only_the_client_preamble(&written, case);
+            assert!(!d.committed(), "{case}");
+        }
+    }
+
+    /// CodeRabbit CLI on #1645: the codec keeps its state across entries, so
+    /// a second entry can borrow the first one's name prefix and pass every
+    /// check; a single-file download then read `.first()` and could install
+    /// the first entry's link at the destination. A second entry is now
+    /// refused before any data phase, with a regular file or a symlink
+    /// first.
+    #[tokio::test]
+    async fn driver_download_refuses_a_second_file_list_entry() {
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+        const XMIT_SAME_NAME: u32 = 1 << 5;
+        let opts = FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: true,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
+        };
+        let symlink = FileListEntry {
+            mode: 0o120_777,
+            checksum: Vec::new(),
+            symlink_target: Some(b"../../elsewhere".to_vec()),
+            ..sample_file_list_entry("target.bin")
+        };
+        for first in [sample_file_list_entry("target.bin"), symlink] {
+            let second = FileListEntry {
+                flags: sample_file_list_entry("x").flags | XMIT_SAME_NAME,
+                ..sample_file_list_entry("target.bin2")
+            };
+            let mut state = FileListCodecState::new();
+            let mut list = encode_file_list_entry(&first, &opts, &mut state);
+            list.extend_from_slice(&encode_file_list_entry(&second, &opts, &mut state));
+            let mut inbound = canonical_server_preamble_bytes();
+            inbound.extend_from_slice(&mux_frame(MuxTag::Data, &list));
+            inbound.extend_from_slice(&mux_frame(
+                MuxTag::Data,
+                &encode_file_list_terminator(&opts),
+            ));
+            let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+            let mut sink = CollectingSink::default();
+            let err = d
+                .drive_download(
+                    RemoteCommandSpec::capture_download("/remote/target.bin"),
+                    &[],
+                    &MockSigAdapter::default(),
+                    &mut sink,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+            assert!(
+                err.detail.contains("more than one file-list entry"),
+                "{err:?}"
+            );
+            assert_eq!(d.file_list().len(), 1);
+            assert!(!d.committed());
+            assert_eq!(
+                classify_fallback(&err, d.committed()),
+                FallbackVerdict::HardError
+            );
+        }
+    }
+
     /// CLAUDE-AV-B3-18: exact regression for the live xxh64 hang. The
     /// server sends one complete file-list frame with an 8-byte checksum
     /// and a terminator. Reading 16 consumes the terminator as checksum,
@@ -8025,13 +8577,18 @@ mod tests {
             csum_len: 8,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let mut entry = sample_file_list_entry("target.bin");
         entry.checksum = vec![0xA5; 8];
-        let mut file_list_payload = encode_file_list_entry(&entry, &opts);
+        let mut file_list_payload =
+            encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         file_list_payload.extend_from_slice(&encode_file_list_terminator(&opts));
 
         let mut inbound = encode_server_preamble(&ServerPreamble {
@@ -8077,12 +8634,16 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = sample_file_list_entry("target.bin");
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -8193,12 +8754,16 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = sample_file_list_entry("target.bin");
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -8223,7 +8788,7 @@ mod tests {
             .await;
 
         assert_eq!(d.file_list().len(), 1, "split-frame entry must reassemble");
-        assert_eq!(d.file_list()[0].path, "target.bin");
+        assert_eq!(d.file_list()[0].path, b"target.bin");
         assert_eq!(d.file_list()[0].size, 4096);
     }
 
@@ -8695,11 +9260,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         // A2.3: append an empty delta stream to let the driver reach
@@ -9048,11 +9621,16 @@ mod tests {
             csum_len: 0,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let mut flist_payload = encode_file_list_entry(&entry, &opts);
+        let mut flist_payload =
+            encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         flist_payload.extend_from_slice(&encode_file_list_terminator(&opts));
         let mut ndx_state = NdxState::default();
         flist_payload.extend_from_slice(&encode_ndx(NDX_FLIST_EOF, &mut ndx_state));
@@ -9173,13 +9751,17 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let target = "../rel/target.bin";
         let entry = symlink_file_list_entry("link.lnk", target);
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
         let mut finish_tail = vec![0x00; PRE_SUMMARY_NDX_DONE_COUNT_DOWNLOAD];
         finish_tail.extend_from_slice(&build_summary_frame_bytes(31));
@@ -9209,7 +9791,10 @@ mod tests {
 
         let downloaded = d.downloaded_entry().expect("flist entry retained");
         assert!(is_symlink_mode(downloaded.mode));
-        assert_eq!(downloaded.symlink_target.as_deref(), Some(target));
+        assert_eq!(
+            downloaded.symlink_target.as_deref(),
+            Some(target.as_bytes())
+        );
         assert!(
             downloaded.checksum.is_empty(),
             "symlink entries carry no flist checksum on the wire"
@@ -9278,12 +9863,16 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = symlink_file_list_entry("link.lnk", "t/rel.bin");
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -9306,7 +9895,7 @@ mod tests {
         assert_eq!(
             d.downloaded_entry()
                 .and_then(|e| e.symlink_target.as_deref()),
-            Some("t/rel.bin")
+            Some(&b"t/rel.bin"[..])
         );
         assert_eq!(d.phase(), AerorsyncSessionPhase::DeltaReceived);
     }
@@ -9369,11 +9958,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -9775,11 +10372,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -9909,9 +10514,13 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         // The file list announces the real size, as a sender does: the
         // receive pump refuses output past it.
@@ -9919,7 +10528,7 @@ mod tests {
             size: expected_recon.len() as i64,
             ..sample_file_list_entry("target.bin")
         };
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -9985,11 +10594,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let summary_bytes = build_summary_frame_bytes(31);
 
@@ -10052,11 +10669,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -10200,11 +10825,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -10241,11 +10874,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -10332,11 +10973,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -10431,9 +11080,17 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            previous_name: None,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut head = canonical_server_preamble_bytes();
@@ -10938,9 +11595,17 @@ mod tests {
             preserve_gid: true,
             preserve_acls: false,
             preserve_xattrs: false,
-            previous_name: None,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = encode_server_preamble(&ServerPreamble {
             protocol_version: 31,
@@ -11505,11 +12170,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let summary_bytes = build_summary_frame_bytes(31);
         // S8j: real rsync 3.2.7 emits exactly 3 leading NDX_DONE
@@ -11673,11 +12346,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let summary_bytes = build_summary_frame_bytes(31);
 
@@ -11734,11 +12415,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
 
         // First byte is NDX_DONE (drain enters the strict path), second
@@ -11836,11 +12525,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
@@ -13009,15 +13706,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = FileListEntry {
             size: announced_size,
             ..sample_file_list_entry("target.bin")
         };
-        let entry_bytes = encode_file_list_entry(&entry, &opts);
+        let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
         let mut inbound = canonical_server_preamble_bytes();
@@ -13340,11 +14041,19 @@ mod tests {
             csum_len: 16,
             preserve_uid: true,
             preserve_gid: true,
-            previous_name: None,
             preserve_acls: false,
             preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: false,
+            preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
-        let entry_bytes = encode_file_list_entry(&sample_file_list_entry("target.bin"), &opts);
+        let entry_bytes = encode_file_list_entry(
+            &sample_file_list_entry("target.bin"),
+            &opts,
+            &mut FileListCodecState::new(),
+        );
         let term_bytes = encode_file_list_terminator(&opts);
         let summary_bytes = build_summary_frame_bytes(31);
 
