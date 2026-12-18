@@ -2016,6 +2016,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                  use drive_upload_through_delta* for regular files",
             ));
         }
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         self.session_role = Some(SessionRole::Sender);
         self.remote_command_flavor = command_spec.flavor;
         self.open_and_negotiate(&command_spec).await?;
@@ -2108,6 +2109,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
         self.reject_symlink_entry_on_regular_upload(&source_entry)?;
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         crate::aerorsync::acl_fs::validate_outgoing_acls(command_spec.preserve_acls, &source_entry)
             .map_err(|err| match err {
                 crate::aerorsync::acl_fs::AclFsError::Unsupported => {
@@ -2150,6 +2152,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         R: AsyncRead + AsyncSeek + Unpin + Send,
     {
         self.reject_symlink_entry_on_regular_upload(&source_entry)?;
+        Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         crate::aerorsync::acl_fs::validate_outgoing_acls(command_spec.preserve_acls, &source_entry)
             .map_err(|err| match err {
                 crate::aerorsync::acl_fs::AclFsError::Unsupported => {
@@ -2210,6 +2213,26 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 "regular upload entry points cannot carry an S_IFLNK entry; \
                  use drive_upload_symlink (symlinks have no delta phase)",
             ));
+        }
+        Ok(())
+    }
+
+    /// A single-file upload sends one entry, so an xattr set reference
+    /// (`XattrWireEntry::Reference`) has no earlier set in the session to
+    /// point at: a receiver resolving it by the same-session index rule
+    /// would fail after the list crossed the wire. Refused before the
+    /// stream opens, as an unresolved ACL reference is.
+    fn reject_outgoing_xattr_reference(
+        preserve_xattrs: bool,
+        source_entry: &FileListEntry,
+    ) -> Result<(), AerorsyncError> {
+        if let (true, Some(XattrWireEntry::Reference(index))) =
+            (preserve_xattrs, source_entry.xattrs.as_ref())
+        {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "a single-file upload cannot send xattr set reference {index}: \
+                 no earlier entry in the session defines it; pass the set as a literal"
+            )));
         }
         Ok(())
     }
@@ -5770,6 +5793,80 @@ mod tests {
         assert!(
             d.stream.is_none(),
             "the remote stream must not open after an unresolved ACL reference"
+        );
+    }
+
+    /// CodeRabbit on #1646: a single-file upload sends one entry, so an
+    /// xattr set reference has nothing to resolve against on the peer. The
+    /// regular, streaming and symlink upload paths all refuse it before the
+    /// stream opens, and a literal set still goes out.
+    #[tokio::test]
+    async fn xattr_set_reference_is_rejected_before_wire_open_on_every_upload_path() {
+        let spec = || RemoteCommandSpec::capture_upload("/remote/target.bin").with_xattrs(true);
+        let with_reference = |mut entry: FileListEntry| {
+            entry.xattrs = Some(XattrWireEntry::Reference(0));
+            entry
+        };
+        let check =
+            |err: AerorsyncError, d: &AerorsyncDriver<MockRemoteShellTransport>, path: &str| {
+                assert_eq!(
+                    err.kind,
+                    AerorsyncErrorKind::InvalidFrame,
+                    "{path}: {err:?}"
+                );
+                assert!(
+                    err.detail.contains("xattr set reference 0"),
+                    "{path}: {err:?}"
+                );
+                assert!(d.stream.is_none(), "{path}: the stream must not open");
+            };
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_through_delta(
+                spec(),
+                with_reference(sample_file_list_entry("upload.bin")),
+                b"payload-bytes",
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("regular upload");
+        check(err, &d, "regular");
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_through_delta_streaming(
+                spec(),
+                with_reference(sample_file_list_entry("upload.bin")),
+                tokio::io::empty(),
+                0,
+                &MockSigAdapter::default(),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("streaming upload");
+        check(err, &d, "streaming");
+
+        let mut d = make_driver(mock_transport_with_raw_inbound(Vec::new()));
+        let err = d
+            .drive_upload_symlink(
+                spec(),
+                with_reference(symlink_file_list_entry("link.lnk", "target.bin")),
+                &mut CollectingSink::default(),
+            )
+            .await
+            .expect_err("symlink upload");
+        check(err, &d, "symlink");
+
+        let mut literal = sample_file_list_entry("upload.bin");
+        literal.xattrs = Some(XattrWireEntry::Literal(Vec::new()));
+        assert!(
+            AerorsyncDriver::<MockRemoteShellTransport>::reject_outgoing_xattr_reference(
+                true, &literal
+            )
+            .is_ok(),
+            "a literal set is not refused"
         );
     }
 
