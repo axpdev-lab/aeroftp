@@ -6,7 +6,7 @@ This document describes how AeroFTP is run: who decides, how changes are propose
 
 ## Model
 
-AeroFTP is a maintainer-led open source project. It lives in the [axpdev-lab](https://github.com/axpdev-lab) GitHub organization and is licensed under [GPL-3.0](LICENSE). It has one maintainer, who has the final say on what is built, what is merged and what is released. Decisions are made in the open wherever possible: proposals, design discussions, review threads and the record of every finding are public on GitHub.
+AeroFTP is a maintainer-led open-source project. It lives in the [axpdev-lab](https://github.com/axpdev-lab) GitHub organization and is licensed under [GPL-3.0](LICENSE). It has one maintainer, who has the final say on what is built, what is merged and what is released. Decisions are made in the open wherever possible: proposals, design discussions, review threads and the record of every finding are public on GitHub.
 
 The project has no external funding, no sponsor with a say in its direction, and no commercial owner. The desktop app is free, with no paid tier, license gating or telemetry.
 
@@ -35,7 +35,7 @@ The maintainer weighs the input from the community and decides. When a proposal 
 
 - Code changes land through pull requests and are squash-merged into `main`. The maintainer may commit documentation and release bookkeeping directly to `main`.
 - Every commit carries a `Signed-off-by` line under the [Developer Certificate of Origin](DCO); a CI check enforces it on every pull request. Contributors keep the copyright in their contributions; the project uses no Contributor License Agreement.
-- A pull request is merged only when the full GitHub Actions run is green (formatting, Clippy, the Rust and frontend test suites, type checking, i18n validation and the security regression suite) and its review threads are settled. Every pull request is reviewed by CodeRabbit and Greptile, with dependency and supply-chain alerts from Socket and Snyk; each thread is closed by a fix or by a written reason.
+- A pull request is merged only when its GitHub Actions checks are green and its review threads are settled. A code change runs the full suite (formatting, Clippy, the Rust and frontend test suites, type checking, i18n validation and the security regression suite); a documentation-only change skips the build and test jobs and runs the checks that apply to it, such as sign-off, commit signing and dependency alerts. Every pull request is reviewed by CodeRabbit and Greptile, with dependency and supply-chain alerts from Socket and Snyk; each thread is closed by a fix or by a written reason.
 - The default branch is protected against deletion and force pushes. Maintainer commits are signed (GPG or gitsign), and the signing policy is published in [`.chainguard/source.yaml`](.chainguard/source.yaml).
 - The use of AI in development and review is documented in [AI-TRANSPARENCY.md](AI-TRANSPARENCY.md). AI does the work it is given; the maintainer decides which findings are valid, how they are fixed and what ships.
 
@@ -43,9 +43,9 @@ The maintainer weighs the input from the community and decides. When a proposal 
 
 The maintainer decides when to release and which version number to use. Before a tag:
 
-1. `main` is pushed and CI must be green on Linux, Windows and macOS.
+1. `main` is pushed, the full local gate (`npm run ci:pre-push`, which also checks that every file declaring the version agrees) passes, and CI must be green on Linux, Windows and macOS.
 2. A pre-tag audit reviews every commit since the previous tag. A defect found before the tag is fixed in the release in flight.
-3. Only then is the tag created; the release builds and publishes from CI to GitHub Releases and the distribution channels.
+3. Only then is the tag created. CI builds the release and publishes it to GitHub Releases, which gates the winget and FlatPark updates. The Snap Store upload is best-effort: if it fails, the `.snap` attached to the GitHub Release is uploaded by hand. FlatPark is notified and picks up the release on its own schedule.
 
 Each release is recorded in the [CHANGELOG](CHANGELOG.md), including its pre-tag audit result, and its tracker is closed when the next one opens.
 
@@ -59,7 +59,7 @@ Everyone taking part in the project follows the [Code of Conduct](CODE_OF_CONDUC
 
 ## Continuity
 
-AeroFTP depends on one maintainer, and this section says what that means for users. The code, the full history, the issues, the discussions and the release trackers are public. Releases are built by GitHub Actions from the public workflows in this repository, so anyone can reproduce them. Under GPL-3.0, anyone may fork the project and continue it.
+AeroFTP depends on one maintainer, and this section says what that means for users. The code, the full history, the issues, the discussions and the release trackers are public. Releases are built by GitHub Actions from the public workflows in this repository, so anyone can build the project the same way; only the signatures need the project's private keys. Under GPL-3.0, anyone may fork the project and continue it.
 
 ## Changes to this document
 
