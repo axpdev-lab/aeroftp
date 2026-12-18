@@ -154,14 +154,14 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         const calls: string[] = [];
         const navigateAfterLaunch = vi.fn(async (path: string) => { calls.push(`navigate ${path}`); return path; });
         const armLaunchEntry = vi.fn(async (entry: string, ..._rest: unknown[]) => { calls.push(`arm ${entry}`); });
-        const connectToFtp = vi.fn(async () => { calls.push('connect'); });
+        const connectToFtp = vi.fn(async (_params: unknown, opts?: { onLanded?: () => void }) => { calls.push('connect'); opts?.onLanded?.(); });
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
             enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await open(link);
         expect(calls).toEqual(['navigate /usr/local/nagios', 'arm etc']);
-        expect(armLaunchEntry).toHaveBeenCalledWith('etc', 'sftp', 1, { sessionId: 'S1' }, expect.any(Function));
+        expect(armLaunchEntry).toHaveBeenCalledWith('etc', 'sftp', 1, { sessionId: 'S1', landed: '/usr/local/nagios' }, expect.any(Function));
 
         // A navigation that did not land (refused, superseded) arms nothing.
         calls.length = 0;
@@ -170,7 +170,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         expect(calls).toEqual(['navigate /usr/local/nagios']);
 
         // No open tab: the connect opens the parent, then the entry is armed
-        // on the connection that reaches the link's destination.
+        // once the connect reported the tab it opened.
         calls.length = 0;
         const fresh = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
@@ -179,9 +179,12 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         await fresh(link);
         expect(calls).toEqual(['connect', 'arm etc']);
         expect(connectToFtp).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ initialRemotePath: '/usr/local/nagios' }));
-        const target = armLaunchEntry.mock.calls[armLaunchEntry.mock.calls.length - 1][3] as { isTarget: (s: object) => boolean };
-        expect(target.isTarget(tab)).toBe(true);
-        expect(target.isTarget({ id: 'B', connectionParams: { protocol: 'sftp', server: 'other.example', port: 22, username: 'alice' } })).toBe(false);
+        expect(armLaunchEntry).toHaveBeenLastCalledWith('etc', 'sftp', 1, {}, expect.any(Function));
+        // A connect that reports no tab (a refused host key, a failure) arms nothing.
+        calls.length = 0;
+        connectToFtp.mockImplementationOnce(async () => { calls.push('connect'); });
+        await fresh(link);
+        expect(calls).toEqual(['connect']);
 
         // A trusted launch (the command line) reads the entry from the link.
         calls.length = 0;
@@ -319,8 +322,26 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         await same(req({ password: undefined, initialPath: undefined }));
         expect(connectToFtp).toHaveBeenCalledTimes(1);
         expect(connectToFtp.mock.calls[0][1]).toEqual({
-            initialRemotePath: '/srv/other', reusedTabFolder: '/srv/other', launchReady: expect.any(Function), reuseOpenTab: true,
+            initialRemotePath: '/srv/other', reusedTabFolder: '/srv/other', launchReady: expect.any(Function), reuseOpenTab: true, onLanded: expect.any(Function),
         });
+    });
+
+    // Review r4972415416: a link with no bucket connects to the bucket its
+    // saved profile holds. The connect reports the tab it opened, so the
+    // entry is armed with no destination matcher that would compare the
+    // link's absent bucket with the tab's.
+    it('arms the last segment on a connect to a bucket inherited from the saved profile', async () => {
+        const armLaunchEntry = vi.fn(async () => {});
+        const connectToFtp = vi.fn(async (_params: Record<string, unknown>, opts?: { onLanded?: () => void }) => { opts?.onLanded?.(); });
+        const profile = { id: 'p1', name: 'Docs', protocol: 's3', host: 's3.example.com', port: 443, username: 'AKID', options: { bucket: 'b1' } };
+        const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
+            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            loadSavedServerProfiles: async () => [profile], connectToFtp, armLaunchEntry,
+        }));
+        await open({ kind: 'remoteUrl', origin: 'commandLine', protocol: 's3', server: 's3.example.com', port: 443, username: 'AKID', initialPath: '/docs', name: 'report.txt', isDir: false } as OpenRequest);
+        expect(connectToFtp).toHaveBeenCalledTimes(1);
+        expect((connectToFtp.mock.calls[0][0].options as { bucket?: string }).bucket).toBe('b1');
+        expect(armLaunchEntry).toHaveBeenCalledWith('report.txt', 's3', 1, {}, undefined);
     });
 
     it('fails closed when the confirmed profile changed the endpoint the dialog showed', async () => {
@@ -762,7 +783,7 @@ describe('an OS link opens the folder and region its dialog showed', () => {
         const late = await launchWith({ sessions: [], profiles: [sftpProfile], answer: { profileId: 'p', profileStart: '/', folder: '/new', s3SigningRegion: null, profileEndpoint: null, password: '', username: 'u' } });
         await late.open(sftpLink);
         expect(late.connectToFtp).toHaveBeenCalledWith(expect.anything(), {
-            initialRemotePath: '/new', reusedTabFolder: '/new', launchReady: expect.any(Function), reuseOpenTab: true,
+            initialRemotePath: '/new', reusedTabFolder: '/new', launchReady: expect.any(Function), reuseOpenTab: true, onLanded: expect.any(Function),
         });
     });
 
@@ -779,9 +800,10 @@ describe('an OS link opens the folder and region its dialog showed', () => {
         let ready = true;
         const phase = { current: 3 };
         const navigateAfterLaunch = await load<(path: string, protocol: string, id: string, stillReady?: () => boolean) => Promise<unknown>>('navigateAfterLaunch', {
-            remoteConnectPhaseVersionRef: phase, latestActiveSessionId: () => 'T', logger: { debug: () => undefined },
+            remoteConnectPhaseVersionRef: phase, latestActiveSessionId: () => 'T', logger: { debug: () => undefined }, launchEntryNavRef: { current: null },
             afterCommit: async () => { if (lockDuring === 'barrier') ready = false; },
-            latestChangeRemoteDirectory: async (path: string, protocol: string) => { order.push(`open ${path} ${protocol} on T`); },
+            // A folder that is gone opens nothing (the navigation returns null).
+            latestChangeRemoteDirectory: async (path: string, protocol: string) => { order.push(`open ${path} ${protocol} on T`); return path === '/gone' ? null : path; },
         });
         const run = async (opts: object, lock: typeof lockDuring = null) => {
             order.length = 0;
@@ -816,21 +838,24 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             });
             // The fall-through reconnect is not modelled: it fails on its
             // first missing stand-in, after the reuse decision.
-            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, opts).catch(() => order.push('reconnect'));
+            await connect({ protocol: 'sftp', server: 'h.example', port: 22, username: 'u', password: '', savedServerId: 'p' }, { ...opts, onLanded: () => order.push('landed') }).catch(() => order.push('reconnect'));
             return [...order];
         };
-        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
+        // The connect reports the reused tab (`onLanded`) only once the
+        // launch folder opened there (the reuse note of review 6404138295).
+        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' })).toEqual(['probe', 'tab at /old', 'open /new sftp on T', 'landed']);
+        expect(await run({ initialRemotePath: '/gone', reusedTabFolder: '/gone' })).toEqual(['probe', 'tab at /old', 'open /gone sftp on T']);
         // A connect that names no launch folder restores the tab as it was (#128-C).
-        expect(await run({})).toEqual(['probe', 'tab at /old']);
+        expect(await run({})).toEqual(['probe', 'tab at /old', 'landed']);
         // An OS link keeps its readiness check: a lock during the local read,
         // or during the commit barrier, opens no remote folder.
         const osLink = { initialRemotePath: '/new', reusedTabFolder: '/new', launchReady: () => ready };
-        expect(await run(osLink)).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
+        expect(await run(osLink)).toEqual(['probe', 'tab at /old', 'open /new sftp on T', 'landed']);
         expect(await run(osLink, 'probe')).toEqual(['probe']);
         expect(await run(osLink, 'localRead')).toEqual(['probe', 'tab at /old']);
         expect(await run(osLink, 'barrier')).toEqual(['probe', 'tab at /old']);
         // A trusted launch (no check) navigates as before.
-        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' }, 'localRead')).toEqual(['probe', 'tab at /old', 'open /new sftp on T']);
+        expect(await run({ initialRemotePath: '/new', reusedTabFolder: '/new' }, 'localRead')).toEqual(['probe', 'tab at /old', 'open /new sftp on T', 'landed']);
         // A launch that must sign in with its own credentials never takes the tab over.
         expect(await run({ ...osLink, reuseOpenTab: false })).toEqual(['reconnect']);
     });
@@ -889,6 +914,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             releaseRemoteNavigation: vi.fn(), supersedeOlderConnects: vi.fn(async () => undefined),
             settleExternalUrlConfirm: vi.fn(), latestOpenRequestsReady: () => ready.value,
             ConnectScope, CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
+            launchEntryWaitRef: { current: null as { stillReady?: () => boolean } | null },
         };
         return kit;
     };
@@ -898,6 +924,21 @@ describe('a lock stops an OS link between its consent and its connection', () =>
             supersedeLaunchConnect: () => void; openRequestScope: () => ConnectScope; dropOpenRequestWork: () => void;
         };
     }
+
+    // Review r4972415409: a lock cancels an OS link's last segment still
+    // waiting on its listing, so an unlock does not resume it; a trusted
+    // launch's waits on as before.
+    it('a lock drops the last segment an OS link is still waiting to open', async () => {
+        const kit = lockKit({ current: 5 }, { value: false });
+        const lock = await loadLock(kit);
+        kit.launchEntryWaitRef.current = { stillReady: () => true };
+        lock.dropOpenRequestWork();
+        expect(kit.launchEntryWaitRef.current).toBeNull();
+        const trusted = {};
+        kit.launchEntryWaitRef.current = trusted;
+        lock.dropOpenRequestWork();
+        expect(kit.launchEntryWaitRef.current).toBe(trusted);
+    });
 
     it('a lock during the host-key prompt ends an OS link connect before it parks or disconnects anything', async () => {
         const run = async (osLink: boolean) => {
@@ -1163,7 +1204,7 @@ describe('a saved relative start opens where a fresh connection opens it', () =>
             // Each run has its own readiness check: compared by kind, the rest by value.
             const call = (o: typeof fresh) => {
                 const [params, opts] = o.connectToFtp.mock.calls[0] as [unknown, Record<string, unknown>];
-                return [params, { ...opts, launchReady: typeof opts.launchReady }];
+                return [params, { ...opts, launchReady: typeof opts.launchReady, onLanded: typeof opts.onLanded }];
             };
             expect(call(withTab)).toEqual(call(fresh));
         }

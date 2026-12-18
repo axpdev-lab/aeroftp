@@ -632,6 +632,9 @@ describe('launchEntryStep', () => {
     expect(launchEntryStep({ ...wait, entry: 'ETC' }, view)).toEqual({ kind: 'drop' });
     // A drop wins over a wait: a tab that is gone waits for nothing.
     expect(launchEntryStep(wait, { ...view, busy: true, activeSessionId: 'S2' })).toEqual({ kind: 'drop' });
+    // Review r4972415430: so does a folder left while the listing is busy,
+    // and a return to the landing folder later cannot revive the entry.
+    expect(launchEntryStep(wait, { ...view, busy: true, path: '/home/alice' })).toEqual({ kind: 'drop' });
   });
 });
 
@@ -664,18 +667,26 @@ describe('launchFolderToOpen', () => {
     expect(remote).toContain('const reusedTabFolder = urlHandlerAnswer ? urlHandlerAnswer.folder : launchFolderToOpen(req.initialPath);');
     expect(remote).toMatch(/if \(!switched\) return;\s*if \(urlHandlerAnswer && !latestOpenRequestsReady\(\)\) return;\s*(?:\/\/[^\n]*\n\s*)*const tabPhase = remoteConnectPhaseVersionRef\.current;\s*let landed: string \| null \| undefined = null;\s*if \(reusedTabFolder && launchReady\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id, launchReady\);\s*else if \(reusedTabFolder\) landed = await navigateAfterLaunch\(reusedTabFolder, targetProtocol, existingSession\.id\);/);
     // The same folder for a tab the connect itself finds and reuses.
-    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*const activeBeforeConnect = latestActiveSessionId\(\);\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*\}\);/);
+    expect(remote).toMatch(/const connectFolder = urlHandlerAnswer \? urlHandlerAnswer\.folder : launchStartFolder\(req\.initialPath, matchedProfile\);\s*(?:\/\/[^\n]*\n\s*)*let connectLanded = false;\s*const connecting = connectToFtp\(params, \{\s*initialRemotePath: connectFolder,\s*reusedTabFolder,\s*launchReady,\s*reuseOpenTab,\s*onLanded: \(\) => \{ connectLanded = true; \},\s*\}\);/);
     // #1534: a link path without a trailing slash opens its parent, then
     // enters the last segment (or selects it) on every way a launch lands:
     // the open tab, a fresh connect, and a sign-in profile.
     expect(remote).toContain('const launchEntry = urlHandlerAnswer ? urlHandlerAnswer.entry : launchEntryToOpen(req);');
-    expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id }, launchReady);');
+    expect(remote).toContain('if (launchEntry && landed != null) await armLaunchEntry(launchEntry, targetProtocol, tabPhase, { sessionId: existingSession.id, landed }, launchReady);');
     expect(remote).toMatch(/const connectPhase = remoteConnectPhaseVersionRef\.current;\s*const ownPhase = urlHandlerAnswer \? connectPhase : null;/);
-    expect(remote).toMatch(/if \(launchEntry\) \{\s*await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{\s*isTarget: s => s\.id !== activeBeforeConnect && isLaunchSession\(s\),\s*\}, launchReady\);\s*\}\s*$/);
+    expect(remote).toMatch(/if \(launchEntry && connectLanded\) await armLaunchEntry\(launchEntry, targetProtocol, connectPhase, \{\}, launchReady\);\s*$/);
+    // Reviews r4972415425 and the reuse architecture note: the connect
+    // reports its tab only once it opened it, the open tab it reuses only
+    // once the launch folder landed there.
+    const connect = body('connectToFtpImpl');
+    expect(connect).toMatch(/if \(!opts\?\.reusedTabFolder\) \{\s*opts\?\.onLanded\?\.\(\);\s*\} else if \(\(opts\.launchReady\?\.\(\) \?\? true\)\s*&& await navigateAfterLaunch\(opts\.reusedTabFolder, protocol, reusable\.id, opts\.launchReady\) != null\) \{\s*opts\.onLanded\?\.\(\);\s*\}\s*return;/);
+    expect(connect.match(/\) === 'stale'\) return;\s*opts\?\.onLanded\?\.\(\);/g)).toHaveLength(3);
+    expect(connect.match(/onLanded\?\.\(\)/g)).toHaveLength(5);
     expect(body('openSignInUrlSession')).toContain('await openSavedProfile(match.profile, req.initialPath, launchEntryToOpen(req));');
     const arm = body('armLaunchEntry');
     expect(arm).toContain('if (phase !== remoteConnectPhaseVersionRef.current || (stillReady && !stillReady())) return;');
     expect(arm).toContain('if (target.isTarget && !target.isTarget(session)) return;');
+    expect(arm).toContain('if (target.landed !== undefined && !sameLaunchFolder(displayPath, target.landed)) return;');
     // The waiting entry is read again on every change of the listing state,
     // the overlay unlock and its decrypted reload included.
     expect(app).toContain('}, [launchEntryArmed, activeSessionId, isConnected, remoteListLoading, overlayDecrypting, pendingOverlayUnlock, currentRemotePath, remoteFiles, applyLaunchEntryWait]);');

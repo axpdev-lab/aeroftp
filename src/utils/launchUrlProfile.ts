@@ -544,14 +544,18 @@ export type LaunchEntryStep =
   | { kind: 'drop' }
   | { kind: 'enter' | 'select'; file: RemoteFile };
 
-/** What a waiting entry does now: it is dropped once its tab, its phase or
- *  its connection is gone, waits while the listing is not usable, then is
- *  entered (a folder) or selected (a file) in the folder it landed on, and
- *  dropped when the tab is elsewhere or the entry is not listed. */
+/** Two remote folders are the same one with or without a trailing slash. */
+export const sameLaunchFolder = (a: string, b: string): boolean => withoutTrailingSlash(a) === withoutTrailingSlash(b);
+
+/** What a waiting entry does now: it is dropped once its tab, its phase, its
+ *  connection or its folder is gone (a folder left while the listing was
+ *  busy included, so a return to it does not revive the entry), waits while
+ *  the listing is not usable, then is entered (a folder) or selected (a
+ *  file), and dropped when the entry is not listed. */
 export const launchEntryStep = (wait: LaunchEntryWait, view: LaunchEntryView): LaunchEntryStep => {
   if (view.phase !== wait.phase || view.activeSessionId !== wait.sessionId || !view.connected) return { kind: 'drop' };
+  if (!sameLaunchFolder(view.path, wait.landing)) return { kind: 'drop' };
   if (view.busy) return { kind: 'wait' };
-  if (withoutTrailingSlash(view.path) !== withoutTrailingSlash(wait.landing)) return { kind: 'drop' };
   const file = view.files.find(f => f.name === wait.entry);
   if (!file) return { kind: 'drop' };
   return { kind: file.is_dir ? 'enter' : 'select', file };
