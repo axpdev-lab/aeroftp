@@ -7862,16 +7862,27 @@ fn warning_line(format: OutputFormat, warning: &str) -> String {
 /// Show on stderr the warnings the library reported since the last call.
 /// A closed stderr is no reason to panic: the line is dropped.
 fn render_pending_warnings(format: OutputFormat) {
-    use std::io::Write;
-    let mut stderr = std::io::stderr();
-    for warning in ftp_client_gui_lib::providers::take_warnings() {
-        let warning = if redacting_errors() {
-            community_benchmark::benchmark_redact_text(&warning)
-        } else {
-            warning
-        };
-        let _ = writeln!(stderr, "{}", warning_line(format, &warning));
+    let warnings = ftp_client_gui_lib::providers::take_warnings();
+    if !warnings.is_empty() {
+        write_warning_lines(format, warnings, &mut std::io::stderr());
     }
+}
+
+/// Write `warnings` to `out`, one line each, with a benchmark's live line
+/// taken off the terminal meanwhile: a write that went around it, as this
+/// one did before, could land on the live line and be erased by its next
+/// redraw (#368).
+fn write_warning_lines(format: OutputFormat, warnings: Vec<String>, out: &mut dyn IoWrite) {
+    with_live_suspended(|| {
+        for warning in warnings {
+            let warning = if redacting_errors() {
+                community_benchmark::benchmark_redact_text(&warning)
+            } else {
+                warning
+            };
+            let _ = writeln!(out, "{}", warning_line(format, &warning));
+        }
+    });
 }
 
 /// The exact JSON error payload `print_error` writes to stderr in --json mode.
@@ -88448,6 +88459,7 @@ mod tests {
 
     #[test]
     fn benchmark_live_line_counts_from_zero_and_never_animates_off_a_terminal_368() {
+        let _live = LIVE_LINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
         // The first frame reads zero, then the format of the stamps.
         assert_eq!(benchmark_live_text(Duration::ZERO), "Elapsed 0s");
         assert_eq!(
@@ -88467,6 +88479,51 @@ mod tests {
         // when the command started: a long setup before it is not timed.
         let observer = CliBenchmarkObserver::new(true, Instant::now());
         assert_eq!(benchmark_elapsed_stamp(observer.started), "[0s]");
+    }
+
+    /// Serializes the tests that set or read the process-wide live line.
+    static LIVE_LINE_TEST: Mutex<()> = Mutex::new(());
+
+    /// Onda R2 on #1745: a comparison flushes the library warnings left by
+    /// the previous profile while the live line runs. They are written with
+    /// the line taken off the terminal, as every other line is, so its next
+    /// redraw cannot erase one; each lands once.
+    #[test]
+    fn benchmark_warnings_are_written_with_the_live_line_suspended_368() {
+        struct Recorder {
+            bytes: Vec<u8>,
+            suspended: Vec<bool>,
+        }
+        impl IoWrite for Recorder {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.suspended
+                    .push(IN_LIVE_SUSPEND.with(|inside| inside.get()));
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let _live = LIVE_LINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let multi = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let ticker = multi.add(ProgressBar::new_spinner());
+        *LIVE_LINE.lock().unwrap() = Some(Arc::new(BenchmarkLiveLine { multi, ticker }));
+        let mut out = Recorder {
+            bytes: Vec::new(),
+            suspended: Vec::new(),
+        };
+        write_warning_lines(
+            OutputFormat::Text,
+            vec!["parallel download fell back to one stream".into()],
+            &mut out,
+        );
+        *LIVE_LINE.lock().unwrap() = None;
+        assert!(!out.suspended.is_empty() && out.suspended.iter().all(|s| *s));
+        assert_eq!(
+            String::from_utf8(out.bytes).unwrap(),
+            "warning: parallel download fell back to one stream\n"
+        );
     }
 
     #[test]
