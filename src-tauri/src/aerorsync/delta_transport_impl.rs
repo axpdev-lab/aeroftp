@@ -2377,6 +2377,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
 
         // Sender's signature-phase echo: ndx + iflags + an empty sum_head
@@ -2419,7 +2421,7 @@ mod tests {
             &opts,
             &mut FileListCodecState::new(),
         )));
-        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts, 0)));
+        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts)));
         inbound.extend_from_slice(&mux(&prefix));
         inbound.extend_from_slice(&mux(&delta_bytes));
         inbound.extend_from_slice(&mux(&summary));
@@ -3905,6 +3907,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let mut finish_tail = vec![0x00; 3];
         finish_tail.extend_from_slice(&encode_summary_frame(
@@ -3931,7 +3935,7 @@ mod tests {
             &opts,
             &mut FileListCodecState::new(),
         )));
-        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts, 0)));
+        inbound.extend_from_slice(&mux(&encode_file_list_terminator(&opts)));
         inbound.extend_from_slice(&mux(&finish_tail));
         inbound.extend_from_slice(&mux(&[0x00]));
         inbound

@@ -81,6 +81,8 @@ fn rsync_3_1_3_deflate_byte_oracle_matches_real_wire_decoder() {
         preserve_links: true,
         preserve_devices: false,
         preserve_specials: false,
+        safe_file_list: true,
+        require_utf8_names: false,
     };
     let (entry, entry_bytes) =
         decode_file_list_entry(&app, &opts, &mut FileListCodecState::new()).unwrap();

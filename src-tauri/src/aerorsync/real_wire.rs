@@ -122,7 +122,9 @@ pub enum RealWireError {
         available: usize,
     },
     /// A non-UTF8 byte sequence was decoded where rsync guarantees ASCII
-    /// (uid_name, gid_name). We surface the first offending offset.
+    /// (uid_name, gid_name), or in a path or symlink target when
+    /// [`FileListDecodeOptions::require_utf8_names`] is on. We surface the
+    /// first offending offset.
     NonUtf8Name {
         offset: usize,
     },
@@ -262,10 +264,12 @@ pub enum RealWireError {
     HardlinkUnsupported {
         path: String,
     },
-    /// The streaming file-list decoder buffered `buffered` bytes without
-    /// completing one entry, past the per-entry ceiling `limit`. The
-    /// ceiling bounds one entry, never the list: a legitimate list of any
-    /// length decodes within it.
+    /// The streaming file-list decoder holds `buffered` bytes of an entry
+    /// that cannot fit the per-entry ceiling `limit`: a complete entry that
+    /// took more, or an incomplete one whose buffered bytes, or whose fields
+    /// read so far, already show it needs more. The ceiling bounds one
+    /// entry, never the list: a legitimate list of any length decodes
+    /// within it.
     FileListEntryTooLarge {
         limit: usize,
         buffered: usize,
@@ -288,6 +292,11 @@ pub enum RealWireError {
     /// sends ids, times and device numbers in other shapes.
     FileListProtocolUnsupported {
         protocol: u32,
+    },
+    /// A list cannot end with a nonzero I/O error in a session that did not
+    /// negotiate [`CF_SAFE_FLIST`] ([`FileListDecodeOptions::safe_file_list`]).
+    FileListIoErrorUnsupported {
+        io_error: i32,
     },
 }
 
@@ -461,7 +470,7 @@ impl fmt::Display for RealWireError {
             RealWireError::FileListEntryTooLarge { limit, buffered } => {
                 write!(
                     f,
-                    "file-list entry not complete after {buffered} byte(s), above the per-entry limit {limit}"
+                    "file-list entry cannot fit the per-entry limit {limit} ({buffered} byte(s) buffered)"
                 )
             }
             RealWireError::FileListTooManyEntries { limit } => {
@@ -478,6 +487,12 @@ impl fmt::Display for RealWireError {
                 write!(
                     f,
                     "file-list codec supports protocol 30 and later, not {protocol}"
+                )
+            }
+            RealWireError::FileListIoErrorUnsupported { io_error } => {
+                write!(
+                    f,
+                    "file list cannot end with I/O error {io_error}: CF_SAFE_FLIST was not negotiated"
                 )
             }
         }
@@ -717,6 +732,11 @@ fn read_u8_len_prefixed_ascii(
 /// the protocol default (MD5 for protocol 30 and later) and the file-list
 /// flags are the classic one or two bytes.
 pub const CF_VARINT_FLIST_FLAGS: i32 = 1 << 7;
+
+/// `CF_SAFE_FLIST` from rsync `compat.c`: `use_safe_inc_flist`, which
+/// among other things lets a sender carry a nonzero I/O error in the
+/// end-of-list marker ([`FileListDecodeOptions::safe_file_list`]).
+pub const CF_SAFE_FLIST: i32 = 1 << 3;
 
 /// Whether a compression list follows the checksum list in the negotiated
 /// strings. `compat.c::negotiate_the_strings` sends it only when
@@ -1599,6 +1619,23 @@ pub struct FileListDecodeOptions {
     /// `-D` / `--specials`: below protocol 31 a fifo or socket entry
     /// carries a device number too; from 31 on it never does.
     pub preserve_specials: bool,
+    /// [`CF_SAFE_FLIST`] was negotiated. Only then may a sender end a list
+    /// with a nonzero I/O error: `flist.c::send_file_list` writes the error
+    /// into the end marker only when `use_safe_inc_flist` is set, and the
+    /// receiver exits on that marker otherwise ("Invalid flist flag").
+    /// [`encode_file_list_terminator_with_io_error`] refuses without it.
+    /// The decoder reads the marker whatever this says: reading it is
+    /// harmless, only writing it to a peer that did not negotiate it
+    /// breaks the session.
+    pub safe_file_list: bool,
+    /// Refuse a path or a symlink target that is not UTF-8 as soon as the
+    /// field is complete, with [`RealWireError::NonUtf8Name`]. The product
+    /// writes UTF-8 names only, and refusing at the field, before the rest
+    /// of the entry arrives, keeps a connection lost later in the entry
+    /// from turning the refusal into a truncation a fallback may retry.
+    /// Off for a caller of the codec alone, which gets the bytes rsync
+    /// sent (see [`FileListEntry::path`]).
+    pub require_utf8_names: bool,
 }
 
 impl FileListDecodeOptions {
@@ -1618,6 +1655,8 @@ impl FileListDecodeOptions {
             preserve_links: true,
             preserve_devices: true,
             preserve_specials: true,
+            safe_file_list: true,
+            require_utf8_names: false,
         }
     }
 }
@@ -2069,6 +2108,19 @@ pub fn is_directory_mode(mode: u32) -> bool {
 /// Rsync guarantees ASCII for paths and owner/group names in the wild;
 /// accepting UTF-8 is a strict superset that tolerates the occasional
 /// non-ASCII filename without a silent replacement.
+/// [`FileListDecodeOptions::require_utf8_names`]: refuse a complete path or
+/// symlink target that is not UTF-8, at the field.
+fn check_utf8_name(bytes: &[u8], options: &FileListDecodeOptions) -> Result<(), RealWireError> {
+    if !options.require_utf8_names {
+        return Ok(());
+    }
+    std::str::from_utf8(bytes)
+        .map(|_| ())
+        .map_err(|e| RealWireError::NonUtf8Name {
+            offset: e.valid_up_to(),
+        })
+}
+
 fn read_utf8_slice(buf: &[u8], offset: usize, len: usize) -> Result<String, RealWireError> {
     let end = offset
         .checked_add(len)
@@ -2803,6 +2855,7 @@ fn decode_entry_head(
     cursor += l2;
 
     let path = path_bytes;
+    check_utf8_name(&path, options)?;
 
     // --- 2.5 Hard-link follower ------------------------------------------
     // `flist.c::recv_file_entry` reads `first_hlink_ndx` right here, and a
@@ -2976,6 +3029,7 @@ fn decode_entry_head(
         }
         let target = buf[cursor..cursor + len].to_vec();
         cursor += len;
+        check_utf8_name(&target, options)?;
         Some(target)
     } else {
         None
@@ -3745,28 +3799,48 @@ pub fn encode_file_list_entry(
     out
 }
 
-/// Encode a file-list terminator carrying `io_error` (0 for a list that
-/// met no I/O error). Mirrors `flist.c::write_end_of_flist` and the
-/// decoder's `EndOfList`:
+/// Encode the end-of-list marker of a list that met no I/O error: `00 00`
+/// (two varint zeros) with varint flags, `00` with classic flags.
+pub fn encode_file_list_terminator(options: &FileListDecodeOptions) -> Vec<u8> {
+    if options.xfer_flags_as_varint {
+        vec![0u8, 0u8]
+    } else {
+        vec![0u8]
+    }
+}
+
+/// Encode the end-of-list marker carrying `io_error`. Mirrors
+/// `flist.c::write_end_of_flist` and the decoder's `EndOfList`:
 ///
 /// | Flags | `io_error` | Wire |
 /// |---|---|---|
-/// | varint | any | `varint(0) varint(io_error)` |
-/// | classic | 0 | `00` |
-/// | classic | not 0 | `04 10 varint(io_error)` (`XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST`) |
-pub fn encode_file_list_terminator(options: &FileListDecodeOptions, io_error: i32) -> Vec<u8> {
-    if options.xfer_flags_as_varint {
-        let mut out = encode_varint(0);
-        out.extend_from_slice(&encode_varint(io_error));
-        out
-    } else if io_error == 0 {
-        vec![0u8]
+/// | any | 0 | [`encode_file_list_terminator`] |
+/// | varint | not 0 | `varint(0) varint(io_error)` |
+/// | classic | not 0 | `04 10 varint(io_error)` (`XMIT_EXTENDED_FLAGS \| XMIT_IO_ERROR_ENDLIST`) |
+///
+/// A nonzero error needs [`FileListDecodeOptions::safe_file_list`]: without
+/// it stock rsync writes the plain marker and rejects the extended one, so
+/// the error is refused here with
+/// [`RealWireError::FileListIoErrorUnsupported`] instead of being written
+/// to a peer that cannot read it or silently dropped.
+pub fn encode_file_list_terminator_with_io_error(
+    options: &FileListDecodeOptions,
+    io_error: i32,
+) -> Result<Vec<u8>, RealWireError> {
+    if io_error == 0 {
+        return Ok(encode_file_list_terminator(options));
+    }
+    if !options.safe_file_list {
+        return Err(RealWireError::FileListIoErrorUnsupported { io_error });
+    }
+    let mut out = if options.xfer_flags_as_varint {
+        encode_varint(0)
     } else {
         let flags = XMIT_EXTENDED_FLAGS | XMIT_IO_ERROR_ENDLIST;
-        let mut out = vec![(flags & 0xFF) as u8, (flags >> 8) as u8];
-        out.extend_from_slice(&encode_varint(io_error));
-        out
-    }
+        vec![(flags & 0xFF) as u8, (flags >> 8) as u8]
+    };
+    out.extend_from_slice(&encode_varint(io_error));
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -4098,16 +4172,23 @@ impl FileListStreamDecoder {
     /// instead, so a marker split across chunks is accepted exactly as a
     /// whole one is, whatever ceiling the caller set.
     fn check_incomplete_ceiling(&self) -> Result<(), RealWireError> {
-        let buffered = self.buffered();
+        self.check_incomplete_needs(self.buffered())
+    }
+
+    /// Refuse an incomplete start that needs at least `needs` bytes when
+    /// that is past the ceiling [`Self::check_incomplete_ceiling`] applies:
+    /// the entry cannot fit, so waiting for more bytes would only delay
+    /// the same refusal.
+    fn check_incomplete_needs(&self, needs: usize) -> Result<(), RealWireError> {
         let ceiling = if may_be_file_list_terminator(&self.pending[self.start..], &self.options) {
             self.max_entry_bytes.max(MAX_FILE_LIST_TERMINATOR_BYTES)
         } else {
             self.max_entry_bytes
         };
-        if buffered > ceiling {
+        if needs > ceiling {
             return Err(RealWireError::FileListEntryTooLarge {
                 limit: self.max_entry_bytes,
-                buffered,
+                buffered: self.buffered(),
             });
         }
         Ok(())
@@ -4174,8 +4255,9 @@ impl FileListStreamDecoder {
                 Ok(Some(outcome))
             }
             Err(err) if is_incomplete_entry(&err) => {
-                self.check_incomplete_ceiling()?;
-                self.resume_at = incomplete_entry_needs(&err, self.buffered());
+                let needs = incomplete_entry_needs(&err, self.buffered());
+                self.check_incomplete_needs(needs)?;
+                self.resume_at = needs;
                 Ok(None)
             }
             Err(err) => Err(err),
@@ -6594,6 +6676,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (outcome, consumed) =
             decode_file_list_entry(flist, &opts, &mut FileListCodecState::new()).unwrap();
@@ -6628,6 +6712,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let entry = |flags: u32, mode: u32| FileListEntry {
             flags,
@@ -6696,6 +6782,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         encode_file_list_entry(
             &FileListEntry {
@@ -6734,6 +6822,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (outcome, consumed) =
             decode_file_list_entry(&[0x04, 0x10, 0x17], &opts, &mut FileListCodecState::new())
@@ -7594,6 +7684,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (outcome, consumed) =
             decode_file_list_entry(&buf, &opts, &mut FileListCodecState::new()).unwrap();
@@ -7638,6 +7730,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (outcome, _) =
             decode_file_list_entry(&buf, &opts, &mut FileListCodecState::new()).unwrap();
@@ -7691,6 +7785,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         };
         let (outcome, _consumed) =
             decode_file_list_entry(&buf, &opts, &mut state_after_name("/tmp")).unwrap();
@@ -10726,7 +10822,7 @@ mod tests {
     fn encode_file_list_terminator_round_trip_varint_mode() {
         let mut opts = FileListDecodeOptions::frozen_oracle_default();
         opts.xfer_flags_as_varint = true;
-        let bytes = encode_file_list_terminator(&opts, 0);
+        let bytes = encode_file_list_terminator(&opts);
         // B.2 fix: terminator in varint mode is 2 bytes (flags varint(0)
         // + io_error count varint(0)) per write_end_of_flist semantics.
         assert_eq!(bytes, vec![0x00, 0x00]);
@@ -10743,7 +10839,7 @@ mod tests {
     fn encode_file_list_terminator_round_trip_classic_mode() {
         let mut opts = FileListDecodeOptions::frozen_oracle_default();
         opts.xfer_flags_as_varint = false;
-        let bytes = encode_file_list_terminator(&opts, 0);
+        let bytes = encode_file_list_terminator(&opts);
         assert_eq!(bytes, vec![0x00]);
     }
 
@@ -11167,6 +11263,8 @@ mod tests {
             preserve_links: true,
             preserve_devices: false,
             preserve_specials: false,
+            safe_file_list: true,
+            require_utf8_names: false,
         }
     }
 
@@ -11209,7 +11307,7 @@ mod tests {
         // count (write_end_of_flist with `xfer_flags_as_varint`).
         let mut opts = FileListDecodeOptions::frozen_oracle_default();
         opts.xfer_flags_as_varint = true;
-        let bytes = encode_file_list_terminator(&opts, 0);
+        let bytes = encode_file_list_terminator(&opts);
         assert_eq!(
             bytes,
             vec![0x00, 0x00],
