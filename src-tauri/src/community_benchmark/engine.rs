@@ -462,29 +462,46 @@ pub async fn run(
             Some(Err(first)) => {
                 // The folder the base sits in may be missing: a start folder
                 // that does not exist on the server, which Koofr answers by
-                // opening at its root (#368). The run creates the folders it
-                // needs, each checked first, so the ones it made are removed
-                // at the end instead of staying behind on the user's drive.
+                // opening at its root (#368). Only a parent the server says
+                // is absent is created, never on a refusal, a dropped
+                // connection or an answer that leaves it uncertain; each
+                // folder the run makes is recorded, so it is removed at the
+                // end once empty instead of staying on the user's drive.
                 let ladder = benchmark_mkdir_ladder(&bench_base);
-                for dir in &ladder[..ladder.len().saturating_sub(1)] {
-                    let existed = until_stopped(&stop, provider.exists(dir)).await;
-                    if let Some(Ok(())) = until_stopped(&stop, provider.mkdir(dir)).await {
-                        if matches!(existed, Some(Ok(false))) {
-                            created_by_run.push(dir.clone());
+                let parents = &ladder[..ladder.len().saturating_sub(1)];
+                let parent_missing = match parents.last() {
+                    Some(parent) if !benchmark_refusal_not_absence(&first) => matches!(
+                        until_stopped(&stop, provider.exists(parent)).await,
+                        Some(Ok(false))
+                    ),
+                    _ => false,
+                };
+                if parent_missing {
+                    for dir in parents {
+                        match until_stopped(&stop, provider.exists(dir)).await {
+                            Some(Ok(true)) => continue,
+                            Some(Ok(false)) => {}
+                            _ => break,
+                        }
+                        match until_stopped(&stop, provider.mkdir(dir)).await {
+                            Some(Ok(())) => created_by_run.push(dir.clone()),
+                            _ => break,
                         }
                     }
                 }
-                match until_stopped(&stop, provider.mkdir(&bench_base)).await {
-                    None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_)))
-                        if !created_by_run.is_empty() =>
-                    {
+                let retried = if created_by_run.is_empty() {
+                    None
+                } else {
+                    until_stopped(&stop, provider.mkdir(&bench_base)).await
+                };
+                match retried {
+                    Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {
                         start_folder_note = Some(format!(
                             "the start folder {} did not exist on the server, so the run created it and removes it afterwards when empty",
                             created_by_run[0]
                         ));
                     }
-                    None | Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {}
-                    Some(Err(_)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                    _ => observer.event(BenchmarkEvent::BaseDirNotCreated {
                         path: &bench_base,
                         error: &first.to_string(),
                     }),
@@ -492,13 +509,16 @@ pub async fn run(
             }
         }
     }
-    // Create `test_root` with parents (mkdir -p). Some WebDAV servers (pCloud,
-    // issue #368) refuse a folder whose parent collection does not yet exist
-    // and do not auto-create intermediates, so a single mkdir of the nested
-    // scratch path failed with "Parent directory does not exist" even though
-    // the base creation above had also been rejected. Creating each component
-    // in turn makes the scratch tree robust across all 22 backends.
-    let scratch_created = match until_stopped(&stop, mkdir_p(&mut provider, &test_root)).await {
+    // Create the base, then `test_root` in it. Some WebDAV servers (pCloud,
+    // issue #368) refuse a folder whose parent collection does not yet exist,
+    // so the base goes first. Nothing above the base is created here: those
+    // folders were checked and made, or left alone, above.
+    let scratch_created = match until_stopped(
+        &stop,
+        mkdir_scratch(&mut provider, &bench_base, &test_root),
+    )
+    .await
+    {
         Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => true,
         // Stopped before the run began: nothing to measure, nothing made.
         None if !timed_out.load(Ordering::SeqCst) => false,
@@ -512,16 +532,43 @@ pub async fn run(
         }
         Some(Err(e)) => {
             stopper.abort();
-            // The prefix folders this run made before the refusal go too,
-            // deepest first and only when empty (#368, FileLu left one).
+            // The folders this run made before the refusal go too, the base
+            // first and then the ones above it, deepest first and only when
+            // empty (#368, FileLu left one). What stays is said.
             let (mut left, mut kept) = (Vec::new(), Vec::new());
-            for dir in created_by_run.iter().rev() {
-                if !remove_if_empty(&mut provider, dir, &mut left, &mut kept, observer).await {
-                    break;
+            let base_gone = opts.test_root_prefix.is_some()
+                || remove_empty_folder(
+                    &mut provider,
+                    &bench_base,
+                    true,
+                    &mut left,
+                    &mut kept,
+                    observer,
+                )
+                .await;
+            if base_gone {
+                for dir in created_by_run.iter().rev() {
+                    if !remove_empty_folder(
+                        &mut provider,
+                        dir,
+                        false,
+                        &mut left,
+                        &mut kept,
+                        observer,
+                    )
+                    .await
+                    {
+                        break;
+                    }
                 }
             }
             let _ = bounded(provider.disconnect()).await;
-            return Err(scratch_dir_error(&test_root, initial_path, &e));
+            let mut message = scratch_dir_error(&test_root, initial_path, &e);
+            for line in left.iter().chain(&kept) {
+                message.push(' ');
+                message.push_str(line);
+            }
+            return Err(message);
         }
     };
 
@@ -1027,9 +1074,10 @@ pub async fn run(
         // Drive/kDrive/MEGA before. Emptiness-guarded so a folder that
         // unexpectedly still holds data (soft-delete lag) is left in place
         // and reported, never force-deleted.
-        let base_gone = remove_if_empty(
+        let base_gone = remove_empty_folder(
             &mut provider,
             &bench_base,
+            true,
             &mut errors,
             &mut trash_notes,
             observer,
@@ -1039,8 +1087,15 @@ pub async fn run(
         // deepest first, each only when empty.
         if base_gone {
             for dir in created_by_run.iter().rev() {
-                if !remove_if_empty(&mut provider, dir, &mut errors, &mut trash_notes, observer)
-                    .await
+                if !remove_empty_folder(
+                    &mut provider,
+                    dir,
+                    false,
+                    &mut errors,
+                    &mut trash_notes,
+                    observer,
+                )
+                .await
                 {
                     break;
                 }
@@ -1051,7 +1106,16 @@ pub async fn run(
         // empty: a folder the user already had is not in the list, and the
         // first one still holding something stops the walk up.
         for dir in created_by_run.iter().rev() {
-            if !remove_if_empty(&mut provider, dir, &mut errors, &mut trash_notes, observer).await {
+            if !remove_empty_folder(
+                &mut provider,
+                dir,
+                false,
+                &mut errors,
+                &mut trash_notes,
+                observer,
+            )
+            .await
+            {
                 break;
             }
         }
@@ -1286,12 +1350,22 @@ async fn remove_and_purge(
     removed
 }
 
-/// Remove the scratch folder `dir` and purge it from the trash, only when it
-/// is empty. `true` when it is gone. A folder that still holds something, or
-/// whose emptiness cannot be confirmed, is left in place.
-async fn remove_if_empty(
+/// Remove the folder `dir`, which must be empty, and purge it from the trash
+/// where that is safe. `true` when it is gone.
+///
+/// Only the scratch folder of the run is removed with its content
+/// ([`remove_and_purge`]). The base and the folders the run made above it go
+/// through the provider's non-recursive `rmdir`, whose own guards refuse a
+/// folder that holds anything, what an encrypted overlay hides included, and
+/// never through a recursive delete or a purge of the live path. The trashed
+/// folder is purged only by the identity captured before the delete, or, for
+/// a folder named by the benchmark itself (`owned_name`), by its path. A
+/// folder that still holds something, or whose removal cannot be confirmed,
+/// is left in place and said.
+pub(super) async fn remove_empty_folder(
     provider: &mut Box<dyn StorageProvider>,
     dir: &str,
+    owned_name: bool,
     errors: &mut Vec<String>,
     notes: &mut Vec<String>,
     observer: &dyn BenchmarkObserver,
@@ -1309,46 +1383,88 @@ async fn remove_if_empty(
         ));
         return false;
     }
-    // Removed and hard-purged from the trash on consumer clouds, mirroring
-    // the test_root, refusal included: its result used to be dropped, so a
-    // folder left in the bin said nothing (#368).
-    if matches!(
-        remove_and_purge(provider, dir, errors, notes, observer).await,
-        Some(Ok(()))
-    ) {
-        true
-    } else {
-        errors.push(format!(
-            "note: empty scratch folder '{}' could not be removed automatically; delete it manually",
-            dir
-        ));
-        false
-    }
-}
-
-/// Create a remote directory and every missing parent (mkdir -p semantics).
-///
-/// Several backends do not auto-create intermediate path components and reject
-/// a folder creation whose parent collection does not exist. pCloud WebDAV
-/// (issue #368) returned `Parent directory does not exist` for the scratch
-/// `aeroftp-bench/<uuid>` tree because the `aeroftp-bench` base had not been
-/// created first. The benchmark scratch tree is at least two levels deep under
-/// the profile root, so we create each component in turn, treating
-/// `AlreadyExists` as success. Returns the error of the deepest component that
-/// still failed (so the caller can decide whether to hard-fail), or `Ok` when
-/// the full path now exists.
-async fn mkdir_p(provider: &mut Box<dyn StorageProvider>, path: &str) -> Result<(), ProviderError> {
-    let mut last_err: Option<ProviderError> = None;
-    for acc in benchmark_mkdir_ladder(path) {
-        match provider.mkdir(&acc).await {
-            Ok(()) | Err(ProviderError::AlreadyExists(_)) => last_err = None,
-            Err(e) => last_err = Some(e),
+    let identity = match bounded(provider.capture_trash_identities(&[dir.to_string()])).await {
+        Some(mut captured) if captured.len() == 1 => captured.pop().and_then(Result::ok),
+        _ => None,
+    };
+    match bounded(provider.rmdir(dir)).await {
+        Some(Ok(())) => {}
+        Some(Err(ProviderError::DirectoryNotEmpty(_))) => {
+            errors.push(format!(
+                "note: scratch folder '{}' left in place (not empty after cleanup)",
+                dir
+            ));
+            return false;
+        }
+        _ => {
+            errors.push(format!(
+                "note: empty scratch folder '{}' could not be removed automatically; delete it manually",
+                dir
+            ));
+            return false;
         }
     }
-    match last_err {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Some(reason) = provider.trash_left_unpurged() {
+        notes.push(trash_kept_note(dir, reason));
+        return true;
     }
+    let outcome = match identity {
+        Some(Some(id)) => bounded(provider.delete_permanent_with_identity(dir, Some(&id))).await,
+        Some(None) if owned_name && !provider.purges_live_path() => {
+            bounded(provider.delete_permanent(dir)).await
+        }
+        // No identity to tell this folder from another of the same name in
+        // the trash: a purge by path could take the wrong one.
+        _ => {
+            if provider.purges_live_path() || !owned_name {
+                notes.push(format!(
+                    "{} was removed; where the provider keeps a trash it stays there, since the run purges only a folder it can tell apart from others of the same name",
+                    dir
+                ));
+            }
+            return true;
+        }
+    };
+    match outcome {
+        Some(outcome) => {
+            if note_trash_purge(dir, outcome, errors, notes) {
+                observer.event(BenchmarkEvent::TrashPurged { path: dir });
+            }
+        }
+        None => errors.push(format!(
+            "trash purge of {} did not finish within {} s, check the provider's trash",
+            dir,
+            CLEANUP_STEP_TIMEOUT.as_secs()
+        )),
+    }
+    true
+}
+
+/// Create the run's base folder, unless it is the root, then `test_root` in
+/// it. The base may exist from an earlier run; the answer is the one for
+/// `test_root`.
+async fn mkdir_scratch(
+    provider: &mut Box<dyn StorageProvider>,
+    bench_base: &str,
+    test_root: &str,
+) -> Result<(), ProviderError> {
+    if bench_base != "/" {
+        let _ = provider.mkdir(bench_base).await;
+    }
+    provider.mkdir(test_root).await
+}
+
+/// Whether a refused mkdir says something other than "the parent is
+/// missing": a refusal, a login or a connection problem. Then the run does
+/// not create the folders above the base, whatever their state.
+fn benchmark_refusal_not_absence(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::PermissionDenied(_)
+            | ProviderError::AuthenticationFailed(_)
+            | ProviderError::ConnectionFailed(_)
+            | ProviderError::NotConnected
+    )
 }
 
 /// Accumulated output of the many-small-files workload, merged back into the

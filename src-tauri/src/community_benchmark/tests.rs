@@ -688,6 +688,17 @@ mod engine_runs {
         /// A folder whose parent does not exist is refused, as Koofr and
         /// most WebDAV servers do (#368).
         require_parent: bool,
+        /// This folder is refused as forbidden (403).
+        deny_mkdir: Option<String>,
+        /// Every existence check waits forever.
+        hang_exists: bool,
+        /// A file that lands right after its folder is listed, as one
+        /// written by someone else between the check and the removal.
+        arrive_after_list: Option<String>,
+        /// Every folder removed without its content, in order.
+        rmdirs: Vec<String>,
+        /// Every folder removed with its content, in order.
+        recursive_removals: Vec<String>,
     }
 
     struct MemRemote(Arc<Mutex<Remote>>);
@@ -717,20 +728,28 @@ mod engine_runs {
             true
         }
         async fn list(&mut self, p: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-            let r = self.0.lock().unwrap();
+            let mut r = self.0.lock().unwrap();
+            let p = p.trim_end_matches('/');
             let child = |q: &String| under(q, p) && !q[p.len() + 1..].contains('/');
+            let name = |q: &String| q.rsplit('/').next().unwrap_or(q).to_string();
             let mut out: Vec<RemoteEntry> = r
                 .files
                 .iter()
                 .filter(|(q, _)| child(q))
-                .map(|(q, b)| RemoteEntry::file(q.clone(), q.clone(), b.len() as u64))
+                .map(|(q, b)| RemoteEntry::file(name(q), q.clone(), b.len() as u64))
                 .collect();
             out.extend(
                 r.dirs
                     .iter()
                     .filter(|q| child(q))
-                    .map(|q| RemoteEntry::directory(q.clone(), q.clone())),
+                    .map(|q| RemoteEntry::directory(name(q), q.clone())),
             );
+            if let Some(file) = r.arrive_after_list.clone() {
+                if child(&file) {
+                    r.arrive_after_list = None;
+                    r.files.insert(file, b"someone else's".to_vec());
+                }
+            }
             Ok(out)
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
@@ -796,6 +815,9 @@ mod engine_runs {
         }
         async fn mkdir(&mut self, p: &str) -> Result<(), ProviderError> {
             self.0.lock().unwrap().mkdirs.push(p.into());
+            if self.0.lock().unwrap().deny_mkdir.as_deref() == Some(p) {
+                return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
+            }
             if self.0.lock().unwrap().refuse_mkdir {
                 return Err(ProviderError::ServerError("Folder not found".into()));
             }
@@ -830,11 +852,17 @@ mod engine_runs {
                 .ok_or_else(|| ProviderError::NotFound(p.into()))
         }
         async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
-            self.0.lock().unwrap().dirs.remove(p);
+            let mut r = self.0.lock().unwrap();
+            if r.files.keys().chain(r.dirs.iter()).any(|q| under(q, p)) {
+                return Err(ProviderError::DirectoryNotEmpty(p.into()));
+            }
+            r.rmdirs.push(p.into());
+            r.dirs.remove(p);
             Ok(())
         }
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
             let mut r = self.0.lock().unwrap();
+            r.recursive_removals.push(p.into());
             r.files.retain(|q, _| !under(q, p));
             r.dirs.retain(|q| q != p && !under(q, p));
             Ok(())
@@ -859,6 +887,9 @@ mod engine_runs {
                 .map_or(0, |b| b.len() as u64))
         }
         async fn exists(&mut self, p: &str) -> Result<bool, ProviderError> {
+            if self.0.lock().unwrap().hang_exists {
+                std::future::pending::<()>().await;
+            }
             let r = self.0.lock().unwrap();
             if r.fail_exists {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
@@ -1144,6 +1175,169 @@ mod engine_runs {
         assert_eq!(r.mkdirs[0], "Enc/aeroftp-bench");
         assert!(r.files.is_empty(), "{:?}", r.files.keys());
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "left behind");
+    }
+
+    /// Onda R2 on #1745: a folder above the base is created only when the
+    /// server says its parent is absent. A refusal (403) is no such answer,
+    /// and neither is a check that never comes back: then nothing above the
+    /// base is created, and nothing is left.
+    #[tokio::test]
+    async fn a_refused_or_unanswered_base_never_creates_the_start_folder() {
+        for case in ["403", "hang"] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = true;
+                match case {
+                    "403" => r.deny_mkdir = Some("Enc/aeroftp-bench".into()),
+                    _ => r.hang_exists = true,
+                }
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.profile_timeout_secs = 1;
+            let error = match run(provider, "Enc", opts, &Silent).await {
+                Err(error) => error,
+                Ok(outcome) => panic!("{case}: ran: {:?}", outcome.report.summary.errors),
+            };
+            let r = state.lock().unwrap();
+            assert!(
+                !r.mkdirs.iter().any(|dir| dir == "Enc"),
+                "{case}: {:?} ({error})",
+                r.mkdirs
+            );
+            assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{case}");
+        }
+    }
+
+    /// Onda R2 on #1745: the run folder refused after the run made the base
+    /// and the start folder above it. Both go, the base first, each without
+    /// its content; the order matters, a parent still holding the base would
+    /// be refused.
+    #[tokio::test]
+    async fn a_refused_run_folder_removes_the_base_then_the_start_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.refuse_deep_mkdir = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run folder was refused"),
+        };
+        assert!(error.contains("Folder not found"), "{error}");
+        assert!(!error.contains("left in place"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc/aeroftp-bench", "/Enc"]);
+        assert!(
+            r.recursive_removals.is_empty(),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// Onda R2 on #1745: a file that lands in the created start folder after
+    /// the run checked it is empty stays, with its folder: the folder goes
+    /// through the provider's non-recursive removal, which refuses it, and
+    /// the report says the folder was left.
+    #[tokio::test]
+    async fn a_file_landing_in_the_created_start_folder_is_never_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.arrive_after_list = Some("Enc/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.contains("'Enc' left in place")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        let r = state.lock().unwrap();
+        assert!(
+            r.files.contains_key("Enc/theirs.txt"),
+            "{:?}",
+            r.files.keys()
+        );
+        assert!(r.dirs.contains("Enc"));
+        assert!(
+            r.recursive_removals
+                .iter()
+                .all(|dir| dir.starts_with("Enc/aeroftp-bench/")),
+            "{:?}",
+            r.recursive_removals
+        );
+    }
+
+    /// Onda R2 on #1745: through a real rclone-crypt overlay, a created
+    /// folder that holds a name the overlay cannot decrypt lists empty, and
+    /// a recursive delete would have taken that file. The removal goes
+    /// through the overlay's own `rmdir`, which sees the hidden name and
+    /// refuses: the file and its folder stay.
+    #[tokio::test]
+    async fn a_hidden_file_under_an_overlay_keeps_its_folder() {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
+        let (name_key, data_key, name_tweak) =
+            rclone_crypt::derive_keys_with_tweak("overlay-pass", "overlay-salt").unwrap();
+        let keys = OverlayKeys::Rclone(RcloneCryptKeys {
+            name_key,
+            data_key,
+            name_tweak,
+            filename_encryption: FilenameEncryption::Standard,
+            off_suffix: String::new(),
+            directory_name_encryption: true,
+        });
+        let state = Arc::new(Mutex::new(Remote::default()));
+        let mut overlay: Box<dyn StorageProvider> = Box::new(CryptOverlayProvider::new(
+            Box::new(MemRemote(state.clone())),
+            keys,
+            "/",
+        ));
+        overlay.mkdir("/Enc").await.unwrap();
+        let wire = state.lock().unwrap().dirs.iter().next().unwrap().clone();
+        let foreign = format!("{wire}/not-an-encrypted-name");
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert(foreign.clone(), b"x".to_vec());
+        assert!(overlay.list("/Enc").await.unwrap().is_empty(), "premise");
+        let (mut errors, mut notes) = (Vec::new(), Vec::new());
+        let gone = super::super::engine::remove_empty_folder(
+            &mut overlay,
+            "/Enc",
+            false,
+            &mut errors,
+            &mut notes,
+            &Silent,
+        )
+        .await;
+        assert!(!gone, "{errors:?}");
+        let r = state.lock().unwrap();
+        assert!(
+            r.files.contains_key(&foreign),
+            "the hidden file was removed"
+        );
+        assert!(r.dirs.contains(&wire));
+        assert!(
+            r.recursive_removals.is_empty(),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("left in place")),
+            "{errors:?}"
+        );
     }
 
     /// A start folder that exists is the user's: it is never removed.
