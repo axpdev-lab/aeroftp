@@ -1380,10 +1380,24 @@ pub(super) async fn remove_empty_folder(
         ));
         return false;
     }
-    let identity = match bounded(provider.capture_trash_identities(&[dir.to_string()])).await {
-        Some(mut captured) if captured.len() == 1 => captured.pop().and_then(Result::ok),
-        _ => None,
-    };
+    // `Err` is a capture that failed, timed out or answered for another
+    // number of paths: it must not pass for a provider with no identity.
+    let identity: Result<Option<String>, String> =
+        match bounded(provider.capture_trash_identities(&[dir.to_string()])).await {
+            Some(mut captured) if captured.len() == 1 => match captured.pop() {
+                Some(Ok(identity)) => Ok(identity),
+                Some(Err(e)) => Err(e.to_string()),
+                None => Err("no identity was returned".into()),
+            },
+            Some(captured) => Err(format!(
+                "{} identities were returned for one folder",
+                captured.len()
+            )),
+            None => Err(format!(
+                "the capture did not finish within {} s",
+                CLEANUP_STEP_TIMEOUT.as_secs()
+            )),
+        };
     match bounded(provider.rmdir(dir)).await {
         Some(Ok(())) => {}
         Some(Err(ProviderError::NotFound(_))) => return true,
@@ -1407,19 +1421,24 @@ pub(super) async fn remove_empty_folder(
         return true;
     }
     let outcome = match identity {
-        Some(Some(id)) => bounded(provider.delete_permanent_with_identity(dir, Some(&id))).await,
-        Some(None) if owned_name && !provider.purges_live_path() => {
+        Ok(Some(id)) => bounded(provider.delete_permanent_with_identity(dir, Some(&id))).await,
+        Ok(None) if owned_name && !provider.purges_live_path() => {
             bounded(provider.delete_permanent(dir)).await
         }
         // No identity to tell this folder from another of the same name in
         // the trash: a purge by path could take the wrong one.
-        _ => {
-            if provider.purges_live_path() || !owned_name {
-                notes.push(format!(
-                    "{} was removed; where the provider keeps a trash it stays there, since the run purges only a folder it can tell apart from others of the same name",
-                    dir
-                ));
-            }
+        Ok(None) => {
+            notes.push(format!(
+                "{} was removed; where the provider keeps a trash it stays there, since the run purges only a folder it can tell apart from others of the same name",
+                dir
+            ));
+            return true;
+        }
+        Err(reason) => {
+            errors.push(format!(
+                "trash purge of {} skipped, check the provider's trash: its identity could not be captured: {}",
+                dir, reason
+            ));
             return true;
         }
     };

@@ -703,6 +703,8 @@ mod engine_runs {
         /// Listing a folder that does not exist is an error, not an empty
         /// list.
         list_missing_not_found: bool,
+        /// Every trash identity capture fails.
+        fail_capture: bool,
         /// Every folder removed without its content, in order.
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
@@ -925,6 +927,22 @@ mod engine_runs {
         }
         async fn server_info(&mut self) -> Result<String, ProviderError> {
             Ok("mem".into())
+        }
+        async fn capture_trash_identities(
+            &mut self,
+            paths: &[String],
+        ) -> Vec<Result<Option<String>, ProviderError>> {
+            let fail = self.0.lock().unwrap().fail_capture;
+            paths
+                .iter()
+                .map(|_| {
+                    if fail {
+                        Err(ProviderError::ConnectionFailed("connection reset".into()))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect()
         }
     }
 
@@ -1306,6 +1324,38 @@ mod engine_runs {
         let r = state.lock().unwrap();
         assert_eq!(r.rmdirs, vec!["/Enc"]);
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit CLI on #1745: a trash identity capture that fails is not
+    /// a provider without identities. The benchmark's own base is removed,
+    /// and the purge it could not do is reported, not skipped in silence.
+    #[tokio::test]
+    async fn a_failed_identity_capture_is_reported_when_it_skips_a_purge() {
+        let (state, mut provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.fail_capture = true;
+            r.dirs.insert("/data/aeroftp-bench".into());
+        }
+        let (mut errors, mut notes) = (Vec::new(), Vec::new());
+        let gone = super::super::engine::remove_empty_folder(
+            &mut provider,
+            "/data/aeroftp-bench",
+            true,
+            &mut errors,
+            &mut notes,
+            &Silent,
+        )
+        .await;
+        assert!(gone);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("identity could not be captured")
+                    && e.contains("connection reset")),
+            "{errors:?} {notes:?}"
+        );
+        assert!(!state.lock().unwrap().dirs.contains("/data/aeroftp-bench"));
     }
 
     /// Onda R2 on #1745: a file that lands in the created start folder after
