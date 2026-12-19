@@ -4699,11 +4699,18 @@ mod b3_2_reactive {
         }
 
         fn list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
+            list_bytes_with(entries, false)
+        }
+
+        /// [`list_bytes`] with the xattr field in every entry when
+        /// `xattrs`, as a session that negotiated `-X` sends it.
+        fn list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
             // options(true, true) is the Capture profile's build_flist_options
             // (native_driver.rs:2551-2574 under remote_command.rs:95-104):
             // uid/gid/links/devices on, acls/xattrs off, varint flags (the
             // preamble sets CF_VARINT_FLIST_FLAGS), xxh128 csum_len 16.
-            let opts = options(true, true);
+            let mut opts = options(true, true);
+            opts.preserve_xattrs = xattrs;
             let mut codec = FileListCodecState::new();
             let mut out = Vec::new();
             for e in entries {
@@ -4717,7 +4724,12 @@ mod b3_2_reactive {
         /// (tree_driver.rs:483-511 reads both under the Capture flags;
         /// id0_names is false, the preamble sets no CF_ID0_NAMES).
         fn noinc_list_bytes(entries: &[FileListEntry]) -> Vec<u8> {
-            let mut out = list_bytes(entries);
+            noinc_list_bytes_with(entries, false)
+        }
+
+        /// [`noinc_list_bytes`] for a session that negotiated `-X`.
+        fn noinc_list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
+            let mut out = list_bytes_with(entries, xattrs);
             out.extend_from_slice(
                 &encode_id_list(&IdNameList::default(), false).expect("empty list encodes"),
             );
@@ -4881,6 +4893,32 @@ mod b3_2_reactive {
             root: &std::path::Path,
             compression: &str,
         ) -> Session {
+            let meta = SessionMeta::default();
+            run_session_meta(inc, events, echo_total, dest, root, compression, meta).await
+        }
+
+        /// What a session negotiated beyond the Capture defaults, and the
+        /// receiver's own download options.
+        #[derive(Default)]
+        struct SessionMeta {
+            /// `-X` on the session: the list carries xattr fields and the
+            /// sender may answer with an out-of-band datum section.
+            negotiated_xattrs: bool,
+            /// `-A` on the session: the list carries ACL fields.
+            negotiated_acls: bool,
+            opts: TreeDownloadOptions,
+        }
+
+        /// [`run_session_at`] with `meta` negotiated and applied.
+        async fn run_session_meta(
+            inc: bool,
+            events: Vec<ReplayEvent>,
+            echo_total: usize,
+            dest: tempfile::TempDir,
+            root: &std::path::Path,
+            compression: &str,
+            meta: SessionMeta,
+        ) -> Session {
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
             let outbound: SharedOutbound = Arc::new(Mutex::new(Vec::new()));
             let feeder_outbound = outbound.clone();
@@ -4899,7 +4937,10 @@ mod b3_2_reactive {
             d.perform_preamble_exchange(31, "xxh128", compression)
                 .await
                 .unwrap();
-            let dl_opts = TreeDownloadOptions::default();
+            d.effective_metadata.preserve_xattrs = meta.negotiated_xattrs;
+            d.negotiated_xattrs = meta.negotiated_xattrs;
+            d.effective_metadata.preserve_acls = meta.negotiated_acls;
+            let dl_opts = meta.opts;
             let mut sink = CollectingSink::default();
             let res = tokio::time::timeout(
                 STALL,
@@ -4946,6 +4987,64 @@ mod b3_2_reactive {
                 .find(|(n, _)| *n == ndx)
                 .unwrap_or_else(|| panic!("row for ndx {ndx}"))
                 .1
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1962):
+        /// with `-X` negotiated and xattrs not kept locally the datum
+        /// section is skipped record by record, and after a whole record
+        /// the loop asked for a new frame even when the terminator and the
+        /// file's answer were already buffered: the session waited for a
+        /// frame the sender never owed. One frame carrying everything, and
+        /// a record split across two frames, both land the file.
+        #[tokio::test]
+        async fn a_skipped_xattr_section_is_parsed_from_what_is_buffered() {
+            use crate::aerorsync::native_driver::ITEM_REPORT_XATTR;
+            use crate::aerorsync::real_wire::{encode_varint, XattrPair, XattrWireEntry};
+            let content = b"the file after the section".to_vec();
+            // Longer than the inline limit: the list carries its digest and
+            // the value rides in the section, as rsync sends it.
+            let value = vec![b'v'; 100];
+            for split in [false, true] {
+                let mut ns = NdxState::default();
+                let mut entry = file_entry("x.bin", &content);
+                entry.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+                    "user.big",
+                    value.clone(),
+                )]));
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes_with(&[entry], true))];
+                let mut answer = echo(0, TRANSFER_IFLAGS | ITEM_REPORT_XATTR, &mut ns);
+                answer.extend_from_slice(&encode_varint(1));
+                answer.extend_from_slice(&encode_varint(value.len() as i32));
+                let cut = answer.len() + value.len() / 2;
+                answer.extend_from_slice(&value);
+                answer.extend_from_slice(&encode_varint(0));
+                answer.extend_from_slice(&signed_head(0));
+                answer.extend_from_slice(&(content.len() as i32).to_le_bytes());
+                answer.extend_from_slice(&content);
+                answer.extend_from_slice(&0i32.to_le_bytes());
+                answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+                if split {
+                    events.push(ReplayEvent::ItemAnswer(0, answer[..cut].to_vec()));
+                    events.push(ReplayEvent::ItemAnswer(0, answer[cut..].to_vec()));
+                } else {
+                    events.push(ReplayEvent::ItemAnswer(0, answer));
+                }
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let meta = SessionMeta {
+                    negotiated_xattrs: true,
+                    ..Default::default()
+                };
+                let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+                let outcome = s.outcome.expect("the session reads past the section");
+                assert_eq!(row(&outcome, 0), EntryResult::Committed, "split={split}");
+                assert_eq!(
+                    std::fs::read(s.dest.path().join("x.bin")).unwrap(),
+                    content,
+                    "split={split}"
+                );
+            }
         }
 
         /// CodeRabbit CLI on #1648: when the last NDX_DONE echo and the

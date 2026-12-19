@@ -114,17 +114,16 @@ pub struct TreeEntry {
     pub device_or_special: bool,
 }
 
-/// The sorted order of one segment's entries, `f_name_cmp` (flist.c:3204,
-/// confirmed from source by Falena Q7, NAS 3291): at the same level a
-/// `t_ITEM` (non-directory) beats a `t_PATH` (directory, flist.c:3256-3258),
-/// then the name bytes compare, `/` included for multi-component paths
-/// (flist.c:3260-3325); the basename "." (the implied top dir) always sorts
-/// first (flist.c:3221-3225). The sort is rsync's stable merge sort
-/// (flist.c:1738-1756), so `Vec::sort_by` (stable) is used, never
-/// `sort_unstable_by`. The sort runs per segment in inc recursion and once
-/// over the whole list in noinc (`flist_sort_and_clean`, flist.c:2968,
-/// :2980); the next segment's `ndx_start` is the previous one plus `used`
-/// plus 1 (flist.c:2918), so the gap is unchanged.
+/// The sorted order of one segment's entries: rsync's `f_name_cmp`
+/// (flist.c:3204-3317), ported line for line by [`f_name_cmp`]. The sort is
+/// rsync's stable merge sort (flist.c:1738-1756), so `Vec::sort_by`
+/// (stable) is used, never `sort_unstable_by`. The sort runs per segment in
+/// inc recursion and once over the whole list in noinc
+/// (`flist_sort_and_clean`, flist.c:2968, :2980); the next segment's
+/// `ndx_start` is the previous one plus `used` plus 1 (flist.c:2918), so the
+/// gap is unchanged. The generator requests items at the sorted ndx, so an
+/// order that differs from the sender's by one pair writes one file's data
+/// under the other's name.
 pub fn tree_entry_cmp(a: &TreeEntry, b: &TreeEntry) -> std::cmp::Ordering {
     flist_entry_cmp(&a.entry, &b.entry)
 }
@@ -132,25 +131,201 @@ pub fn tree_entry_cmp(a: &TreeEntry, b: &TreeEntry) -> std::cmp::Ordering {
 /// [`tree_entry_cmp`] over bare list entries, so tests can sort a decoded
 /// capture list with the same rule the driver applies.
 pub fn flist_entry_cmp(a: &FileListEntry, b: &FileListEntry) -> std::cmp::Ordering {
-    // flist.c:3221-3225: the basename "." always sorts first.
-    let dot_a = a.path == b".";
-    let dot_b = b.path == b".";
-    dot_b.cmp(&dot_a).then_with(|| {
-        tree_entry_key(&a.path, is_directory_mode(a.mode))
-            .cmp(&tree_entry_key(&b.path, is_directory_mode(b.mode)))
-    })
+    f_name_cmp(
+        &a.path,
+        is_directory_mode(a.mode),
+        &b.path,
+        is_directory_mode(b.mode),
+    )
 }
 
-/// Sort key of one entry: every parent component maps to `(1, component)`
-/// (a parent component is always a directory), the last component to
-/// `(is_dir, name)`; keys compare lexicographically.
-fn tree_entry_key(path: &[u8], is_dir: bool) -> Vec<(u8, &[u8])> {
-    let parts: Vec<&[u8]> = path.split(|c| *c == b'/').collect();
-    let last = parts.last().copied().unwrap_or(&[][..]);
-    let parents = &parts[..parts.len().saturating_sub(1)];
-    let mut key: Vec<(u8, &[u8])> = parents.iter().map(|c| (1u8, *c)).collect();
-    key.push((u8::from(is_dir), last));
-    key
+/// The type `f_name_cmp` gives a name part: `t_PATH` for a directory (and
+/// every dirname), `t_ITEM` for anything else. At a type change the
+/// `t_ITEM` sorts first, so the files of a directory come before its
+/// subdirectories. This driver speaks protocol 31 or later
+/// (`MIN_PEER_PROTOCOL`), so the `protocol_version >= 29` branch always
+/// holds and a directory is `t_PATH`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FncType {
+    Item,
+    Path,
+}
+
+/// Where `f_name_cmp` is inside a name: the dirname, the `/` after it, the
+/// basename, or past its end (where a directory reads one more `/`).
+#[derive(Clone, Copy)]
+enum FncState {
+    Dir,
+    Slash,
+    Base,
+    Trailing,
+}
+
+/// One side of [`f_name_cmp`]: the bytes being read (`part[at..]`), the
+/// state and type of that part, and the entry's basename and kind.
+struct FncCursor<'a> {
+    part: &'a [u8],
+    at: usize,
+    state: FncState,
+    kind: FncType,
+    basename: &'a [u8],
+    is_dir: bool,
+}
+
+impl<'a> FncCursor<'a> {
+    /// The cursor at its basename (`f1->basename` in flist.c): a directory
+    /// named `.` reads as an empty `t_ITEM` past its end, so it sorts first.
+    fn at_basename(&mut self) {
+        self.part = self.basename;
+        self.at = 0;
+        self.kind = if self.is_dir {
+            FncType::Path
+        } else {
+            FncType::Item
+        };
+        if self.kind == FncType::Path && self.basename == b"." {
+            self.kind = FncType::Item;
+            self.state = FncState::Trailing;
+            self.part = b"";
+        } else {
+            self.state = FncState::Base;
+        }
+    }
+
+    /// The byte under the cursor, 0 past the end of the part (the C
+    /// strings end in NUL; a file-list name never holds one).
+    fn byte(&self) -> u8 {
+        self.part.get(self.at).copied().unwrap_or(0)
+    }
+}
+
+/// rsync's `f_name_cmp` (flist.c:3204-3317), protocol 29 and later: the
+/// dirname compares as one string with its `/` separators, a `/` follows
+/// it, then the basename, and a directory's basename reads one more `/`
+/// at its end. So the directory `foo` (`foo/`) sorts after the directory
+/// `foo.bar`, because `.` is below `/`, while the file `foo` sorts before
+/// the file `foo.bar`. Two entries of one directory share a dirname, which
+/// the C code skips by pointer (`c1 == c2`): equal dirnames are skipped
+/// here too, which reaches the same result.
+pub(crate) fn f_name_cmp(
+    a_path: &[u8],
+    a_is_dir: bool,
+    b_path: &[u8],
+    b_is_dir: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(path: &[u8]) -> (Option<&[u8]>, &[u8]) {
+        match path.iter().rposition(|c| *c == b'/') {
+            Some(i) => (Some(&path[..i]), &path[i + 1..]),
+            None => (None, path),
+        }
+    }
+    let (a_dir, a_base) = split(a_path);
+    let (b_dir, b_base) = split(b_path);
+    let (a_dir, b_dir) = if a_dir == b_dir {
+        (None, None)
+    } else {
+        (a_dir, b_dir)
+    };
+    let mut c1 = FncCursor {
+        part: b"",
+        at: 0,
+        state: FncState::Base,
+        kind: FncType::Item,
+        basename: a_base,
+        is_dir: a_is_dir,
+    };
+    let mut c2 = FncCursor {
+        part: b"",
+        at: 0,
+        state: FncState::Base,
+        kind: FncType::Item,
+        basename: b_base,
+        is_dir: b_is_dir,
+    };
+    for (c, dir) in [(&mut c1, a_dir), (&mut c2, b_dir)] {
+        match dir {
+            None => c.at_basename(),
+            Some(dir) => {
+                c.part = dir;
+                c.at = 0;
+                c.kind = FncType::Path;
+                c.state = FncState::Dir;
+            }
+        }
+    }
+    let by_type = |t1: FncType| {
+        if t1 == FncType::Path {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    };
+    if c1.kind != c2.kind {
+        return by_type(c1.kind);
+    }
+    loop {
+        if c1.byte() == 0 {
+            match c1.state {
+                FncState::Dir => {
+                    c1.state = FncState::Slash;
+                    c1.part = b"/";
+                    c1.at = 0;
+                }
+                FncState::Slash => c1.at_basename(),
+                FncState::Base => {
+                    c1.state = FncState::Trailing;
+                    if c1.kind == FncType::Path {
+                        c1.part = b"/";
+                        c1.at = 0;
+                    } else {
+                        c1.kind = FncType::Item;
+                    }
+                }
+                FncState::Trailing => c1.kind = FncType::Item,
+            }
+            if c2.byte() != 0 && c1.kind != c2.kind {
+                return by_type(c1.kind);
+            }
+        }
+        if c2.byte() == 0 {
+            match c2.state {
+                FncState::Dir => {
+                    c2.state = FncState::Slash;
+                    c2.part = b"/";
+                    c2.at = 0;
+                }
+                FncState::Slash => c2.at_basename(),
+                FncState::Base => {
+                    c2.state = FncState::Trailing;
+                    if c2.kind == FncType::Path {
+                        c2.part = b"/";
+                        c2.at = 0;
+                    } else {
+                        if c1.byte() == 0 {
+                            return Ordering::Equal;
+                        }
+                        c2.kind = FncType::Item;
+                    }
+                }
+                FncState::Trailing => {
+                    if c1.byte() == 0 {
+                        return Ordering::Equal;
+                    }
+                    c2.kind = FncType::Item;
+                }
+            }
+            if c1.kind != c2.kind {
+                return by_type(c1.kind);
+            }
+        }
+        let (b1, b2) = (c1.byte(), c2.byte());
+        c1.at += 1;
+        c2.at += 1;
+        if b1 != b2 {
+            return b1.cmp(&b2);
+        }
+    }
 }
 
 /// One file-list segment: the entries of one directory, starting at
@@ -1960,6 +2135,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                                             && state.buffered.len() >= c + c2 + len as usize =>
                                     {
                                         state.buffered.drain(..c + c2 + len as usize);
+                                        // The next record, the terminator and
+                                        // the file's answer may already be
+                                        // buffered: parse them before asking
+                                        // for a frame the sender owes nothing.
+                                        continue;
                                     }
                                     Ok((len, _)) if len < 0 => {
                                         return Err(AerorsyncError::invalid_frame(
@@ -2472,6 +2652,162 @@ mod tests {
         assert_eq!(v[0].path, b".");
         assert_eq!(v[1].path, b"a.txt");
         assert_eq!(v[2].path, b"z");
+    }
+
+    /// The order of a whole noinc list is rsync's: the expected sequence is
+    /// the output of rsync 3.2.7's own `f_name_cmp` (flist.c:3204-3317,
+    /// compiled unchanged into a qsort harness), over a tree whose names
+    /// put a byte below `/` (space, `!`, `+`, `-`, `.`) after a shared
+    /// prefix, at the top and inside dirnames. The per-component key this
+    /// replaced sorted the directory `foo` before the directory `foo.bar`;
+    /// rsync compares `foo/` with `foo.`, so `foo.bar` comes first.
+    #[test]
+    fn the_list_sorts_like_rsyncs_f_name_cmp() {
+        const RSYNC_ORDER: &[&str] = &[
+            "d:.",
+            "f:A",
+            "f:_x",
+            "f:a!",
+            "f:a+",
+            "f:a-b",
+            "f:ab",
+            "f:a~",
+            "f:cafe",
+            "f:foo.txt",
+            "f:foo0",
+            "d:a b",
+            "f:a b/x",
+            "f:a b/x y",
+            "f:a b/x-y",
+            "f:a b/x.y",
+            "d:a b/s-t",
+            "f:a b/s-t/leaf",
+            "f:a b/s-t/leaf.z",
+            "d:a b/s.t",
+            "f:a b/s.t/leaf",
+            "f:a b/s.t/leaf.z",
+            "d:a b/s",
+            "f:a b/s/leaf",
+            "f:a b/s/leaf.z",
+            "d:a.b",
+            "f:a.b/x",
+            "f:a.b/x y",
+            "f:a.b/x-y",
+            "f:a.b/x.y",
+            "d:a.b/s-t",
+            "f:a.b/s-t/leaf",
+            "f:a.b/s-t/leaf.z",
+            "d:a.b/s.t",
+            "f:a.b/s.t/leaf",
+            "f:a.b/s.t/leaf.z",
+            "d:a.b/s",
+            "f:a.b/s/leaf",
+            "f:a.b/s/leaf.z",
+            "d:a",
+            "f:a/x",
+            "f:a/x y",
+            "f:a/x-y",
+            "f:a/x.y",
+            "d:a/s-t",
+            "f:a/s-t/leaf",
+            "f:a/s-t/leaf.z",
+            "d:a/s.t",
+            "f:a/s.t/leaf",
+            "f:a/s.t/leaf.z",
+            "d:a/s",
+            "f:a/s/leaf",
+            "f:a/s/leaf.z",
+            "d:café",
+            "f:café/x",
+            "f:café/x y",
+            "f:café/x-y",
+            "f:café/x.y",
+            "d:café/s-t",
+            "f:café/s-t/leaf",
+            "f:café/s-t/leaf.z",
+            "d:café/s.t",
+            "f:café/s.t/leaf",
+            "f:café/s.t/leaf.z",
+            "d:café/s",
+            "f:café/s/leaf",
+            "f:café/s/leaf.z",
+            "d:foo-bar",
+            "f:foo-bar/x",
+            "f:foo-bar/x y",
+            "f:foo-bar/x-y",
+            "f:foo-bar/x.y",
+            "d:foo-bar/s-t",
+            "f:foo-bar/s-t/leaf",
+            "f:foo-bar/s-t/leaf.z",
+            "d:foo-bar/s.t",
+            "f:foo-bar/s.t/leaf",
+            "f:foo-bar/s.t/leaf.z",
+            "d:foo-bar/s",
+            "f:foo-bar/s/leaf",
+            "f:foo-bar/s/leaf.z",
+            "d:foo.bar",
+            "f:foo.bar/x",
+            "f:foo.bar/x y",
+            "f:foo.bar/x-y",
+            "f:foo.bar/x.y",
+            "d:foo.bar/s-t",
+            "f:foo.bar/s-t/leaf",
+            "f:foo.bar/s-t/leaf.z",
+            "d:foo.bar/s.t",
+            "f:foo.bar/s.t/leaf",
+            "f:foo.bar/s.t/leaf.z",
+            "d:foo.bar/s",
+            "f:foo.bar/s/leaf",
+            "f:foo.bar/s/leaf.z",
+            "d:foo",
+            "f:foo/x",
+            "f:foo/x y",
+            "f:foo/x-y",
+            "f:foo/x.y",
+            "d:foo/s-t",
+            "f:foo/s-t/leaf",
+            "f:foo/s-t/leaf.z",
+            "d:foo/s.t",
+            "f:foo/s.t/leaf",
+            "f:foo/s.t/leaf.z",
+            "d:foo/s",
+            "f:foo/s/leaf",
+            "f:foo/s/leaf.z",
+        ];
+        let entry = |spec: &str| {
+            let (kind, path) = spec.split_once(':').unwrap();
+            let mut e = sample_entry(path);
+            if kind == "d" {
+                e.mode = 0o040_755;
+            }
+            e
+        };
+        // The input in reverse byte order of the spec, so the sort moves
+        // every pair it has to.
+        let mut input: Vec<FileListEntry> = RSYNC_ORDER.iter().map(|s| entry(s)).collect();
+        input.sort_by(|a, b| b.path.cmp(&a.path));
+        input.sort_by(flist_entry_cmp);
+        let got: Vec<String> = input
+            .iter()
+            .map(|e| {
+                let kind = if is_directory_mode(e.mode) { "d" } else { "f" };
+                format!("{kind}:{}", String::from_utf8_lossy(&e.path))
+            })
+            .collect();
+        assert_eq!(got, RSYNC_ORDER, "the sorted list must be rsync's order");
+        // The pair the per-component key got wrong, on its own.
+        let foo = entry("d:foo");
+        let foo_bar = entry("d:foo.bar");
+        assert_eq!(
+            flist_entry_cmp(&foo_bar, &foo),
+            std::cmp::Ordering::Less,
+            "the directory foo.bar sorts before the directory foo"
+        );
+        // Files keep the plain byte order: no trailing `/` on a file.
+        assert_eq!(
+            flist_entry_cmp(&entry("f:foo"), &entry("f:foo.bar")),
+            std::cmp::Ordering::Less
+        );
     }
 
     /// Step 1: one test per refused name shape.
