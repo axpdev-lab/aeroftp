@@ -138,7 +138,7 @@ fn sum_head_remainder(file_size: u64, block_length: i32) -> i32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileChecksumKind {
+pub(crate) enum FileChecksumKind {
     Xxh128,
     Xxh3,
     Xxh64,
@@ -175,7 +175,7 @@ impl FileChecksumKind {
     /// and name negotiation can never select those), and `file_checksum`
     /// never seeds. Per-block digests seed via [`BlockStrongAlgo`]
     /// instead: that asymmetry is the B3-12 pin.
-    fn digest(self, data: &[u8]) -> Vec<u8> {
+    pub(super) fn digest(self, data: &[u8]) -> Vec<u8> {
         match self {
             Self::Xxh128 => compute_xxh128_wire(data),
             Self::Xxh3 => xxh3_64(data).to_le_bytes().to_vec(),
@@ -195,7 +195,7 @@ impl FileChecksumKind {
         }
     }
 
-    fn streaming_hasher(self) -> FileChecksumHasher {
+    pub(super) fn streaming_hasher(self) -> FileChecksumHasher {
         use md5::Digest;
         match self {
             Self::Xxh128 => FileChecksumHasher::Xxh128(Xxh3Default::new()),
@@ -208,7 +208,7 @@ impl FileChecksumKind {
     }
 }
 
-enum FileChecksumHasher {
+pub(super) enum FileChecksumHasher {
     Xxh128(Xxh3Default),
     Xxh3(Xxh3Default),
     Xxh64(Xxh64),
@@ -218,7 +218,7 @@ enum FileChecksumHasher {
 }
 
 impl FileChecksumHasher {
-    fn update(&mut self, data: &[u8]) {
+    pub(super) fn update(&mut self, data: &[u8]) {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) | Self::Xxh3(hasher) => hasher.update(data),
@@ -229,7 +229,7 @@ impl FileChecksumHasher {
         }
     }
 
-    fn finish(self) -> Vec<u8> {
+    pub(super) fn finish(self) -> Vec<u8> {
         use md5::Digest;
         match self {
             Self::Xxh128(hasher) => xxh128_wire_bytes(hasher.digest128()),
@@ -428,7 +428,7 @@ const ITEM_REPORT_CHANGE: u16 = 0x0002;
 /// in `06-xattr-oob-wire-evidence.md` §3: with `-X` on, a file with no
 /// attribute emits `a0` and no section, a file with even a single small
 /// attribute emits `a1` and a section consisting of the lone terminator.
-const ITEM_REPORT_XATTR: u16 = 0x0100;
+pub(super) const ITEM_REPORT_XATTR: u16 = 0x0100;
 /// iflags emitted by the driver in the download path, replicating the
 /// frozen oracle's client→server first-file signature shape.
 const A2_2_DOWNLOAD_IFLAGS: u16 = ITEM_TRANSFER | ITEM_REPORT_CHANGE;
@@ -436,7 +436,7 @@ const A2_2_DOWNLOAD_IFLAGS: u16 = ITEM_TRANSFER | ITEM_REPORT_CHANGE;
 /// the download path. Two bytes matches the frozen oracle's 256 KiB
 /// profile. Kept as a driver-level constant for A2.2: S8j will revisit
 /// when the delta engine can evaluate the impact on the matching rate.
-const A2_2_DOWNLOAD_S2LENGTH: i32 = 2;
+pub(crate) const A2_2_DOWNLOAD_S2LENGTH: i32 = 2;
 /// The per-file ndx the driver expects/emits in the single-file A2.2
 /// scope. First file of the list, baseline `-1` → diff `+2` → `+1`.
 const A2_2_FIRST_FILE_NDX: i32 = 1;
@@ -526,7 +526,7 @@ pub enum AerorsyncSessionPhase {
 /// but cannot drive is a case the compiler forces every caller to handle,
 /// rather than something that quietly reads as "no compression".
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LiteralCompression {
+pub(crate) enum LiteralCompression {
     /// zstd, the modern default (rsync 3.2.0 and later).
     Zstd,
     /// `zlibx`: raw deflate, `Z_SYNC_FLUSH` per record, no matched-data
@@ -590,6 +590,27 @@ const RECEIVE_APPLY_BATCH_BYTES: usize = 256 * 1024;
 /// copied blocks is applied in slices too.
 const RECEIVE_APPLY_BATCH_OPS: usize = 4096;
 
+/// The wire strong sum of one block under `strong_algo`; `seed` is the
+/// session checksum seed, used by the algos that carry none of their own.
+fn wire_block_strong_for(strong_algo: BlockStrongAlgo, seed: u64, block: &[u8]) -> Vec<u8> {
+    match strong_algo {
+        BlockStrongAlgo::Xxh128 { seed } => compute_xxh128_wire_with_seed(block, seed),
+        BlockStrongAlgo::Xxh64 { .. } | BlockStrongAlgo::Xxh3_64 { .. } => {
+            strong_algo.digest(block)[..8].to_vec()
+        }
+        // Y-RSC.3: 16-byte seeded digests (md5 proper/legacy
+        // order, md4 data-then-seed).
+        BlockStrongAlgo::Md5 { .. } | BlockStrongAlgo::Md4 { .. } => {
+            strong_algo.digest(block)[..16].to_vec()
+        }
+        // Y-RSC.3: 20-byte seed-first sha1.
+        BlockStrongAlgo::Sha1 { .. } => strong_algo.digest(block)[..20].to_vec(),
+        BlockStrongAlgo::Sha256 | BlockStrongAlgo::Unknown => {
+            compute_xxh128_wire_with_seed(block, seed)
+        }
+    }
+}
+
 /// One unit of pending work inside [`DeltaReceiveDecoder`].
 #[derive(Debug)]
 enum ReceiveWork {
@@ -617,7 +638,10 @@ enum ReceiveWork {
 /// (MRSYNC01 D-DL-QUAD, review R1).
 ///
 /// The zstd context lives as long as this decoder, which is one file
-/// of a single-file session, so it IS the session context. Deflate is
+/// of a single-file session, so it IS the session context; the tree
+/// driver, whose zstd frame spans many files, hands its session context
+/// in with [`Self::with_zstd`] and takes it back with
+/// [`Self::into_zstd`]. Deflate is
 /// per file as in rsync (`inflateReset` at `token.c:520-521`): the
 /// inflater is created lazily on the first literal record and dropped
 /// with the decoder.
@@ -625,7 +649,7 @@ enum ReceiveWork {
 /// Splitting a run into many `EngineDeltaOp::Literal` pieces changes
 /// nothing downstream: `apply_delta_streaming` writes literal bytes in
 /// order, and the receive statistics count copied blocks only.
-struct DeltaReceiveDecoder {
+pub(super) struct DeltaReceiveDecoder {
     compression: LiteralCompression,
     zstd_rx: Option<ZstdSessionDecoder>,
     deflate_rx: Option<DeflateLiteralDecoder>,
@@ -639,9 +663,18 @@ struct DeltaReceiveDecoder {
 
 impl DeltaReceiveDecoder {
     fn new(compression: LiteralCompression) -> Self {
+        Self::with_zstd(compression, None)
+    }
+
+    /// A decoder continuing a session-wide zstd context (`None` starts
+    /// one on the first zstd literal).
+    pub(super) fn with_zstd(
+        compression: LiteralCompression,
+        zstd_rx: Option<ZstdSessionDecoder>,
+    ) -> Self {
         Self {
             compression,
-            zstd_rx: None,
+            zstd_rx,
             deflate_rx: None,
             run_open: false,
             queue: std::collections::VecDeque::new(),
@@ -649,9 +682,14 @@ impl DeltaReceiveDecoder {
         }
     }
 
+    /// The session-wide zstd context, to carry into the next file.
+    pub(super) fn into_zstd(self) -> Option<ZstdSessionDecoder> {
+        self.zstd_rx
+    }
+
     /// Queue one decoded wire op. An unsupported compressor fails on
     /// the first literal, before any byte of it is applied.
-    fn push(&mut self, op: DeltaOp) -> Result<(), AerorsyncError> {
+    pub(super) fn push(&mut self, op: DeltaOp) -> Result<(), AerorsyncError> {
         match op {
             DeltaOp::Literal { compressed_payload } => {
                 if let LiteralCompression::Unsupported(name) = &self.compression {
@@ -689,7 +727,7 @@ impl DeltaReceiveDecoder {
 
     /// Close the trailing literal run once the delta stream is
     /// finished. Drain [`Self::next_engine_op`] afterwards.
-    fn finish(&mut self) {
+    pub(super) fn finish(&mut self) {
         self.close_run();
     }
 
@@ -706,7 +744,7 @@ impl DeltaReceiveDecoder {
     /// The next engine op, or `None` when everything queued so far has
     /// been handed out. Each call does at most a bounded amount of
     /// decompression work per output op.
-    fn next_engine_op(&mut self) -> Result<Option<EngineDeltaOp>, AerorsyncError> {
+    pub(super) fn next_engine_op(&mut self) -> Result<Option<EngineDeltaOp>, AerorsyncError> {
         loop {
             let Some(front) = self.queue.front_mut() else {
                 return Ok(None);
@@ -1000,7 +1038,7 @@ enum SignatureHeader {
     /// only follows a real transfer request, `sender.c` /
     /// `generator.c::recv_generator`). First observed live 2026-07-21
     /// against bookworm rsync 3.2.7 (proto 32 advertised): identical
-    /// upload answered `ndx=1, iflags=0x0008` then the phase markers —
+    /// upload answered `ndx=1, iflags=0x0008` then the phase markers -
     /// the pre-fix driver blocked forever reading a sum_head that was
     /// never coming.
     Skipped {
@@ -1302,6 +1340,17 @@ fn validate_command_metadata_flags(
     Ok(())
 }
 
+/// One frame from the sender's stream, as the tree driver sees it:
+/// either a `MSG_DATA` payload or a `MSG_NO_SEND` notice for one index
+/// (sender.c:366: the sender could not open the file, writes nothing
+/// on the data stream for it and moves to the next request). The index
+/// is the raw `u32` of the event, so the single-file refusal text stays
+/// the same; the tree driver compares it against its `i32` ndx.
+pub(super) enum TreeFrame {
+    Data(Vec<u8>),
+    NoSend(u32),
+}
+
 /// Real-wire rsync session driver. Parameterised on the raw-capable
 /// remote-shell transport so both mock and SSH paths share the machinery.
 pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
@@ -1314,7 +1363,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
 
     // Populated by `perform_preamble_exchange`.
     protocol_version: u32,
-    compat_flags: i32,
+    pub(super) compat_flags: i32,
     /// Whether the peer ran the negotiated strings (its compat flags carry
     /// `CF_VARINT_FLIST_FLAGS`). `None` until a server preamble was read.
     /// `Some(false)` is rsync 3.0.x / 3.1.x: MD5 checksums, classic
@@ -1351,7 +1400,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// (`xattr_datum_section_bytes`). They used to be wired independently
     /// and only agreed because all three were hard-coded off; now they all
     /// read from here, which reads from the spec.
-    negotiated_xattrs: bool,
+    pub(super) negotiated_xattrs: bool,
 
     /// Whether this session asked the remote `rsync --server` for `-A`.
     /// Twin of [`Self::negotiated_xattrs`]: command spec, session state
@@ -1362,7 +1411,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Effective compact-flag metadata captured from the argv actually sent.
     /// File-list decode options read owner/group from here instead of
     /// hardcoding `-o -g`.
-    effective_metadata: EffectiveMetadataFlags,
+    pub(super) effective_metadata: EffectiveMetadataFlags,
 
     /// Whether the effective server argv contains the user-facing `-c`
     /// option and therefore carries a whole-file checksum in each regular
@@ -1370,10 +1419,10 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// requested file is never quick-check skipped, while its integrity is
     /// still verified by the checksum trailer computed during the delta pass.
     /// Capture/oracle profiles retain `-c` and the historical two-pass shape.
-    file_list_checksum_enabled: bool,
+    pub(super) file_list_checksum_enabled: bool,
 
-    phase: AerorsyncSessionPhase,
-    committed: bool,
+    pub(super) phase: AerorsyncSessionPhase,
+    pub(super) committed: bool,
 
     // A2.1 runtime state.
     stream: Option<<T as RawRemoteShellTransport>::RawStream>,
@@ -1381,7 +1430,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Outbound ndx state: tracks `prev_positive` / `prev_negative` for
     /// every `encode_ndx` we WRITE to the wire. Mirrors the static
     /// inside `io.c::write_ndx` (separate per direction in stock rsync).
-    outbound_ndx_state: NdxState,
+    pub(super) outbound_ndx_state: NdxState,
     /// Inbound ndx state: tracks the same baselines for every
     /// `decode_ndx` we READ from the wire. Mirrors the static inside
     /// `io.c::read_ndx`. **B.2 Step 4**: had to be split from the
@@ -1389,7 +1438,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// echoed NDX in `send_delta_phase_single_file` shift to a
     /// 3-byte form that the receiver decoded as garbage (rsync exit 2,
     /// "File-list index N not in 0 - -1").
-    inbound_ndx_state: NdxState,
+    pub(super) inbound_ndx_state: NdxState,
     /// File-list accumulator. Len 0 or 1 in A2.1 (single-file scope).
     file_list: Vec<FileListEntry>,
 
@@ -1466,7 +1515,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Role this driver played for the current session; set by the
     /// `drive_*_inner` entry points. Drives the finish-session
     /// dispatcher (download receives summary, upload emits it).
-    session_role: Option<SessionRole>,
+    pub(super) session_role: Option<SessionRole>,
     /// Cumulative MSG_DATA payload bytes the driver has read from the
     /// remote. Mirror of `sent_data_bytes` for the inbound direction.
     /// Updated by `next_data_frame` after each Data poll.
@@ -1474,7 +1523,7 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Residual post-mux bytes left by `drain_leading_ndx_done_download`
     /// that belong to the following `SummaryFrame`. `receive_summary_phase`
     /// prepends them to its decode buffer.
-    summary_seed: Vec<u8>,
+    pub(super) summary_seed: Vec<u8>,
     /// Remote command family currently being driven. WrapperParity is the
     /// ONLY flavor used in production (`AerorsyncDeltaTransport::upload` /
     /// `::download` pin it via `RemoteCommandSpec::upload` / `download`,
@@ -1647,7 +1696,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
     }
 
-    fn file_checksum_kind(&self) -> Result<FileChecksumKind, AerorsyncError> {
+    pub(super) fn file_checksum_kind(&self) -> Result<FileChecksumKind, AerorsyncError> {
         self.resolved_file_checksum_kind()
     }
 
@@ -2287,7 +2336,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 
     // --- private helpers -------------------------------------------------
 
-    async fn open_raw_stream_internal(
+    pub(super) async fn open_raw_stream_internal(
         &mut self,
         command_spec: &RemoteCommandSpec,
     ) -> Result<(), AerorsyncError> {
@@ -2511,7 +2560,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// code 12 before a single file byte moved. Against a negotiating peer
     /// the bytes on the wire are the same as before, only split in two
     /// writes around a read.
-    async fn perform_preamble_exchange(
+    pub(super) async fn perform_preamble_exchange(
         &mut self,
         protocol_version: u32,
         checksum_algos: &str,
@@ -2660,7 +2709,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// width because download receives must use the negotiated width while
     /// upload sends use the width of the checksum already computed in the
     /// source entry.
-    fn build_flist_options(&self, csum_len: usize) -> FileListDecodeOptions {
+    pub(super) fn build_flist_options(&self, csum_len: usize) -> FileListDecodeOptions {
         FileListDecodeOptions {
             protocol: self.protocol_version,
             // Varint flags only when the peer set CF_VARINT_FLIST_FLAGS.
@@ -2927,7 +2976,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// fallback, so a brand-new upload larger than ~16 MiB failed outright.
     /// Chunking removes that failure at its source; the `InvalidFrame` guard on
     /// [`write_one_data_frame`] remains as an unreachable safety net.
-    async fn write_data_frame(&mut self, payload: &[u8]) -> Result<(), AerorsyncError> {
+    pub(super) async fn write_data_frame(&mut self, payload: &[u8]) -> Result<(), AerorsyncError> {
         if payload.len() <= Self::MSG_DATA_MAX {
             return self.write_one_data_frame(payload).await;
         }
@@ -2977,14 +3026,18 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
-    /// Drive the `MuxStreamReader` until a `MSG_DATA` frame pops out.
-    /// Non-terminal OOB frames are routed to `bridge`; the first
-    /// terminal OOB bails with a typed error (and is also forwarded to
-    /// the bridge so it can capture `first_terminal()` for post-mortem).
-    async fn next_data_frame(
+    /// Frame pump shared by every read path: drive the `MuxStreamReader`
+    /// until one frame from the sender's stream pops out, either a
+    /// `MSG_DATA` payload or a `MSG_NO_SEND` notice. Non-terminal OOB
+    /// frames are routed to `bridge`; the first terminal OOB bails with a
+    /// typed error (and is also forwarded to the bridge so it can capture
+    /// `first_terminal()` for post-mortem). Never refuses on `MSG_NO_SEND`:
+    /// the single-file wrapper below turns it into the refusal, the tree
+    /// walk turns it into a per-entry skip.
+    pub(super) async fn next_tree_data_frame(
         &mut self,
         bridge: &mut dyn EventSink,
-    ) -> Result<Vec<u8>, AerorsyncError> {
+    ) -> Result<TreeFrame, AerorsyncError> {
         loop {
             // Poll-first policy: a full frame may already be buffered
             // from a previous chunk. Without this we would deadlock when
@@ -2997,28 +3050,19 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         // `emit_summary_phase` to populate `total_read`
                         // in upload finishes.
                         self.received_raw_bytes += bytes.len() as u64;
-                        return Ok(bytes);
+                        return Ok(TreeFrame::Data(bytes));
                     }
                     MuxPoll::Oob(event) => {
-                        // On a download `MSG_NO_SEND` means the sender
-                        // could not open the one file this session asked
-                        // for (`sender.c::send_files`): it writes nothing
-                        // on the data stream and waits for the next index.
-                        // Waiting for the file header would block until
-                        // the transport times out, so fail before any
-                        // local byte is written.
-                        let refused = match (&event, self.session_role) {
-                            (
-                                AerorsyncEvent::NoSend { flist_index },
-                                Some(SessionRole::Receiver),
-                            ) => Some(*flist_index),
+                        // `MSG_NO_SEND` goes back to the caller after the
+                        // bridge has seen it, so the bridge record does not
+                        // change between the two paths.
+                        let no_send = match &event {
+                            AerorsyncEvent::NoSend { flist_index } => Some(*flist_index),
                             _ => None,
                         };
                         bridge.handle(event);
-                        if let Some(flist_index) = refused {
-                            return Err(sender_refused_file_error(format!(
-                                "MSG_NO_SEND for file index {flist_index}"
-                            )));
+                        if let Some(flist_index) = no_send {
+                            return Ok(TreeFrame::NoSend(flist_index));
                         }
                         continue;
                     }
@@ -3061,6 +3105,27 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 ));
             }
             self.mux_reader.feed(&chunk);
+        }
+    }
+
+    /// Single-file frame read, unchanged in behaviour: in the Receiver
+    /// role a `MSG_NO_SEND` is a refusal before any local byte is written
+    /// (sender.c:366); in every other role the frame loop continues.
+    pub(super) async fn next_data_frame(
+        &mut self,
+        bridge: &mut dyn EventSink,
+    ) -> Result<Vec<u8>, AerorsyncError> {
+        loop {
+            match self.next_tree_data_frame(bridge).await? {
+                TreeFrame::Data(bytes) => return Ok(bytes),
+                TreeFrame::NoSend(flist_index) => {
+                    if self.session_role == Some(SessionRole::Receiver) {
+                        return Err(sender_refused_file_error(format!(
+                            "MSG_NO_SEND for file index {flist_index}"
+                        )));
+                    }
+                }
+            }
         }
     }
 
@@ -3466,23 +3531,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// Shared wire strong-hash dispatch used by both bulk and streaming
     /// signature phases. Keeps the negotiated-algo match arms in one
     /// place so Y-RSC.3 (md4/sha1) cannot drift between the two paths.
-    fn wire_block_strong(&self, block: &[u8], strong_algo: BlockStrongAlgo) -> Vec<u8> {
-        match strong_algo {
-            BlockStrongAlgo::Xxh128 { seed } => compute_xxh128_wire_with_seed(block, seed),
-            BlockStrongAlgo::Xxh64 { .. } | BlockStrongAlgo::Xxh3_64 { .. } => {
-                strong_algo.digest(block)[..8].to_vec()
-            }
-            // Y-RSC.3: 16-byte seeded digests (md5 proper/legacy
-            // order, md4 data-then-seed).
-            BlockStrongAlgo::Md5 { .. } | BlockStrongAlgo::Md4 { .. } => {
-                strong_algo.digest(block)[..16].to_vec()
-            }
-            // Y-RSC.3: 20-byte seed-first sha1.
-            BlockStrongAlgo::Sha1 { .. } => strong_algo.digest(block)[..20].to_vec(),
-            BlockStrongAlgo::Sha256 | BlockStrongAlgo::Unknown => {
-                compute_xxh128_wire_with_seed(block, self.checksum_seed as u64)
-            }
-        }
+    pub(super) fn wire_block_strong(&self, block: &[u8], strong_algo: BlockStrongAlgo) -> Vec<u8> {
+        wire_block_strong_for(strong_algo, self.checksum_seed as u64, block)
+    }
+
+    /// The session's block strong sum ([`Self::wire_block_strong`] with
+    /// the negotiated algo) as a function that holds no borrow of the
+    /// driver, for code that reads frames while it checks blocks.
+    pub(super) fn block_strong_fn(&self) -> impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static {
+        let strong_algo = self.block_strong_algo();
+        let seed = self.checksum_seed as u64;
+        move |block| wire_block_strong_for(strong_algo, seed, block)
     }
 
     /// Encode and write the per-file signature mux payload: ndx, iflags,
@@ -3544,7 +3603,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
-    async fn send_download_receiver_phase_prefix(&mut self) -> Result<(), AerorsyncError> {
+    /// The receiver's filter list with no rules: its closing zero length,
+    /// which a remote sender reads before it sends the file list.
+    pub(super) async fn send_download_receiver_phase_prefix(
+        &mut self,
+    ) -> Result<(), AerorsyncError> {
         self.write_data_frame(&[0x00; A2_2_DOWNLOAD_SIGNATURE_PREFIX_ZEROS])
             .await
     }
@@ -4400,6 +4463,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         self.stash_post_delta_into_summary_seed(&leftover);
         self.received_file_checksum = Some(decoder.file_checksum().to_vec());
         let reconstructed_len = hashing.written;
+        let announced = hashing.limit;
         let actual = hashing.into_digest();
         if actual.as_slice() != decoder.file_checksum() {
             // RemoteError, not InvalidFrame: the trailer is the SENDER's
@@ -4421,6 +4485,25 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     "delta whole-file checksum mismatch for {remote_name} ({}): \
                      reconstructed digest differs from the sender trailer",
                     self.effective_checksum_algo().unwrap_or("unknown")
+                ),
+            ));
+        }
+        // A sender whose data ends short of the size the file list announced
+        // (a longer one was refused while it wrote) does not get its file
+        // committed, even with a trailer that matches what it sent: the same
+        // rule as the tree path. Pre-commit, so the classic fallback reads
+        // the file as it is now.
+        if let Some(announced) = announced.filter(|&n| n != reconstructed_len) {
+            let remote_name = self
+                .file_list
+                .first()
+                .map(|e| e.path_lossy().into_owned())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            return Err(AerorsyncError::new(
+                AerorsyncErrorKind::RemoteError,
+                format!(
+                    "delta download of {remote_name} rebuilt {reconstructed_len} bytes, \
+                     the file list announced {announced}"
                 ),
             ));
         }
@@ -4624,7 +4707,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 
     /// How the negotiated winner maps onto the codecs this client has.
-    fn literal_compression(&self) -> LiteralCompression {
+    pub(super) fn literal_compression(&self) -> LiteralCompression {
         // `--new-compress` fixes zlibx on the command line; no list is
         // negotiated for compression then, whatever the peer's version.
         if self.argv_new_compress {
@@ -4803,7 +4886,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// dropping the leading `NDX_DONE` markers rsync 3.2.7 interleaves
     /// between the file-csum and the summary on the server→client
     /// stream (see `main.c::read_final_goodbye`).
-    async fn receive_summary_phase(
+    pub(super) async fn receive_summary_phase(
         &mut self,
         bridge: &mut dyn EventSink,
     ) -> Result<(), AerorsyncError> {
@@ -4869,7 +4952,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 
     /// Write a single `NDX_DONE` marker (1 byte `0x00`) wrapped in a
     /// MSG_DATA mux frame. `write_data_frame` enforces the wrapping.
-    async fn emit_ndx_done_marker(&mut self) -> Result<(), AerorsyncError> {
+    pub(super) async fn emit_ndx_done_marker(&mut self) -> Result<(), AerorsyncError> {
         self.write_data_frame(&[0x00]).await
     }
 
@@ -5103,7 +5186,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
     }
 
-    fn check_cancel(&self, op: &'static str) -> Result<(), AerorsyncError> {
+    pub(super) fn check_cancel(&self, op: &'static str) -> Result<(), AerorsyncError> {
         if self.cancel_handle.requested() {
             Err(AerorsyncError::cancelled(format!(
                 "driver cancelled before {op}"
@@ -5192,7 +5275,7 @@ fn unsupported_checksum_error(chosen: &str) -> AerorsyncError {
     )
 }
 
-fn map_realwire_error(err: RealWireError, context: &'static str) -> AerorsyncError {
+pub(super) fn map_realwire_error(err: RealWireError, context: &'static str) -> AerorsyncError {
     AerorsyncError::new(
         AerorsyncErrorKind::InvalidFrame,
         format!("{context}: {err}"),
@@ -6080,6 +6163,15 @@ mod tests {
     /// SAME_UID/SAME_GID gating uid/gid out).
     /// The flags include `XMIT_LONG_NAME` so the suffix length is encoded
     /// as a varint: which the path length (9 chars) still fits in.
+    /// [`sample_file_list_entry`] announcing `size` bytes: a download
+    /// commits only a file rebuilt at the size its file list announced.
+    fn sample_file_list_entry_sized(path: &str, size: usize) -> FileListEntry {
+        FileListEntry {
+            size: size as i64,
+            ..sample_file_list_entry(path)
+        }
+    }
+
     fn sample_file_list_entry(path: &str) -> FileListEntry {
         // Flags: XMIT_LONG_NAME (0x0040) | XMIT_SAME_TIME (0x0080) |
         //        XMIT_SAME_UID (0x0008) | XMIT_SAME_GID (0x0010)
@@ -6300,7 +6392,7 @@ mod tests {
     /// Realistic FIRST-entry shape for live tests against stock rsync.
     ///
     /// `sample_file_list_entry` sets `XMIT_SAME_TIME | XMIT_SAME_MODE` with
-    /// zeroed mtime/mode — legal only from the SECOND entry of a list, when
+    /// zeroed mtime/mode - legal only from the SECOND entry of a list, when
     /// a predecessor exists to be "same" as. Against a real rsync server
     /// the first entry decodes to mode 0 (a non-regular "special" file),
     /// the generator never enters the signature/delta phase, and the
@@ -8110,7 +8202,7 @@ mod tests {
             safe_file_list: true,
             require_utf8_names: false,
         };
-        let entry = sample_file_list_entry("target.bin");
+        let entry = sample_file_list_entry_sized("target.bin", 0);
         let entry_bytes = encode_file_list_entry(&entry, &opts, &mut FileListCodecState::new());
         let term_bytes = encode_file_list_terminator(&opts);
 
@@ -8148,7 +8240,7 @@ mod tests {
         assert_eq!(d.phase(), AerorsyncSessionPhase::Stub);
         assert_eq!(d.file_list().len(), 1);
         assert_eq!(d.file_list()[0].path, b"target.bin");
-        assert_eq!(d.file_list()[0].size, 4096);
+        assert_eq!(d.file_list()[0].size, 0);
         assert!(!d.committed());
     }
 
@@ -9455,7 +9547,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", 0),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -10567,7 +10659,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11168,7 +11260,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11273,7 +11365,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", expected_recon.len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -11788,7 +11880,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK1NEW-LITERAL-BYTESBLK2".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -12365,7 +12457,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -12720,7 +12812,7 @@ mod tests {
             require_utf8_names: false,
         };
         let entry_bytes = encode_file_list_entry(
-            &sample_file_list_entry("target.bin"),
+            &sample_file_list_entry_sized("target.bin", b"BLK0".len()),
             &opts,
             &mut FileListCodecState::new(),
         );
@@ -13845,7 +13937,11 @@ mod tests {
     /// the sender trailer is the md5 of `baseline + literal`, so the
     /// fixture stays valid for a test that supplies its own baseline.
     fn streaming_fixture_inbound_over(baseline: &[u8], literal: &[u8]) -> Vec<u8> {
-        streaming_fixture_inbound_announcing(baseline, literal, 4096)
+        streaming_fixture_inbound_announcing(
+            baseline,
+            literal,
+            (baseline.len() + literal.len()) as i64,
+        )
     }
 
     /// `streaming_fixture_inbound_over` with an explicit file-list size
@@ -14000,6 +14096,47 @@ mod tests {
 
         let on_writer = captured.lock().expect("captured lock").clone();
         assert_eq!(on_writer, b"BLK1BLK2EXACT_TAIL");
+    }
+
+    /// CodeRabbit CLI on #1648, owner decision on the single-file path: a
+    /// reconstruction shorter than the announced size, with a trailer that
+    /// matches what was sent, is refused before commit as a longer one is.
+    #[tokio::test]
+    async fn driver_download_streaming_refuses_less_than_the_announced_size() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+
+        let literal = b"SHORT";
+        let announced = (8 + literal.len() + 3) as i64;
+        let inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", literal, announced);
+        let adapter = streaming_fixture_adapter();
+        let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+        let (mut writer, _captured) = MockAsyncWriter::new();
+        let mut d = make_driver(mock_transport_with_raw_inbound(inbound));
+
+        let mut sink = CollectingSink::default();
+        let err = d
+            .drive_download_through_delta_streaming(
+                RemoteCommandSpec::capture_download("/remote/target.bin"),
+                &mut baseline,
+                &mut writer,
+                &adapter,
+                &mut sink,
+            )
+            .await
+            .expect_err("output short of the announced size must be refused");
+        assert_eq!(err.kind, AerorsyncErrorKind::RemoteError, "{}", err.detail);
+        assert!(
+            err.detail
+                .contains("rebuilt 13 bytes, the file list announced 16"),
+            "{}",
+            err.detail
+        );
+        assert!(!d.committed());
+        assert_eq!(
+            classify_fallback(&err, d.committed()),
+            FallbackVerdict::AttemptClassicSftpFallback
+        );
     }
 
     /// The bulk path shares the pump, so the same bound caps the

@@ -60,6 +60,13 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Without this block the job token gets the repository's default
+# permissions, and the token `actions/checkout` persists in the local git
+# config is readable by every later step, including the code under test.
+# Read access to the contents is all any step here needs.
+permissions:
+  contents: read
+
 jobs:
   # ------------------------------------------------------------------
   # check: full verification block. Runs on every event the paths
@@ -140,15 +147,15 @@ jobs:
       # `aerorsync` is a substring filter over the whole lib, which is the shape
       # that prints "test result: ok" and exits 0 when it matches nothing: rename
       # the module and this step passes having compiled the crate and run no
-      # test. 677 is what it executes today (692 selected, 15 of them ignored,
-      # measured on run 33436715702 and reproduced locally); a floor, because the
-      # module is meant to grow.
+      # test. 985 is what it executes today (1001 selected, 16 of them ignored,
+      # measured locally with this exact command on the B3a tree download); a
+      # floor, because the module is meant to grow.
       - name: Mock + unit test suite
         working-directory: src-tauri
         run: |
           set -o pipefail
           cargo test --features aerorsync --lib aerorsync | tee /tmp/aerorsync-unit.log
-          ../scripts/assert-tests-ran.sh /tmp/aerorsync-unit.log 677 \
+          ../scripts/assert-tests-ran.sh /tmp/aerorsync-unit.log 985 \
             "aerorsync mock + unit suite"
       - name: Default build regression (feature off)
         working-directory: src-tauri
@@ -448,8 +455,9 @@ jobs:
             aerorsync::delta_transport_impl::tests::delta_upload_symlink_xattr_not_inherited_live_lane_3 \
             aerorsync::delta_transport_impl::tests::delta_upload_acl_named_user_live_lane_3 \
             aerorsync::delta_transport_impl::tests::delta_download_acl_named_user_live_lane_3 \
+            aerorsync::tree_driver::tests::tree_download_live_lane_3_real_rsync_redoes_a_changed_basis \
             --nocapture | tee /tmp/aerorsync-lane3.log
-          ../scripts/assert-tests-ran.sh /tmp/aerorsync-lane3.log 15 \
+          ../scripts/assert-tests-ran.sh /tmp/aerorsync-lane3.log 16 \
             "lane 3 live tests"
       # The RSNP_TEST_REAL lane: eight #[ignore] tests that drive the
       # production AerorsyncDeltaTransport upload and download paths against

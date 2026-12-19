@@ -360,6 +360,20 @@ pub fn apply_xattrs(
     pairs: &[XattrPair],
     fail_on_metadata_loss: bool,
 ) -> XattrApplyOutcome {
+    apply_xattrs_at(path, path.parent(), pairs, fail_on_metadata_loss)
+}
+
+/// [`apply_xattrs`] with the two roles of the path apart: the calls go to
+/// `path`, the filesystem question (the support probe and its cache) is
+/// asked of `fs_dir`. The tree download sets a directory's attributes
+/// through `/proc/self/fd/<n>`, the handle it checked, whose own parent
+/// is procfs and would answer for the wrong filesystem.
+pub fn apply_xattrs_at(
+    path: &Path,
+    fs_dir: Option<&Path>,
+    pairs: &[XattrPair],
+    fail_on_metadata_loss: bool,
+) -> XattrApplyOutcome {
     let sanitized = match sanitize_xattrs_for_apply(pairs) {
         Ok(v) => v,
         Err(e) => {
@@ -374,11 +388,11 @@ pub fn apply_xattrs(
 
     #[cfg(unix)]
     {
-        apply_xattrs_unix(path, &sanitized, fail_on_metadata_loss)
+        apply_xattrs_unix(path, fs_dir, &sanitized, fail_on_metadata_loss)
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, fs_dir);
         if fail_on_metadata_loss {
             XattrApplyOutcome::Failed {
                 message: "xattr apply is not supported on this platform".into(),
@@ -397,13 +411,14 @@ pub fn apply_xattrs(
 #[cfg(unix)]
 fn apply_xattrs_unix(
     path: &Path,
+    fs_dir: Option<&Path>,
     pairs: &[(String, Vec<u8>)],
     fail_on_metadata_loss: bool,
 ) -> XattrApplyOutcome {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = fs_dir {
         if !fs_supports_xattrs(parent) {
             let warning = format!(
                 "destination filesystem does not support extended attributes ({}); \
@@ -454,7 +469,7 @@ fn apply_xattrs_unix(
                 || err.raw_os_error() == Some(libc::EOPNOTSUPP);
             if enotsup {
                 // Cache the negative probe so later files on the same fs skip.
-                if let Some(parent) = path.parent() {
+                if let Some(parent) = fs_dir {
                     remember_xattr_support(parent, false);
                 }
                 let warning = format!(

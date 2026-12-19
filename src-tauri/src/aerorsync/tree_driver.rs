@@ -1,0 +1,4940 @@
+//! Tree-list reception: the multi-entry file list of an incremental
+//! recursion session, received segment by segment (B3.1).
+//!
+//! In a real download the sender emits the initial list and then the
+//! segments of its own lookahead, and then waits for the receiver's
+//! requests: no item ndx ever arrives unprompted on our inbound stream.
+//! So reception is split in two calls the B3.2 event loop drives:
+//! [`AerorsyncDriver::receive_initial_tree_list`] reads only the initial
+//! list (plus the id-name lists of a non-incremental session) and never
+//! reads an ndx after it, and [`AerorsyncDriver::receive_tree_segment`]
+//! decodes one more segment after the loop has classified a segment
+//! marker with [`classify_tree_ndx`]. One [`FileListStreamDecoder`] per
+//! segment hands the codec state to the next through
+//! [`FileListStreamDecoder::into_parts`]; one [`SessionTables`] and the
+//! inbound `NdxState` live for the whole session inside [`TreeListState`],
+//! and bytes read past a segment's end-of-list stay in the state, never
+//! lost. Items (ndx >= 0) are B3.2: nothing here consumes them.
+//!
+//! Two numberings exist per segment: [`TreeEntry::ndx`] is the SORTED ndx
+//! (`ndx_start +` the entry's position in the segment's sorted order,
+//! [`tree_entry_cmp`], sorted per segment in inc and once over the whole
+//! list in noinc), which is the ndx the B3.2 generator requests items at;
+//! [`TreeEntry::wire_pos`] is the 0-based wire position inside the segment
+//! (wire ndx = `ndx_start + wire_pos`), the wire position used by B4 for
+//! the hardlink references. With `--iconv` rsync keeps the wire order
+//! (`need_unsorted_flist`, options.c:2049); the product never sends
+//! `--iconv`. The gap `ndx_start - 1` at every segment boundary is the
+//! numbering hole the parent directory leaves (A4).
+//! Measured on p9big-dl-inc (NAS 3113): the sender uses that hole as the
+//! item ndx of the segment's directory (iflags IS_NEW|LOCAL_CHANGE, no
+//! data); B3.2 serves it, B3.1 only records it.
+
+// SPDX-License-Identifier: MPL-2.0 OR GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::aerorsync::engine_adapter::{BaselineSource, EngineDeltaOp, FileBaseline};
+use crate::aerorsync::events::EventSink;
+use crate::aerorsync::native_driver::FileChecksumHasher;
+use crate::aerorsync::native_driver::{
+    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, DeltaReceiveDecoder,
+    LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
+};
+use crate::aerorsync::real_wire::{
+    decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_varint, is_device_mode,
+    is_directory_mode, is_regular_mode, is_special_mode, is_symlink_mode,
+    resolve_xattr_datum_section, DeltaStreamDecoder, DeltaStreamGrammar, FileListCodecState,
+    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdListDecoder, IdNameList,
+    RealWireError, XattrPair, MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF,
+    NDX_FLIST_OFFSET,
+};
+use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables, MAX_SESSION_ID_NAMES};
+use crate::aerorsync::transport::RawRemoteShellTransport;
+use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
+
+/// `CF_INC_RECURSE` from rsync `compat.c`/`rsync.h`: the peer negotiated
+/// incremental recursion, so segments arrive interleaved with the items
+/// and the first entry of the initial list is ndx 1, not 0 (a segment
+/// boundary always leaves a gap).
+const CF_INC_RECURSE: i32 = 1;
+/// `CF_ID0_NAMES` from rsync `compat.c`/`rsync.h`: id lists carry a name
+/// for id 0 after the zero terminator.
+const CF_ID0_NAMES: i32 = 1 << 8;
+
+/// Default session ceiling on tree-list entries. Provisional 1.000.000:
+/// it must stay above the B0 gate p8-dl (50.001 session entries), and B3.4
+/// measures the RSS per entry and fixes the definitive value.
+pub const DEFAULT_MAX_TREE_ENTRIES: usize = 1_000_000;
+
+/// Caller-supplied ceilings for tree-list reception. Both are per-entry /
+/// per-session bounds, never a bound on the whole list buffer:
+/// `FILE_LIST_BUFFER_MAX` in `native_driver.rs` stays where it is and only
+/// guards the single-file path (D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreeListLimits {
+    /// Session ceiling on decoded entries. Default
+    /// [`DEFAULT_MAX_TREE_ENTRIES`].
+    pub max_entries: usize,
+    /// Per-entry byte ceiling, handed to the segment decoder. Default
+    /// [`MAX_FILE_LIST_ENTRY_BYTES`].
+    pub max_entry_bytes: usize,
+    /// Session ceiling on the segments that follow the initial list,
+    /// empty ones included: an empty segment carries no entry, so the
+    /// entry ceiling alone does not bound how many the session retains.
+    /// Default [`DEFAULT_MAX_TREE_SEGMENTS`].
+    pub max_segments: usize,
+}
+
+/// Default [`TreeListLimits::max_segments`]. Each extra segment lists one
+/// directory the sender already sent as an entry, so a real tree never
+/// has more segments than the entry ceiling allows entries.
+pub const DEFAULT_MAX_TREE_SEGMENTS: usize = DEFAULT_MAX_TREE_ENTRIES;
+
+impl Default for TreeListLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: DEFAULT_MAX_TREE_ENTRIES,
+            max_entry_bytes: MAX_FILE_LIST_ENTRY_BYTES,
+            max_segments: DEFAULT_MAX_TREE_SEGMENTS,
+        }
+    }
+}
+
+/// One decoded tree entry: the wire entry plus its resolved metadata, the
+/// sorted ndx, the wire position (B4 needs the wire ndx for hardlinks),
+/// and the device/special mark that B3.2 turns into
+/// `Failed { SpecialUnsupported }` without a wire request.
+#[derive(Debug, Clone)]
+pub struct TreeEntry {
+    /// Sorted ndx of this entry: `ndx_start +` its position in the
+    /// segment's sorted order ([`tree_entry_cmp`]). This is the ndx the
+    /// B3.2 generator requests items at.
+    pub ndx: i32,
+    /// 0-based wire position inside the segment (wire ndx =
+    /// `ndx_start + wire_pos`): the wire position used by B4 for the
+    /// hardlink references (`first_hlink_ndx`, flist.c:507-510).
+    pub wire_pos: usize,
+    /// The decoded entry, back-references still unresolved at codec level.
+    pub entry: FileListEntry,
+    /// ACL/xattr references resolved against the session tables.
+    pub resolved: ResolvedMetadata,
+    /// True for character/block devices, fifos and sockets: received and
+    /// marked here, never refused at list level (D3).
+    pub device_or_special: bool,
+}
+
+/// The sorted order of one segment's entries: rsync's `f_name_cmp`
+/// (flist.c:3204-3317), ported line for line by [`f_name_cmp`]. The sort is
+/// rsync's stable merge sort (flist.c:1738-1756), so `Vec::sort_by`
+/// (stable) is used, never `sort_unstable_by`. The sort runs per segment in
+/// inc recursion and once over the whole list in noinc
+/// (`flist_sort_and_clean`, flist.c:2968, :2980); the next segment's
+/// `ndx_start` is the previous one plus `used` plus 1 (flist.c:2918), so the
+/// gap is unchanged. The generator requests items at the sorted ndx, so an
+/// order that differs from the sender's by one pair writes one file's data
+/// under the other's name.
+pub fn tree_entry_cmp(a: &TreeEntry, b: &TreeEntry) -> std::cmp::Ordering {
+    flist_entry_cmp(&a.entry, &b.entry)
+}
+
+/// [`tree_entry_cmp`] over bare list entries, so tests can sort a decoded
+/// capture list with the same rule the driver applies.
+pub fn flist_entry_cmp(a: &FileListEntry, b: &FileListEntry) -> std::cmp::Ordering {
+    f_name_cmp(
+        &a.path,
+        is_directory_mode(a.mode),
+        &b.path,
+        is_directory_mode(b.mode),
+    )
+}
+
+/// The type `f_name_cmp` gives a name part: `t_PATH` for a directory (and
+/// every dirname), `t_ITEM` for anything else. At a type change the
+/// `t_ITEM` sorts first, so the files of a directory come before its
+/// subdirectories. This driver speaks protocol 31 or later
+/// (`MIN_PEER_PROTOCOL`), so the `protocol_version >= 29` branch always
+/// holds and a directory is `t_PATH`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FncType {
+    Item,
+    Path,
+}
+
+/// Where `f_name_cmp` is inside a name: the dirname, the `/` after it, the
+/// basename, or past its end (where a directory reads one more `/`).
+#[derive(Clone, Copy)]
+enum FncState {
+    Dir,
+    Slash,
+    Base,
+    Trailing,
+}
+
+/// One side of [`f_name_cmp`]: the bytes being read (`part[at..]`), the
+/// state and type of that part, and the entry's basename and kind.
+struct FncCursor<'a> {
+    part: &'a [u8],
+    at: usize,
+    state: FncState,
+    kind: FncType,
+    basename: &'a [u8],
+    is_dir: bool,
+}
+
+impl<'a> FncCursor<'a> {
+    /// The cursor at its basename (`f1->basename` in flist.c): a directory
+    /// named `.` reads as an empty `t_ITEM` past its end, so it sorts first.
+    fn at_basename(&mut self) {
+        self.part = self.basename;
+        self.at = 0;
+        self.kind = if self.is_dir {
+            FncType::Path
+        } else {
+            FncType::Item
+        };
+        if self.kind == FncType::Path && self.basename == b"." {
+            self.kind = FncType::Item;
+            self.state = FncState::Trailing;
+            self.part = b"";
+        } else {
+            self.state = FncState::Base;
+        }
+    }
+
+    /// The byte under the cursor, 0 past the end of the part (the C
+    /// strings end in NUL; a file-list name never holds one).
+    fn byte(&self) -> u8 {
+        self.part.get(self.at).copied().unwrap_or(0)
+    }
+}
+
+/// rsync's `f_name_cmp` (flist.c:3204-3317), protocol 29 and later: the
+/// dirname compares as one string with its `/` separators, a `/` follows
+/// it, then the basename, and a directory's basename reads one more `/`
+/// at its end. So the directory `foo` (`foo/`) sorts after the directory
+/// `foo.bar`, because `.` is below `/`, while the file `foo` sorts before
+/// the file `foo.bar`. Two entries of one directory share a dirname, which
+/// the C code skips by pointer (`c1 == c2`): equal dirnames are skipped
+/// here too, which reaches the same result.
+pub(crate) fn f_name_cmp(
+    a_path: &[u8],
+    a_is_dir: bool,
+    b_path: &[u8],
+    b_is_dir: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn split(path: &[u8]) -> (Option<&[u8]>, &[u8]) {
+        match path.iter().rposition(|c| *c == b'/') {
+            Some(i) => (Some(&path[..i]), &path[i + 1..]),
+            None => (None, path),
+        }
+    }
+    let (a_dir, a_base) = split(a_path);
+    let (b_dir, b_base) = split(b_path);
+    let (a_dir, b_dir) = if a_dir == b_dir {
+        (None, None)
+    } else {
+        (a_dir, b_dir)
+    };
+    let mut c1 = FncCursor {
+        part: b"",
+        at: 0,
+        state: FncState::Base,
+        kind: FncType::Item,
+        basename: a_base,
+        is_dir: a_is_dir,
+    };
+    let mut c2 = FncCursor {
+        part: b"",
+        at: 0,
+        state: FncState::Base,
+        kind: FncType::Item,
+        basename: b_base,
+        is_dir: b_is_dir,
+    };
+    for (c, dir) in [(&mut c1, a_dir), (&mut c2, b_dir)] {
+        match dir {
+            None => c.at_basename(),
+            Some(dir) => {
+                c.part = dir;
+                c.at = 0;
+                c.kind = FncType::Path;
+                c.state = FncState::Dir;
+            }
+        }
+    }
+    let by_type = |t1: FncType| {
+        if t1 == FncType::Path {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        }
+    };
+    if c1.kind != c2.kind {
+        return by_type(c1.kind);
+    }
+    loop {
+        if c1.byte() == 0 {
+            match c1.state {
+                FncState::Dir => {
+                    c1.state = FncState::Slash;
+                    c1.part = b"/";
+                    c1.at = 0;
+                }
+                FncState::Slash => c1.at_basename(),
+                FncState::Base => {
+                    c1.state = FncState::Trailing;
+                    if c1.kind == FncType::Path {
+                        c1.part = b"/";
+                        c1.at = 0;
+                    } else {
+                        c1.kind = FncType::Item;
+                    }
+                }
+                FncState::Trailing => c1.kind = FncType::Item,
+            }
+            if c2.byte() != 0 && c1.kind != c2.kind {
+                return by_type(c1.kind);
+            }
+        }
+        if c2.byte() == 0 {
+            match c2.state {
+                FncState::Dir => {
+                    c2.state = FncState::Slash;
+                    c2.part = b"/";
+                    c2.at = 0;
+                }
+                FncState::Slash => c2.at_basename(),
+                FncState::Base => {
+                    c2.state = FncState::Trailing;
+                    if c2.kind == FncType::Path {
+                        c2.part = b"/";
+                        c2.at = 0;
+                    } else {
+                        if c1.byte() == 0 {
+                            return Ordering::Equal;
+                        }
+                        c2.kind = FncType::Item;
+                    }
+                }
+                FncState::Trailing => {
+                    if c1.byte() == 0 {
+                        return Ordering::Equal;
+                    }
+                    c2.kind = FncType::Item;
+                }
+            }
+            if c1.kind != c2.kind {
+                return by_type(c1.kind);
+            }
+        }
+        let (b1, b2) = (c1.byte(), c2.byte());
+        c1.at += 1;
+        c2.at += 1;
+        if b1 != b2 {
+            return b1.cmp(&b2);
+        }
+    }
+}
+
+/// One file-list segment: the entries of one directory, starting at
+/// `ndx_start`. `dir_ndx` is the `dir_flist` index the segment marker
+/// carried (`NDX_FLIST_OFFSET - marker`), `None` for the initial list.
+/// `gap_ndx` (= `ndx_start - 1`) is the numbering hole the parent
+/// directory leaves (A4). The sender uses it as the item ndx of the
+/// segment's directory (attributes only, no data); B3.2 serves it.
+#[derive(Debug, Clone)]
+pub struct DirSegment {
+    /// Wire ndx of the segment's first entry.
+    pub ndx_start: i32,
+    /// `dir_flist` index announced by the segment marker; `None` for the
+    /// initial list, which no marker announces.
+    pub dir_ndx: Option<i32>,
+    /// `ndx_start - 1`: the numbering gap, used by the sender as the item
+    /// ndx of the segment's directory (no data); B3.2 serves it.
+    pub gap_ndx: i32,
+    /// The segment's entries in SORTED order ([`tree_entry_cmp`]): `ndx` is
+    /// the sorted ndx (`ndx_start +` position here), `wire_pos` the 0-based
+    /// wire position.
+    pub entries: Vec<TreeEntry>,
+}
+
+/// The file list accumulated so far: every segment received, in arrival
+/// order, plus the trailing id-name lists of a non-incremental session.
+#[derive(Debug, Clone, Default)]
+pub struct SessionFileList {
+    pub segments: Vec<DirSegment>,
+    /// Uid name list sent after a non-incremental list; empty otherwise.
+    pub uid_names: IdNameList,
+    /// Gid name list sent after a non-incremental list; empty otherwise.
+    pub gid_names: IdNameList,
+}
+
+impl SessionFileList {
+    /// Every entry of every segment, in segment order.
+    pub fn entries(&self) -> impl Iterator<Item = &TreeEntry> {
+        self.segments.iter().flat_map(|s| s.entries.iter())
+    }
+
+    /// Total number of entries across all segments.
+    pub fn len(&self) -> usize {
+        self.segments.iter().map(|s| s.entries.len()).sum()
+    }
+
+    /// True when no segment carried an entry.
+    pub fn is_empty(&self) -> bool {
+        self.segments.iter().all(|s| s.entries.is_empty())
+    }
+}
+
+/// Per-entry outcome, B3.2 and later. Defined now so the B3.2 failure
+/// taxonomy has a home; unused in B3.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryResult {
+    Committed,
+    Skipped,
+    Failed(EntryFailure),
+}
+
+/// Why an entry failed, B3.2 and later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryFailure {
+    /// A device or special arrived in download: the generator never asks
+    /// for it, so it fails without any wire request (D3).
+    SpecialUnsupported,
+    /// Whole-file checksum mismatch at finalize time (A3), on the request
+    /// and again on its redo.
+    WholeFileChecksumMismatch,
+    /// Local I/O failure (create, write, symlink, metadata): the entry is
+    /// marked Failed and the walk continues (D4).
+    LocalIo,
+    /// The peer chose a symlink whose target escapes the download root:
+    /// Failed(UnsafeSymlink) and the walk continues.
+    UnsafeSymlink,
+    /// The sender answered this entry's request with `MSG_NO_SEND`
+    /// (sender.c:366: it could not open the file): nothing is created
+    /// locally and the walk continues with the next entry.
+    NotSentBySender,
+    /// The sender's data rebuilt a file of another size than the file list
+    /// announced: nothing is published, the old local file stays.
+    SizeMismatch { announced: i64, received: u64 },
+    /// The source has a directory where the destination has something else
+    /// (a regular file): the local entry is left as it is. Stock rsync
+    /// deletes it and makes the directory; this download carries no
+    /// permission to delete.
+    NotADirectoryLocally,
+    /// On Windows, a name Win32 would read as another file
+    /// ([`is_windows_unrepresentable`]): nothing is created and the walk
+    /// continues.
+    NameUnrepresentable,
+    /// The local file the request was signed from changed in place while
+    /// the request was out, and again while its redo was out: a block the
+    /// sender copied no longer matches the sum it was signed with. Nothing
+    /// is published, the local file stays as it is, and the walk continues.
+    BasisChanged,
+    /// The entry's local path names an object another entry of this
+    /// download already made or prepared, `of` being that entry's ndx: two
+    /// remote names the destination folds into one (`Report.txt` and
+    /// `report.txt` on a case-insensitive or casefolded filesystem), or a
+    /// path inside a directory entry that failed this way. Nothing of this
+    /// entry is opened or changed, and the earlier entry stays as it landed.
+    Alias { of: i32 },
+    /// The directory prepared for this entry was no longer at its path when
+    /// its deferred mode and time were due (moved, removed, or replaced by
+    /// another directory, a file or a link): nothing is applied to what is
+    /// there now.
+    DirectoryReplaced,
+    /// A directory's requested ACLs or xattrs were not applied: a write
+    /// failed, or with `fail_on_metadata_loss` the destination does not
+    /// support them or the value never arrived (an xattr value sent out of
+    /// band, which a tree download does not request for a directory). The
+    /// directory is there and its children are served.
+    MetadataNotApplied,
+}
+
+/// What a decoded ndx means for the B3.2 event loop. Pure function:
+/// `NDX_DONE` is a valid case, not an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNdx {
+    /// First (or next) item ndx, >= 0: the sender answered a request.
+    Item(i32),
+    /// A new segment was announced; `dir_ndx` is the `dir_flist` index
+    /// the marker carried (`NDX_FLIST_OFFSET - ndx`).
+    Segment { dir_ndx: i32 },
+    /// The sender closed the file list (`NDX_FLIST_EOF`).
+    FlistEof,
+    /// End-of-phase marker (`NDX_DONE`).
+    Done,
+    /// Delete statistics (`NDX_DEL_STATS`). A receiver gets it only as the
+    /// sender's echo of the one its own generator wrote (`rsync.c`
+    /// 337-340), which this receiver never writes, so the walk refuses it;
+    /// kept total so the classifier never panics on a sentinel.
+    DelStats,
+}
+
+/// What [`AerorsyncDriver::read_tree_ndx`] popped off the wire.
+pub(super) enum TreeNdxRead {
+    /// A decoded ndx (item, segment marker, or done/eof sentinel).
+    Ndx(i32),
+    /// `MSG_NO_SEND` for the awaited file index (already validated
+    /// against `TreeListState::awaiting_file_echo`).
+    NoSend(i32),
+}
+
+/// Classify one decoded ndx for the B3.2 event loop.
+pub fn classify_tree_ndx(ndx: i32) -> TreeNdx {
+    if ndx >= 0 {
+        TreeNdx::Item(ndx)
+    } else if ndx == NDX_FLIST_EOF {
+        TreeNdx::FlistEof
+    } else if ndx == NDX_DONE {
+        TreeNdx::Done
+    } else if ndx == NDX_DEL_STATS {
+        TreeNdx::DelStats
+    } else {
+        TreeNdx::Segment {
+            dir_ndx: NDX_FLIST_OFFSET - ndx,
+        }
+    }
+}
+
+/// Session-wide state that survives between tree-list calls: the session
+/// tables, the codec state handed segment to segment, the next wire ndx,
+/// the entry total, the accumulated end-of-list I/O error flags, and the
+/// bytes already read off the wire but not yet consumed (C1: `rest` from
+/// `into_parts` and any frame tail past an end-of-list stay here, the
+/// next reader consumes them first).
+#[derive(Debug)]
+pub struct TreeListState {
+    pub tables: SessionTables,
+    pub codec_state: FileListCodecState,
+    /// Wire ndx the next decoded entry will take.
+    pub next_ndx: i32,
+    /// Entries decoded so far in this session.
+    pub total_entries: usize,
+    /// Segments received after the initial list, empty ones included.
+    pub total_segments: usize,
+    /// The `dir_ndx` of every segment received: the sender lists each
+    /// directory once, so a second marker for one is refused.
+    pub(crate) segment_dirs: std::collections::HashSet<i32>,
+    /// OR of every segment terminator's `io_error`; a segment that ends
+    /// with an I/O error does not abort the tree (C3).
+    pub io_error: i32,
+    /// Bytes read from the wire but not consumed by any decoder yet.
+    pub buffered: Vec<u8>,
+    /// Session-wide zstd decompressor for the download path: stock rsync
+    /// sends ONE zstd frame for the whole session, split across the
+    /// files' DEFLATED_DATA records, so the DCtx must outlive each file.
+    pub(crate) zstd_rx: Option<crate::aerorsync::real_wire::ZstdSessionDecoder>,
+    /// The file ndx whose echo is currently awaited (`Some` only while
+    /// `wait_tree_echo` runs for a regular-file request). A `MSG_NO_SEND`
+    /// is accepted only for this index; anything else is invalid_frame.
+    pub(crate) awaiting_file_echo: Option<i32>,
+    /// Set when an accepted `MSG_NO_SEND` overtook a segment mid-read:
+    /// the echo for `awaiting_file_echo` will never arrive.
+    pub(crate) not_sent: bool,
+}
+
+impl TreeListState {
+    /// Fresh state for one session direction: with incremental recursion
+    /// the first entry is ndx 1 (a segment boundary always leaves a gap),
+    /// without it ndx 0.
+    pub fn new(inc_recurse: bool) -> Self {
+        Self {
+            tables: SessionTables::new(),
+            codec_state: FileListCodecState::new(),
+            next_ndx: if inc_recurse { 1 } else { 0 },
+            total_entries: 0,
+            total_segments: 0,
+            segment_dirs: std::collections::HashSet::new(),
+            io_error: 0,
+            buffered: Vec::new(),
+            zstd_rx: None,
+            awaiting_file_echo: None,
+            not_sent: false,
+        }
+    }
+}
+
+/// The result of [`AerorsyncDriver::receive_initial_tree_list`]: the
+/// initial list as a segment, the session state to carry into the B3.2
+/// event loop, and the id-name lists when the session is not incremental.
+#[derive(Debug)]
+pub struct TreeListStart {
+    /// The initial list (`dir_ndx == None`).
+    pub initial: DirSegment,
+    /// Session state after the initial list; `buffered` may already hold
+    /// the next ndx, unread (C1).
+    pub state: TreeListState,
+    /// Uid name list of a non-incremental session; empty otherwise.
+    pub uid_names: IdNameList,
+    /// Gid name list of a non-incremental session; empty otherwise.
+    pub gid_names: IdNameList,
+}
+
+/// `PATH_MAX` bound for a joined local path (Linux default).
+pub const PATH_MAX_BYTES: usize = 4096;
+
+/// Why a peer-chosen file-list name is refused as a local path. In a tree
+/// download the names come from the peer, so a hostile or broken sender
+/// is the new attack surface: a refused name is a STREAM error, the
+/// session stops (never a per-entry `Failed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreePathError {
+    /// Empty name.
+    EmptyName,
+    /// Absolute name (`/etc/x`).
+    AbsoluteName,
+    /// A `.` or `..` component.
+    DotComponent,
+    /// An empty component (`a//b`, trailing slash).
+    EmptyComponent,
+    /// A NUL byte in the name.
+    NulByte,
+    /// The joined path exceeds [`PATH_MAX_BYTES`].
+    TooLong,
+    /// On Windows, a name that leaves the download root there
+    /// ([`is_windows_path_escape`]).
+    WindowsPathSyntax,
+}
+
+impl fmt::Display for TreePathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            TreePathError::EmptyName => "empty file-list name",
+            TreePathError::AbsoluteName => "absolute file-list name",
+            TreePathError::DotComponent => "file-list name with a . or .. component",
+            TreePathError::EmptyComponent => "file-list name with an empty component",
+            TreePathError::NulByte => "file-list name with a NUL byte",
+            TreePathError::TooLong => "joined local path exceeds PATH_MAX",
+            TreePathError::WindowsPathSyntax => {
+                "file-list name Windows reads as a separator, a drive or a parent directory"
+            }
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for TreePathError {}
+
+impl From<TreePathError> for AerorsyncError {
+    fn from(err: TreePathError) -> Self {
+        // A refused peer-chosen name is a stream error: not a RealWireError,
+        // so the retry classification never sees it.
+        AerorsyncError::new(
+            AerorsyncErrorKind::InvalidFrame,
+            format!("unsafe peer-chosen path: {err}"),
+        )
+    }
+}
+
+/// Whether `name` leaves the download root on Windows, all of it legal on
+/// Unix: `\\` is a separator there (`..\\..\\x` climbs), a drive letter
+/// and `:` open the first component on another drive (`C:x`, `C:\\x`), and
+/// a component of dots and spaces only is trimmed by Win32 to `.`, `..`
+/// or nothing (`.. ` reads as `..`). A stream error, like every other
+/// escape.
+pub fn is_windows_path_escape(name: &[u8]) -> bool {
+    name.contains(&b'\\')
+        || matches!(name, [letter, b':', ..] if letter.is_ascii_alphabetic())
+        || name
+            .split(|b| *b == b'/')
+            .any(|part| part.iter().all(|b| *b == b'.' || *b == b' '))
+}
+
+/// Whether Win32 reads `name` as another file than the one it names inside
+/// the download root: a `:` opens an alternate data stream, a component
+/// ending in `.` or a space loses it, and a reserved device name (`CON`,
+/// `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM` or `LPT` with a digit
+/// 0-9 or a superscript 1-3, with or without an extension) opens the
+/// device. Legal names on Unix: the entry fails alone
+/// ([`EntryFailure::NameUnrepresentable`]).
+pub fn is_windows_unrepresentable(name: &[u8]) -> bool {
+    const DEVICES: [&[u8]; 6] = [b"CON", b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"];
+    const SUPERSCRIPTS: [&[u8]; 3] = [
+        "\u{b9}".as_bytes(),
+        "\u{b2}".as_bytes(),
+        "\u{b3}".as_bytes(),
+    ];
+    if name.contains(&b':') {
+        return true;
+    }
+    name.split(|b| *b == b'/').any(|part| {
+        if matches!(part.last(), Some(b'.') | Some(b' ')) {
+            return true;
+        }
+        let stem = part.split(|b| *b == b'.').next().unwrap_or(part);
+        let stem = stem.trim_ascii_end();
+        if DEVICES.iter().any(|d| stem.eq_ignore_ascii_case(d)) {
+            return true;
+        }
+        let Some((port, number)) = stem.split_at_checked(3) else {
+            return false;
+        };
+        (port.eq_ignore_ascii_case(b"COM") || port.eq_ignore_ascii_case(b"LPT"))
+            && (matches!(number, [d] if d.is_ascii_digit()) || SUPERSCRIPTS.contains(&number))
+    })
+}
+
+/// The per-entry Windows refusal, [`is_windows_unrepresentable`] on
+/// Windows only; `.`, the download root itself, is never refused.
+fn windows_refuses_name(name: &[u8]) -> bool {
+    cfg!(windows) && name != b"." && is_windows_unrepresentable(name)
+}
+
+/// Map one peer-chosen file-list name to a local path under `dest_root`.
+/// Pure: no filesystem access. The name `.` alone is the root itself (the
+/// first entry of a list sent from `src/`). Refuses empty names, absolute
+/// names, `.` / `..` / empty components, NUL bytes, on Windows the names of
+/// [`is_windows_path_escape`], and joined paths over [`PATH_MAX_BYTES`]. The returned path stays under `dest_root` by
+/// construction; the no-symlink-component rule is enforced at creation
+/// time (step 1's second rule).
+pub fn tree_entry_local_path(
+    dest_root: &std::path::Path,
+    name: &[u8],
+) -> Result<std::path::PathBuf, TreePathError> {
+    if name.is_empty() {
+        return Err(TreePathError::EmptyName);
+    }
+    if name[0] == b'/' {
+        return Err(TreePathError::AbsoluteName);
+    }
+    if name.contains(&0u8) {
+        return Err(TreePathError::NulByte);
+    }
+    if name == b"." {
+        return Ok(dest_root.to_path_buf());
+    }
+    for part in name.split(|b| *b == b'/') {
+        if part.is_empty() {
+            return Err(TreePathError::EmptyComponent);
+        }
+        if part == b"." || part == b".." {
+            return Err(TreePathError::DotComponent);
+        }
+    }
+    if cfg!(windows) && is_windows_path_escape(name) {
+        return Err(TreePathError::WindowsPathSyntax);
+    }
+    #[cfg(unix)]
+    let joined = {
+        use std::os::unix::ffi::OsStrExt;
+        dest_root.join(std::ffi::OsStr::from_bytes(name))
+    };
+    #[cfg(not(unix))]
+    let joined = match std::str::from_utf8(name) {
+        Ok(text) => dest_root.join(text),
+        Err(_) => return Err(TreePathError::NulByte),
+    };
+    if joined.as_os_str().len() > PATH_MAX_BYTES {
+        return Err(TreePathError::TooLong);
+    }
+    Ok(joined)
+}
+
+/// Tree-list failure with its own type, so it never enters the driver's
+/// retry classification (which inspects only `RealWireError`), exactly
+/// like `SessionTableError` in `session_state.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeListError {
+    /// The session decoded more entries than the caller's ceiling.
+    TooManyEntries { limit: usize },
+    /// The session received more segments than the caller's ceiling.
+    TooManySegments { limit: usize },
+}
+
+impl fmt::Display for TreeListError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TreeListError::TooManyEntries { limit } => {
+                write!(f, "tree list exceeds the {limit} entry session limit")
+            }
+            TreeListError::TooManySegments { limit } => {
+                write!(f, "tree list exceeds the {limit} segment session limit")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TreeListError {}
+
+impl From<TreeListError> for AerorsyncError {
+    fn from(err: TreeListError) -> Self {
+        // Typed and final: it is not a RealWireError, so the retry
+        // classification never sees it.
+        match err {
+            TreeListError::TooManyEntries { limit } => AerorsyncError::new(
+                AerorsyncErrorKind::InvalidFrame,
+                format!("tree list session limit exceeded: {limit} entries"),
+            ),
+            TreeListError::TooManySegments { limit } => AerorsyncError::new(
+                AerorsyncErrorKind::InvalidFrame,
+                format!("tree list segment limit exceeded: {limit} segments"),
+            ),
+        }
+    }
+}
+
+impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
+    /// Receive only the initial file list, up to its end-of-list marker,
+    /// plus the id-name lists when the session is not incremental (C4:
+    /// sent only when `-o`/`-g`/ACL are negotiated and `--numeric-ids`
+    /// is not, which this driver's argv never carries). Never reads an
+    /// ndx after the list: bytes already fetched past the end-of-list stay
+    /// in `TreeListStart::state.buffered` for the B3.2 loop (C1).
+    pub async fn receive_initial_tree_list(
+        &mut self,
+        limits: TreeListLimits,
+        bridge: &mut dyn EventSink,
+    ) -> Result<TreeListStart, AerorsyncError> {
+        self.phase = AerorsyncSessionPhase::FileListReceiving;
+        let inc_recurse = self.compat_flags & CF_INC_RECURSE != 0;
+        let mut state = TreeListState::new(inc_recurse);
+        let initial = self
+            .receive_tree_segment_inner(None, limits, &mut state, bridge)
+            .await?;
+        let mut uid_names = IdNameList::default();
+        let mut gid_names = IdNameList::default();
+        if !inc_recurse {
+            // C4 (Falena Q5, rsync 3.2.7): send_id_lists (uidlist.c:407-413)
+            // sends the uid list iff preserve_uid || preserve_acls and the
+            // gid list iff preserve_gid || preserve_acls, and it is called
+            // only from flist.c:2513-2514 under numeric_ids <= 0 &&
+            // !inc_recurse; this driver's argv never carries --numeric-ids.
+            let want_uids =
+                self.effective_metadata.preserve_owner || self.effective_metadata.preserve_acls;
+            let want_gids =
+                self.effective_metadata.preserve_group || self.effective_metadata.preserve_acls;
+            let id0_names = self.compat_flags & CF_ID0_NAMES != 0;
+            if want_uids {
+                uid_names = self
+                    .read_tree_id_list(&mut state, id0_names, "tree list uid id list", bridge)
+                    .await?;
+            }
+            if want_gids {
+                gid_names = self
+                    .read_tree_id_list(&mut state, id0_names, "tree list gid id list", bridge)
+                    .await?;
+            }
+            state
+                .tables
+                .record_id_names(&uid_names, &gid_names)
+                .map_err(|e| {
+                    AerorsyncError::new(
+                        AerorsyncErrorKind::InvalidFrame,
+                        format!("tree list id names: {e}"),
+                    )
+                })?;
+        }
+        self.phase = AerorsyncSessionPhase::FileListReceived;
+        Ok(TreeListStart {
+            initial,
+            state,
+            uid_names,
+            gid_names,
+        })
+    }
+
+    /// Decode one more segment, called by the B3.2 event loop right after
+    /// it classified a segment marker (`ndx <= NDX_FLIST_OFFSET`).
+    /// `marker_ndx` is the raw marker; the `dir_flist` index it carries is
+    /// kept on the returned segment (C2).
+    pub async fn receive_tree_segment(
+        &mut self,
+        marker_ndx: i32,
+        state: &mut TreeListState,
+        limits: TreeListLimits,
+        bridge: &mut dyn EventSink,
+    ) -> Result<DirSegment, AerorsyncError> {
+        if marker_ndx > NDX_FLIST_OFFSET {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "receive_tree_segment called with non-segment marker {marker_ndx}"
+            )));
+        }
+        let dir_ndx = NDX_FLIST_OFFSET - marker_ndx;
+        // Counted before anything is decoded or retained: a run of empty
+        // segment markers carries no entry for the entry ceiling to see.
+        state.total_segments += 1;
+        if state.total_segments > limits.max_segments {
+            return Err(TreeListError::TooManySegments {
+                limit: limits.max_segments,
+            }
+            .into());
+        }
+        if !state.segment_dirs.insert(dir_ndx) {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "tree list segment for directory {dir_ndx} announced twice"
+            )));
+        }
+        self.receive_tree_segment_inner(Some(dir_ndx), limits, state, bridge)
+            .await
+    }
+
+    /// Decode one segment (the initial list when `dir_ndx` is `None`)
+    /// with one [`FileListStreamDecoder`], continuing the session codec
+    /// state, resolving every entry against the session tables, and
+    /// leaving the bytes past the end-of-list in `state.buffered`.
+    async fn receive_tree_segment_inner(
+        &mut self,
+        dir_ndx: Option<i32>,
+        limits: TreeListLimits,
+        state: &mut TreeListState,
+        bridge: &mut dyn EventSink,
+    ) -> Result<DirSegment, AerorsyncError> {
+        let opts = self.build_flist_options(self.negotiated_file_checksum_len()?);
+        let ndx_start = state.next_ndx;
+        // A4: the gap ndx_start - 1 is the numbering hole the parent
+        // directory leaves; the sender reuses it as the segment directory's
+        // item ndx (attributes only), so it is recorded, not skipped here.
+        let gap_ndx = ndx_start - 1;
+        let mut decoder = FileListStreamDecoder::new(
+            opts,
+            std::mem::take(&mut state.codec_state),
+            limits.max_entries,
+        )
+        .with_max_entry_bytes(limits.max_entry_bytes);
+        decoder.feed(&state.buffered);
+        state.buffered.clear();
+        let mut entries: Vec<TreeEntry> = Vec::new();
+        let io_error = loop {
+            self.check_cancel("receive_tree_list segment")?;
+            match decoder.next_outcome() {
+                Ok(Some(FileListDecodeOutcome::Entry(entry))) => {
+                    let wire_ndx = state.next_ndx;
+                    state.next_ndx += 1;
+                    state.total_entries += 1;
+                    if state.total_entries > limits.max_entries {
+                        return Err(TreeListError::TooManyEntries {
+                            limit: limits.max_entries,
+                        }
+                        .into());
+                    }
+                    // `.` names the download root itself: only a directory
+                    // may be it, or a link or file would replace the root.
+                    if entry.path == b"." && !is_directory_mode(entry.mode) {
+                        return Err(AerorsyncError::invalid_frame(
+                            "file-list entry . is not a directory",
+                        ));
+                    }
+                    let resolved = state.tables.resolve_entry(&entry).map_err(|e| {
+                        AerorsyncError::new(
+                            AerorsyncErrorKind::InvalidFrame,
+                            format!("tree list session tables: {e}"),
+                        )
+                    })?;
+                    let device_or_special =
+                        is_device_mode(entry.mode) || is_special_mode(entry.mode);
+                    entries.push(TreeEntry {
+                        ndx: wire_ndx,
+                        wire_pos: (wire_ndx - ndx_start) as usize,
+                        entry,
+                        resolved,
+                        device_or_special,
+                    });
+                }
+                Ok(Some(FileListDecodeOutcome::EndOfList { io_error })) => break io_error,
+                Ok(None) => {
+                    // A `MSG_NO_SEND` may overtake the tail of this segment
+                    // (io.c:679 flushes data only when no message is
+                    // pending): accept it only for the awaited index and
+                    // keep reading, the rest of the segment is still coming.
+                    match self.next_tree_data_frame(bridge).await? {
+                        TreeFrame::Data(payload) => decoder.feed(&payload),
+                        TreeFrame::NoSend(n) => {
+                            match state.awaiting_file_echo {
+                                // One MSG_NO_SEND per segment read; a
+                                // second one for the same index is a
+                                // protocol violation.
+                                Some(w) if u32::try_from(w) == Ok(n) && state.not_sent => {
+                                    return Err(AerorsyncError::invalid_frame(format!(
+                                        "duplicate MSG_NO_SEND for file index {n} in one segment read"
+                                    )))
+                                }
+                                Some(w) if u32::try_from(w) == Ok(n) => state.not_sent = true,
+                                _ => {
+                                    return Err(AerorsyncError::invalid_frame(format!(
+                                        "MSG_NO_SEND for file index {n} inside a segment with no such request outstanding"
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(RealWireError::FileListTooManyEntries { limit }) => {
+                    return Err(TreeListError::TooManyEntries { limit }.into());
+                }
+                Err(other) => {
+                    return Err(map_realwire_error(other, "tree list segment"));
+                }
+            }
+        };
+        // C3: an end-of-list I/O error does not abort the tree; the flags
+        // accumulate in the state and B3.2 decides how to present them.
+        state.io_error |= io_error;
+        let (codec_state, rest) = decoder.into_parts();
+        state.codec_state = codec_state;
+        // C1: bytes past the end-of-list (possibly the next ndx) stay in
+        // the state; nothing is read past the segment here.
+        state.buffered = rest;
+        // NAS 3282 (Q-a): each segment is sorted on its own (a noinc
+        // session is one single segment) and `ndx` becomes the SORTED ndx;
+        // the wire position stays on `wire_pos`. The generator requests
+        // items at the sorted ndx, not at the wire ndx.
+        entries.sort_by(tree_entry_cmp);
+        for (pos, e) in entries.iter_mut().enumerate() {
+            e.ndx = ndx_start + pos as i32;
+        }
+        // Advance past the segment's entries plus the numbering gap.
+        state.next_ndx += 1;
+        Ok(DirSegment {
+            ndx_start,
+            dir_ndx,
+            gap_ndx,
+            entries,
+        })
+    }
+
+    /// Read one trailing id-name list (uid or gid) of a non-incremental
+    /// tree list, consuming from `state.buffered` first and pulling frames
+    /// only when the list is incomplete.
+    async fn read_tree_id_list(
+        &mut self,
+        state: &mut TreeListState,
+        id0_names: bool,
+        context: &'static str,
+        bridge: &mut dyn EventSink,
+    ) -> Result<IdNameList, AerorsyncError> {
+        // Every wire record counts against the budget, a repeated id
+        // included: a real list names each id once, and the session map
+        // keeps at most MAX_SESSION_ID_NAMES of them, so a longer list is
+        // refused before it grows instead of after it was all parsed.
+        let mut decoder = IdListDecoder::new(id0_names, MAX_SESSION_ID_NAMES);
+        loop {
+            self.check_cancel("receive_tree_list id list")?;
+            if !state.buffered.is_empty() {
+                // Complete records are consumed once and leave the
+                // buffer; a record cut by the frame end stays for the next
+                // frame (the same incompleteness rule as the entry
+                // decoder).
+                let (consumed, done) = decoder
+                    .feed(&state.buffered)
+                    .map_err(|e| map_realwire_error(e, context))?;
+                state.buffered.drain(..consumed);
+                if done {
+                    return Ok(decoder.into_list());
+                }
+            }
+            match self.next_tree_data_frame(bridge).await? {
+                TreeFrame::Data(payload) => state.buffered.extend_from_slice(&payload),
+                // No request is outstanding while the id lists are read, so
+                // a MSG_NO_SEND here is always a protocol violation.
+                TreeFrame::NoSend(n) => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "MSG_NO_SEND for file index {n} with no request outstanding"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+/// The local basis a file request was signed from: the descriptor it was
+/// signed through (kept open, so a file replaced at the local path in the
+/// meantime is still the one read), its signed length as the source's
+/// length, its block size, the request's block count (`sum_head.count`,
+/// which the sender echoes, `sender.c` `write_sum_head`) and the strong
+/// sum of each block at its full wire length (`strong_len` bytes each, in
+/// `strong`; the request carries them truncated to its s2length). Copy
+/// tokens are read from it one block at a time and checked against the
+/// full sum, so a file changed in place meanwhile is caught on the block
+/// (`changed`) and never publishes bytes that were not signed; the disk
+/// holds the basis and the incoming file, as in rsync. Keeping the full
+/// sums costs `strong_len` bytes per block whatever the s2length sent
+/// (16 MB for a million blocks of a 16-byte checksum), next to the
+/// signature table the request already holds.
+struct SignedBasis {
+    source: Option<FileBaseline>,
+    block_size: usize,
+    count: i32,
+    strong: Vec<u8>,
+    strong_len: usize,
+    changed: bool,
+}
+
+/// A signed basis on its way into a request: the descriptor and block
+/// size, the request's sum_head and blocks (strong sums truncated to the
+/// head's s2length), and every block's full strong sum, `strong_len` bytes
+/// each.
+struct BasisSignature {
+    source: FileBaseline,
+    block_size: usize,
+    head: crate::aerorsync::real_wire::SumHead,
+    blocks: Vec<crate::aerorsync::real_wire::SumBlock>,
+    strong: Vec<u8>,
+    strong_len: usize,
+}
+
+/// rsync's `sum_sizes_sqroot` strong-sum length for a `len`-byte basis
+/// signed in `blength`-byte blocks (generator.c:726-737, protocol 27 and
+/// later): two bits more per doubling of the file, one less per doubling
+/// of the block, so a false block match stays unlikely as files grow; never
+/// below `SHORT_SUM_LENGTH` (2) nor above `SUM_LENGTH` (16). A redo signs
+/// with the full `SUM_LENGTH` instead (generator.c:2159,
+/// `csum_length = SUM_LENGTH`).
+pub(crate) fn tree_s2length(len: u64, blength: u64) -> i32 {
+    const BLOCKSUM_BIAS: i32 = 10;
+    let mut b = BLOCKSUM_BIAS;
+    let mut l = len;
+    loop {
+        l >>= 1;
+        if l == 0 {
+            break;
+        }
+        b += 2;
+    }
+    let mut c = blength;
+    loop {
+        c >>= 1;
+        if c == 0 || b == 0 {
+            break;
+        }
+        b -= 1;
+    }
+    ((b + 1 - 32 + 7) / 8).clamp(TREE_SHORT_SUM_LENGTH, TREE_SUM_LENGTH)
+}
+
+/// rsync's `SHORT_SUM_LENGTH` and `SUM_LENGTH` (rsync.h:713-714).
+const TREE_SHORT_SUM_LENGTH: i32 = 2;
+const TREE_SUM_LENGTH: i32 = 16;
+
+/// A directory whose mode and mtime are applied after its children.
+struct PendingDir {
+    ndx: i32,
+    path: PathBuf,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: Option<i32>,
+    /// A final symlink is followed only at the download root `.`, the
+    /// folder the user chose (see `serve_tree_dir`).
+    follow: bool,
+    /// The directory this download prepared, read on the handle that
+    /// prepared it: the deferred pass applies the mode and time only to
+    /// the object that still has this identity at the path.
+    #[cfg(unix)]
+    identity: LocalIdentity,
+    /// Windows has no stable file id in `std`: the handle that prepared the
+    /// directory is kept, opened without delete sharing, so nothing can
+    /// rename or remove the directory until its time is set through it.
+    #[cfg(not(unix))]
+    handle: std::fs::File,
+}
+
+/// What identifies a local object between two looks at its path: on Unix
+/// its device, its inode and, where the filesystem records one, its birth
+/// time, read without following a final symlink; its canonical path
+/// elsewhere, which Windows resolves through case, short names and links
+/// the way the filesystem does. The birth time tells a directory created
+/// again at the same path, which can get the inode number of the one
+/// removed, from the one this download prepared (APFS, ext4, xfs, btrfs
+/// and tmpfs record it; where none is recorded, device and inode decide).
+#[cfg(unix)]
+type LocalIdentity = (u64, u64, Option<std::time::SystemTime>);
+#[cfg(not(unix))]
+type LocalIdentity = PathBuf;
+
+#[cfg(unix)]
+fn identity_of(md: &std::fs::Metadata) -> LocalIdentity {
+    use std::os::unix::fs::MetadataExt;
+    (md.dev(), md.ino(), md.created().ok())
+}
+
+/// The identity of what `path` names now: `None` when nothing is there (a
+/// missing name, or a parent that is not a directory), an error when the
+/// question could not be answered, which is never taken for an absence.
+async fn local_identity(path: &Path) -> std::io::Result<Option<LocalIdentity>> {
+    #[cfg(test)]
+    if identity_fault(path) {
+        return Err(std::io::Error::other("injected identity read failure"));
+    }
+    #[cfg(unix)]
+    let read = tokio::fs::symlink_metadata(path)
+        .await
+        .map(|md| identity_of(&md));
+    #[cfg(not(unix))]
+    let read = tokio::fs::canonicalize(path).await;
+    match read {
+        Ok(identity) => Ok(Some(identity)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Test seam: the paths whose identity read fails, each after the number
+/// of reads it still answers.
+#[cfg(test)]
+static IDENTITY_FAULTS: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn identity_fault(path: &Path) -> bool {
+    let mut faults = IDENTITY_FAULTS.lock().unwrap_or_else(|e| e.into_inner());
+    match faults.iter_mut().find(|(p, _)| p == path) {
+        Some((_, 0)) => true,
+        Some((_, answers)) => {
+            *answers -= 1;
+            false
+        }
+        None => false,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn fail_identity_reads_of(path: &Path, after: usize) {
+    IDENTITY_FAULTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((path.to_path_buf(), after));
+}
+
+/// The local objects this walk made or prepared, each with the ndx of the
+/// entry that made it, and the directory entries that failed as aliases.
+/// Two remote names can name one local object: `Report.txt` and
+/// `report.txt` on a case-insensitive or casefolded destination, two
+/// Unicode spellings of one name on a destination that normalizes names.
+/// The destination decides which names fold together, per filesystem and
+/// even per directory (ext4 casefold), so its own answer, the identity of
+/// what the path names, is asked instead of a case rule guessed for it;
+/// on a case-sensitive destination the two names are two objects and
+/// both entries land.
+#[derive(Default)]
+struct TreeAliases {
+    owners: std::collections::HashMap<LocalIdentity, i32>,
+    /// Remote paths of the directory entries that failed as aliases, each
+    /// with the entry it aliases. Looked up by the ancestors of a path, so
+    /// a check costs the path's depth, not the number of failed entries.
+    failed_dirs: std::collections::HashMap<Vec<u8>, i32>,
+}
+
+impl TreeAliases {
+    /// `Some(of)` when `local`, the path of entry `ndx` (`remote` on the
+    /// wire), names an object entry `of` already made or prepared, or lies
+    /// inside a directory entry that failed as an alias of `of`. Asked
+    /// before anything of the entry is opened or changed; a path whose
+    /// identity cannot be read is an error, never taken for a new name.
+    async fn alias_of(
+        &self,
+        ndx: i32,
+        remote: &[u8],
+        local: &Path,
+    ) -> std::io::Result<Option<i32>> {
+        for (at, _) in remote.iter().enumerate().filter(|&(_, &b)| b == b'/') {
+            if let Some(&of) = self.failed_dirs.get(&remote[..at]) {
+                return Ok(Some(of));
+            }
+        }
+        Ok(local_identity(local)
+            .await?
+            .and_then(|identity| self.owners.get(&identity).copied())
+            .filter(|&of| of != ndx))
+    }
+
+    fn record(&mut self, ndx: i32, identity: LocalIdentity) {
+        self.owners.entry(identity).or_insert(ndx);
+    }
+
+    /// A directory entry failed as an alias: everything under its remote
+    /// path would land in the other entry's directory, so it fails too.
+    fn fail_dir(&mut self, remote: &[u8], of: i32) {
+        self.failed_dirs.entry(remote.to_vec()).or_insert(of);
+    }
+}
+
+/// A local I/O failure that stops the walk: the destination is left as
+/// far as it got (see [`AerorsyncDriver::drive_download_tree`]).
+fn tree_local_error(what: &str, path: &Path, e: impl std::fmt::Display) -> AerorsyncError {
+    AerorsyncError::new(
+        crate::aerorsync::types::AerorsyncErrorKind::Internal,
+        format!("{what} {}: {e}", path.display()),
+    )
+}
+
+/// A directory this walk set to the owner's rwx bits so its children can
+/// be written, with the mode it gets if the walk ends before the deferred
+/// pass sets its own: the mode it had, for a directory that was there
+/// before this download; the entry's mode, for one this download made
+/// (the mode it would have had, without the time, which only the deferred
+/// pass sets).
+#[cfg(unix)]
+struct WidenedDir {
+    path: PathBuf,
+    follow: bool,
+    identity: LocalIdentity,
+    mode: u32,
+}
+
+/// The directories this walk widened. An entry is added before its
+/// directory's mode is first changed, inside the blocking task that
+/// changes it, and the guard travels with the task's result, into the
+/// walk, then into the deferred pass, which releases each directory only
+/// once its final mode is set. Whatever drops it with entries left (an
+/// error return, a cancel that drops the walk's future, a dropped task
+/// result nobody waited for) gives each of those directories the mode
+/// recorded for it, deepest first, through a handle on it and only if the
+/// path still names that directory: an object put in its place is never
+/// changed.
+#[derive(Default)]
+struct WidenedDirs {
+    #[cfg(unix)]
+    dirs: Vec<WidenedDir>,
+}
+
+impl WidenedDirs {
+    /// Take over `other`'s directories, which it then no longer restores.
+    fn absorb(&mut self, mut other: WidenedDirs) {
+        #[cfg(unix)]
+        self.dirs.append(&mut other.dirs);
+        #[cfg(not(unix))]
+        let _ = &mut other;
+    }
+
+    /// The deferred pass set this directory's final mode.
+    #[cfg(unix)]
+    fn release(&mut self, identity: &LocalIdentity) {
+        self.dirs.retain(|d| d.identity != *identity);
+    }
+}
+
+impl Drop for WidenedDirs {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.dirs
+                .sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
+            for dir in &self.dirs {
+                // Synchronous on purpose: a cancel drops the future, and
+                // nothing async runs after that.
+                let Ok(file) = open_tree_dir(&dir.path, dir.follow) else {
+                    continue;
+                };
+                if file
+                    .metadata()
+                    .is_ok_and(|md| identity_of(&md) == dir.identity)
+                {
+                    let _ = file.set_permissions(std::fs::Permissions::from_mode(dir.mode));
+                }
+            }
+        }
+    }
+}
+
+/// Test seam: a hook run at a stage of `prepare_tree_dir` for one path.
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PrepareStage {
+    /// Before the directory is first opened.
+    BeforeOpen,
+    /// After its owner's rwx bits are set, before the result is returned.
+    AfterWiden,
+}
+
+#[cfg(all(test, unix))]
+type PrepareHook = Box<dyn FnMut(PrepareStage) + Send>;
+
+#[cfg(all(test, unix))]
+static PREPARE_HOOKS: std::sync::Mutex<Vec<(PathBuf, PrepareHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn on_prepare(path: &Path, hook: impl FnMut(PrepareStage) + Send + 'static) {
+    PREPARE_HOOKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((path.to_path_buf(), Box::new(hook)));
+}
+
+#[cfg(all(test, unix))]
+fn prepare_hook(path: &Path, stage: PrepareStage) {
+    // Taken out while it runs, so a hook can block without holding the
+    // lock other tests take.
+    let hook = {
+        let mut hooks = PREPARE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        hooks
+            .iter()
+            .position(|(p, _)| p == path)
+            .map(|i| hooks.remove(i))
+    };
+    if let Some((p, mut hook)) = hook {
+        hook(stage);
+        PREPARE_HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((p, hook));
+    }
+}
+
+/// Open a reference to the directory at `path` that its mode does not
+/// gate, so a directory its owner cannot read is still reached through a
+/// handle before anything of it changes. Linux: `O_PATH`. Elsewhere a
+/// plain open ([`open_tree_dir`]): a directory its owner cannot read
+/// fails it, and the entry fails without anything being changed.
+#[cfg(unix)]
+fn open_tree_dir_ref(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_PATH | libc::O_DIRECTORY;
+        if !follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        open_tree_dir(path, follow)
+    }
+}
+
+/// The procfs name of an open descriptor: a path call on it reaches the
+/// object the descriptor holds, whatever the directory's name names now.
+#[cfg(target_os = "linux")]
+fn by_fd(file: &std::fs::File) -> PathBuf {
+    use std::os::unix::io::AsRawFd;
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+/// Set the mode of the directory `reference` holds.
+#[cfg(unix)]
+fn set_mode_by_ref(reference: &std::fs::File, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = std::fs::Permissions::from_mode(mode);
+    // An `O_PATH` descriptor takes no `fchmod`; its procfs name does.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::set_permissions(by_fd(reference), permissions)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reference.set_permissions(permissions)
+    }
+}
+
+/// A readable handle on the directory `reference` holds.
+#[cfg(unix)]
+fn reopen_tree_dir(reference: &std::fs::File) -> std::io::Result<std::fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        open_tree_dir(&by_fd(reference), true)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        reference.try_clone()
+    }
+}
+
+/// Open the directory at `path` to read or set its metadata through the
+/// handle, never through a final symlink unless `follow` (the download
+/// root). Unix: `O_DIRECTORY | O_NOFOLLOW`, so a link or a file at the
+/// path fails the open. Windows: attribute access only, without delete
+/// sharing, `FILE_FLAG_BACKUP_SEMANTICS` (needed to open a directory) and
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (the reparse point itself, not where it
+/// points); the Win32 values stay local because this module is also built
+/// as the standalone crate, without the application's Windows bindings.
+fn open_tree_dir(path: &Path, follow: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_DIRECTORY;
+        if !follow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        options.read(true).custom_flags(flags);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if !follow {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        options
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(flags);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = follow;
+        options.read(true);
+    }
+    options.open(path)
+}
+
+/// The ACLs and xattrs one directory entry asks for, as the options and
+/// the session allow them.
+struct DirMetadata {
+    access_acl: Option<crate::aerorsync::real_wire::RsyncAcl>,
+    default_acl: Option<crate::aerorsync::real_wire::RsyncAcl>,
+    xattrs: Option<Vec<XattrPair>>,
+    fail_on_metadata_loss: bool,
+}
+
+/// What preparing one directory entry left.
+struct PreparedDir {
+    result: EntryResult,
+    pending: Option<PendingDir>,
+    identity: Option<LocalIdentity>,
+    /// Armed: dropped with the result, it restores the directory.
+    widened: WidenedDirs,
+    warnings: Vec<String>,
+}
+
+impl PreparedDir {
+    /// A failed preparation; `widened` restores at once what it changed.
+    fn failed(failure: EntryFailure) -> Self {
+        Self {
+            result: EntryResult::Failed(failure),
+            pending: None,
+            identity: None,
+            widened: WidenedDirs::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The directory at `local` exists (made or found by `serve_tree_dir`):
+/// read its identity, apply the entry's ACLs and xattrs through a handle
+/// on it, give it the owner's rwx bits so its children can be written, and
+/// queue its mode and time for the deferred pass. rsync does the same in
+/// this order: `set_file_attrs` (ACLs, xattrs) when the directory is made,
+/// then the owner's rwx bits while its children land, then
+/// `touch_up_dirs` for the mode and time (generator.c). The ACL goes
+/// before the widening because setting it sets the mode bits from the
+/// list's mode. Every change goes through a handle opened before the
+/// first one, so an object put at the path in between is never changed.
+/// `existed`: the directory was there before this download, so a widening
+/// is undone to its own mode if the walk ends before the deferred pass; a
+/// directory this download made gets the entry's mode instead.
+#[allow(clippy::too_many_arguments)]
+fn prepare_tree_dir(
+    local: PathBuf,
+    follow: bool,
+    existed: bool,
+    ndx: i32,
+    mode: u32,
+    mtime: i64,
+    mtime_nsec: Option<i32>,
+    meta: DirMetadata,
+) -> PreparedDir {
+    use crate::aerorsync::acl_fs::AclApplyOutcome;
+    use crate::aerorsync::xattr_fs::XattrApplyOutcome;
+    let mut warnings = Vec::new();
+    let mut metadata_failed = false;
+    let mut acl_outcome = |outcome: AclApplyOutcome, warnings: &mut Vec<String>| match outcome {
+        AclApplyOutcome::Applied => {}
+        AclApplyOutcome::Unsupported { warning } => warnings.push(warning),
+        AclApplyOutcome::Failed { .. } => metadata_failed = true,
+    };
+    // Armed before the first change: whatever drops it unreleased
+    // restores the directory (see `WidenedDirs`).
+    let mut widened = WidenedDirs::default();
+    #[cfg(unix)]
+    let wide = (mode & 0o0777) | 0o0700;
+    #[cfg(unix)]
+    let (file, identity) = {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(all(test, unix))]
+        prepare_hook(&local, PrepareStage::BeforeOpen);
+        let Ok(reference) = open_tree_dir_ref(&local, follow) else {
+            return PreparedDir::failed(EntryFailure::LocalIo);
+        };
+        let before = match reference.metadata() {
+            Ok(md) if md.is_dir() => md,
+            _ => return PreparedDir::failed(EntryFailure::LocalIo),
+        };
+        let identity = identity_of(&before);
+        let original = before.mode() & 0o7777;
+        let restore = if existed { original } else { mode & 0o0777 };
+        if restore != wide {
+            widened.dirs.push(WidenedDir {
+                path: local.clone(),
+                follow,
+                identity,
+                mode: restore,
+            });
+        }
+        // A directory its owner cannot read or search opens to read only
+        // once widened, through the reference already held.
+        if original & 0o0500 != 0o0500 && set_mode_by_ref(&reference, wide).is_err() {
+            return PreparedDir {
+                widened,
+                ..PreparedDir::failed(EntryFailure::LocalIo)
+            };
+        }
+        let file = match reopen_tree_dir(&reference) {
+            Ok(file) if file.metadata().is_ok_and(|md| identity_of(&md) == identity) => file,
+            _ => {
+                return PreparedDir {
+                    widened,
+                    ..PreparedDir::failed(EntryFailure::LocalIo)
+                }
+            }
+        };
+        (file, identity)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let _ = (existed, &mut widened);
+        let Ok(file) = open_tree_dir(&local, follow) else {
+            return PreparedDir::failed(EntryFailure::LocalIo);
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+            let real_dir = file.metadata().is_ok_and(|md| {
+                md.is_dir() && (follow || md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            });
+            if !real_dir {
+                return PreparedDir::failed(EntryFailure::LocalIo);
+            }
+        }
+        file
+    };
+    // Linux reaches the checked directory again by its handle through
+    // procfs, for the calls that take a path (default ACL, xattrs).
+    #[cfg(target_os = "linux")]
+    let by_handle = by_fd(&file);
+    #[cfg(not(target_os = "linux"))]
+    let by_handle = local.clone();
+    if let Some(access) = meta.access_acl {
+        #[cfg(unix)]
+        let outcome = {
+            use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls};
+            use std::os::unix::io::AsRawFd;
+            crate::aerorsync::acl_fs::apply_access_acl_fd(
+                file.as_raw_fd(),
+                &FileListAcls {
+                    access: AclWireEntry::Literal(access),
+                    default: None,
+                },
+                mode,
+                meta.fail_on_metadata_loss,
+            )
+        };
+        #[cfg(not(unix))]
+        let outcome = {
+            let _ = access;
+            AclApplyOutcome::Failed {
+                message: crate::aerorsync::acl_fs::AclFsError::Unsupported.to_string(),
+            }
+        };
+        acl_outcome(outcome, &mut warnings);
+    }
+    if let Some(default) = meta.default_acl {
+        acl_outcome(
+            crate::aerorsync::acl_fs::apply_default_acl_path(
+                &by_handle,
+                &default,
+                mode,
+                meta.fail_on_metadata_loss,
+            ),
+            &mut warnings,
+        );
+    }
+    if let Some(pairs) = meta.xattrs {
+        // A directory is not requested from the sender in a tree download,
+        // so a value too large to ride in the list never arrives: only the
+        // inline ones can be set.
+        let (inline, deferred): (Vec<_>, Vec<_>) = pairs
+            .into_iter()
+            .partition(|pair| pair.datum.bytes().is_some());
+        if !deferred.is_empty() {
+            let names: Vec<&str> = deferred.iter().map(|pair| pair.name.as_str()).collect();
+            let message = format!(
+                "{}: the value of {} is sent out of band, which a directory of a tree download does not request",
+                local.display(),
+                names.join(", ")
+            );
+            if meta.fail_on_metadata_loss {
+                metadata_failed = true;
+            } else {
+                warnings.push(message);
+            }
+        }
+        if !inline.is_empty() {
+            match crate::aerorsync::xattr_fs::apply_xattrs_at(
+                &by_handle,
+                Some(&local),
+                &inline,
+                meta.fail_on_metadata_loss,
+            ) {
+                XattrApplyOutcome::Applied { .. } => {}
+                XattrApplyOutcome::Unsupported { warnings: lost } => warnings.extend(lost),
+                XattrApplyOutcome::Failed { .. } => metadata_failed = true,
+            }
+        }
+    }
+    // Unix only, masked to the rwx bits: the mode comes from the peer's
+    // file list, so setuid/setgid/sticky are attacker-supplied, the same
+    // rule as the single-file writer (streaming_writer.rs).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file
+            .set_permissions(std::fs::Permissions::from_mode(wide))
+            .is_err()
+        {
+            return PreparedDir {
+                widened,
+                warnings,
+                ..PreparedDir::failed(EntryFailure::LocalIo)
+            };
+        }
+        #[cfg(all(test, unix))]
+        prepare_hook(&local, PrepareStage::AfterWiden);
+    }
+    let result = if metadata_failed {
+        EntryResult::Failed(EntryFailure::MetadataNotApplied)
+    } else {
+        EntryResult::Committed
+    };
+    #[cfg(unix)]
+    let alias_identity = Some(identity);
+    // The alias check needs this directory's identity: one that cannot be
+    // read fails the entry rather than leave it unchecked.
+    #[cfg(not(unix))]
+    let alias_identity = match std::fs::canonicalize(&local) {
+        Ok(path) => Some(path),
+        Err(_) => {
+            return PreparedDir {
+                warnings,
+                ..PreparedDir::failed(EntryFailure::LocalIo)
+            }
+        }
+    };
+    PreparedDir {
+        result,
+        pending: Some(PendingDir {
+            ndx,
+            path: local,
+            mode,
+            mtime,
+            mtime_nsec,
+            follow,
+            #[cfg(unix)]
+            identity,
+            #[cfg(not(unix))]
+            handle: file,
+        }),
+        identity: alias_identity,
+        widened,
+        warnings,
+    }
+}
+
+/// Options for [`AerorsyncDriver::drive_download_tree`]: the list limits
+/// plus the metadata policies, mirroring the single-file defaults.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TreeDownloadOptions {
+    pub limits: TreeListLimits,
+    pub preserve_acls: bool,
+    pub preserve_xattrs: bool,
+    pub fail_on_metadata_loss: bool,
+}
+
+/// The outcome of [`AerorsyncDriver::drive_download_tree`]: one result per
+/// file-list entry, in ndx order, the sender's summary (mandatory: a
+/// download without stats is a stream error), and the accumulated
+/// end-of-list I/O error flags of the tree.
+#[derive(Debug)]
+pub struct TreeDownloadOutcome {
+    pub results: Vec<(i32, EntryResult)>,
+    pub summary: crate::aerorsync::real_wire::SummaryFrame,
+    pub io_error: i32,
+    /// Metadata the destination could not take and the options allowed to
+    /// lose (`fail_on_metadata_loss` off), one line each, as the
+    /// single-file transport returns them in its `TransferReport`.
+    pub warnings: Vec<String>,
+}
+
+/// iflags of a file item request, from the p9-dl-inc capture (0xa000 =
+/// `ITEM_TRANSFER | ITEM_IS_NEW`); the capture is the source, not a
+/// hand-written constant.
+const TREE_ITEM_IFLAGS: u16 = 0xa000;
+/// iflags of a directory item request (the segment gap `ndx_start - 1`,
+/// Q4): `ITEM_IS_NEW | ITEM_LOCAL_CHANGE`, no `ITEM_TRANSFER`, attrs only.
+/// In a noinc session every directory entry is requested the same way at
+/// its own sorted ndx (NAS 3282, Q-c).
+const TREE_DIR_ITEM_IFLAGS: u16 = 0x6000;
+/// Phase NDX_DONE markers sent BEFORE waiting for the echoes and the stats
+/// (generator.c:2366, :2370, :2392/:2394). The 5th phase marker
+/// (generator.c:2420) goes out after the SummaryFrame as our ACK, which
+/// the trailing NDX_DONE answers: S dir_flist dones (one per passage to
+/// the next list, including the exit from the initial list; none after the
+/// last one, NAS 3282) + 4 here + 1 ACK = S + 5 in total.
+const TREE_PHASE_NDX_DONE_COUNT: usize = 4;
+/// Extra NDX_DONE echoes the sender owes on top of the dir_flist dones
+/// (sender.c:234-258): S + 3 in download, then stats, then one final one.
+const TREE_SENDER_ECHO_EXTRA: i32 = 3;
+
+/// Generator-side xattr request section (`xattrs.c::send_xattr_request`):
+/// one skip varint per over-threshold attribute (the distance from the
+/// previous one, starting from a notional -1, so the first record is
+/// always 1), then a single `varint(0)`. Sent between the iflags and the
+/// sum_head when the iflags carry `ITEM_REPORT_XATTR`; a set of small-only
+/// attributes still emits the bare terminator.
+fn encode_xattr_request_section(pairs: &[XattrPair]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut previous: isize = -1;
+    for (index, pair) in pairs.iter().enumerate() {
+        if !pair.datum.is_out_of_band() {
+            continue;
+        }
+        out.extend_from_slice(&encode_varint((index as isize - previous) as i32));
+        previous = index as isize;
+    }
+    out.extend_from_slice(&encode_varint(0));
+    out
+}
+
+/// `NDX_DEL_STATS` reaches a receiver only as the sender's echo of the
+/// statistics the receiver's own generator wrote (`rsync.c:337-340`,
+/// `am_sender && am_server`; written at `generator.c:2374` and `:2419`).
+/// This receiver never writes them, so an echo is a protocol error; its
+/// payload is not read and the stream cannot be followed past it.
+fn del_stats_unexpected() -> AerorsyncError {
+    AerorsyncError::invalid_frame("NDX_DEL_STATS echoed to a receiver that sent none")
+}
+
+/// Add a segment's file sizes to the list total checked against the
+/// sender's summary.
+fn ingest_segment(seg: &DirSegment, total_size: &mut i64) {
+    for e in &seg.entries {
+        if !is_directory_mode(e.entry.mode) {
+            *total_size += e.entry.size.max(0);
+        }
+    }
+}
+
+/// A tree symlink target is safe when it stays under the download root
+/// lexically ([`symlink_target_is_safe_in_root`]) AND every `..` comes
+/// before its first normal component. A `..` after a normal component
+/// can climb out through another symlink of the same session (`d/up ->
+/// ..` then `x -> d/up/..`, the chain rsync 3.4.0 closed with
+/// CVE-2024-12088), while a leading `..` climbs only the link's own
+/// parents, which [`ensure_no_symlink_parents`] keeps real directories.
+///
+/// [`symlink_target_is_safe_in_root`]: crate::aerorsync::delta_transport_impl::symlink_target_is_safe_in_root
+#[cfg(unix)]
+fn tree_symlink_target_is_safe(link_rel: &Path, target: &str) -> bool {
+    use std::path::Component;
+    if !crate::aerorsync::delta_transport_impl::symlink_target_is_safe_in_root(link_rel, target) {
+        return false;
+    }
+    let mut seen_normal = false;
+    for component in Path::new(target).components() {
+        match component {
+            Component::Normal(_) => seen_normal = true,
+            Component::ParentDir if seen_normal => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Create the symlink `local -> target`, replacing a symlink or a file
+/// already there (a second download into the same tree) without following
+/// it. Nothing there: the link is made in place. Something to replace: the
+/// link is made under a temporary name in the same directory (unique per
+/// process and call, so concurrent downloads do not share one) and renamed
+/// over `local`. An existing directory is left alone and the entry fails.
+#[cfg(unix)]
+async fn place_tree_symlink(target: &str, local: &Path) -> EntryResult {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    match tokio::fs::symlink_metadata(local).await {
+        Ok(md) if md.file_type().is_symlink() => {
+            if tokio::fs::read_link(local).await.ok().as_deref() == Some(Path::new(target)) {
+                return EntryResult::Committed;
+            }
+        }
+        Ok(md) if md.is_dir() => return EntryResult::Failed(EntryFailure::LocalIo),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match tokio::fs::symlink(target, local).await {
+                Ok(()) => EntryResult::Committed,
+                Err(_) => EntryResult::Failed(EntryFailure::LocalIo),
+            };
+        }
+        Err(_) => return EntryResult::Failed(EntryFailure::LocalIo),
+    }
+    // A short fixed temporary name, so a target name near NAME_MAX can be
+    // replaced too; pid and counter keep it unique.
+    let temp = local.with_file_name(format!(
+        ".aerorsync-link-{}-{}",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    if tokio::fs::symlink(target, &temp).await.is_err() {
+        return EntryResult::Failed(EntryFailure::LocalIo);
+    }
+    match tokio::fs::rename(&temp, local).await {
+        Ok(()) => EntryResult::Committed,
+        Err(_) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            EntryResult::Failed(EntryFailure::LocalIo)
+        }
+    }
+}
+
+/// The local basis of a tree file, opened with its length when `local` is
+/// a regular file reached through real directories, `None` otherwise. The
+/// basis is local data whose block signatures go to the peer, so it is
+/// never read through a symlink: a parent symlink is a stream error, and a
+/// symlink at `local` itself counts as no basis.
+async fn open_tree_basis(
+    root: &Path,
+    local: &Path,
+) -> Result<Option<(tokio::fs::File, u64)>, AerorsyncError> {
+    ensure_no_symlink_parents(root, local).await?;
+    // Unix: opened without following a final symlink, without waiting on
+    // a FIFO and without taking a terminal, then checked on the open
+    // descriptor, so nothing swapped in after the check is read.
+    #[cfg(unix)]
+    let file = {
+        let mut options = tokio::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+        options.open(local).await
+    };
+    #[cfg(not(unix))]
+    let file = match tokio::fs::symlink_metadata(local).await {
+        Ok(md) if md.file_type().is_file() => tokio::fs::File::open(local).await,
+        _ => return Ok(None),
+    };
+    let Ok(file) = file else {
+        return Ok(None);
+    };
+    Ok(match file.metadata().await {
+        Ok(md) if md.is_file() => Some((file, md.len())),
+        _ => None,
+    })
+}
+
+/// The ACLs handed to the writer: the entry's resolved literals (its wire
+/// ACLs may be back-references into the session table), `None` when the
+/// session does not preserve ACLs or the entry carries none.
+fn writer_acls(
+    resolved: &ResolvedMetadata,
+    preserve_acls: bool,
+) -> Option<crate::aerorsync::real_wire::FileListAcls> {
+    use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls};
+    if !preserve_acls {
+        return None;
+    }
+    resolved.acl_access.clone().map(|access| FileListAcls {
+        access: AclWireEntry::Literal(access),
+        default: resolved.acl_default.clone().map(AclWireEntry::Literal),
+    })
+}
+
+/// Apply the deferred directory modes and mtimes, deepest first, so a
+/// read-only parent is set after its read-only children (rsync creates
+/// directories with the owner's rwx bits and fixes the mode last). Each is
+/// applied through a handle on the directory this download prepared: on
+/// Unix the path is opened again without following a link and must still
+/// name the prepared device and inode, on Windows the handle kept since
+/// the preparation is used. A directory that is no longer there, or whose
+/// path now names something else, is `Failed(DirectoryReplaced)` and
+/// what is there is left alone; a failed set is `Failed(LocalIo)` (D4).
+/// `widened` comes along: each directory is released from it once its
+/// final mode is set, and the ones left are restored when the blocking
+/// task drops it, so a cancel during this pass restores them too. A pass
+/// that could not run is an error, never a pass with nothing to report.
+async fn apply_pending_dirs(
+    pending: Vec<PendingDir>,
+    widened: WidenedDirs,
+    results: &mut [(i32, EntryResult)],
+) -> Result<(), AerorsyncError> {
+    let failures = tokio::task::spawn_blocking(move || finalize_pending_dirs(pending, widened))
+        .await
+        .map_err(|e| AerorsyncError::invalid_frame(format!("directory finalization: {e}")))?;
+    let rows: std::collections::HashMap<i32, usize> = results
+        .iter()
+        .enumerate()
+        .map(|(i, (ndx, _))| (*ndx, i))
+        .collect();
+    for (ndx, failure) in failures {
+        if let Some(&i) = rows.get(&ndx) {
+            results[i].1 = EntryResult::Failed(failure);
+        }
+    }
+    Ok(())
+}
+
+/// The blocking half of [`apply_pending_dirs`]: the failures, by ndx.
+fn finalize_pending_dirs(
+    mut pending: Vec<PendingDir>,
+    #[cfg_attr(not(unix), allow(unused_mut))] mut widened: WidenedDirs,
+) -> Vec<(i32, EntryFailure)> {
+    pending.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
+    let mut failures = Vec::new();
+    for dir in &pending {
+        match finalize_dir(dir) {
+            #[cfg(unix)]
+            Ok(()) => widened.release(&dir.identity),
+            #[cfg(not(unix))]
+            Ok(()) => {}
+            Err(failure) => failures.push((dir.ndx, failure)),
+        }
+    }
+    // The directories left (a failed set, a directory replaced) are
+    // restored here, as at any other end before their final mode.
+    drop(widened);
+    failures
+}
+
+fn finalize_dir(dir: &PendingDir) -> Result<(), EntryFailure> {
+    let mtime = filetime::FileTime::from_unix_time(dir.mtime, dir.mtime_nsec.unwrap_or(0) as u32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = match open_tree_dir(&dir.path, dir.follow) {
+            Ok(file) => file,
+            // Gone, a link (ELOOP; EMLINK on FreeBSD) or not a directory.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOENT | libc::ELOOP | libc::EMLINK | libc::ENOTDIR)
+                ) =>
+            {
+                return Err(EntryFailure::DirectoryReplaced)
+            }
+            Err(_) => return Err(EntryFailure::LocalIo),
+        };
+        let md = file.metadata().map_err(|_| EntryFailure::LocalIo)?;
+        if identity_of(&md) != dir.identity {
+            return Err(EntryFailure::DirectoryReplaced);
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(dir.mode & 0o0777))
+            .map_err(|_| EntryFailure::LocalIo)?;
+        filetime::set_file_handle_times(&file, None, Some(mtime)).map_err(|_| EntryFailure::LocalIo)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir.mode;
+        filetime::set_file_handle_times(&dir.handle, None, Some(mtime))
+            .map_err(|_| EntryFailure::LocalIo)
+    }
+}
+
+/// Refuse if any parent component of `local` under `root` is a symlink
+/// (checked with `symlink_metadata`, never followed). A symlink parent is
+/// a stream error: the peer chose a name that escapes the tree we are
+/// building. The last component is the entry itself and is not checked
+/// here: a file is renamed over it and a symlink entry replaces it (both
+/// replace a link, never follow it), a directory entry refuses anything
+/// but a directory, and the basis read does not follow it.
+async fn ensure_no_symlink_parents(root: &Path, local: &Path) -> Result<(), AerorsyncError> {
+    let rel = local
+        .strip_prefix(root)
+        .map_err(|_| AerorsyncError::invalid_frame("tree entry path escapes the download root"))?;
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel.components().collect();
+    let parents = components.len().saturating_sub(1);
+    for comp in components.into_iter().take(parents) {
+        use std::path::Component;
+        match comp {
+            Component::Normal(os) => {
+                cur.push(os);
+                match tokio::fs::symlink_metadata(&cur).await {
+                    Ok(md) if md.file_type().is_symlink() => {
+                        return Err(AerorsyncError::invalid_frame(format!(
+                            "symlink component {} in the tree path",
+                            cur.display()
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                return Err(AerorsyncError::invalid_frame(
+                    "tree entry path has a non-normal component",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
+    /// Download a whole tree, lock-step (A1): the generator (us) walks the
+    /// file list with a cursor, one entry at a time, and sends the request
+    /// for an entry before reading its echo; the sender never sends an
+    /// item ndx unprompted. Items are requested at the SORTED ndx
+    /// ([`tree_entry_cmp`], NAS 3282 Q-a). Entering a segment requests its
+    /// parent dir item (gap `ndx_start - 1`, iflags 0x6000, Q4); in a noinc
+    /// session every directory entry is instead requested as an item at its
+    /// own sorted ndx (Q-c). Leaving a dir_flist sends its dir_flist done
+    /// NDX_DONE, including the exit from the initial list (Falena's
+    /// p9-dl-inc row 0x1a, NAS 3282); no done goes out after the LAST list.
+    /// In inc recursion directory and symlink list entries are served
+    /// locally without a wire request; specials fail without one (D3).
+    /// The session opens with the receiver's empty filter list, which the
+    /// sender reads before it sends the file list (`main.c` `client_run`).
+    /// While waiting for an echo, new segments and NDX_DONE echoes may
+    /// arrive; an item ndx different from the requested one is a stream
+    /// error. After NDX_FLIST_EOF: the 4 pre-stats phase markers, then
+    /// exactly the echoes still owed (S + 3 minus counted), the
+    /// SummaryFrame (mandatory), the 5th phase marker as our ACK, the
+    /// trailing NDX_DONE. Total NDX_DONE we send: S + 5.
+    ///
+    /// What a caller gets, and what it does not:
+    ///
+    /// - Each regular file is published atomically on its own (a temporary
+    ///   renamed over the target); the tree is not. Publishing a whole
+    ///   tree at once, a staging folder renamed into place for example,
+    ///   is the caller's choice.
+    /// - `Err` (a protocol error, a local failure that stops the walk, a
+    ///   cancel): the destination is partial and no per-entry ledger is
+    ///   returned. Entries committed before the error stay; a directory
+    ///   widened for its children is given back the mode it had, or the
+    ///   entry's mode if this download made it, without its time; no
+    ///   temporary of this download is left behind.
+    /// - `Ok`: the walk completed, not every entry. Read
+    ///   [`TreeDownloadOutcome::results`] (a row per entry),
+    ///   [`TreeDownloadOutcome::io_error`] (the sender's I/O error flags,
+    ///   rsync's code 23 condition) and [`TreeDownloadOutcome::warnings`]
+    ///   (metadata the options allowed to lose) before relying on the tree.
+    pub async fn drive_download_tree(
+        &mut self,
+        dest_root: &Path,
+        options: TreeDownloadOptions,
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        sink: &mut dyn EventSink,
+    ) -> Result<TreeDownloadOutcome, AerorsyncError> {
+        // The tree download is a receiver session, like the single-file
+        // download: `next_data_frame` refuses a `MSG_NO_SEND` here, and
+        // the tree walk below routes the sibling's `NoSend` into a
+        // per-entry skip.
+        self.session_role = Some(SessionRole::Receiver);
+        let inc_recurse = self.compat_flags & CF_INC_RECURSE != 0;
+        // The receiver's filter list goes first: a remote sender reads it
+        // before it sends the file list (main.c client_run: send_filter_list
+        // ahead of recv_file_list), so without it stock rsync waits and the
+        // list never comes. No filter rules: the list is its closing zero
+        // length alone, the same four bytes the single-file download sends.
+        self.send_download_receiver_phase_prefix().await?;
+        let start = self.receive_initial_tree_list(options.limits, sink).await?;
+        let mut state = start.state;
+        let mut segments: Vec<DirSegment> = vec![start.initial];
+        let mut total_size: i64 = 0;
+        ingest_segment(&segments[0], &mut total_size);
+        let mut results: Vec<(i32, EntryResult)> = Vec::new();
+        let mut pending_dirs: Vec<PendingDir> = Vec::new();
+        // Dropped armed by any early return, or by a cancel that drops this
+        // future: existing directories get their own modes back.
+        let mut widened = WidenedDirs::default();
+        let mut aliases = TreeAliases::default();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut seg_idx = 0usize;
+        let mut entry_idx = 0usize;
+        let mut need_gap_req = false;
+        // In a noinc session the single list is complete right after the
+        // id lists: no NDX_FLIST_EOF follows it on the wire (measured on
+        // p9-dl-noinc), so the walk treats it as done from the start.
+        let mut list_done = !inc_recurse;
+        let mut done_echoes: i32 = 0;
+        'outer: loop {
+            if need_gap_req {
+                need_gap_req = false;
+                let gap = segments[seg_idx].gap_ndx;
+                self.send_tree_dir_item_request(gap).await?;
+                if self
+                    .wait_tree_echo(
+                        gap,
+                        &mut state,
+                        &mut segments,
+                        &mut total_size,
+                        &mut done_echoes,
+                        &mut list_done,
+                        &options,
+                        sink,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    // Cannot fire: a directory request never sets
+                    // awaiting_file_echo, so read_tree_ndx already rejected
+                    // the MSG_NO_SEND with "no such request outstanding".
+                    // Kept because the Option forces the arm.
+                    return Err(AerorsyncError::invalid_frame(
+                        "MSG_NO_SEND for a directory item request",
+                    ));
+                }
+            }
+            if entry_idx >= segments[seg_idx].entries.len() {
+                // The cursor leaves this dir_flist.
+                if seg_idx + 1 < segments.len() {
+                    // A passage to another dir_flist exists, so its done
+                    // goes out now, including when leaving the INITIAL list
+                    // (NAS 3282: Falena's p9-dl-inc table, row 0x1a, the done
+                    // right after the ndx-3 request).
+                    self.emit_ndx_done_marker().await?;
+                    seg_idx += 1;
+                    entry_idx = 0;
+                    need_gap_req = true;
+                    continue 'outer;
+                }
+                if list_done {
+                    // Leaving the LAST dir_flist: no NDX_DONE after it.
+                    break 'outer;
+                }
+                // read more of the list (lookahead)
+                let ndx = match self.read_tree_ndx(&mut state, sink).await? {
+                    TreeNdxRead::Ndx(n) => n,
+                    TreeNdxRead::NoSend(n) => {
+                        return Err(AerorsyncError::invalid_frame(format!(
+                            "MSG_NO_SEND for file index {n} with no request outstanding"
+                        )))
+                    }
+                };
+                match classify_tree_ndx(ndx) {
+                    TreeNdx::Segment { .. } => {
+                        let seg = self
+                            .receive_tree_segment(ndx, &mut state, options.limits, sink)
+                            .await?;
+                        ingest_segment(&seg, &mut total_size);
+                        segments.push(seg);
+                    }
+                    TreeNdx::Done => {
+                        done_echoes += 1;
+                    }
+                    TreeNdx::FlistEof => {
+                        list_done = true;
+                    }
+                    TreeNdx::DelStats => return Err(del_stats_unexpected()),
+                    TreeNdx::Item(n) => {
+                        return Err(AerorsyncError::invalid_frame(format!(
+                            "item ndx {n} arrived without a request"
+                        )))
+                    }
+                }
+                continue 'outer;
+            }
+            let entry = segments[seg_idx].entries[entry_idx].clone();
+            entry_idx += 1;
+            let mode = entry.entry.mode;
+            if entry.device_or_special {
+                results.push((
+                    entry.ndx,
+                    EntryResult::Failed(EntryFailure::SpecialUnsupported),
+                ));
+                continue 'outer;
+            }
+            if is_directory_mode(mode) {
+                if !inc_recurse {
+                    // Q-c (NAS 3282): in a noinc session every directory of
+                    // the list is requested as an item (0x6000) at its sorted
+                    // ndx, in list order (p9-dl-noinc: 0, 2, 5, 7, 9). In inc
+                    // only the segment gap item is sent (Q4).
+                    self.send_tree_dir_item_request(entry.ndx).await?;
+                    if self
+                        .wait_tree_echo(
+                            entry.ndx,
+                            &mut state,
+                            &mut segments,
+                            &mut total_size,
+                            &mut done_echoes,
+                            &mut list_done,
+                            &options,
+                            sink,
+                        )
+                        .await?
+                        .is_none()
+                    {
+                        // Cannot fire: a directory request never sets
+                        // awaiting_file_echo, so read_tree_ndx already
+                        // rejected the MSG_NO_SEND with "no such request
+                        // outstanding". Kept because the Option forces it.
+                        return Err(AerorsyncError::invalid_frame(
+                            "MSG_NO_SEND for a directory item request",
+                        ));
+                    }
+                }
+                if let Some(of) = self.tree_alias_of(dest_root, &entry, &aliases).await? {
+                    aliases.fail_dir(&entry.entry.path, of);
+                    results.push((entry.ndx, EntryResult::Failed(EntryFailure::Alias { of })));
+                    continue 'outer;
+                }
+                let (result, identity) = self
+                    .serve_tree_dir(
+                        dest_root,
+                        &entry,
+                        &options,
+                        &mut pending_dirs,
+                        &mut widened,
+                        &mut warnings,
+                    )
+                    .await?;
+                if let Some(identity) = identity {
+                    aliases.record(entry.ndx, identity);
+                }
+                if matches!(result, EntryResult::Committed) {
+                    self.committed = true;
+                }
+                results.push((entry.ndx, result));
+                continue 'outer;
+            }
+            if is_symlink_mode(mode) {
+                if let Some(of) = self.tree_alias_of(dest_root, &entry, &aliases).await? {
+                    results.push((entry.ndx, EntryResult::Failed(EntryFailure::Alias { of })));
+                    continue 'outer;
+                }
+                let result = self.serve_tree_symlink(dest_root, &entry).await?;
+                if matches!(result, EntryResult::Committed) {
+                    self.committed = true;
+                    self.record_tree_identity(dest_root, &entry, &mut aliases)
+                        .await?;
+                }
+                results.push((entry.ndx, result));
+                continue 'outer;
+            }
+            if !is_regular_mode(mode) {
+                results.push((entry.ndx, EntryResult::Failed(EntryFailure::LocalIo)));
+                continue 'outer;
+            }
+            // Regular file: send ndx + iflags (+ xattr request section) +
+            // sum_head, wait for the echo. A file that fails its
+            // verification (whole-file checksum, or a basis changed in
+            // place) is requested once more at once, signed again from the
+            // local file with full-length sums, as rsync's generator does on
+            // MSG_REDO (generator.c:2156-2185 `check_for_finished_files`,
+            // receiver.c:955-958): within its own segment, so the sender
+            // still holds its list; the sender serves any requested ndx in
+            // any order (sender.c:229-262). A second failure is final.
+            // An alias is failed before anything is requested or opened, as
+            // a special is (D3): the sender is not asked for it.
+            if let Some(of) = self.tree_alias_of(dest_root, &entry, &aliases).await? {
+                results.push((entry.ndx, EntryResult::Failed(EntryFailure::Alias { of })));
+                continue 'outer;
+            }
+            let mut redo = false;
+            let result = loop {
+                let basis = self
+                    .send_tree_file_request(dest_root, &entry, adapter, redo)
+                    .await?;
+                let want = entry.ndx;
+                state.awaiting_file_echo = Some(want);
+                let echo = self
+                    .wait_tree_echo(
+                        want,
+                        &mut state,
+                        &mut segments,
+                        &mut total_size,
+                        &mut done_echoes,
+                        &mut list_done,
+                        &options,
+                        sink,
+                    )
+                    .await;
+                state.awaiting_file_echo = None;
+                let echo_iflags = match echo? {
+                    Some(f) => f,
+                    // The sender answered MSG_NO_SEND (sender.c:366):
+                    // record the entry as failed and walk on.
+                    None => break EntryResult::Failed(EntryFailure::NotSentBySender),
+                };
+                let result = self
+                    .serve_tree_file(
+                        dest_root,
+                        &entry,
+                        basis,
+                        echo_iflags,
+                        &options,
+                        &mut state,
+                        &mut warnings,
+                        sink,
+                    )
+                    .await?;
+                let verification_failed = matches!(
+                    result,
+                    EntryResult::Failed(
+                        EntryFailure::WholeFileChecksumMismatch | EntryFailure::BasisChanged
+                    )
+                );
+                if verification_failed && !redo {
+                    redo = true;
+                    continue;
+                }
+                break result;
+            };
+            if matches!(result, EntryResult::Committed) {
+                self.committed = true;
+                self.record_tree_identity(dest_root, &entry, &mut aliases)
+                    .await?;
+            }
+            results.push((entry.ndx, result));
+        }
+        // Closing sequence (Q1, NAS 3282): the 4 pre-stats phase markers,
+        // sent BEFORE waiting for the echoes; the 5th (the ACK after the
+        // SummaryFrame, generator.c:2420) goes out below. With the S
+        // dir_flist dones that is S + 5 NDX_DONE in total.
+        self.write_data_frame(&[0x00; TREE_PHASE_NDX_DONE_COUNT])
+            .await?;
+        // Then exactly the echoes still owed: S + 3 minus the counted ones.
+        let segments_extra = (segments.len() - 1) as i32;
+        while done_echoes < segments_extra + TREE_SENDER_ECHO_EXTRA {
+            let ndx = match self.read_tree_ndx(&mut state, sink).await? {
+                TreeNdxRead::Ndx(n) => n,
+                TreeNdxRead::NoSend(n) => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "MSG_NO_SEND for file index {n} with no request outstanding"
+                    )))
+                }
+            };
+            match classify_tree_ndx(ndx) {
+                TreeNdx::Done => done_echoes += 1,
+                other => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "expected NDX_DONE echo, got {other:?}"
+                    )))
+                }
+            }
+        }
+        // Stats (mandatory), our ACK, the trailing NDX_DONE: the same close
+        // rule as the single-file path. The last echo and the summary may
+        // share one MSG_DATA frame: what the echo loop left unread is the
+        // start of the summary.
+        self.summary_seed = std::mem::take(&mut state.buffered);
+        self.receive_summary_phase(sink).await?;
+        let summary = self.received_summary().cloned().ok_or_else(|| {
+            AerorsyncError::invalid_frame("download closed without a SummaryFrame")
+        })?;
+        if summary.total_size != total_size {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "total_size mismatch: list says {total_size}, sender summary says {}",
+                summary.total_size
+            )));
+        }
+        self.emit_ndx_done_marker().await?;
+        self.read_trailing_ndx_done(sink).await?;
+        // Directory modes and mtimes last, after their children, like rsync;
+        // the pass takes the guard and releases each directory it sets.
+        apply_pending_dirs(pending_dirs, std::mem::take(&mut widened), &mut results).await?;
+        Ok(TreeDownloadOutcome {
+            results,
+            summary,
+            io_error: state.io_error,
+            warnings,
+        })
+    }
+
+    /// [`TreeAliases::alias_of`] for `entry`. A name Windows refuses is
+    /// never opened or changed, so it is not asked.
+    async fn tree_alias_of(
+        &self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+        aliases: &TreeAliases,
+    ) -> Result<Option<i32>, AerorsyncError> {
+        if windows_refuses_name(&entry.entry.path) {
+            return Ok(None);
+        }
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        aliases
+            .alias_of(entry.ndx, &entry.entry.path, &local)
+            .await
+            .map_err(|e| tree_local_error("cannot tell what this entry's path names:", &local, e))
+    }
+
+    /// Record the object a committed file or symlink entry left at its
+    /// path, for the alias check of the entries after it. An entry that
+    /// committed and whose object cannot be read back stops the walk: the
+    /// entries after it could otherwise land on it unchecked.
+    async fn record_tree_identity(
+        &self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+        aliases: &mut TreeAliases,
+    ) -> Result<(), AerorsyncError> {
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        match local_identity(&local).await {
+            Ok(Some(identity)) => {
+                aliases.record(entry.ndx, identity);
+                Ok(())
+            }
+            Ok(None) => Err(tree_local_error(
+                "a committed entry is no longer at",
+                &local,
+                "not found",
+            )),
+            Err(e) => Err(tree_local_error(
+                "cannot read back the committed entry at",
+                &local,
+                e,
+            )),
+        }
+    }
+
+    /// Send one directory item request: ndx + attrs-only iflags, no
+    /// sum_head (Q4: the sender echoes the item back with the same iflags
+    /// and no data; the receiver applies only the attributes).
+    async fn send_tree_dir_item_request(&mut self, ndx: i32) -> Result<(), AerorsyncError> {
+        let mut payload = encode_ndx(ndx, &mut self.outbound_ndx_state);
+        payload.extend_from_slice(&encode_item_flags(TREE_DIR_ITEM_IFLAGS));
+        self.write_data_frame(&payload).await
+    }
+
+    /// Send one file item request: ndx + iflags (+ the xattr request
+    /// section when the entry carries attributes and `-X` was negotiated),
+    /// then the sum_head. The signatures use the same construction as the
+    /// single-file path (block size from the adapter, strong = negotiated
+    /// block algo truncated to s2length, see `sign_tree_basis`); a `redo`
+    /// signs with full-length sums. With no local baseline the head is all
+    /// zeros, exactly like the p9-dl-inc capture.
+    async fn send_tree_file_request(
+        &mut self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        redo: bool,
+    ) -> Result<SignedBasis, AerorsyncError> {
+        use crate::aerorsync::real_wire::{encode_sum_block, encode_sum_head, SumHead};
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        // A name Windows cannot hold is never opened: `CON` would read the
+        // console.
+        let source = if windows_refuses_name(&entry.entry.path) {
+            None
+        } else {
+            open_tree_basis(dest_root, &local).await?
+        };
+        let signed = match source {
+            Some((file, len)) if len > 0 => {
+                self.sign_tree_basis(file, len, &local, adapter, redo)
+                    .await?
+            }
+            _ => None,
+        };
+        let (head, sum_blocks, basis) = match signed {
+            Some(sig) => {
+                let count = sig.head.count;
+                (
+                    sig.head,
+                    sig.blocks,
+                    SignedBasis {
+                        source: Some(sig.source),
+                        block_size: sig.block_size,
+                        count,
+                        strong: sig.strong,
+                        strong_len: sig.strong_len,
+                        changed: false,
+                    },
+                )
+            }
+            None => (
+                SumHead {
+                    count: 0,
+                    block_length: 0,
+                    checksum_length: 0,
+                    remainder_length: 0,
+                },
+                Vec::new(),
+                SignedBasis {
+                    source: None,
+                    block_size: 1,
+                    count: 0,
+                    strong: Vec::new(),
+                    strong_len: 0,
+                    changed: false,
+                },
+            ),
+        };
+        // X.2b: an entry that carries attributes is requested with
+        // ITEM_REPORT_XATTR (measured p10-dl: 0xa100 for entries with a
+        // set, 0xa000 for f4 whose set is empty), and the request section
+        // rides between the iflags and the sum_head.
+        let xattr_pairs: Option<&[XattrPair]> = entry.resolved.xattrs.as_deref();
+        let report_xattr = self.negotiated_xattrs && xattr_pairs.is_some_and(|p| !p.is_empty());
+        let iflags = if report_xattr {
+            TREE_ITEM_IFLAGS | ITEM_REPORT_XATTR
+        } else {
+            TREE_ITEM_IFLAGS
+        };
+        let mut payload = encode_ndx(entry.ndx, &mut self.outbound_ndx_state);
+        payload.extend_from_slice(&encode_item_flags(iflags));
+        if let Some(pairs) = xattr_pairs.filter(|_| report_xattr) {
+            payload.extend_from_slice(&encode_xattr_request_section(pairs));
+        }
+        payload.extend_from_slice(&encode_sum_head(&head));
+        for b in &sum_blocks {
+            payload.extend_from_slice(&encode_sum_block(b));
+        }
+        self.write_data_frame(&payload).await?;
+        Ok(basis)
+    }
+
+    /// Sign the basis `source` (`len` bytes when it was opened, never
+    /// more) block by block, with the same construction as the
+    /// single-file streaming signer (rolling from the bytes, strong = the
+    /// negotiated block algo truncated to s2length), read through a bounded
+    /// buffer one block at a time; the signature table, as in the
+    /// single-file path, grows with the block count. The s2length is
+    /// rsync's for the file and block size ([`tree_s2length`]), or the full
+    /// `SUM_LENGTH` for a `redo`, never more than the algo's sum. Returns
+    /// the descriptor as the signed basis with its signed length, the block
+    /// size, the request's sum_head and blocks and every block's full sum;
+    /// `None` when the file cannot be read or comes out empty, which
+    /// requests the file without a basis. A cancel stops the signing.
+    async fn sign_tree_basis(
+        &self,
+        mut source: tokio::fs::File,
+        len: u64,
+        local: &Path,
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        redo: bool,
+    ) -> Result<Option<BasisSignature>, AerorsyncError> {
+        use crate::aerorsync::real_wire::{SumBlock, SumHead};
+        use tokio::io::AsyncReadExt;
+        let block_size = adapter.compute_block_size(len).max(1);
+        let strong_algo = self.block_strong_algo();
+        let strong_len = self.wire_block_strong(&[], strong_algo).len();
+        let s2length = if redo {
+            TREE_SUM_LENGTH
+        } else {
+            tree_s2length(len, block_size as u64)
+        }
+        .min(i32::try_from(strong_len).unwrap_or(TREE_SUM_LENGTH));
+        let mut blocks = Vec::new();
+        let mut strong_sums = Vec::new();
+        let mut block = Vec::with_capacity(block_size);
+        let mut signed: u64 = 0;
+        {
+            const BASIS_READ_BUFFER: usize = 1024 * 1024;
+            let mut limited =
+                tokio::io::BufReader::with_capacity(BASIS_READ_BUFFER, (&mut source).take(len));
+            loop {
+                self.check_cancel("tree basis signatures")?;
+                block.clear();
+                if (&mut limited)
+                    .take(block_size as u64)
+                    .read_to_end(&mut block)
+                    .await
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                if block.is_empty() {
+                    break;
+                }
+                let rolling = crate::aerorsync::delta_engine::RollingChecksum::new(&block).value();
+                let strong_wire = self.wire_block_strong(&block, strong_algo);
+                let strong = strong_wire[..(s2length as usize).min(strong_wire.len())].to_vec();
+                strong_sums.extend_from_slice(&strong_wire);
+                blocks.push(SumBlock { rolling, strong });
+                signed += block.len() as u64;
+                if block.len() < block_size {
+                    break;
+                }
+            }
+        }
+        if signed == 0 {
+            return Ok(None);
+        }
+        let (Ok(count), Ok(block_length)) =
+            (i32::try_from(blocks.len()), i32::try_from(block_size))
+        else {
+            return Ok(None);
+        };
+        let head = SumHead {
+            count,
+            block_length,
+            checksum_length: s2length,
+            remainder_length: (signed % block_size as u64) as i32,
+        };
+        Ok(Some(BasisSignature {
+            source: FileBaseline::from_file(source, signed, local.to_path_buf()),
+            block_size,
+            head,
+            blocks,
+            strong: strong_sums,
+            strong_len,
+        }))
+    }
+
+    /// Read until the echo of `want`: consume its ndx AND its 2-byte
+    /// iflags, and return those iflags (the caller needs them to know
+    /// whether an out-of-band xattr datum section follows). Segments and
+    /// NDX_DONE echoes may arrive in between (a segment is received and
+    /// ingested, but its gap dir request is deferred to the main loop; NO
+    /// dir_flist done is sent here: the done is tied to the cursor leaving
+    /// a dir_flist, not to a segment arriving). Any other item ndx is a
+    /// stream error.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_tree_echo(
+        &mut self,
+        want: i32,
+        state: &mut TreeListState,
+        segments: &mut Vec<DirSegment>,
+        total_size: &mut i64,
+        done_echoes: &mut i32,
+        list_done: &mut bool,
+        options: &TreeDownloadOptions,
+        sink: &mut dyn EventSink,
+    ) -> Result<Option<u16>, AerorsyncError> {
+        use crate::aerorsync::real_wire::decode_item_flags;
+        loop {
+            // A `MSG_NO_SEND` accepted mid-segment: the echo for `want`
+            // never arrives, the sender moved to the next request.
+            if state.not_sent {
+                state.not_sent = false;
+                state.awaiting_file_echo = None;
+                return Ok(None);
+            }
+            let ndx = match self.read_tree_ndx(state, sink).await? {
+                TreeNdxRead::Ndx(n) => n,
+                TreeNdxRead::NoSend(_) => {
+                    state.awaiting_file_echo = None;
+                    return Ok(None);
+                }
+            };
+            match classify_tree_ndx(ndx) {
+                TreeNdx::Item(n) if n == want => {
+                    // consume the echo's iflags too
+                    loop {
+                        self.check_cancel("tree echo iflags")?;
+                        if state.buffered.len() >= 2 {
+                            match decode_item_flags(&state.buffered) {
+                                Ok((iflags, c)) => {
+                                    state.buffered.drain(..c);
+                                    return Ok(Some(iflags));
+                                }
+                                Err(e) => return Err(map_realwire_error(e, "tree echo iflags")),
+                            }
+                        }
+                        let p = self.next_data_frame(sink).await?;
+                        state.buffered.extend_from_slice(&p);
+                    }
+                }
+                TreeNdx::Item(n) => {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "item ndx {n} echoed while waiting for {want}"
+                    )))
+                }
+                TreeNdx::Done => *done_echoes += 1,
+                TreeNdx::Segment { .. } => {
+                    let seg = self
+                        .receive_tree_segment(ndx, state, options.limits, sink)
+                        .await?;
+                    ingest_segment(&seg, total_size);
+                    segments.push(seg);
+                }
+                TreeNdx::FlistEof => {
+                    // the whole list may arrive before the first item echo
+                    // (lookahead): mark it and keep waiting for the echo
+                    *list_done = true;
+                }
+                TreeNdx::DelStats => return Err(del_stats_unexpected()),
+            }
+        }
+    }
+
+    /// Read the next ndx off the wire into `state.buffered` first.
+    /// A `MSG_NO_SEND` is returned to the caller when it names the index
+    /// whose echo is awaited (`state.awaiting_file_echo`); with no request
+    /// outstanding, or for any other index, it is a protocol violation.
+    async fn read_tree_ndx(
+        &mut self,
+        state: &mut TreeListState,
+        sink: &mut dyn EventSink,
+    ) -> Result<TreeNdxRead, AerorsyncError> {
+        loop {
+            self.check_cancel("tree download ndx")?;
+            if !state.buffered.is_empty() {
+                match decode_ndx(&state.buffered, &mut self.inbound_ndx_state) {
+                    Ok((n, consumed)) => {
+                        state.buffered.drain(..consumed);
+                        return Ok(TreeNdxRead::Ndx(n));
+                    }
+                    Err(RealWireError::NdxTruncated { .. }) => {}
+                    Err(other) => return Err(map_realwire_error(other, "tree download ndx")),
+                }
+            }
+            match self.next_tree_data_frame(sink).await? {
+                TreeFrame::Data(payload) => state.buffered.extend_from_slice(&payload),
+                TreeFrame::NoSend(n) => {
+                    return match state.awaiting_file_echo {
+                        Some(w) if u32::try_from(w) == Ok(n) => Ok(TreeNdxRead::NoSend(w)),
+                        _ => Err(AerorsyncError::invalid_frame(format!(
+                            "MSG_NO_SEND for file index {n} with no such request outstanding"
+                        ))),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Serve a directory entry: mkdir (path rules of step 1) with the
+    /// owner's rwx bits on, so its children can be written whatever its
+    /// mode; the real mode and the mtime are applied at the end, after the
+    /// children (rsync creates with `S_IRWXU` and fixes the mode last).
+    /// Serve a directory entry: make it (or keep the one there), then
+    /// [`prepare_tree_dir`]. The result, and the identity of the prepared
+    /// directory for the alias check of the entries after it.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_tree_dir(
+        &mut self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+        options: &TreeDownloadOptions,
+        pending_dirs: &mut Vec<PendingDir>,
+        widened: &mut WidenedDirs,
+        warnings: &mut Vec<String>,
+    ) -> Result<(EntryResult, Option<LocalIdentity>), AerorsyncError> {
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        if windows_refuses_name(&entry.entry.path) {
+            return Ok((EntryResult::Failed(EntryFailure::NameUnrepresentable), None));
+        }
+        ensure_no_symlink_parents(dest_root, &local).await?;
+        let follow = local == dest_root;
+        let mut existed = false;
+        if follow {
+            // `.` is the download root the user chose: a symlink to a
+            // directory there is followed, as rsync's chdir into the
+            // destination does, and never replaced.
+            match tokio::fs::metadata(&local).await {
+                Ok(meta) if meta.is_dir() => existed = true,
+                Ok(_) => {
+                    return Ok((
+                        EntryResult::Failed(EntryFailure::NotADirectoryLocally),
+                        None,
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if tokio::fs::create_dir(&local).await.is_err() {
+                        return Ok((EntryResult::Failed(EntryFailure::LocalIo), None));
+                    }
+                }
+                Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
+            }
+        } else {
+            match tokio::fs::create_dir(&local).await {
+                Ok(()) => {}
+                // A directory already there is this entry. A symlink is
+                // replaced, never followed, as rsync does (the remote
+                // turned a link into a directory). Anything else (a
+                // regular file) is left untouched, mode and dates included.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match tokio::fs::symlink_metadata(&local).await {
+                        Ok(meta) if meta.is_dir() => existed = true,
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            if tokio::fs::remove_file(&local).await.is_err()
+                                || tokio::fs::create_dir(&local).await.is_err()
+                            {
+                                return Ok((EntryResult::Failed(EntryFailure::LocalIo), None));
+                            }
+                        }
+                        Ok(_) => {
+                            return Ok((
+                                EntryResult::Failed(EntryFailure::NotADirectoryLocally),
+                                None,
+                            ));
+                        }
+                        Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
+                    }
+                }
+                Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
+            }
+        }
+        let meta = DirMetadata {
+            access_acl: entry
+                .resolved
+                .acl_access
+                .clone()
+                .filter(|_| options.preserve_acls),
+            default_acl: entry
+                .resolved
+                .acl_default
+                .clone()
+                .filter(|_| options.preserve_acls),
+            xattrs: entry
+                .resolved
+                .xattrs
+                .clone()
+                .filter(|pairs| options.preserve_xattrs && !pairs.is_empty()),
+            fail_on_metadata_loss: options.fail_on_metadata_loss,
+        };
+        let (ndx, mode, mtime, mtime_nsec) = (
+            entry.ndx,
+            entry.entry.mode,
+            entry.entry.mtime,
+            entry.entry.mtime_nsec,
+        );
+        // The test seam that makes ACL writes answer ENOTSUP is per thread,
+        // and the preparation runs on a blocking one.
+        #[cfg(all(test, target_os = "linux"))]
+        let forced_enotsup = crate::aerorsync::acl_fs::forced_enotsup();
+        let prepared = tokio::task::spawn_blocking(move || {
+            #[cfg(all(test, target_os = "linux"))]
+            crate::aerorsync::acl_fs::set_forced_enotsup(forced_enotsup);
+            prepare_tree_dir(local, follow, existed, ndx, mode, mtime, mtime_nsec, meta)
+        })
+        .await
+        .map_err(|e| AerorsyncError::invalid_frame(format!("directory preparation: {e}")))?;
+        warnings.extend(prepared.warnings);
+        widened.absorb(prepared.widened);
+        pending_dirs.extend(prepared.pending);
+        Ok((prepared.result, prepared.identity))
+    }
+
+    /// Serve a symlink entry: never followed, target validated against the
+    /// download root; an unsafe target is Failed(UnsafeSymlink) and the
+    /// walk continues (rsync --safe-links behaviour).
+    async fn serve_tree_symlink(
+        &mut self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+    ) -> Result<EntryResult, AerorsyncError> {
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        if windows_refuses_name(&entry.entry.path) {
+            return Ok(EntryResult::Failed(EntryFailure::NameUnrepresentable));
+        }
+        ensure_no_symlink_parents(dest_root, &local).await?;
+        let Some(target_bytes) = entry.entry.symlink_target.as_deref() else {
+            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+        };
+        let Ok(target) = std::str::from_utf8(target_bytes) else {
+            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+        };
+        let rel = local.strip_prefix(dest_root).unwrap_or(&local);
+        #[cfg(unix)]
+        {
+            if !tree_symlink_target_is_safe(rel, target) {
+                return Ok(EntryResult::Failed(EntryFailure::UnsafeSymlink));
+            }
+            return Ok(place_tree_symlink(target, &local).await);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (rel, target);
+            Ok(EntryResult::Failed(EntryFailure::LocalIo))
+        }
+    }
+
+    /// Serve one regular file whose echo ndx + iflags were just consumed:
+    /// when the echoed iflags carry `ITEM_REPORT_XATTR` the sender's
+    /// out-of-band xattr datum section follows (before the sum_head), then
+    /// the delta is read from `state.buffered` (C1: bytes past the entry
+    /// stay there), written through a `StreamingAtomicWriter`, verified
+    /// against the whole-file checksum (step 3 helper), then finalized.
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_tree_file(
+        &mut self,
+        dest_root: &Path,
+        entry: &TreeEntry,
+        mut basis: SignedBasis,
+        echo_iflags: u16,
+        options: &TreeDownloadOptions,
+        state: &mut TreeListState,
+        warnings: &mut Vec<String>,
+        sink: &mut dyn EventSink,
+    ) -> Result<EntryResult, AerorsyncError> {
+        let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
+        // A name Windows cannot hold is never touched: its delta is read
+        // and counted, nothing is written.
+        let refused_name = windows_refuses_name(&entry.entry.path);
+        if !refused_name {
+            ensure_no_symlink_parents(dest_root, &local).await?;
+        }
+        let file_checksum_len = self.negotiated_file_checksum_len()?;
+        // The delta grammar follows the session's negotiated compression
+        // (the same state the single-file path reads), never the test argv.
+        let compression = self.literal_compression();
+        let grammar = tree_delta_grammar(&compression);
+        let mut xattr_pairs = if options.preserve_xattrs {
+            entry.resolved.xattrs.clone()
+        } else {
+            None
+        };
+        // X.2b: on the sender's stream the out-of-band xattr datum section
+        // sits between the echoed iflags and the sum_head (measured,
+        // 06-xattr-oob-wire-evidence.md §2; sender.c writes it right after
+        // write_ndx_and_attrs). Consume it whenever the echo carries the
+        // bit; the values fold into the entry's pairs, MD5-verified.
+        if self.negotiated_xattrs && echo_iflags & ITEM_REPORT_XATTR != 0 {
+            match xattr_pairs.as_mut() {
+                Some(pairs) => loop {
+                    self.check_cancel("tree file xattr oob")?;
+                    if !state.buffered.is_empty() {
+                        // Resolve into a candidate so a truncated record
+                        // cannot leave an earlier one half-resolved.
+                        let mut candidate = pairs.clone();
+                        match resolve_xattr_datum_section(&state.buffered, &mut candidate) {
+                            Ok(consumed) => {
+                                state.buffered.drain(..consumed);
+                                *pairs = candidate;
+                                break;
+                            }
+                            Err(RealWireError::TruncatedBuffer { .. }) => {}
+                            Err(e) => return Err(map_realwire_error(e, "tree file xattr oob")),
+                        }
+                    }
+                    let p = self.next_data_frame(sink).await?;
+                    state.buffered.extend_from_slice(&p);
+                },
+                None => loop {
+                    // No -X locally: skip the section without applying it.
+                    self.check_cancel("tree file xattr oob skip")?;
+                    if !state.buffered.is_empty() {
+                        match decode_varint(&state.buffered) {
+                            Ok((skip, c)) => {
+                                if skip == 0 {
+                                    state.buffered.drain(..c);
+                                    break;
+                                }
+                                // One record = skip + len + datum; commit the
+                                // drain only when the whole record is in the
+                                // buffer, so a frame-straddling datum just
+                                // pulls another frame.
+                                match decode_varint(&state.buffered[c..]) {
+                                    Ok((len, c2))
+                                        if len >= 0
+                                            && state.buffered.len() >= c + c2 + len as usize =>
+                                    {
+                                        state.buffered.drain(..c + c2 + len as usize);
+                                        // The next record, the terminator and
+                                        // the file's answer may already be
+                                        // buffered: parse them before asking
+                                        // for a frame the sender owes nothing.
+                                        continue;
+                                    }
+                                    Ok((len, _)) if len < 0 => {
+                                        return Err(AerorsyncError::invalid_frame(
+                                            "tree xattr oob negative datum length",
+                                        ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(RealWireError::TruncatedBuffer { .. }) => {}
+                            Err(e) => return Err(map_realwire_error(e, "tree xattr oob skip")),
+                        }
+                    }
+                    let p = self.next_data_frame(sink).await?;
+                    state.buffered.extend_from_slice(&p);
+                },
+            }
+        }
+        // The sender's answer carries the sum_head of the request after the
+        // iflags (already consumed by wait_tree_echo): the echo must name
+        // the blocks the request signed, and the copy tokens are checked
+        // against the request's own count.
+        loop {
+            self.check_cancel("tree file sum_head")?;
+            if !state.buffered.is_empty() {
+                match crate::aerorsync::real_wire::decode_sum_head(&state.buffered) {
+                    Ok((head, consumed)) => {
+                        state.buffered.drain(..consumed);
+                        if head.count != basis.count {
+                            return Err(AerorsyncError::invalid_frame(format!(
+                                "tree file sum_head echo has {} blocks, the request signed {}",
+                                head.count, basis.count
+                            )));
+                        }
+                        break;
+                    }
+                    Err(RealWireError::TruncatedBuffer { .. }) => {}
+                    Err(e) => return Err(map_realwire_error(e, "tree file sum_head")),
+                }
+            }
+            let p = self.next_data_frame(sink).await?;
+            state.buffered.extend_from_slice(&p);
+        }
+        // The single-file incremental decoders: each frame is fed once and
+        // decoded from where the last one stopped, and literals are
+        // decompressed one bounded step at a time through the session's
+        // zstd context. What the delta builds goes straight to a temporary
+        // file next to the target, in slices, with the whole-file hash
+        // alongside, so the receiver holds one slice and the signed basis,
+        // never the file: past the announced size the bytes are only
+        // counted and the stream is still read to its end, so a file that
+        // grew on the sender fails this entry only (SizeMismatch), as
+        // rsync's own receiver goes on.
+        let stream_grammar = match grammar {
+            TreeDeltaGrammar::Compressed => DeltaStreamGrammar::Compressed,
+            TreeDeltaGrammar::Raw => DeltaStreamGrammar::Raw,
+        };
+        let announced = u64::try_from(entry.entry.size).unwrap_or(0);
+        let mut out = TreeFileSink::open(
+            (!refused_name).then_some(local.as_path()),
+            announced,
+            self.file_checksum_kind().ok().map(|k| k.streaming_hasher()),
+        )
+        .await;
+        let mut decoder =
+            DeltaStreamDecoder::new(stream_grammar, file_checksum_len, Some(basis.count));
+        decoder.feed(&std::mem::take(&mut state.buffered));
+        let mut receive = DeltaReceiveDecoder::with_zstd(compression, state.zstd_rx.take());
+        let strong_of = self.block_strong_fn();
+        let decoded: Result<(), AerorsyncError> = async {
+            loop {
+                self.check_cancel("tree file delta")?;
+                match decoder.next_op() {
+                    Ok(Some(op)) => {
+                        receive.push(op)?;
+                        write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                            .await?;
+                    }
+                    Ok(None) => break,
+                    Err(RealWireError::DeltaTokenTruncated { .. })
+                    | Err(RealWireError::TruncatedBuffer { .. }) => {
+                        let p = self.next_data_frame(sink).await?;
+                        decoder.feed(&p);
+                    }
+                    Err(e) => return Err(map_realwire_error(e, "tree file delta")),
+                }
+            }
+            // Close the trailing literal run, the receive decoder's
+            // contract. With a per-file deflate decoder (rsync resets its
+            // inflater at every file, token.c:522) a sync-flushed run has
+            // already given all its plaintext, so nothing new comes here.
+            receive.finish();
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of).await
+        }
+        .await;
+        state.zstd_rx = receive.into_zstd();
+        if let Err(e) = decoded {
+            out.discard().await;
+            return Err(e);
+        }
+        let file_checksum = decoder.file_checksum().to_vec();
+        state.buffered = decoder.take_leftover();
+        // Every copy is read: the basis is closed before anything replaces
+        // the local file (Windows refuses to replace a file still open).
+        let basis_changed = basis.changed;
+        drop(basis);
+        if refused_name {
+            out.discard().await;
+            return Ok(EntryResult::Failed(EntryFailure::NameUnrepresentable));
+        }
+        let received = out.produced;
+        if received != announced || i64::try_from(received).ok() != Some(entry.entry.size) {
+            out.discard().await;
+            return Ok(EntryResult::Failed(EntryFailure::SizeMismatch {
+                announced: entry.entry.size,
+                received,
+            }));
+        }
+        if basis_changed {
+            out.discard().await;
+            return Ok(EntryResult::Failed(EntryFailure::BasisChanged));
+        }
+        let Some((writer, actual)) = out.finish().await else {
+            return Ok(EntryResult::Failed(EntryFailure::LocalIo));
+        };
+        // Whole-file verify before finalize (step 3 helper, unseeded).
+        let algo = self.effective_checksum_algo();
+        let decision = crate::aerorsync::delta_transport_impl::decide_whole_file_checksum(
+            algo,
+            Some(&file_checksum),
+            actual.as_deref(),
+        );
+        use crate::aerorsync::delta_transport_impl::WholeFileChecksumDecision as D;
+        match decision {
+            D::Match | D::Absent => {}
+            D::Mismatch => {
+                crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+                return Ok(EntryResult::Failed(EntryFailure::WholeFileChecksumMismatch));
+            }
+            D::Unverifiable => {
+                crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+                return Err(AerorsyncError::invalid_frame(
+                    "tree file has a checksum but no resolved algorithm; refusing unverified",
+                ));
+            }
+        }
+        // The pairs as resolved above (the OOB section may have filled in
+        // the over-threshold values).
+        let xattrs = xattr_pairs;
+        let acls = writer_acls(&entry.resolved, options.preserve_acls);
+        match writer
+            .finalize(
+                Some(entry.entry.mode),
+                Some((
+                    entry.entry.mtime,
+                    entry.entry.mtime_nsec.unwrap_or(0) as u32,
+                )),
+                xattrs,
+                acls,
+                options.fail_on_metadata_loss,
+            )
+            .await
+        {
+            Ok(lost) => {
+                warnings.extend(lost);
+                Ok(EntryResult::Committed)
+            }
+            Err(_) => Ok(EntryResult::Failed(EntryFailure::LocalIo)),
+        }
+    }
+}
+
+/// Which delta grammar the sender uses in this session. The choice comes
+/// from the negotiated compression alone, read through
+/// `AerorsyncDriver::literal_compression` (native_driver.rs:4123, over
+/// `negotiated_compression_algo` at native_driver.rs:4111), never from test
+/// argv: with a negotiated compressor the tokens follow the compressed
+/// grammar; without compression the tokens are raw int32 LE (`0` end,
+/// `> 0` literal of that many bytes, `< 0` block match `-(tag + 1)`, as
+/// measured on the b0c0 no-`-z` captures). Both are read by the
+/// single-file incremental decoder, `DeltaStreamDecoder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TreeDeltaGrammar {
+    Compressed,
+    Raw,
+}
+
+/// Bytes gathered before one write to the temporary file of a tree file.
+const TREE_WRITE_SLICE: usize = 256 * 1024;
+
+/// Where one tree file's delta output goes as it is decoded: the
+/// temporary file next to the target, fed in slices of about
+/// [`TREE_WRITE_SLICE`] bytes, and the whole-file hash. Past the announced
+/// size, or once the temporary file cannot be opened or written, the
+/// bytes are only counted, so the delta can still be read to its end.
+struct TreeFileSink {
+    writer: Option<crate::aerorsync::streaming_writer::StreamingAtomicWriter>,
+    hasher: Option<FileChecksumHasher>,
+    pending: Vec<u8>,
+    produced: u64,
+    announced: u64,
+}
+
+impl TreeFileSink {
+    /// With no `local` the bytes are only counted.
+    async fn open(
+        local: Option<&Path>,
+        announced: u64,
+        hasher: Option<FileChecksumHasher>,
+    ) -> Self {
+        let writer = match local {
+            // The peer names every file of the tree, so a deterministic
+            // `<name>.aerotmp` can be another entry of this download or a
+            // file of the user's: the temporary is one this writer creates.
+            Some(local) => {
+                crate::aerorsync::streaming_writer::StreamingAtomicWriter::create_exclusive(local)
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        Self {
+            writer,
+            hasher,
+            pending: Vec::new(),
+            produced: 0,
+            announced,
+        }
+    }
+
+    /// Whether `len` more bytes take the file past its announced size,
+    /// where it fails `SizeMismatch` whatever those bytes are.
+    fn passes_announced(&self, len: u64) -> bool {
+        self.produced.saturating_add(len) > self.announced
+    }
+
+    /// Count `len` bytes past the announced size without producing them:
+    /// the file already fails, so nothing is read, hashed or kept.
+    fn count_past_announced(&mut self, len: u64) {
+        self.produced = self.produced.saturating_add(len);
+        self.pending = Vec::new();
+    }
+
+    async fn put(&mut self, bytes: &[u8]) {
+        self.produced = self.produced.saturating_add(bytes.len() as u64);
+        if self.produced > self.announced {
+            self.pending = Vec::new();
+            return;
+        }
+        if self.writer.is_none() {
+            return;
+        }
+        if let Some(hasher) = self.hasher.as_mut() {
+            hasher.update(bytes);
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= TREE_WRITE_SLICE {
+            self.write_pending().await;
+        }
+    }
+
+    /// `len` bytes that cannot be produced: counted, and the file fails
+    /// (its temporary is dropped now).
+    async fn lose(&mut self, len: u64) {
+        self.produced = self.produced.saturating_add(len);
+        self.pending = Vec::new();
+        if let Some(writer) = self.writer.take() {
+            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+        }
+    }
+
+    async fn write_pending(&mut self) {
+        use tokio::io::AsyncWriteExt;
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        if writer.write_all(&self.pending).await.is_err() {
+            if let Some(writer) = self.writer.take() {
+                crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+            }
+        }
+        self.pending.clear();
+    }
+
+    /// The temporary file, flushed, and the whole-file digest; `None`
+    /// when the file could not be opened or written (its temporary is
+    /// already gone).
+    async fn finish(
+        mut self,
+    ) -> Option<(
+        crate::aerorsync::streaming_writer::StreamingAtomicWriter,
+        Option<Vec<u8>>,
+    )> {
+        use tokio::io::AsyncWriteExt;
+        self.write_pending().await;
+        let mut writer = self.writer.take()?;
+        if writer.flush().await.is_err() {
+            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+            return None;
+        }
+        Some((writer, self.hasher.map(FileChecksumHasher::finish)))
+    }
+
+    async fn discard(mut self) {
+        if let Some(writer) = self.writer.take() {
+            crate::aerorsync::delta_transport_impl::discard_streaming_temp(writer).await;
+        }
+    }
+}
+
+/// Write every engine op the receive decoder can produce now: a copy is
+/// the block of the signed basis it names (the decoder already refused a
+/// token outside the signed blocks), a literal its plaintext. A copied
+/// block is checked against the strong sum sent for it (`strong_of`
+/// computes the session's block strong sum): a block the basis no longer
+/// gives back as it was signed (the file changed or shrank in place)
+/// marks the basis changed and fails the file, its length still counted,
+/// and the stream goes on; the later copies of that file are counted
+/// without reading the basis. A copy that takes the file past its
+/// announced size is counted the same way, never read or hashed: the file
+/// fails `SizeMismatch` whatever the block holds, and a run of copy tokens
+/// must not turn into that much local read work. A read error other than
+/// a short read fails the file as a local I/O error, the basis not marked
+/// changed.
+async fn write_tree_engine_ops(
+    receive: &mut DeltaReceiveDecoder,
+    basis: &mut SignedBasis,
+    out: &mut TreeFileSink,
+    strong_of: &(dyn Fn(&[u8]) -> Vec<u8> + Sync),
+) -> Result<(), AerorsyncError> {
+    while let Some(op) = receive.next_engine_op()? {
+        match op {
+            EngineDeltaOp::CopyBlock(index) => {
+                let block_size = basis.block_size;
+                let Some(source) = basis.source.as_mut() else {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "tree file copy token {index} without a signed basis"
+                    )));
+                };
+                let start = u64::from(index).saturating_mul(block_size as u64);
+                let nominal = source.len().saturating_sub(start).min(block_size as u64);
+                if nominal == 0 {
+                    return Err(AerorsyncError::invalid_frame(format!(
+                        "tree file copy token {index} is outside the signed basis"
+                    )));
+                }
+                if out.passes_announced(nominal) {
+                    out.count_past_announced(nominal);
+                    continue;
+                }
+                if basis.changed {
+                    // The file already failed: its remaining copies are
+                    // only counted, never read or hashed.
+                    out.lose(nominal).await;
+                    continue;
+                }
+                note_tree_basis_read();
+                let at = (index as usize).saturating_mul(basis.strong_len);
+                let signed = basis.strong.get(at..at.saturating_add(basis.strong_len));
+                match source.read_block(index, block_size as u32).await {
+                    Ok(block)
+                        if block.len() as u64 == nominal
+                            && signed.is_some_and(|sum| strong_of(&block) == sum) =>
+                    {
+                        out.put(&block).await
+                    }
+                    Ok(_) => {
+                        basis.changed = true;
+                        out.lose(nominal).await
+                    }
+                    Err(e) => {
+                        basis.changed |= e.kind() == std::io::ErrorKind::UnexpectedEof;
+                        out.lose(nominal).await
+                    }
+                }
+            }
+            EngineDeltaOp::Literal(bytes) => out.put(&bytes).await,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Basis blocks the copy path read on this thread. Test-only, per
+    /// thread so parallel tests do not see each other's reads.
+    static TREE_BASIS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_tree_basis_read() {
+    TREE_BASIS_READS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_tree_basis_read() {}
+
+/// This thread's basis block reads since the last reset, which it does.
+#[cfg(test)]
+pub(crate) fn take_tree_basis_reads() -> u64 {
+    TREE_BASIS_READS.with(|c| c.replace(0))
+}
+
+pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {
+    match compression {
+        LiteralCompression::None | LiteralCompression::Unsupported(_) => TreeDeltaGrammar::Raw,
+        LiteralCompression::Zstd | LiteralCompression::Deflate => TreeDeltaGrammar::Compressed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aerorsync::events::CollectingSink;
+    use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+    use crate::aerorsync::real_wire::{
+        decode_ndx, encode_file_list_entry, encode_file_list_terminator,
+        encode_file_list_terminator_with_io_error, encode_ndx, encode_server_preamble,
+        FileListDecodeOptions, MuxHeader, MuxTag, NdxState, ServerPreamble,
+    };
+    use crate::aerorsync::remote_command::RemoteCommandSpec;
+    use crate::aerorsync::transport::CancelHandle;
+    use crate::aerorsync::types::SessionRole;
+
+    const XMIT_SAME_UID: u32 = 0x0008;
+    const XMIT_SAME_GID: u32 = 0x0010;
+    const XMIT_LONG_NAME: u32 = 0x0040;
+    const XMIT_SAME_TIME: u32 = 0x0080;
+
+    fn sample_entry(path: &str) -> FileListEntry {
+        FileListEntry {
+            flags: XMIT_LONG_NAME | XMIT_SAME_UID | XMIT_SAME_GID | XMIT_SAME_TIME,
+            path: path.as_bytes().to_vec(),
+            size: 4096,
+            mtime: 0,
+            mtime_nsec: None,
+            mode: 0o100_644,
+            uid: None,
+            uid_name: None,
+            gid: None,
+            gid_name: None,
+            checksum: Vec::new(),
+            symlink_target: None,
+            rdev: None,
+            xattrs: None,
+            acls: None,
+        }
+    }
+
+    fn opts() -> FileListDecodeOptions {
+        FileListDecodeOptions {
+            protocol: 31,
+            xfer_flags_as_varint: true,
+            always_checksum: false,
+            csum_len: 16,
+            preserve_uid: true,
+            preserve_gid: true,
+            preserve_acls: false,
+            preserve_xattrs: false,
+            preserve_links: true,
+            preserve_devices: true,
+            preserve_specials: true,
+            safe_file_list: false,
+            require_utf8_names: false,
+        }
+    }
+
+    fn mux_frame(payload: &[u8]) -> Vec<u8> {
+        let header = MuxHeader {
+            tag: MuxTag::Data,
+            length: payload.len() as u32,
+        };
+        let mut out = Vec::with_capacity(4 + payload.len());
+        out.extend_from_slice(&header.encode());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// A driver on a mock whose inbound stream is `preamble + frames`.
+    async fn tree_driver(
+        inbound: Vec<u8>,
+        compat_flags: i32,
+    ) -> AerorsyncDriver<MockRemoteShellTransport> {
+        let mut preamble = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags,
+            checksum_algos: "xxh128".to_string(),
+            compression_algos: "none".to_string(),
+            checksum_seed: 0x1234_5678,
+            consumed: 0,
+        });
+        preamble.extend_from_slice(&inbound);
+        let cfg = MockTransportConfig::healthy_download().with_raw_inbound(preamble);
+        let mut d = AerorsyncDriver::new(MockRemoteShellTransport::new(cfg), CancelHandle::inert());
+        d.session_role = Some(SessionRole::Receiver);
+        d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
+            .await
+            .unwrap();
+        d.perform_preamble_exchange(31, "xxh128", "none")
+            .await
+            .unwrap();
+        // the hand-built lists below carry no per-entry checksum
+        d.file_list_checksum_enabled = false;
+        d
+    }
+
+    /// C1: the initial list must stop at its end-of-list and leave any
+    /// following bytes (here an item ndx) unread in the state. Red with
+    /// the old shape that kept reading the next ndx inside the call.
+    #[tokio::test]
+    async fn initial_list_leaves_the_next_ndx_unread_in_the_state() {
+        let o = opts();
+        let mut payload =
+            encode_file_list_entry(&sample_entry("a.txt"), &o, &mut FileListCodecState::new());
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
+        // one item ndx right after the terminator, in the SAME frame
+        payload.extend_from_slice(&encode_ndx(0, &mut NdxState::new()));
+        let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
+        let start = d
+            .receive_initial_tree_list(TreeListLimits::default(), &mut CollectingSink::default())
+            .await
+            .expect("the initial list decodes");
+        assert_eq!(start.initial.entries.len(), 1);
+        assert_eq!(start.initial.dir_ndx, None);
+        assert_eq!(
+            start.initial.ndx_start, 1,
+            "inc-recursive sessions start at ndx 1"
+        );
+        assert!(
+            !start.state.buffered.is_empty(),
+            "the item ndx must stay unread"
+        );
+        let mut ndx_state = NdxState::new();
+        let (ndx, _) = decode_ndx(&start.state.buffered, &mut ndx_state).unwrap();
+        assert_eq!(classify_tree_ndx(ndx), TreeNdx::Item(0));
+    }
+
+    /// flist.c:3221-3225 (NAS 3291, Q7): the basename "." (the implied top
+    /// dir) always sorts first. No frozen capture carries it, so this test
+    /// pins the rule.
+    #[test]
+    fn dot_basename_sorts_first() {
+        let mut dot = sample_entry(".");
+        dot.mode = 0o040_775;
+        let file = sample_entry("a.txt");
+        let mut zdir = sample_entry("z");
+        zdir.mode = 0o040_775;
+        assert_eq!(flist_entry_cmp(&dot, &file), std::cmp::Ordering::Less);
+        assert_eq!(flist_entry_cmp(&dot, &zdir), std::cmp::Ordering::Less);
+        assert_eq!(flist_entry_cmp(&file, &dot), std::cmp::Ordering::Greater);
+        let mut v = [zdir, file, dot];
+        v.sort_by(flist_entry_cmp);
+        assert_eq!(v[0].path, b".");
+        assert_eq!(v[1].path, b"a.txt");
+        assert_eq!(v[2].path, b"z");
+    }
+
+    /// The order of a whole noinc list is rsync's: the expected sequence is
+    /// the output of rsync 3.2.7's own `f_name_cmp` (flist.c:3204-3317,
+    /// compiled unchanged into a qsort harness), over a tree whose names
+    /// put a byte below `/` (space, `!`, `+`, `-`, `.`) after a shared
+    /// prefix, at the top and inside dirnames. The per-component key this
+    /// replaced sorted the directory `foo` before the directory `foo.bar`;
+    /// rsync compares `foo/` with `foo.`, so `foo.bar` comes first.
+    #[test]
+    fn the_list_sorts_like_rsyncs_f_name_cmp() {
+        const RSYNC_ORDER: &[&str] = &[
+            "d:.",
+            "f:A",
+            "f:_x",
+            "f:a!",
+            "f:a+",
+            "f:a-b",
+            "f:ab",
+            "f:a~",
+            "f:cafe",
+            "f:foo.txt",
+            "f:foo0",
+            "d:a b",
+            "f:a b/x",
+            "f:a b/x y",
+            "f:a b/x-y",
+            "f:a b/x.y",
+            "d:a b/s-t",
+            "f:a b/s-t/leaf",
+            "f:a b/s-t/leaf.z",
+            "d:a b/s.t",
+            "f:a b/s.t/leaf",
+            "f:a b/s.t/leaf.z",
+            "d:a b/s",
+            "f:a b/s/leaf",
+            "f:a b/s/leaf.z",
+            "d:a.b",
+            "f:a.b/x",
+            "f:a.b/x y",
+            "f:a.b/x-y",
+            "f:a.b/x.y",
+            "d:a.b/s-t",
+            "f:a.b/s-t/leaf",
+            "f:a.b/s-t/leaf.z",
+            "d:a.b/s.t",
+            "f:a.b/s.t/leaf",
+            "f:a.b/s.t/leaf.z",
+            "d:a.b/s",
+            "f:a.b/s/leaf",
+            "f:a.b/s/leaf.z",
+            "d:a",
+            "f:a/x",
+            "f:a/x y",
+            "f:a/x-y",
+            "f:a/x.y",
+            "d:a/s-t",
+            "f:a/s-t/leaf",
+            "f:a/s-t/leaf.z",
+            "d:a/s.t",
+            "f:a/s.t/leaf",
+            "f:a/s.t/leaf.z",
+            "d:a/s",
+            "f:a/s/leaf",
+            "f:a/s/leaf.z",
+            "d:café",
+            "f:café/x",
+            "f:café/x y",
+            "f:café/x-y",
+            "f:café/x.y",
+            "d:café/s-t",
+            "f:café/s-t/leaf",
+            "f:café/s-t/leaf.z",
+            "d:café/s.t",
+            "f:café/s.t/leaf",
+            "f:café/s.t/leaf.z",
+            "d:café/s",
+            "f:café/s/leaf",
+            "f:café/s/leaf.z",
+            "d:foo-bar",
+            "f:foo-bar/x",
+            "f:foo-bar/x y",
+            "f:foo-bar/x-y",
+            "f:foo-bar/x.y",
+            "d:foo-bar/s-t",
+            "f:foo-bar/s-t/leaf",
+            "f:foo-bar/s-t/leaf.z",
+            "d:foo-bar/s.t",
+            "f:foo-bar/s.t/leaf",
+            "f:foo-bar/s.t/leaf.z",
+            "d:foo-bar/s",
+            "f:foo-bar/s/leaf",
+            "f:foo-bar/s/leaf.z",
+            "d:foo.bar",
+            "f:foo.bar/x",
+            "f:foo.bar/x y",
+            "f:foo.bar/x-y",
+            "f:foo.bar/x.y",
+            "d:foo.bar/s-t",
+            "f:foo.bar/s-t/leaf",
+            "f:foo.bar/s-t/leaf.z",
+            "d:foo.bar/s.t",
+            "f:foo.bar/s.t/leaf",
+            "f:foo.bar/s.t/leaf.z",
+            "d:foo.bar/s",
+            "f:foo.bar/s/leaf",
+            "f:foo.bar/s/leaf.z",
+            "d:foo",
+            "f:foo/x",
+            "f:foo/x y",
+            "f:foo/x-y",
+            "f:foo/x.y",
+            "d:foo/s-t",
+            "f:foo/s-t/leaf",
+            "f:foo/s-t/leaf.z",
+            "d:foo/s.t",
+            "f:foo/s.t/leaf",
+            "f:foo/s.t/leaf.z",
+            "d:foo/s",
+            "f:foo/s/leaf",
+            "f:foo/s/leaf.z",
+        ];
+        let entry = |spec: &str| {
+            let (kind, path) = spec.split_once(':').unwrap();
+            let mut e = sample_entry(path);
+            if kind == "d" {
+                e.mode = 0o040_755;
+            }
+            e
+        };
+        // The input in reverse byte order of the spec, so the sort moves
+        // every pair it has to.
+        let mut input: Vec<FileListEntry> = RSYNC_ORDER.iter().map(|s| entry(s)).collect();
+        input.sort_by(|a, b| b.path.cmp(&a.path));
+        input.sort_by(flist_entry_cmp);
+        let got: Vec<String> = input
+            .iter()
+            .map(|e| {
+                let kind = if is_directory_mode(e.mode) { "d" } else { "f" };
+                format!("{kind}:{}", String::from_utf8_lossy(&e.path))
+            })
+            .collect();
+        assert_eq!(got, RSYNC_ORDER, "the sorted list must be rsync's order");
+        // The pair the per-component key got wrong, on its own.
+        let foo = entry("d:foo");
+        let foo_bar = entry("d:foo.bar");
+        assert_eq!(
+            flist_entry_cmp(&foo_bar, &foo),
+            std::cmp::Ordering::Less,
+            "the directory foo.bar sorts before the directory foo"
+        );
+        // Files keep the plain byte order: no trailing `/` on a file.
+        assert_eq!(
+            flist_entry_cmp(&entry("f:foo"), &entry("f:foo.bar")),
+            std::cmp::Ordering::Less
+        );
+    }
+
+    /// Step 1: one test per refused name shape.
+    #[test]
+    fn tree_entry_local_path_refuses_unsafe_names() {
+        let root = std::path::Path::new("/dest");
+        assert_eq!(
+            tree_entry_local_path(root, b""),
+            Err(TreePathError::EmptyName)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"/etc/x"),
+            Err(TreePathError::AbsoluteName)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"../x"),
+            Err(TreePathError::DotComponent)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a/../../b"),
+            Err(TreePathError::DotComponent)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a/./b"),
+            Err(TreePathError::DotComponent)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a//b"),
+            Err(TreePathError::EmptyComponent)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a/"),
+            Err(TreePathError::EmptyComponent)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a\0b"),
+            Err(TreePathError::NulByte)
+        );
+        let long = vec![b'a'; PATH_MAX_BYTES + 1];
+        assert_eq!(
+            tree_entry_local_path(root, &long),
+            Err(TreePathError::TooLong)
+        );
+        assert_eq!(
+            tree_entry_local_path(root, b"a/b/c.txt").unwrap(),
+            root.join("a/b/c.txt")
+        );
+    }
+
+    /// Independent review of B3a: the tree file output is written in
+    /// slices and nothing past the announced size is held, so memory does
+    /// not follow what a sender makes the delta build; a discarded sink
+    /// leaves no temporary file.
+    #[tokio::test]
+    async fn the_tree_file_sink_holds_one_slice_and_nothing_past_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = TreeFileSink::open(
+            Some(&dir.path().join("f")),
+            3 * TREE_WRITE_SLICE as u64,
+            None,
+        )
+        .await;
+        out.put(&vec![1u8; TREE_WRITE_SLICE]).await;
+        assert!(out.pending.is_empty(), "a full slice is written out");
+        out.put(&[2u8; 10]).await;
+        assert_eq!(out.pending.len(), 10);
+        let mut over = TreeFileSink::open(Some(&dir.path().join("g")), 4, None).await;
+        over.put(b"abc").await;
+        over.put(b"defgh").await;
+        over.put(b"more").await;
+        assert_eq!(over.produced, 12);
+        assert!(
+            over.pending.is_empty(),
+            "nothing is held past the announced size"
+        );
+        out.discard().await;
+        over.discard().await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// Independent review of B3a: a file over several slices lands whole
+    /// and its hash is the hash of what was written, across slice
+    /// boundaries.
+    #[tokio::test]
+    async fn a_file_over_several_slices_lands_whole_with_its_hash() {
+        use crate::aerorsync::native_driver::FileChecksumKind;
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("big");
+        let data: Vec<u8> = (0..TREE_WRITE_SLICE * 5 / 2)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut out = TreeFileSink::open(
+            Some(&local),
+            data.len() as u64,
+            Some(FileChecksumKind::Xxh128.streaming_hasher()),
+        )
+        .await;
+        for piece in data.chunks(70_001) {
+            out.put(piece).await;
+        }
+        let (writer, digest) = out.finish().await.expect("the file is written");
+        writer
+            .finalize(None, None, None, None, false)
+            .await
+            .expect("finalize");
+        assert_eq!(std::fs::read(&local).unwrap(), data);
+        let mut expected = FileChecksumKind::Xxh128.streaming_hasher();
+        expected.update(&data);
+        assert_eq!(digest, Some(expected.finish()));
+    }
+
+    /// Independent review of B3a: `.` is the download root, so only a
+    /// directory may be it; a `.` file, link or device stops the list.
+    #[tokio::test]
+    async fn a_dot_entry_must_be_a_directory() {
+        let o = opts();
+        for (mode, ok) in [(0o040_755, true), (0o100_644, false), (0o120_777, false)] {
+            let mut entry = sample_entry(".");
+            entry.mode = mode;
+            entry.size = 0;
+            if mode == 0o120_777 {
+                entry.symlink_target = Some(b"elsewhere".to_vec());
+            }
+            let mut payload = encode_file_list_entry(&entry, &o, &mut FileListCodecState::new());
+            payload.extend_from_slice(&encode_file_list_terminator(&o));
+            let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
+            let res = d
+                .receive_initial_tree_list(
+                    TreeListLimits::default(),
+                    &mut CollectingSink::default(),
+                )
+                .await;
+            match res {
+                Ok(_) => assert!(ok, "mode {mode:o} must be refused"),
+                Err(e) => {
+                    assert!(!ok, "mode {mode:o}: {e:?}");
+                    assert!(
+                        e.to_string()
+                            .contains("file-list entry . is not a directory"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Independent review of B3a: a list sent from `src/` opens with `.`,
+    /// the root itself, which maps to `dest_root` instead of stopping the
+    /// session; `.` inside a longer name is still refused.
+    #[test]
+    fn a_lone_dot_is_the_download_root() {
+        let root = std::path::Path::new("/dest");
+        assert_eq!(tree_entry_local_path(root, b".").unwrap(), root);
+        assert_eq!(
+            tree_entry_local_path(root, b"./a"),
+            Err(TreePathError::DotComponent)
+        );
+    }
+
+    /// Independent review of B3a: on Windows `\\`, a drive prefix and a
+    /// component of dots and spaces leave the root (a stream error), while
+    /// a stream `:`, a trailing `.` or space and the device names only
+    /// name another file (that entry fails alone). The predicates are the
+    /// same on every platform.
+    #[test]
+    fn windows_path_syntax_is_recognised() {
+        for name in [
+            &b"..\\..\\x"[..],
+            b"C:\\x",
+            b"c:x",
+            b"a\\b",
+            b"a/.. /b",
+            b"...",
+            b"d/ ",
+        ] {
+            assert!(is_windows_path_escape(name), "{name:?}");
+        }
+        // `a:stream` at the start names drive A:, an escape; the same
+        // stream inside a folder stays in the root.
+        assert!(is_windows_path_escape(b"a:stream"));
+        for name in [
+            &b"d/a:stream"[..],
+            b"12:30.log",
+            b"d/x.",
+            b"notes ",
+            b"aux.c",
+        ] {
+            assert!(!is_windows_path_escape(name), "{name:?}");
+        }
+        for name in [
+            &b"d/a:stream"[..],
+            b"12:30.log",
+            b"d/x.",
+            b"notes ",
+            b"NUL",
+            b"d/con.txt",
+            b"aux.c",
+            b"COM1",
+            b"com0",
+            b"lpt9.log",
+            b"aux .txt",
+            b"CONIN$",
+            b"conout$.log",
+            "COM\u{b9}".as_bytes(),
+            "lpt\u{b3}.txt".as_bytes(),
+        ] {
+            assert!(is_windows_unrepresentable(name), "{name:?}");
+        }
+        for name in [
+            &b"a/b"[..],
+            b"caf\xc3\xa9",
+            b".hidden",
+            b"console",
+            b"COM10",
+            b"nul2",
+            b"a.b/c",
+            b"CO",
+            "COM\u{b4}".as_bytes(),
+        ] {
+            assert!(!is_windows_unrepresentable(name), "{name:?}");
+        }
+        if cfg!(windows) {
+            assert_eq!(
+                tree_entry_local_path(std::path::Path::new("C:\\dest"), b"..\\x"),
+                Err(TreePathError::WindowsPathSyntax)
+            );
+        }
+    }
+
+    /// C3: an end-of-list I/O error accumulates in the state instead of
+    /// aborting the tree. Red with the old shape that returned Err.
+    #[tokio::test]
+    async fn segment_io_error_accumulates_without_aborting() {
+        let o = opts();
+        let mut payload =
+            encode_file_list_entry(&sample_entry("a.txt"), &o, &mut FileListCodecState::new());
+        payload.extend_from_slice(
+            &encode_file_list_terminator_with_io_error(&o, 2)
+                .expect("protocol 31 has a safe file list"),
+        );
+        let mut d = tree_driver(mux_frame(&payload), 0x80 | CF_INC_RECURSE).await;
+        let start = d
+            .receive_initial_tree_list(TreeListLimits::default(), &mut CollectingSink::default())
+            .await
+            .expect("an io_error terminator must not abort the tree");
+        assert_eq!(start.initial.entries.len(), 1);
+        assert_eq!(start.state.io_error, 2);
+    }
+
+    /// Independent review of B3a, chained targets: a `..` after a normal
+    /// component can climb out through another link of the same tree
+    /// (CVE-2024-12088's class), a leading `..` only climbs real parents.
+    #[cfg(unix)]
+    #[test]
+    fn a_tree_symlink_target_climbing_after_a_name_is_refused() {
+        let link = Path::new("d/x");
+        assert!(tree_symlink_target_is_safe(link, "y"));
+        assert!(tree_symlink_target_is_safe(link, "../y"));
+        assert!(tree_symlink_target_is_safe(Path::new("a/b/x"), "../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "up/../y"));
+        assert!(!tree_symlink_target_is_safe(link, "../d/up/../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "../../y"));
+        assert!(!tree_symlink_target_is_safe(link, "/etc/passwd"));
+    }
+
+    /// Independent review of B3a, a second download into the same tree:
+    /// an existing link with the same target is this entry, one with
+    /// another target or a file is replaced without being followed, and a
+    /// directory is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tree_symlink_replaces_an_existing_link_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let local = dir.path().join("l");
+        std::os::unix::fs::symlink("t", &local).unwrap();
+        assert_eq!(
+            place_tree_symlink("t", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("t"));
+        std::fs::remove_file(&local).unwrap();
+        std::os::unix::fs::symlink(&victim, &local).unwrap();
+        assert_eq!(
+            place_tree_symlink("u", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("u"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        std::fs::remove_file(&local).unwrap();
+        std::fs::write(&local, b"old").unwrap();
+        assert_eq!(
+            place_tree_symlink("v", &local).await,
+            EntryResult::Committed
+        );
+        assert_eq!(std::fs::read_link(&local).unwrap(), Path::new("v"));
+        std::fs::remove_file(&local).unwrap();
+        std::fs::create_dir(&local).unwrap();
+        assert_eq!(
+            place_tree_symlink("w", &local).await,
+            EntryResult::Failed(EntryFailure::LocalIo)
+        );
+        assert!(std::fs::symlink_metadata(&local).unwrap().is_dir());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("l")]);
+        // A name near NAME_MAX with nothing there is made in place: a
+        // temporary name would not fit.
+        let long = dir.path().join("n".repeat(250));
+        assert_eq!(place_tree_symlink("t", &long).await, EntryResult::Committed);
+        assert_eq!(std::fs::read_link(&long).unwrap(), Path::new("t"));
+    }
+
+    /// Independent review of B3a: only the parents must be real
+    /// directories; the entry's own name may already be a link (it is
+    /// replaced, never followed).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_parents_must_be_real_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::os::unix::fs::symlink("d", root.join("s")).unwrap();
+        assert!(ensure_no_symlink_parents(root, &root.join("s"))
+            .await
+            .is_ok());
+        assert!(ensure_no_symlink_parents(root, &root.join("d/x"))
+            .await
+            .is_ok());
+        assert!(ensure_no_symlink_parents(root, &root.join("s/x"))
+            .await
+            .is_err());
+    }
+
+    /// Independent review of B3a: the basis is never read through a link,
+    /// so a file outside the root is never signed for the peer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_basis_is_never_read_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, b"secret").unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("f"), b"basis").unwrap();
+        let read = |local: std::path::PathBuf| async move {
+            use tokio::io::AsyncReadExt;
+            let (mut file, len) = open_tree_basis(root, &local).await?.unwrap();
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(len, bytes.len() as u64);
+            Ok::<_, AerorsyncError>(bytes)
+        };
+        assert_eq!(read(root.join("f")).await.unwrap(), b"basis");
+        std::os::unix::fs::symlink(&secret, root.join("l")).unwrap();
+        assert!(open_tree_basis(root, &root.join("l"))
+            .await
+            .unwrap()
+            .is_none());
+        std::os::unix::fs::symlink(outside.path(), root.join("p")).unwrap();
+        assert!(open_tree_basis(root, &root.join("p/secret")).await.is_err());
+        assert!(open_tree_basis(root, &root.join("missing"))
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// Independent review of B3a: a FIFO where the basis would be must not
+    /// block the download waiting for a writer; it is no basis.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_basis_never_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("q");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let opened = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            open_tree_basis(dir.path(), &fifo),
+        )
+        .await;
+        let Ok(opened) = opened else {
+            // The blocked open holds a runtime thread the runtime waits
+            // for on drop: a writer releases it, so this fails instead of
+            // hanging.
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            panic!("opening a FIFO basis must not wait for a writer");
+        };
+        assert!(opened.unwrap().is_none());
+    }
+
+    /// Lane 3 wrapper: an SSH transport whose stream runs `act` once, right
+    /// after the first write of at least [`LIVE_SIGNED_REQUEST_BYTES`]: in a
+    /// tree download that is the request carrying a basis's signatures (one
+    /// request is one data frame, one write). `signed` counts those writes.
+    #[cfg(ci_lane3)]
+    struct ActAfterSignedRequest<T> {
+        inner: T,
+        act: LiveAct,
+        signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(ci_lane3)]
+    const LIVE_SIGNED_REQUEST_BYTES: usize = 2048;
+
+    /// The one-shot action both lane 3 wrappers share: taken by the first
+    /// signed request, so it runs once.
+    #[cfg(ci_lane3)]
+    type LiveAct = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    #[cfg(ci_lane3)]
+    struct ActAfterSignedRequestStream<S> {
+        inner: S,
+        act: LiveAct,
+        signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(ci_lane3)]
+    #[async_trait::async_trait]
+    impl<S: crate::aerorsync::transport::RawByteStream> crate::aerorsync::transport::RawByteStream
+        for ActAfterSignedRequestStream<S>
+    {
+        async fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, AerorsyncError> {
+            self.inner.read_bytes(max).await
+        }
+        async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), AerorsyncError> {
+            self.inner.write_bytes(bytes).await?;
+            if bytes.len() >= LIVE_SIGNED_REQUEST_BYTES {
+                self.signed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let act = self.act.lock().unwrap().take();
+                if let Some(act) = act {
+                    act();
+                }
+            }
+            Ok(())
+        }
+        async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
+            self.inner.shutdown().await
+        }
+    }
+
+    #[cfg(ci_lane3)]
+    #[async_trait::async_trait]
+    impl<T: crate::aerorsync::transport::RemoteShellTransport>
+        crate::aerorsync::transport::RemoteShellTransport for ActAfterSignedRequest<T>
+    {
+        type Stream = T::Stream;
+        async fn probe(
+            &self,
+        ) -> Result<crate::aerorsync::transport::TransportProbe, AerorsyncError> {
+            self.inner.probe().await
+        }
+        async fn exec(
+            &self,
+            request: crate::aerorsync::transport::RemoteExecRequest,
+        ) -> Result<crate::aerorsync::transport::RemoteCommandOutput, AerorsyncError> {
+            self.inner.exec(request).await
+        }
+        async fn open_stream(
+            &self,
+            request: crate::aerorsync::transport::RemoteExecRequest,
+        ) -> Result<Self::Stream, AerorsyncError> {
+            self.inner.open_stream(request).await
+        }
+        async fn cancel(&self) -> Result<(), AerorsyncError> {
+            self.inner.cancel().await
+        }
+    }
+
+    #[cfg(ci_lane3)]
+    #[async_trait::async_trait]
+    impl<T: RawRemoteShellTransport> RawRemoteShellTransport for ActAfterSignedRequest<T> {
+        type RawStream = ActAfterSignedRequestStream<T::RawStream>;
+        async fn open_raw_stream(
+            &self,
+            request: crate::aerorsync::transport::RemoteExecRequest,
+        ) -> Result<Self::RawStream, AerorsyncError> {
+            Ok(ActAfterSignedRequestStream {
+                inner: self.inner.open_raw_stream(request).await?,
+                act: self.act.clone(),
+                signed: self.signed.clone(),
+            })
+        }
+    }
+
+    /// Lane 3, independent review of B3a: a tree download from stock rsync
+    /// (3.2.7 in CI; `--server --sender`, the product argv, zstd negotiated),
+    /// into a destination that already holds an older copy of one file.
+    /// That basis is changed in place right after its signed request goes
+    /// out, so the blocks the sender copies are not the ones that were
+    /// signed: the entry is redone at once with full-length sums and lands
+    /// with the sender's content, which only a working redo can produce
+    /// (without it the entry fails as `BasisChanged`). The first live run
+    /// of `drive_download_tree` against stock rsync.
+    #[cfg(ci_lane3)]
+    #[tokio::test]
+    async fn tree_download_live_lane_3_real_rsync_redoes_a_changed_basis() {
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        use crate::aerorsync::events::CollectingSink;
+        use crate::aerorsync::ssh_transport::{
+            SshHostKeyPolicy, SshRemoteShellTransport, SshTransportConfig,
+        };
+        use crate::aerorsync::transport::RemoteExecRequest;
+        use std::io::{Seek, Write};
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            eprintln!("lane 3 Docker harness not reachable on 127.0.0.1:2224: skipping");
+            return;
+        }
+        let key_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/aerorsync/capture/keys/id_ed25519");
+        assert!(key_path.exists(), "ssh key not found at {key_path:?}");
+        // The harness bind-mounts capture/workspace at /workspace; a local
+        // container started from another checkout is reached through
+        // AERORSYNC_LANE3_WORKSPACE.
+        let workspace = std::env::var("AERORSYNC_LANE3_WORKSPACE")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/aerorsync/capture/workspace")
+            });
+        let name = format!(
+            "lane3-tree-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let remote = workspace.join(&name);
+        let pseudo = |seed: u64, len: usize| -> Vec<u8> {
+            let mut x = seed | 1;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 24) as u8
+                })
+                .collect()
+        };
+        let a = pseudo(0xA11CE, 100 * 1024);
+        let b = pseudo(0xB0B, 600 * 1024);
+        std::fs::create_dir_all(remote.join("sub")).unwrap();
+        std::fs::write(remote.join("a.bin"), &a).unwrap();
+        std::fs::write(remote.join("sub/b.bin"), &b).unwrap();
+
+        // The local basis: the sender's b with one region changed, so the
+        // delta copies most blocks.
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dest.path().join("sub")).unwrap();
+        let local_b = dest.path().join("sub/b.bin");
+        let mut basis = b.clone();
+        basis[300 * 1024..308 * 1024].fill(0x5A);
+        std::fs::write(&local_b, &basis).unwrap();
+        let changed_at = local_b.clone();
+        let act: Box<dyn FnOnce() + Send> = Box::new(move || {
+            // In place, same length: the first 64 KiB, all signed blocks
+            // the sender will copy, now hold other bytes.
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&changed_at)
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&vec![0xC3; 64 * 1024]).unwrap();
+        });
+
+        let ssh_config = SshTransportConfig {
+            host: "127.0.0.1".into(),
+            port: 2224,
+            username: "testuser".into(),
+            private_key_path: key_path,
+            connect_timeout_ms: 10_000,
+            io_timeout_ms: 30_000,
+            worker_idle_poll_ms: 250,
+            max_frame_size: 1 << 20,
+            host_key_policy: SshHostKeyPolicy::AcceptAny,
+            probe_request: RemoteExecRequest {
+                program: "rsync".into(),
+                args: vec!["--version".into()],
+                environment: Vec::new(),
+            },
+            auth_password: None,
+            auth_agent: false,
+            pinned_private_key: None,
+            pinned_password: false,
+        };
+        let transport = ActAfterSignedRequest {
+            inner: SshRemoteShellTransport::new(ssh_config),
+            act: std::sync::Arc::new(std::sync::Mutex::new(Some(act))),
+            signed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let act_slot = transport.act.clone();
+        let signed = transport.signed.clone();
+        let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
+        d.open_raw_stream_internal(&RemoteCommandSpec::download(format!("/workspace/{name}/")))
+            .await
+            .expect("the server exec opens");
+        d.perform_preamble_exchange(31, "xxh128 xxh3 xxh64 md5 md4", "zstd zlibx none")
+            .await
+            .expect("real rsync accepts the preamble");
+        let mut sink = CollectingSink::default();
+        let outcome = d
+            .drive_download_tree(
+                dest.path(),
+                TreeDownloadOptions::default(),
+                &CurrentDeltaSyncBridge,
+                &mut sink,
+            )
+            .await;
+        let _ = std::fs::remove_dir_all(&remote);
+        let outcome = outcome.expect("the tree download completes against real rsync");
+        assert!(
+            act_slot.lock().unwrap().is_none(),
+            "the basis was changed while its request was out"
+        );
+        for (ndx, result) in &outcome.results {
+            assert_eq!(*result, EntryResult::Committed, "entry {ndx}");
+        }
+        assert_eq!(std::fs::read(dest.path().join("a.bin")).unwrap(), a);
+        assert_eq!(
+            signed.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "b is requested with signatures twice: the request and its redo"
+        );
+        assert_eq!(
+            std::fs::read(&local_b).unwrap(),
+            b,
+            "b lands through its redo"
+        );
+    }
+
+    /// Independent review of B3a: the strong-sum length follows rsync's
+    /// formula. The expected values come from generator.c:726-737 compiled
+    /// as C (protocol 31, csum_length = SHORT_SUM_LENGTH), not from this
+    /// port.
+    #[test]
+    fn the_strong_sum_length_is_rsyncs() {
+        let rsync: [(u64, u64, i32); 16] = [
+            (1, 512, 2),
+            (24, 700, 2),
+            (4096, 8192, 2),
+            (2_109_497, 512, 2),
+            (1 << 30, 512, 4),
+            (1 << 30, 8192, 4),
+            (1 << 30, 131_072, 3),
+            (5 << 30, 700, 5),
+            (5 << 30, 8192, 4),
+            (1 << 40, 512, 7),
+            (1 << 40, 8192, 6),
+            (1 << 40, 131_072, 6),
+            (1 << 50, 8192, 9),
+            (1 << 50, 131_072, 8),
+            (i64::MAX as u64, 512, 12),
+            (i64::MAX as u64, 131_072, 11),
+        ];
+        for (len, blength, s2) in rsync {
+            assert_eq!(
+                tree_s2length(len, blength),
+                s2,
+                "len {len} blength {blength}"
+            );
+        }
+    }
+
+    /// Independent review of B3a: the basis is signed exactly as the
+    /// whole file was before (the adapter's signatures, the strong sum of
+    /// each block truncated to s2length) through a buffer larger than a
+    /// block, its head matches, and every block reads back from the signed
+    /// descriptor as it was.
+    #[tokio::test]
+    async fn the_basis_is_signed_like_the_whole_file() {
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        // More than one 1 MiB read buffer, at the production block size.
+        let s2 = check_basis_signing(&CurrentDeltaSyncBridge, 2 * 1024 * 1024 + 12_345).await;
+        assert_eq!(s2, 2);
+        // 4 MiB in 64-byte blocks: rsync's formula gives 3 bytes here
+        // (10 + 2 * 22 - 6 = 48, (48 + 1 - 32 + 7) / 8), so a request that
+        // sent a fixed 2 is caught.
+        let s2 = check_basis_signing(&FixedBlocks(64), 4 * 1024 * 1024).await;
+        assert_eq!(s2, 3);
+    }
+
+    /// The production adapter with a fixed block size.
+    struct FixedBlocks(usize);
+
+    impl crate::aerorsync::engine_adapter::DeltaEngineAdapter for FixedBlocks {
+        fn compute_block_size(&self, _file_size: u64) -> usize {
+            self.0
+        }
+        fn build_signatures(
+            &self,
+            destination_data: &[u8],
+            block_size: usize,
+        ) -> Vec<crate::aerorsync::engine_adapter::EngineSignatureBlock> {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge
+                .build_signatures(destination_data, block_size)
+        }
+        fn compute_delta(
+            &self,
+            source_data: &[u8],
+            destination_signatures: &[crate::aerorsync::engine_adapter::EngineSignatureBlock],
+            block_size: usize,
+        ) -> crate::aerorsync::engine_adapter::EngineDeltaPlan {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge.compute_delta(
+                source_data,
+                destination_signatures,
+                block_size,
+            )
+        }
+        fn apply_delta(
+            &self,
+            destination_data: &[u8],
+            ops: &[EngineDeltaOp],
+            block_size: usize,
+        ) -> Result<Vec<u8>, String> {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge.apply_delta(
+                destination_data,
+                ops,
+                block_size,
+            )
+        }
+    }
+
+    /// Sign a `len`-byte basis through `adapter` and compare every request
+    /// field with the whole-file construction; returns the s2length sent.
+    async fn check_basis_signing(
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        len: usize,
+    ) -> i32 {
+        let d = tree_driver(Vec::new(), 0x80 | CF_INC_RECURSE).await;
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+        let local = dir.path().join("f");
+        std::fs::write(&local, &data).unwrap();
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let BasisSignature {
+            mut source,
+            block_size,
+            head,
+            blocks,
+            strong: full,
+            strong_len,
+        } = d
+            .sign_tree_basis(file, data.len() as u64, &local, adapter, false)
+            .await
+            .unwrap()
+            .expect("the basis is signed");
+        assert_eq!(block_size, adapter.compute_block_size(data.len() as u64));
+        let expected = adapter.build_signatures(&data, block_size);
+        let s2 = tree_s2length(data.len() as u64, block_size as u64);
+        assert_eq!(head.count as usize, expected.len());
+        assert_eq!(head.block_length as usize, block_size);
+        assert_eq!(head.checksum_length, s2);
+        assert_eq!(head.remainder_length as usize, data.len() % block_size);
+        assert_eq!(blocks.len(), expected.len());
+        let strong_of = d.block_strong_fn();
+        for (i, (sig, got)) in expected.iter().zip(&blocks).enumerate() {
+            let slice = &data[i * block_size..((i + 1) * block_size).min(data.len())];
+            let strong = d.wire_block_strong(slice, d.block_strong_algo());
+            assert_eq!(got.rolling, sig.rolling, "rolling of block {i}");
+            assert_eq!(got.strong, strong[..s2 as usize], "strong of block {i}");
+            assert_eq!(strong_of(slice), strong, "the borrow-free sum of block {i}");
+            assert_eq!(
+                full[i * strong_len..(i + 1) * strong_len],
+                strong,
+                "the full sum kept for block {i}"
+            );
+            assert_eq!(
+                source
+                    .read_block(i as u32, block_size as u32)
+                    .await
+                    .unwrap(),
+                slice,
+                "block {i} read back"
+            );
+        }
+        assert_eq!(source.len(), data.len() as u64);
+        s2
+    }
+
+    /// Independent review of B3a: a cancel stops the signing of the basis,
+    /// as an error, not as a file requested without a basis.
+    #[tokio::test]
+    async fn a_cancel_stops_the_basis_signing() {
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        let d = tree_driver(Vec::new(), 0x80 | CF_INC_RECURSE).await;
+        d.cancel_handle().cancel();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, vec![1u8; 20_000]).unwrap();
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let err = d
+            .sign_tree_basis(file, 20_000, &local, &CurrentDeltaSyncBridge, false)
+            .await
+            .err()
+            .expect("a cancel is an error");
+        assert_eq!(err.kind, AerorsyncErrorKind::Cancelled);
+    }
+
+    /// Independent review of B3a: a copied block that no longer matches
+    /// the sum sent for it, or that the basis no longer gives back whole,
+    /// marks the basis changed and fails the file (its length still
+    /// counted, its temporary dropped); a block that matches is written.
+    #[tokio::test]
+    async fn a_copied_block_unlike_its_signed_sum_fails_the_file() {
+        use crate::aerorsync::real_wire::DeltaOp;
+        let strong_of = |b: &[u8]| xxhash_rust::xxh3::xxh3_128(b).to_le_bytes().to_vec();
+        // A block whose sum shares its first two bytes with the signed
+        // block's (what a two-byte s2length puts on the wire) and differs
+        // after them: only the full sum tells the two apart.
+        let signed_block = vec![7u8; 100];
+        let short = strong_of(&signed_block)[..2].to_vec();
+        let collision = (0u32..)
+            .map(|i| {
+                let mut b = signed_block.clone();
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                b
+            })
+            .find(|b| *b != signed_block && strong_of(b)[..2] == short[..])
+            .expect("a two-byte collision exists");
+        for (on_disk, signed_from, claimed, lands) in [
+            (vec![7u8; 100], vec![7u8; 100], 100u64, true),
+            (vec![8u8; 100], vec![7u8; 100], 100, false),
+            (vec![7u8; 60], vec![7u8; 100], 100, false),
+            (collision, signed_block.clone(), 100, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let basis_path = dir.path().join("basis");
+            std::fs::write(&basis_path, &on_disk).unwrap();
+            let file = tokio::fs::File::open(&basis_path).await.unwrap();
+            let mut basis = SignedBasis {
+                source: Some(FileBaseline::from_file(file, claimed, basis_path.clone())),
+                block_size: 100,
+                count: 1,
+                strong: strong_of(&signed_from),
+                strong_len: 16,
+                changed: false,
+            };
+            let local = dir.path().join("out");
+            let mut out = TreeFileSink::open(Some(&local), 100, None).await;
+            let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
+            receive
+                .push(DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                })
+                .unwrap();
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                .await
+                .expect("the stream goes on");
+            assert_eq!(out.produced, 100);
+            assert_eq!(basis.changed, !lands);
+            let finished = out.finish().await;
+            assert_eq!(finished.is_some(), lands);
+            if let Some((writer, _)) = finished {
+                writer
+                    .finalize(None, None, None, None, false)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&local).unwrap(), on_disk);
+            } else {
+                let names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(names, ["basis"], "no temporary is left");
+            }
+        }
+        // A read error that is not a short read (a directory under the
+        // descriptor answers EISDIR) fails the file without marking the
+        // basis changed: it is a local I/O error, not a change to redo.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let held = dir.path().join("held");
+            std::fs::create_dir(&held).unwrap();
+            let file = tokio::fs::File::open(&held).await.unwrap();
+            let mut basis = SignedBasis {
+                source: Some(FileBaseline::from_file(file, 100, held.clone())),
+                block_size: 100,
+                count: 1,
+                strong: strong_of(&[7u8; 100]),
+                strong_len: 16,
+                changed: false,
+            };
+            let local = dir.path().join("out");
+            let mut out = TreeFileSink::open(Some(&local), 100, None).await;
+            let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
+            receive
+                .push(DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                })
+                .unwrap();
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                .await
+                .expect("the stream goes on");
+            assert_eq!(out.produced, 100);
+            assert!(!basis.changed, "a read error is not a changed basis");
+            assert!(out.finish().await.is_none(), "nothing is published");
+            assert!(!local.exists());
+        }
+    }
+
+    /// Independent review of B3a: the writer gets the resolved ACL
+    /// literals, never the wire's table references.
+    #[test]
+    fn the_writer_gets_the_resolved_acls() {
+        use crate::aerorsync::real_wire::{AclWireEntry, RsyncAcl};
+        let access = RsyncAcl {
+            user_obj: Some(7),
+            ..RsyncAcl::empty()
+        };
+        let default = RsyncAcl {
+            other_obj: Some(5),
+            ..RsyncAcl::empty()
+        };
+        let resolved = ResolvedMetadata {
+            acl_access: Some(access.clone()),
+            acl_default: Some(default.clone()),
+            xattrs: None,
+        };
+        let acls = writer_acls(&resolved, true).expect("acls");
+        assert_eq!(acls.access, AclWireEntry::Literal(access));
+        assert_eq!(acls.default, Some(AclWireEntry::Literal(default)));
+        assert!(writer_acls(&resolved, false).is_none());
+        assert!(writer_acls(&ResolvedMetadata::default(), true).is_none());
+    }
+
+    /// A pending directory for `path` as the walk prepares one: its
+    /// identity read from the directory there now.
+    #[cfg(unix)]
+    fn pending_dir_at(ndx: i32, path: &Path, mode: u32, mtime: i64) -> PendingDir {
+        let md = std::fs::symlink_metadata(path).unwrap();
+        PendingDir {
+            ndx,
+            path: path.to_path_buf(),
+            mode,
+            mtime,
+            mtime_nsec: None,
+            follow: false,
+            identity: identity_of(&md),
+        }
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1833-1837):
+    /// a cancel drops the walk's future, so nothing after it runs: the
+    /// widened directories get their own modes back from the guard's drop,
+    /// deepest first. A directory the deferred pass released (its final
+    /// mode is set) keeps the mode it has, and a directory replaced in
+    /// between is not touched.
+    #[cfg(unix)]
+    #[test]
+    fn widened_directories_get_their_mode_back_when_the_walk_is_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let widened = |p: &Path, m: u32| {
+            let md = std::fs::symlink_metadata(p).unwrap();
+            WidenedDir {
+                path: p.to_path_buf(),
+                follow: false,
+                identity: identity_of(&md),
+                mode: m,
+            }
+        };
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("p");
+        let child = parent.join("c");
+        std::fs::create_dir_all(&child).unwrap();
+        // The parent's own mode has no search bit: restored first, the
+        // child could no longer be reached.
+        let mut guard = WidenedDirs::default();
+        guard.dirs.push(widened(&parent, 0o600));
+        guard.dirs.push(widened(&child, 0o555));
+        drop(guard);
+        assert_eq!(mode(&parent), 0o600);
+        set(&parent, 0o755);
+        assert_eq!(mode(&child), 0o555);
+
+        set(&child, 0o755);
+        let mut guard = WidenedDirs::default();
+        guard.dirs.push(widened(&parent, 0o600));
+        let released = widened(&child, 0o555);
+        let identity = released.identity;
+        guard.dirs.push(released);
+        guard.release(&identity);
+        drop(guard);
+        assert_eq!(mode(&parent), 0o600, "the others still are");
+        set(&parent, 0o755);
+        assert_eq!(mode(&child), 0o755, "a released directory is not restored");
+
+        let mut guard = WidenedDirs::default();
+        guard.dirs.push(widened(&child, 0o555));
+        let moved = parent.join("moved");
+        std::fs::rename(&child, &moved).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        set(&child, 0o755);
+        drop(guard);
+        assert_eq!(mode(&child), 0o755, "the replacement is not touched");
+        assert_eq!(
+            mode(&moved),
+            0o755,
+            "nor is the moved one, which the path no longer names"
+        );
+    }
+
+    fn no_dir_metadata() -> DirMetadata {
+        DirMetadata {
+            access_acl: None,
+            default_acl: None,
+            xattrs: None,
+            fail_on_metadata_loss: false,
+        }
+    }
+
+    /// Wait up to five seconds for `done`, checked every 10 ms.
+    #[cfg(unix)]
+    async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        done()
+    }
+
+    /// Independent review of round 8 (x8, c3): the guard existed only once
+    /// the walk had the preparation's result, so a cancel while the
+    /// blocking task was out, or a task that failed, left the directory at
+    /// its working mode. The guard is armed in the task before the first
+    /// change and travels with its result: a result nobody waits for is
+    /// dropped when the task ends, and restores. An existing directory gets
+    /// its own mode back, one this download made gets the entry's mode.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_abandoned_or_failed_preparation_restores_the_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        for (name, existed, entry_mode, own, want, panics) in [
+            ("existing", true, 0o040555, 0o555, 0o555, false),
+            ("made", false, 0o040500, 0o755, 0o500, false),
+            ("failed", true, 0o040555, 0o555, 0o555, true),
+        ] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(own)).unwrap();
+            let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            on_prepare(&dir, move |stage| {
+                if stage == PrepareStage::AfterWiden {
+                    let _ = reached_tx.send(());
+                    let _ = go_rx.recv();
+                    assert!(!panics, "the preparation fails after the widening");
+                }
+            });
+            let path = dir.clone();
+            let task = tokio::spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    prepare_tree_dir(
+                        path,
+                        false,
+                        existed,
+                        0,
+                        entry_mode,
+                        1_000_000,
+                        None,
+                        no_dir_metadata(),
+                    )
+                })
+                .await
+            });
+            tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                mode(&dir),
+                (entry_mode & 0o777) | 0o700,
+                "{name}: widened while out"
+            );
+            if panics {
+                go_tx.send(()).unwrap();
+                let joined = task.await.unwrap();
+                assert!(joined.is_err_and(|e| e.is_panic()), "{name}");
+            } else {
+                task.abort();
+                assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+                go_tx.send(()).unwrap();
+            }
+            assert!(
+                eventually(|| mode(&dir) == want).await,
+                "{name}: mode {:o}, not {want:o}",
+                mode(&dir)
+            );
+        }
+    }
+
+    /// Independent review of round 8 (x7): the directory is opened before
+    /// anything of it changes, and everything goes through that handle. A
+    /// link put at the path before the first open fails the entry, and
+    /// what the link points to keeps its mode and time.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_put_before_the_first_open_is_never_changed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d");
+        let other = root.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let before = std::fs::metadata(&other).unwrap();
+        let (at, to) = (dir.clone(), other.clone());
+        on_prepare(&dir, move |stage| {
+            if stage == PrepareStage::BeforeOpen {
+                std::fs::remove_dir(&at).unwrap();
+                std::os::unix::fs::symlink(&to, &at).unwrap();
+            }
+        });
+        let prepared = prepare_tree_dir(
+            dir,
+            false,
+            false,
+            0,
+            0o040500,
+            1_000_000,
+            None,
+            no_dir_metadata(),
+        );
+        assert_eq!(prepared.result, EntryResult::Failed(EntryFailure::LocalIo));
+        assert!(prepared.pending.is_none());
+        drop(prepared);
+        let after = std::fs::metadata(&other).unwrap();
+        assert_eq!(after.permissions().mode() & 0o7777, 0o555);
+        assert_eq!(after.mtime(), before.mtime());
+        assert_eq!(
+            after.ctime(),
+            before.ctime(),
+            "not even a mode set to the same value"
+        );
+    }
+
+    /// Independent review of B3a: directory modes are applied after the
+    /// children, deepest first. The parent here loses its search bit, so
+    /// its child can be reached only if the child is set first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn directory_modes_are_applied_last_and_deepest_first() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("p");
+        let child = parent.join("c");
+        std::fs::create_dir_all(&child).unwrap();
+        let pending = vec![
+            pending_dir_at(1, &parent, 0o040600, 1_000_000),
+            pending_dir_at(2, &child, 0o040500, 2_000_000),
+        ];
+        let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
+        apply_pending_dirs(pending, WidenedDirs::default(), &mut results)
+            .await
+            .unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let mtime = |p: &Path| {
+            std::fs::metadata(p)
+                .unwrap()
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        assert_eq!(results[0].1, EntryResult::Committed);
+        assert_eq!(results[1].1, EntryResult::Committed);
+        assert_eq!(mode(&parent), 0o600);
+        assert_eq!(mtime(&parent), 1_000_000);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode(&child), 0o500);
+        assert_eq!(mtime(&child), 2_000_000);
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
