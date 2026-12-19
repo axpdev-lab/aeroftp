@@ -80,6 +80,13 @@ pub(crate) const TEMP_SUFFIX: &str = ".aerotmp";
 /// same path do not contend on the same `.aerotmp` filename.
 static TEMP_SUFFIX_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Names [`StreamingAtomicWriter::create_exclusive`] tries before it gives
+/// up. Each name is new (the counter moves), so a clash means a file was
+/// already there under a name this process had not used yet: a few tries
+/// cover that, and a destination that refuses every one is not retried
+/// for ever.
+const EXCLUSIVE_TEMP_ATTEMPTS: usize = 8;
+
 /// Open the temporary at `temp` for this writer, claimed, and empty it.
 ///
 /// AeroFTP's other download writers use the same `<target>.aerotmp` and
@@ -822,6 +829,51 @@ impl StreamingAtomicWriter {
             target: target.to_path_buf(),
             temp,
             file,
+            bytes_written: 0,
+            committed: false,
+        })
+    }
+
+    /// Open a temporary of `target` that this writer creates itself, for a
+    /// caller whose peer chooses the final names of many files in one
+    /// folder (the tree download). [`StreamingAtomicWriter::new`] takes
+    /// `<target>.aerotmp` and reuses a file already there as a stale
+    /// temporary; in a tree that name can be another entry of the same
+    /// download, or a file of the user's, and reusing it empties it. Here
+    /// the name carries the process id, a counter and the clock
+    /// ([`temp_path_for`]) and is created with `create_new`, so a file
+    /// already at the name is never opened: the next name is tried, at
+    /// most [`EXCLUSIVE_TEMP_ATTEMPTS`] times. `create_new` also refuses a
+    /// link at the name (`O_EXCL` does not follow one), so nothing is
+    /// written through it. No lock is taken: no other writer can hold a
+    /// file this one has just created.
+    pub async fn create_exclusive(target: &Path) -> io::Result<Self> {
+        let owned = target.to_path_buf();
+        let (temp, file) = tokio::task::spawn_blocking(move || {
+            let mut last = None;
+            for _ in 0..EXCLUSIVE_TEMP_ATTEMPTS {
+                let temp = temp_path_for(&owned);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp)
+                {
+                    Ok(file) => return Ok((temp, file)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        Ok(Self {
+            target: target.to_path_buf(),
+            temp,
+            file: ClaimedFile {
+                file: Some(tokio::fs::File::from_std(file)),
+                locked: false,
+            },
             bytes_written: 0,
             committed: false,
         })

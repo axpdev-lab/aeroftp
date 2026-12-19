@@ -60,6 +60,13 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
+# Without this block the job token gets the repository's default
+# permissions, and the token `actions/checkout` persists in the local git
+# config is readable by every later step, including the code under test.
+# Read access to the contents is all any step here needs.
+permissions:
+  contents: read
+
 jobs:
   # ------------------------------------------------------------------
   # check: full verification block. Runs on every event the paths

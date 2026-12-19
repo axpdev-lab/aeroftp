@@ -3410,7 +3410,11 @@ mod b3_1_coverage {
                 "repeated={repeated}: every record decoded once, never again at a later frame"
             );
             assert_eq!(start.uid_names.names.len(), MAX_SESSION_ID_NAMES);
-            let expected_name = if repeated { 1000 } else { MAX_SESSION_ID_NAMES as i64 };
+            let expected_name = if repeated {
+                1000
+            } else {
+                MAX_SESSION_ID_NAMES as i64
+            };
             assert_eq!(start.state.tables.uid_name(expected_name), Some("u"));
         }
     }
@@ -4951,12 +4955,19 @@ mod b3_2_reactive {
         /// [`list_bytes`] with the xattr field in every entry when
         /// `xattrs`, as a session that negotiated `-X` sends it.
         fn list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
+            list_bytes_meta(entries, xattrs, false)
+        }
+
+        /// [`list_bytes_with`] with the ACL fields too when `acls`, as a
+        /// session that negotiated `-A` sends them.
+        fn list_bytes_meta(entries: &[FileListEntry], xattrs: bool, acls: bool) -> Vec<u8> {
             // options(true, true) is the Capture profile's build_flist_options
             // (native_driver.rs:2551-2574 under remote_command.rs:95-104):
             // uid/gid/links/devices on, acls/xattrs off, varint flags (the
             // preamble sets CF_VARINT_FLIST_FLAGS), xxh128 csum_len 16.
             let mut opts = options(true, true);
             opts.preserve_xattrs = xattrs;
+            opts.preserve_acls = acls;
             let mut codec = FileListCodecState::new();
             let mut out = Vec::new();
             for e in entries {
@@ -4975,7 +4986,13 @@ mod b3_2_reactive {
 
         /// [`noinc_list_bytes`] for a session that negotiated `-X`.
         fn noinc_list_bytes_with(entries: &[FileListEntry], xattrs: bool) -> Vec<u8> {
-            let mut out = list_bytes_with(entries, xattrs);
+            noinc_list_bytes_meta(entries, xattrs, false)
+        }
+
+        /// [`noinc_list_bytes`] for a session that negotiated `-X` and `-A`
+        /// as given.
+        fn noinc_list_bytes_meta(entries: &[FileListEntry], xattrs: bool, acls: bool) -> Vec<u8> {
+            let mut out = list_bytes_meta(entries, xattrs, acls);
             out.extend_from_slice(
                 &encode_id_list(&IdNameList::default(), false).expect("empty list encodes"),
             );
@@ -5291,6 +5308,648 @@ mod b3_2_reactive {
                     "split={split}"
                 );
             }
+        }
+
+        /// Paths of `entries` with the ndx a noinc walk gives them: the
+        /// list sorted with rsync's `f_name_cmp`.
+        fn noinc_ndx(entries: &[FileListEntry]) -> std::collections::HashMap<Vec<u8>, i32> {
+            use crate::aerorsync::tree_driver::f_name_cmp;
+            let is_dir = |e: &FileListEntry| e.mode & 0o170000 == 0o040000;
+            let mut sorted: Vec<&FileListEntry> = entries.iter().collect();
+            sorted.sort_by(|a, b| f_name_cmp(&a.path, is_dir(a), &b.path, is_dir(b)));
+            sorted
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.path.clone(), i as i32))
+                .collect()
+        }
+
+        /// `e` with its own `mtime`, sent in full: `XMIT_SAME_TIME` would
+        /// claim the previous entry's time.
+        fn timed(mut e: FileListEntry, mtime: i64) -> FileListEntry {
+            e.mtime = mtime;
+            e.flags &= !XMIT_SAME_TIME;
+            e
+        }
+
+        fn symlink_entry(path: &str, target: &str) -> FileListEntry {
+            let mut e = file_entry(path, b"");
+            e.mode = 0o120777;
+            e.checksum = Vec::new();
+            e.size = target.len() as i64;
+            e.symlink_target = Some(target.as_bytes().to_vec());
+            e
+        }
+
+        /// The events of a noinc walk over `entries`: every directory is
+        /// echoed, every regular file `answered` says is requested gets its
+        /// answer with the bytes `content` gives it, then the close.
+        fn noinc_walk_events(
+            entries: &[FileListEntry],
+            answered: impl Fn(&str) -> bool,
+            content: impl Fn(&str) -> Vec<u8>,
+        ) -> Vec<ReplayEvent> {
+            let ndx = noinc_ndx(entries);
+            let mut order: Vec<&FileListEntry> = entries.iter().collect();
+            order.sort_by_key(|e| ndx[&e.path]);
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(entries))];
+            let mut total = 0i64;
+            for e in order {
+                let path = std::str::from_utf8(&e.path).unwrap();
+                let n = ndx[&e.path];
+                match e.mode & 0o170000 {
+                    0o040000 => events.push(ReplayEvent::ItemAnswer(
+                        n,
+                        echo(n, DIR_ITEM_IFLAGS, &mut ns),
+                    )),
+                    0o100000 => {
+                        total += e.size;
+                        if answered(path) {
+                            events.push(ReplayEvent::ItemAnswer(
+                                n,
+                                file_answer(n, &content(path), &mut ns),
+                            ));
+                        }
+                    }
+                    _ => total += e.size,
+                }
+            }
+            events.extend(closing_events(total, false, &mut ns));
+            events
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, architecture): the tree
+        /// writer took `<name>.aerotmp` and reused a file already there as a
+        /// stale temporary. In a tree the peer names every file, so that
+        /// name can be an entry this download already landed (past 244
+        /// bytes the name is cut and hashed, and the cut one can sort
+        /// first) or a file of the user's: it was emptied and renamed over
+        /// the target, and the earlier row still said Committed. The
+        /// temporary is now one the writer creates, and every file stays.
+        #[tokio::test]
+        async fn a_tree_temporary_never_claims_an_existing_file() {
+            use crate::aerorsync::streaming_writer::temp_sibling;
+            // 245 bytes: the old temporary of this name is cut and hashed.
+            let target = format!("{}{}", "a".repeat(211), "\u{e9}".repeat(17));
+            let old_temp = temp_sibling(std::path::Path::new(&target), ".aerotmp")
+                .to_str()
+                .expect("utf-8")
+                .to_string();
+            let files: Vec<(String, Vec<u8>)> = vec![
+                (
+                    old_temp.clone(),
+                    b"an entry named like the old temporary".to_vec(),
+                ),
+                (target.clone(), b"the entry that temporary was for".to_vec()),
+                ("user.bin".to_string(), b"downloaded".to_vec()),
+            ];
+            let entries: Vec<FileListEntry> = files.iter().map(|(p, c)| file_entry(p, c)).collect();
+            let ndx = noinc_ndx(&entries);
+            assert!(
+                ndx[old_temp.as_bytes()] < ndx[target.as_bytes()],
+                "the cut name is served first"
+            );
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("user.bin.aerotmp"), b"the user's own file").unwrap();
+            let by_name = files.clone();
+            let events = noinc_walk_events(
+                &entries,
+                |_| true,
+                move |p| by_name.iter().find(|(n, _)| n == p).unwrap().1.clone(),
+            );
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            for (name, content) in &files {
+                assert_eq!(row(&outcome, ndx[name.as_bytes()]), EntryResult::Committed);
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(name)).unwrap(),
+                    *content,
+                    "{name} keeps the bytes it was sent"
+                );
+            }
+            assert_eq!(
+                std::fs::read(s.dest.path().join("user.bin.aerotmp")).unwrap(),
+                b"the user's own file"
+            );
+            let mut left: Vec<String> = std::fs::read_dir(s.dest.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            left.sort();
+            let mut expected: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+            expected.push("user.bin.aerotmp".to_string());
+            expected.sort();
+            assert_eq!(left, expected, "no temporary is left behind");
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, architecture): with
+        /// metadata loss allowed, the writer's warnings were dropped
+        /// (`Ok(_) => Committed`), while the single-file transport returns
+        /// them. A file whose ACL the destination cannot take lands, and
+        /// the loss is in the outcome.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_file_metadata_loss_the_options_allow_is_returned() {
+            use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls, RsyncAcl};
+            let content = b"a file with an ACL".to_vec();
+            let mut entry = file_entry("a.bin", &content);
+            entry.acls = Some(FileListAcls {
+                access: AclWireEntry::Literal(RsyncAcl::empty()),
+                default: None,
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes_meta(
+                &[entry],
+                false,
+                true,
+            ))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                file_answer(0, &content, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().to_path_buf();
+            let meta = SessionMeta {
+                negotiated_acls: true,
+                opts: TreeDownloadOptions {
+                    preserve_acls: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            crate::aerorsync::acl_fs::set_forced_enotsup(true);
+            let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+            crate::aerorsync::acl_fs::set_forced_enotsup(false);
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, 0), EntryResult::Committed);
+            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), content);
+            assert!(
+                outcome.warnings.iter().any(|w| w.contains("ENOTSUP")),
+                "the loss is reported: {:?}",
+                outcome.warnings
+            );
+        }
+
+        /// A destination that carries POSIX ACLs and user xattrs, or `None`
+        /// (with the reason printed) on a filesystem that does not.
+        #[cfg(target_os = "linux")]
+        fn acl_capable_dest() -> Option<tempfile::TempDir> {
+            use posix_acl::{PosixACL, Qualifier, ACL_READ};
+            use std::os::unix::fs::MetadataExt;
+            let dest = tempfile::tempdir().unwrap();
+            let uid = std::fs::metadata(dest.path()).unwrap().uid();
+            let probe = dest.path().join("probe");
+            std::fs::create_dir(&probe).unwrap();
+            let mut acl = PosixACL::new(0o755);
+            acl.set(Qualifier::User(uid), ACL_READ);
+            let capable = acl.write_acl(&probe).is_ok()
+                && PosixACL::new(0o755).write_default_acl(&probe).is_ok()
+                && crate::aerorsync::xattr_fs::fs_supports_xattrs(dest.path());
+            std::fs::remove_dir(&probe).unwrap();
+            if !capable {
+                eprintln!(
+                    "SKIP: {} carries no POSIX ACLs or user xattrs",
+                    dest.path().display()
+                );
+                return None;
+            }
+            Some(dest)
+        }
+
+        /// Directory `d` (mode 0755, mtime 1,000,000) with an access ACL
+        /// naming `uid`, a default ACL, and a user xattr `value`; a value
+        /// past the inline limit rides out of band.
+        #[cfg(target_os = "linux")]
+        fn dir_with_metadata(uid: u32, value: &[u8]) -> FileListEntry {
+            use crate::aerorsync::real_wire::{
+                AclNamedEntry, AclPrincipal, AclWireEntry, FileListAcls, RsyncAcl, XattrPair,
+                XattrWireEntry,
+            };
+            let mut d = timed(dir_entry("d"), 1_000_000);
+            // The group bits are the mask, as a sender's stat reports them
+            // for a file with an extended ACL.
+            d.mode = 0o040755;
+            d.acls = Some(FileListAcls {
+                // Stripped, as a sender sends an access ACL: the object
+                // entries come back from the mode.
+                access: AclWireEntry::Literal(RsyncAcl {
+                    user_obj: None,
+                    group_obj: None,
+                    mask_obj: Some(5),
+                    other_obj: None,
+                    names: vec![AclNamedEntry {
+                        id: uid,
+                        principal: AclPrincipal::User,
+                        access: 5,
+                        name: None,
+                    }],
+                }),
+                default: Some(AclWireEntry::Literal(RsyncAcl {
+                    user_obj: Some(7),
+                    group_obj: Some(5),
+                    mask_obj: None,
+                    other_obj: Some(0),
+                    names: Vec::new(),
+                })),
+            });
+            d.xattrs = Some(XattrWireEntry::Literal(vec![XattrPair::inline(
+                "user.tag",
+                value.to_vec(),
+            )]));
+            d
+        }
+
+        #[cfg(target_os = "linux")]
+        async fn run_dir_metadata(
+            dest: tempfile::TempDir,
+            entry: FileListEntry,
+            opts: TreeDownloadOptions,
+        ) -> Session {
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes_meta(
+                &[entry],
+                true,
+                true,
+            ))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(0, false, &mut ns));
+            let root = dest.path().to_path_buf();
+            let meta = SessionMeta {
+                negotiated_xattrs: true,
+                negotiated_acls: true,
+                opts,
+            };
+            run_session_meta(false, events, 3, dest, &root, "none", meta).await
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1839-1846
+        /// and the architecture note): a directory's resolved ACLs and
+        /// xattrs never reached it, and its row said Committed even with
+        /// `fail_on_metadata_loss`. They are applied when the directory is
+        /// made, as rsync's `set_file_attrs` does, and checked on the
+        /// filesystem; with preservation off only the mode and the time
+        /// are applied, as before.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_directory_gets_the_acls_and_xattrs_it_asks_for() {
+            use posix_acl::{PosixACL, Qualifier, ACL_EXECUTE, ACL_READ, ACL_WRITE};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            for preserve in [true, false] {
+                let Some(dest) = acl_capable_dest() else {
+                    return;
+                };
+                let uid = std::fs::metadata(dest.path()).unwrap().uid();
+                let opts = TreeDownloadOptions {
+                    preserve_acls: preserve,
+                    preserve_xattrs: preserve,
+                    fail_on_metadata_loss: true,
+                    ..Default::default()
+                };
+                let s = run_dir_metadata(dest, dir_with_metadata(uid, b"tag"), opts).await;
+                let outcome = s.outcome.expect("the session completes");
+                let dir = s.dest.path().join("d");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Committed,
+                    "preserve={preserve}"
+                );
+                assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                let named = PosixACL::read_acl(&dir).unwrap().get(Qualifier::User(uid));
+                let default = PosixACL::read_default_acl(&dir).unwrap();
+                let xattrs = crate::aerorsync::xattr_fs::read_user_xattrs(&dir).unwrap_or_default();
+                let tagged = xattrs
+                    .iter()
+                    .any(|p| p.name == "user.tag" && p.datum.bytes() == Some(b"tag".as_slice()));
+                if preserve {
+                    assert_eq!(named, Some(ACL_READ | ACL_EXECUTE), "the access ACL");
+                    assert_eq!(
+                        default.get(Qualifier::UserObj),
+                        Some(ACL_READ | ACL_WRITE | ACL_EXECUTE),
+                        "the default ACL"
+                    );
+                    assert_eq!(default.get(Qualifier::Other), Some(0), "the default ACL");
+                    assert!(tagged, "the xattr: {xattrs:?}");
+                } else {
+                    assert_eq!(named, None);
+                    assert!(default.entries().is_empty());
+                    assert!(!tagged);
+                }
+                let md = std::fs::metadata(&dir).unwrap();
+                assert_eq!(
+                    md.permissions().mode() & 0o777,
+                    0o755,
+                    "preserve={preserve}"
+                );
+                assert_eq!(md.mtime(), 1_000_000, "preserve={preserve}");
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1839-1846):
+        /// directory metadata the destination cannot take, or that never
+        /// arrives (an xattr value sent out of band, which a tree download
+        /// does not request for a directory), fails the row with
+        /// `fail_on_metadata_loss` and is a warning without it. Either way
+        /// the directory is there with its mode and time.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn directory_metadata_loss_follows_the_strict_option() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // ENOTSUP from the ACL writes; a 100-byte xattr rides out of band.
+            for (case, forced, value) in [
+                ("acl", true, b"tag".to_vec()),
+                ("oob xattr", false, vec![b'v'; 100]),
+            ] {
+                for strict in [true, false] {
+                    let dest = tempfile::tempdir().unwrap();
+                    let opts = TreeDownloadOptions {
+                        preserve_acls: forced,
+                        preserve_xattrs: !forced,
+                        fail_on_metadata_loss: strict,
+                        ..Default::default()
+                    };
+                    crate::aerorsync::acl_fs::set_forced_enotsup(forced);
+                    let s = run_dir_metadata(dest, dir_with_metadata(0, &value), opts).await;
+                    crate::aerorsync::acl_fs::set_forced_enotsup(false);
+                    let outcome = s.outcome.expect("the session completes");
+                    let want = if strict {
+                        EntryResult::Failed(EntryFailure::MetadataNotApplied)
+                    } else {
+                        EntryResult::Committed
+                    };
+                    assert_eq!(row(&outcome, 0), want, "{case} strict={strict}");
+                    let needle = if forced { "ENOTSUP" } else { "out of band" };
+                    assert_eq!(
+                        outcome.warnings.iter().any(|w| w.contains(needle)),
+                        !strict,
+                        "{case} strict={strict}: {:?}",
+                        outcome.warnings
+                    );
+                    let md = std::fs::metadata(s.dest.path().join("d")).unwrap();
+                    assert_eq!(md.permissions().mode() & 0o777, 0o755, "{case}");
+                    assert_eq!(md.mtime(), 1_000_000, "{case}");
+                }
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1104-1118):
+        /// a directory replaced at its path while the walk went on got the
+        /// downloaded mode and time on the replacement, and its row said
+        /// Committed. The deferred pass applies them through a handle on
+        /// the directory this download prepared, only if the path still
+        /// names it; otherwise the row is `DirectoryReplaced` and the
+        /// replacement, a directory or a link, is left as it is.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_replaced_before_its_deferred_pass_is_left_alone() {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let x = b"inside the prepared directory".to_vec();
+            let z = b"after the replacement".to_vec();
+            for replacement in ["directory", "symlink"] {
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let mut d = timed(dir_entry("d"), 1_000_000);
+                d.mode = 0o040500;
+                // `e/z` is served after `d/x` (files sort before the
+                // directories of their level, `f_name_cmp`).
+                let entries = [
+                    d,
+                    timed(file_entry("d/x", &x), 0),
+                    timed(dir_entry("e"), 0),
+                    timed(file_entry("e/z", &z), 0),
+                ];
+                let ndx = noinc_ndx(&entries);
+                let at_ndx = |p: &str| ndx[p.as_bytes()];
+                assert_eq!(
+                    [at_ndx("d"), at_ndx("d/x"), at_ndx("e"), at_ndx("e/z")],
+                    [0, 1, 2, 3]
+                );
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&entries))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &x, &mut ns)));
+                events.push(ReplayEvent::ItemAnswer(
+                    2,
+                    echo(2, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                let (at, moved, other) = (root.join("d"), root.join("d.moved"), root.join("other"));
+                events.push(ReplayEvent::Act(
+                    3,
+                    LocalAct(Box::new(move || {
+                        std::fs::rename(&at, &moved).unwrap();
+                        if replacement == "directory" {
+                            std::fs::create_dir(&at).unwrap();
+                        } else {
+                            std::fs::create_dir(&other).unwrap();
+                            std::os::unix::fs::symlink(&other, &at).unwrap();
+                        }
+                    })),
+                ));
+                events.push(ReplayEvent::ItemAnswer(3, file_answer(3, &z, &mut ns)));
+                events.extend(closing_events((x.len() + z.len()) as i64, false, &mut ns));
+                let s = run_session_at(false, events, 3, dest, &root, "none").await;
+                let outcome = s.outcome.expect("the session completes");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::DirectoryReplaced),
+                    "{replacement}"
+                );
+                for n in 1..=3 {
+                    assert_eq!(row(&outcome, n), EntryResult::Committed, "{replacement}");
+                }
+                let now = if replacement == "directory" {
+                    root.join("d")
+                } else {
+                    root.join("other")
+                };
+                for (what, path) in [
+                    ("what is there now", now),
+                    ("the moved one", root.join("d.moved")),
+                ] {
+                    let md = std::fs::metadata(&path).unwrap();
+                    assert_ne!(
+                        md.permissions().mode() & 0o777,
+                        0o500,
+                        "{replacement}: {what}"
+                    );
+                    assert_ne!(md.mtime(), 1_000_000, "{replacement}: {what}");
+                }
+                assert_eq!(std::fs::read(root.join("d.moved/x")).unwrap(), x);
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1833-1837):
+        /// an existing read-only directory is widened so its children can
+        /// be written, and a walk that failed before the deferred pass left
+        /// it widened. It gets its own mode back.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_failed_walk_gives_a_widened_directory_its_mode_back() {
+            use std::os::unix::fs::PermissionsExt;
+            let dest = tempfile::tempdir().unwrap();
+            let dir = dest.path().join("ro");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let mut ro = dir_entry("ro");
+            ro.mode = 0o040555;
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                ro,
+                file_entry("ro/a.bin", b"never lands"),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            // The answer names another file than the one requested.
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(0, TRANSFER_IFLAGS, &mut ns),
+            ));
+            let s = run_session_in(false, events, 3, dest).await;
+            assert!(s.outcome.is_err(), "the walk fails on the wrong answer");
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(mode, 0o555, "the directory has its own mode back");
+        }
+
+        /// The alias walk: directories `D` and `d` with files under both,
+        /// two files and (with `symlinks`) two links whose names differ in
+        /// case. On a destination that folds case the second name of each
+        /// pair names the first one's object: it fails `Alias` before
+        /// anything of it is requested or written, everything under `d`
+        /// fails with it, and the first keeps its bytes. On one that does
+        /// not fold, every entry lands.
+        async fn alias_scenario(dest: tempfile::TempDir, folds: bool, symlinks: bool) {
+            let mut entries = vec![dir_entry("D"), dir_entry("d")];
+            for path in ["D/x", "Report.txt", "d/x", "d/y", "report.txt"] {
+                entries.push(file_entry(path, path.as_bytes()));
+            }
+            if symlinks {
+                entries.push(symlink_entry("L", "D"));
+                entries.push(symlink_entry("l", "D"));
+            }
+            let ndx = noinc_ndx(&entries);
+            let first = |path: &str| -> Option<&'static str> {
+                if !folds {
+                    return None;
+                }
+                match path {
+                    "d" | "d/x" | "d/y" => Some("D"),
+                    "report.txt" => Some("Report.txt"),
+                    "l" => Some("L"),
+                    _ => None,
+                }
+            };
+            let events =
+                noinc_walk_events(&entries, |p| first(p).is_none(), |p| p.as_bytes().to_vec());
+            let root = dest.path().to_path_buf();
+            let s = run_session_at(false, events, 3, dest, &root, "none").await;
+            let outcome = s.outcome.expect("the session completes");
+            for e in &entries {
+                let path = std::str::from_utf8(&e.path).unwrap();
+                let want = match first(path) {
+                    Some(of) => EntryResult::Failed(EntryFailure::Alias {
+                        of: ndx[of.as_bytes()],
+                    }),
+                    None => EntryResult::Committed,
+                };
+                assert_eq!(row(&outcome, ndx[&e.path]), want, "{path} folds={folds}");
+            }
+            for path in ["D/x", "Report.txt"] {
+                assert_eq!(std::fs::read(root.join(path)).unwrap(), path.as_bytes());
+            }
+            let names = |dir: &std::path::Path| {
+                let mut v: Vec<String> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+                v.sort();
+                v
+            };
+            if folds {
+                assert_eq!(names(&root.join("D")), ["x"], "nothing of d landed in D");
+            } else {
+                for path in ["d/x", "d/y", "report.txt"] {
+                    assert_eq!(std::fs::read(root.join(path)).unwrap(), path.as_bytes());
+                }
+            }
+            let _ = s;
+        }
+
+        /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1499-1505):
+        /// on a case-insensitive destination `Report.txt` and `report.txt`
+        /// name one local file, and the second download replaced the first
+        /// while both rows said Committed. The destination's own answer
+        /// decides: on this host's temporary folder (case-insensitive on
+        /// the Windows and macOS runners, case-sensitive on Linux) the
+        /// second name fails `Alias`, or both land.
+        #[tokio::test]
+        async fn two_remote_names_for_one_local_object_land_once() {
+            let dest = tempfile::tempdir().unwrap();
+            std::fs::write(dest.path().join("Probe"), b"").unwrap();
+            let folds = dest.path().join("probe").exists();
+            std::fs::remove_file(dest.path().join("Probe")).unwrap();
+            alias_scenario(dest, folds, cfg!(unix)).await;
+        }
+
+        /// [`two_remote_names_for_one_local_object_land_once`] on a
+        /// destination that folds case on Linux too: a casefolded tmpfs in
+        /// a user namespace, where the kernel allows one (it runs this test
+        /// again in there); elsewhere it says why it is skipped.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn aliases_are_refused_on_a_casefolded_destination() {
+            const ENV: &str = "AERORSYNC_CASEFOLD_DIR";
+            if let Some(dir) = std::env::var_os(ENV) {
+                let dest = tempfile::tempdir_in(&dir).unwrap();
+                std::fs::write(dest.path().join("Probe"), b"").unwrap();
+                assert!(
+                    dest.path().join("probe").exists(),
+                    "the destination folds case"
+                );
+                std::fs::remove_file(dest.path().join("Probe")).unwrap();
+                alias_scenario(dest, true, true).await;
+                return;
+            }
+            let name = format!(
+                "{}::aliases_are_refused_on_a_casefolded_destination",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let mnt = tempfile::tempdir().unwrap();
+            let script = r#"mount -t tmpfs -o casefold tmpfs "$1" && mkdir "$1/cf" && chattr +F "$1/cf" || exit 77
+AERORSYNC_CASEFOLD_DIR="$1/cf" exec "$2" --exact "$3" --nocapture --test-threads=1"#;
+            let run = std::process::Command::new("unshare")
+                .args(["-rm", "sh", "-c", script, "sh"])
+                .arg(mnt.path())
+                .arg(std::env::current_exe().unwrap())
+                .arg(&name)
+                .output();
+            let out = match run {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("SKIP: unshare is not available here: {e}");
+                    return;
+                }
+            };
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if out.status.code() == Some(77) || text.starts_with("unshare:") {
+                eprintln!("SKIP: no casefolded tmpfs in a user namespace here: {text}");
+                return;
+            }
+            assert!(out.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "the scenario ran: {text}");
         }
 
         /// CodeRabbit CLI on #1648: when the last NDX_DONE echo and the

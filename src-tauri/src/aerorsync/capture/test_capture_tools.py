@@ -288,6 +288,28 @@ class DecoderTests(unittest.TestCase):
         self.assertIn("END_FLAG", text)
         self.assertEqual(reader.left(), 0)
 
+    def test_a_decoder_bug_is_not_reported_as_an_inflate_failure(self):
+        # CodeRabbit on #1648 (review 6422015136, ruff BLE001): only what
+        # zstd raises for a payload means the payload does not inflate; any
+        # other exception is a bug of this decoder and must surface.
+        sys.path.insert(0, str(HERE))
+        import decode_rsync_wire as d
+        if d._zstd is None:
+            self.skipTest("the zstandard module is not installed")
+
+        class Broken:
+            def decompress(self, data):
+                raise TypeError("a decoder bug")
+
+        payload = d._zstd.ZstdCompressor().compress(b"literal bytes of one file")
+        stream = bytes([0x40, len(payload)]) + payload + b"\x00"
+        out = d.Out()
+        comp = {"is_zstd": True, "dctx": Broken(), "comp_bytes": 0, "lit_bytes": 0,
+                "inflate_failed": False}
+        with self.assertRaises(TypeError):
+            d.decode_compressed_file_data(out, d.Reader(stream), out, comp)
+        self.assertFalse(comp["inflate_failed"])
+
     def test_every_frozen_campaign_capture_decodes(self):
         runs = sorted(p for p in (FROZEN / "b0c0").iterdir() if p.is_dir())
         self.assertEqual(len(runs), 38)

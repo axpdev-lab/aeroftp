@@ -32,6 +32,11 @@ try:
 except ImportError:
     _zstd = None
 
+# What a payload that does not inflate raises (python-zstandard documents
+# ZstdError for every decompression failure). A broader catch would also
+# report a bug in this decoder as a payload that does not inflate.
+_ZSTD_ERRORS = (_zstd.ZstdError,) if _zstd is not None else ()
+
 MPLEX_BASE = 7
 MSG_NAMES = {
     0: "MSG_DATA", 1: "MSG_ERROR_XFER", 2: "MSG_INFO", 3: "MSG_ERROR",
@@ -673,7 +678,7 @@ def decode_compressed_file_data(out, r, tgt, comp):
                 if _zstd is not None:
                     try:
                         comp["dctx"] = _zstd.ZstdDecompressor().decompressobj()
-                    except Exception:
+                    except _ZSTD_ERRORS:
                         comp["dctx"] = None
                         comp["inflate_failed"] = True
             comp["comp_bytes"] += n
@@ -683,7 +688,7 @@ def decode_compressed_file_data(out, r, tgt, comp):
                     produced = comp["dctx"].decompress(payload)
                     comp["lit_bytes"] += len(produced)
                     note += f", {len(produced)} literal bytes out"
-                except Exception:
+                except _ZSTD_ERRORS:
                     # One session stream: after a payload that does not
                     # inflate, later payloads cannot be counted either.
                     comp["dctx"] = None
