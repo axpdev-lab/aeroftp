@@ -242,6 +242,11 @@ pub enum EntryFailure {
     /// ([`is_windows_unrepresentable`]): nothing is created and the walk
     /// continues.
     NameUnrepresentable,
+    /// The local file the request was signed from changed in place while
+    /// the request was out: a block the sender copied no longer matches the
+    /// sum that was sent for it. Nothing is published, the local file stays
+    /// as it is, and the walk continues.
+    BasisChanged,
 }
 
 /// What a decoded ndx means for the B3.2 event loop. Pure function:
@@ -799,17 +804,22 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 }
 
-/// The local basis a file request was signed from: a private copy of the
-/// local file made while signing it (an anonymous temporary beside it,
-/// deleted when dropped), its block size and the request's block count
-/// (`sum_head.count`, which the sender echoes, `sender.c`
-/// `write_sum_head`). The sender's copy tokens refer to these bytes, so
-/// the delta applies to the bytes that were signed whatever happens to the
-/// local path meanwhile, and only one block is in memory at a time.
+/// The local basis a file request was signed from: the descriptor it was
+/// signed through (kept open, so a file replaced at the local path in the
+/// meantime is still the one read), its signed length as the source's
+/// length, its block size, the request's block count (`sum_head.count`,
+/// which the sender echoes, `sender.c` `write_sum_head`) and the strong
+/// sum sent for each block. Copy tokens are read from it one block at a
+/// time and checked against the sum that was sent, so a file changed in
+/// place meanwhile fails that entry alone (`BasisChanged`) and never
+/// publishes bytes that were not signed; the disk holds the basis and the
+/// incoming file, as in rsync.
 struct SignedBasis {
-    copy: Option<FileBaseline>,
+    source: Option<FileBaseline>,
     block_size: usize,
     count: i32,
+    strong: Vec<Vec<u8>>,
+    changed: bool,
 }
 
 /// A directory whose mode and mtime are applied after its children.
@@ -1416,21 +1426,22 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         };
         let signed = match source {
             Some((file, len)) if len > 0 => {
-                let dir = local.parent().unwrap_or(dest_root);
-                self.copy_and_sign_tree_basis(file, len, dir, adapter).await
+                self.sign_tree_basis(file, len, &local, adapter).await?
             }
             _ => None,
         };
-        let (head, sum_blocks, basis) = match signed {
-            Some((copy, block_size, head, blocks)) => {
+        let (head, sum_blocks, mut basis) = match signed {
+            Some((source, block_size, head, blocks)) => {
                 let count = head.count;
                 (
                     head,
                     blocks,
                     SignedBasis {
-                        copy: Some(copy),
+                        source: Some(source),
                         block_size,
                         count,
+                        strong: Vec::new(),
+                        changed: false,
                     },
                 )
             }
@@ -1443,9 +1454,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 },
                 Vec::new(),
                 SignedBasis {
-                    copy: None,
+                    source: None,
                     block_size: 1,
                     count: 0,
+                    strong: Vec::new(),
+                    changed: false,
                 },
             ),
         };
@@ -1470,74 +1483,91 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             payload.extend_from_slice(&encode_sum_block(b));
         }
         self.write_data_frame(&payload).await?;
+        basis.strong = sum_blocks.into_iter().map(|b| b.strong).collect();
         Ok(basis)
     }
 
-    /// Copy the basis `source` (`len` bytes when it was opened, never
-    /// more) to a private anonymous temporary in `dir`, signing each block
-    /// as it is copied, with the same construction as the single-file
-    /// streaming signer (rolling from the bytes, strong = the negotiated
-    /// block algo truncated to s2length). Returns the copy, its block size
-    /// and the request's sum_head and blocks; `None` when the copy cannot
-    /// be made or comes out empty, which requests the file without a basis.
-    async fn copy_and_sign_tree_basis(
+    /// Sign the basis `source` (`len` bytes when it was opened, never
+    /// more) block by block, with the same construction as the
+    /// single-file streaming signer (rolling from the bytes, strong = the
+    /// negotiated block algo truncated to s2length), read through a bounded
+    /// buffer one block at a time; the signature table, as in the
+    /// single-file path, grows with the block count. Returns the
+    /// descriptor as the signed basis with its signed length,
+    /// the block size and the request's sum_head and blocks; `None` when
+    /// the file cannot be read or comes out empty, which requests the file
+    /// without a basis. A cancel stops the signing.
+    async fn sign_tree_basis(
         &self,
         mut source: tokio::fs::File,
         len: u64,
-        dir: &Path,
+        local: &Path,
         adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
-    ) -> Option<(
-        FileBaseline,
-        usize,
-        crate::aerorsync::real_wire::SumHead,
-        Vec<crate::aerorsync::real_wire::SumBlock>,
-    )> {
+    ) -> Result<
+        Option<(
+            FileBaseline,
+            usize,
+            crate::aerorsync::real_wire::SumHead,
+            Vec<crate::aerorsync::real_wire::SumBlock>,
+        )>,
+        AerorsyncError,
+    > {
         use crate::aerorsync::real_wire::{SumBlock, SumHead};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         let block_size = adapter.compute_block_size(len).max(1);
         let s2length = crate::aerorsync::native_driver::A2_2_DOWNLOAD_S2LENGTH;
         let strong_algo = self.block_strong_algo();
-        let mut copy = tokio::fs::File::from_std(tempfile::tempfile_in(dir).ok()?);
-        let mut limited = (&mut source).take(len);
         let mut blocks = Vec::new();
         let mut block = Vec::with_capacity(block_size);
-        let mut copied: u64 = 0;
-        loop {
-            block.clear();
-            (&mut limited)
-                .take(block_size as u64)
-                .read_to_end(&mut block)
-                .await
-                .ok()?;
-            if block.is_empty() {
-                break;
-            }
-            copy.write_all(&block).await.ok()?;
-            let rolling = crate::aerorsync::delta_engine::RollingChecksum::new(&block).value();
-            let strong_wire = self.wire_block_strong(&block, strong_algo);
-            let strong = strong_wire[..(s2length as usize).min(strong_wire.len())].to_vec();
-            blocks.push(SumBlock { rolling, strong });
-            copied += block.len() as u64;
-            if block.len() < block_size {
-                break;
+        let mut signed: u64 = 0;
+        {
+            const BASIS_READ_BUFFER: usize = 1024 * 1024;
+            let mut limited =
+                tokio::io::BufReader::with_capacity(BASIS_READ_BUFFER, (&mut source).take(len));
+            loop {
+                self.check_cancel("tree basis signatures")?;
+                block.clear();
+                if (&mut limited)
+                    .take(block_size as u64)
+                    .read_to_end(&mut block)
+                    .await
+                    .is_err()
+                {
+                    return Ok(None);
+                }
+                if block.is_empty() {
+                    break;
+                }
+                let rolling = crate::aerorsync::delta_engine::RollingChecksum::new(&block).value();
+                let strong_wire = self.wire_block_strong(&block, strong_algo);
+                let strong = strong_wire[..(s2length as usize).min(strong_wire.len())].to_vec();
+                blocks.push(SumBlock { rolling, strong });
+                signed += block.len() as u64;
+                if block.len() < block_size {
+                    break;
+                }
             }
         }
-        if copied == 0 {
-            return None;
+        if signed == 0 {
+            return Ok(None);
         }
-        copy.flush().await.ok()?;
-        let head = SumHead {
-            count: i32::try_from(blocks.len()).ok()?,
-            block_length: i32::try_from(block_size).ok()?,
-            checksum_length: s2length,
-            remainder_length: (copied % block_size as u64) as i32,
+        let (Ok(count), Ok(block_length)) =
+            (i32::try_from(blocks.len()), i32::try_from(block_size))
+        else {
+            return Ok(None);
         };
-        Some((
-            FileBaseline::from_file(copy, copied, dir.to_path_buf()),
+        let head = SumHead {
+            count,
+            block_length,
+            checksum_length: s2length,
+            remainder_length: (signed % block_size as u64) as i32,
+        };
+        Ok(Some((
+            FileBaseline::from_file(source, signed, local.to_path_buf()),
             block_size,
             head,
             blocks,
-        ))
+        )))
     }
 
     /// Read until the echo of `want`: consume its ndx AND its 2-byte
@@ -1911,13 +1941,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             DeltaStreamDecoder::new(stream_grammar, file_checksum_len, Some(basis.count));
         decoder.feed(&std::mem::take(&mut state.buffered));
         let mut receive = DeltaReceiveDecoder::with_zstd(compression, state.zstd_rx.take());
+        let strong_of = self.block_strong_fn();
         let decoded: Result<(), AerorsyncError> = async {
             loop {
                 self.check_cancel("tree file delta")?;
                 match decoder.next_op() {
                     Ok(Some(op)) => {
                         receive.push(op)?;
-                        write_tree_engine_ops(&mut receive, &mut basis, &mut out).await?;
+                        write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                            .await?;
                     }
                     Ok(None) => break,
                     Err(RealWireError::DeltaTokenTruncated { .. })
@@ -1933,7 +1965,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             // inflater at every file, token.c:522) a sync-flushed run has
             // already given all its plaintext, so nothing new comes here.
             receive.finish();
-            write_tree_engine_ops(&mut receive, &mut basis, &mut out).await
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of).await
         }
         .await;
         state.zstd_rx = receive.into_zstd();
@@ -1943,6 +1975,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
         let file_checksum = decoder.file_checksum().to_vec();
         state.buffered = decoder.take_leftover();
+        // Every copy is read: the basis is closed before anything replaces
+        // the local file (Windows refuses to replace a file still open).
+        let basis_changed = basis.changed;
         drop(basis);
         if refused_name {
             out.discard().await;
@@ -1955,6 +1990,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 announced: entry.entry.size,
                 received,
             }));
+        }
+        if basis_changed {
+            out.discard().await;
+            return Ok(EntryResult::Failed(EntryFailure::BasisChanged));
         }
         let Some((writer, actual)) = out.finish().await else {
             return Ok(EntryResult::Failed(EntryFailure::LocalIo));
@@ -2124,34 +2163,53 @@ impl TreeFileSink {
 }
 
 /// Write every engine op the receive decoder can produce now: a copy is
-/// the block of the signed basis copy it names (the decoder already
-/// refused a token outside the signed blocks), a literal its plaintext. A
-/// block the private copy cannot give back fails the file (its length is
-/// still counted) and the stream goes on.
+/// the block of the signed basis it names (the decoder already refused a
+/// token outside the signed blocks), a literal its plaintext. A copied
+/// block is checked against the strong sum sent for it (`strong_of`
+/// computes the session's block strong sum): a block the basis no longer
+/// gives back as it was signed (the file changed or shrank in place)
+/// marks the basis changed and fails the file, its length still counted,
+/// and the stream goes on.
 async fn write_tree_engine_ops(
     receive: &mut DeltaReceiveDecoder,
     basis: &mut SignedBasis,
     out: &mut TreeFileSink,
+    strong_of: &(dyn Fn(&[u8]) -> Vec<u8> + Sync),
 ) -> Result<(), AerorsyncError> {
     while let Some(op) = receive.next_engine_op()? {
         match op {
             EngineDeltaOp::CopyBlock(index) => {
                 let block_size = basis.block_size;
-                let Some(copy) = basis.copy.as_mut() else {
+                let Some(source) = basis.source.as_mut() else {
                     return Err(AerorsyncError::invalid_frame(format!(
                         "tree file copy token {index} without a signed basis"
                     )));
                 };
                 let start = u64::from(index).saturating_mul(block_size as u64);
-                let nominal = copy.len().saturating_sub(start).min(block_size as u64);
+                let nominal = source.len().saturating_sub(start).min(block_size as u64);
                 if nominal == 0 {
                     return Err(AerorsyncError::invalid_frame(format!(
                         "tree file copy token {index} is outside the signed basis"
                     )));
                 }
-                match copy.read_block(index, block_size as u32).await {
-                    Ok(block) if block.len() as u64 == nominal => out.put(&block).await,
-                    _ => out.lose(nominal).await,
+                let signed = basis.strong.get(index as usize).map(Vec::as_slice);
+                match source.read_block(index, block_size as u32).await {
+                    Ok(block)
+                        if block.len() as u64 == nominal
+                            && signed.is_some_and(|sum| {
+                                strong_of(&block).get(..sum.len()) == Some(sum)
+                            }) =>
+                    {
+                        out.put(&block).await
+                    }
+                    Ok(_) => {
+                        basis.changed = true;
+                        out.lose(nominal).await
+                    }
+                    Err(e) => {
+                        basis.changed |= e.kind() == std::io::ErrorKind::UnexpectedEof;
+                        out.lose(nominal).await
+                    }
                 }
             }
             EngineDeltaOp::Literal(bytes) => out.put(&bytes).await,
@@ -2707,9 +2765,138 @@ mod tests {
             std::time::Duration::from_secs(5),
             open_tree_basis(dir.path(), &fifo),
         )
-        .await
-        .expect("opening a FIFO basis must not wait for a writer");
+        .await;
+        let Ok(opened) = opened else {
+            // The blocked open holds a runtime thread the runtime waits
+            // for on drop: a writer releases it, so this fails instead of
+            // hanging.
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            panic!("opening a FIFO basis must not wait for a writer");
+        };
         assert!(opened.unwrap().is_none());
+    }
+
+    /// Independent review of B3a: the basis is signed exactly as the
+    /// whole file was before (the adapter's signatures, the strong sum of
+    /// each block truncated to s2length) through a buffer larger than a
+    /// block, its head matches, and every block reads back from the signed
+    /// descriptor as it was.
+    #[tokio::test]
+    async fn the_basis_is_signed_like_the_whole_file() {
+        use crate::aerorsync::engine_adapter::{CurrentDeltaSyncBridge, DeltaEngineAdapter};
+        let d = tree_driver(Vec::new(), 0x80 | CF_INC_RECURSE).await;
+        let adapter = CurrentDeltaSyncBridge;
+        let dir = tempfile::tempdir().unwrap();
+        let len = 2 * 1024 * 1024 + 12_345;
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+        let local = dir.path().join("f");
+        std::fs::write(&local, &data).unwrap();
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let (mut source, block_size, head, blocks) = d
+            .sign_tree_basis(file, data.len() as u64, &local, &adapter)
+            .await
+            .unwrap()
+            .expect("the basis is signed");
+        assert_eq!(block_size, adapter.compute_block_size(data.len() as u64));
+        let expected = adapter.build_signatures(&data, block_size);
+        let s2 = crate::aerorsync::native_driver::A2_2_DOWNLOAD_S2LENGTH;
+        assert_eq!(head.count as usize, expected.len());
+        assert_eq!(head.block_length as usize, block_size);
+        assert_eq!(head.checksum_length, s2);
+        assert_eq!(head.remainder_length as usize, data.len() % block_size);
+        assert_eq!(blocks.len(), expected.len());
+        let strong_of = d.block_strong_fn();
+        for (i, (sig, got)) in expected.iter().zip(&blocks).enumerate() {
+            let slice = &data[i * block_size..((i + 1) * block_size).min(data.len())];
+            let strong = d.wire_block_strong(slice, d.block_strong_algo());
+            assert_eq!(got.rolling, sig.rolling, "rolling of block {i}");
+            assert_eq!(got.strong, strong[..s2 as usize], "strong of block {i}");
+            assert_eq!(strong_of(slice), strong, "the borrow-free sum of block {i}");
+            assert_eq!(
+                source
+                    .read_block(i as u32, block_size as u32)
+                    .await
+                    .unwrap(),
+                slice,
+                "block {i} read back"
+            );
+        }
+        assert_eq!(source.len(), data.len() as u64);
+    }
+
+    /// Independent review of B3a: a cancel stops the signing of the basis,
+    /// as an error, not as a file requested without a basis.
+    #[tokio::test]
+    async fn a_cancel_stops_the_basis_signing() {
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        let d = tree_driver(Vec::new(), 0x80 | CF_INC_RECURSE).await;
+        d.cancel_handle().cancel();
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f");
+        std::fs::write(&local, vec![1u8; 20_000]).unwrap();
+        let file = tokio::fs::File::open(&local).await.unwrap();
+        let err = d
+            .sign_tree_basis(file, 20_000, &local, &CurrentDeltaSyncBridge)
+            .await
+            .err()
+            .expect("a cancel is an error");
+        assert_eq!(err.kind, AerorsyncErrorKind::Cancelled);
+    }
+
+    /// Independent review of B3a: a copied block that no longer matches
+    /// the sum sent for it, or that the basis no longer gives back whole,
+    /// marks the basis changed and fails the file (its length still
+    /// counted, its temporary dropped); a block that matches is written.
+    #[tokio::test]
+    async fn a_copied_block_unlike_its_signed_sum_fails_the_file() {
+        use crate::aerorsync::real_wire::DeltaOp;
+        let strong_of = |b: &[u8]| xxhash_rust::xxh3::xxh3_128(b).to_le_bytes().to_vec();
+        for (on_disk, signed_from, claimed, lands) in [
+            (vec![7u8; 100], vec![7u8; 100], 100u64, true),
+            (vec![8u8; 100], vec![7u8; 100], 100, false),
+            (vec![7u8; 60], vec![7u8; 100], 100, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let basis_path = dir.path().join("basis");
+            std::fs::write(&basis_path, &on_disk).unwrap();
+            let file = tokio::fs::File::open(&basis_path).await.unwrap();
+            let mut basis = SignedBasis {
+                source: Some(FileBaseline::from_file(file, claimed, basis_path.clone())),
+                block_size: 100,
+                count: 1,
+                strong: vec![strong_of(&signed_from)[..16].to_vec()],
+                changed: false,
+            };
+            let local = dir.path().join("out");
+            let mut out = TreeFileSink::open(Some(&local), 100, None).await;
+            let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
+            receive
+                .push(DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                })
+                .unwrap();
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                .await
+                .expect("the stream goes on");
+            assert_eq!(out.produced, 100);
+            assert_eq!(basis.changed, !lands);
+            let finished = out.finish().await;
+            assert_eq!(finished.is_some(), lands);
+            if let Some((writer, _)) = finished {
+                writer
+                    .finalize(None, None, None, None, false)
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&local).unwrap(), on_disk);
+            } else {
+                let names: Vec<_> = std::fs::read_dir(dir.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                assert_eq!(names, ["basis"], "no temporary is left");
+            }
+        }
     }
 
     /// Independent review of B3a: the writer gets the resolved ACL

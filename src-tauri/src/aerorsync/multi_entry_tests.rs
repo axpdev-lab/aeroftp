@@ -5327,15 +5327,13 @@ mod b3_2_reactive {
             }
         }
 
-        /// CodeRabbit CLI on #1648: the delta was applied to the local file
-        /// as it was when the sender answered, read again, at a block size
-        /// computed again. A file replaced while the request was out (here
-        /// emptied) made the sender's copy tokens point past it and the
-        /// error closed the whole session after other files were published.
-        /// The delta now applies to the basis the request was signed from,
-        /// and the other file of the session lands as well.
-        #[tokio::test]
-        async fn a_basis_changed_while_the_request_is_out_fails_nothing_else() {
+        /// The session of the basis-change tests: `a.bin` is new, `b.bin`
+        /// is rebuilt from its local basis (a match of block 0 and a tail
+        /// literal), and `change` runs on `b.bin`'s path once the request
+        /// for it is out. Returns the session, both contents, and the path.
+        async fn session_with_basis_change(
+            change: impl FnOnce(&std::path::Path) + Send + 'static,
+        ) -> (Session, Vec<u8>, Vec<u8>, std::path::PathBuf) {
             let content_a = b"first file of the session".to_vec();
             let basis = b"BASIS-CONTENT-0123456789".to_vec();
             let tail = b"+tail".to_vec();
@@ -5353,10 +5351,10 @@ mod b3_2_reactive {
                 0,
                 file_answer(0, &content_a, &mut ns),
             ));
-            let emptied = local_b.clone();
+            let changed = local_b.clone();
             events.push(ReplayEvent::Act(
                 1,
-                LocalAct(Box::new(move || std::fs::write(&emptied, b"").unwrap())),
+                LocalAct(Box::new(move || change(&changed))),
             ));
             // The answer for b: echo, the echo of the sum_head signed from
             // the basis, then raw tokens: a match of block 0 (token -1), the
@@ -5375,9 +5373,30 @@ mod b3_2_reactive {
                 &mut ns,
             ));
             let s = run_session_in(false, events, 3, dest).await;
+            (s, content_a, content_b, local_b)
+        }
+
+        /// CodeRabbit CLI on #1648: the delta was applied to the local file
+        /// as it was when the sender answered, read again, at a block size
+        /// computed again. A file replaced while the request was out made
+        /// the sender's copy tokens point past it and the error closed the
+        /// whole session after other files were published. The delta now
+        /// applies to the basis the request was signed from, held open, and
+        /// both files land. Unix only: Windows may refuse to replace a file
+        /// that another handle holds open, which is the replacement failing,
+        /// not the download.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_basis_replaced_while_the_request_is_out_fails_nothing_else() {
+            let (s, content_a, content_b, local_b) = session_with_basis_change(|path| {
+                let other = path.with_file_name("replacement");
+                std::fs::write(&other, b"").unwrap();
+                std::fs::rename(&other, path).unwrap();
+            })
+            .await;
             let outcome = s
                 .outcome
-                .expect("one changed basis does not end the session");
+                .expect("one replaced basis does not end the session");
             assert_eq!(row(&outcome, 0), EntryResult::Committed);
             assert_eq!(row(&outcome, 1), EntryResult::Committed);
             assert_eq!(
@@ -5385,13 +5404,46 @@ mod b3_2_reactive {
                 content_a
             );
             assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
-            // The signed copy of the basis is anonymous: nothing of it stays.
             let mut names: Vec<_> = std::fs::read_dir(s.dest.path())
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
                 .collect();
             names.sort();
             assert_eq!(names, ["a.bin", "b.bin"]);
+        }
+
+        /// Independent review of B3a: a basis changed in place while the
+        /// request is out (emptied, or rewritten at the same length) gives
+        /// back blocks that were not signed. That entry alone fails
+        /// (`BasisChanged`), the local file stays as it was left, nothing
+        /// else is left beside it, and the other file lands.
+        #[tokio::test]
+        async fn a_basis_changed_in_place_fails_only_its_entry() {
+            for rewrite in [b"".to_vec(), b"basis-content-0123456789".to_vec()] {
+                let left = rewrite.clone();
+                let (s, content_a, _, local_b) =
+                    session_with_basis_change(move |path| std::fs::write(path, &rewrite).unwrap())
+                        .await;
+                let outcome = s
+                    .outcome
+                    .expect("one changed basis does not end the session");
+                assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                assert_eq!(
+                    row(&outcome, 1),
+                    EntryResult::Failed(EntryFailure::BasisChanged)
+                );
+                assert_eq!(
+                    std::fs::read(s.dest.path().join("a.bin")).unwrap(),
+                    content_a
+                );
+                assert_eq!(std::fs::read(&local_b).unwrap(), left);
+                let mut names: Vec<_> = std::fs::read_dir(s.dest.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(names, ["a.bin", "b.bin"]);
+            }
         }
 
         #[tokio::test]

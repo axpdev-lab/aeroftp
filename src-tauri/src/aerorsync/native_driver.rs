@@ -590,6 +590,27 @@ const RECEIVE_APPLY_BATCH_BYTES: usize = 256 * 1024;
 /// copied blocks is applied in slices too.
 const RECEIVE_APPLY_BATCH_OPS: usize = 4096;
 
+/// The wire strong sum of one block under `strong_algo`; `seed` is the
+/// session checksum seed, used by the algos that carry none of their own.
+fn wire_block_strong_for(strong_algo: BlockStrongAlgo, seed: u64, block: &[u8]) -> Vec<u8> {
+    match strong_algo {
+        BlockStrongAlgo::Xxh128 { seed } => compute_xxh128_wire_with_seed(block, seed),
+        BlockStrongAlgo::Xxh64 { .. } | BlockStrongAlgo::Xxh3_64 { .. } => {
+            strong_algo.digest(block)[..8].to_vec()
+        }
+        // Y-RSC.3: 16-byte seeded digests (md5 proper/legacy
+        // order, md4 data-then-seed).
+        BlockStrongAlgo::Md5 { .. } | BlockStrongAlgo::Md4 { .. } => {
+            strong_algo.digest(block)[..16].to_vec()
+        }
+        // Y-RSC.3: 20-byte seed-first sha1.
+        BlockStrongAlgo::Sha1 { .. } => strong_algo.digest(block)[..20].to_vec(),
+        BlockStrongAlgo::Sha256 | BlockStrongAlgo::Unknown => {
+            compute_xxh128_wire_with_seed(block, seed)
+        }
+    }
+}
+
 /// One unit of pending work inside [`DeltaReceiveDecoder`].
 #[derive(Debug)]
 enum ReceiveWork {
@@ -3511,22 +3532,16 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// signature phases. Keeps the negotiated-algo match arms in one
     /// place so Y-RSC.3 (md4/sha1) cannot drift between the two paths.
     pub(super) fn wire_block_strong(&self, block: &[u8], strong_algo: BlockStrongAlgo) -> Vec<u8> {
-        match strong_algo {
-            BlockStrongAlgo::Xxh128 { seed } => compute_xxh128_wire_with_seed(block, seed),
-            BlockStrongAlgo::Xxh64 { .. } | BlockStrongAlgo::Xxh3_64 { .. } => {
-                strong_algo.digest(block)[..8].to_vec()
-            }
-            // Y-RSC.3: 16-byte seeded digests (md5 proper/legacy
-            // order, md4 data-then-seed).
-            BlockStrongAlgo::Md5 { .. } | BlockStrongAlgo::Md4 { .. } => {
-                strong_algo.digest(block)[..16].to_vec()
-            }
-            // Y-RSC.3: 20-byte seed-first sha1.
-            BlockStrongAlgo::Sha1 { .. } => strong_algo.digest(block)[..20].to_vec(),
-            BlockStrongAlgo::Sha256 | BlockStrongAlgo::Unknown => {
-                compute_xxh128_wire_with_seed(block, self.checksum_seed as u64)
-            }
-        }
+        wire_block_strong_for(strong_algo, self.checksum_seed as u64, block)
+    }
+
+    /// The session's block strong sum ([`Self::wire_block_strong`] with
+    /// the negotiated algo) as a function that holds no borrow of the
+    /// driver, for code that reads frames while it checks blocks.
+    pub(super) fn block_strong_fn(&self) -> impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static {
+        let strong_algo = self.block_strong_algo();
+        let seed = self.checksum_seed as u64;
+        move |block| wire_block_strong_for(strong_algo, seed, block)
     }
 
     /// Encode and write the per-file signature mux payload: ndx, iflags,
