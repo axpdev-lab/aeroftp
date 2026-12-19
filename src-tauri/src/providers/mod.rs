@@ -3289,6 +3289,22 @@ pub fn abandoned_upload_is_stale(
     age_ms >= min_age_secs.max(0).saturating_mul(1000)
 }
 
+/// Whether a fresh identity capture of the one directory `path` still
+/// names `identity`, the one captured before: `Ok` when it does, the
+/// capture's error when it failed, `NotFound` when the path now holds
+/// another directory or none, so nothing is removed.
+pub(crate) fn still_the_captured_folder(
+    mut now: Vec<Result<Option<String>, ProviderError>>,
+    path: &str,
+    identity: &str,
+) -> Result<(), ProviderError> {
+    match (now.pop(), now.is_empty()) {
+        (Some(Ok(Some(id))), true) if id == identity => Ok(()),
+        (Some(Err(e)), true) => Err(e),
+        _ => Err(ProviderError::NotFound(path.to_string())),
+    }
+}
+
 /// Unified storage provider trait
 ///
 /// All storage backends must implement this trait to be used with AeroFTP.
@@ -4056,6 +4072,32 @@ pub trait StorageProvider: Send + Sync {
         identity: Option<&str>,
     ) -> Result<bool, ProviderError> {
         self.delete_permanent_with_identity(path, identity).await
+    }
+
+    /// [`Self::rmdir`], or [`Self::rmdir_recursive`] when `recursive`, of
+    /// the directory `path` only while it is still the one `identity` names,
+    /// an identity [`Self::capture_dir_trash_identities`] returned for it
+    /// before. A path that holds another directory by then (another client
+    /// removed this one and made one of the name) is `NotFound`, and nothing
+    /// is removed. With no identity, the plain removal. The default reads the
+    /// identity again just before the plain removal; a backend that removes
+    /// by its own id overrides it, so the check and the removal take one id
+    /// (CodeRabbit on #1745).
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        if let Some(identity) = identity {
+            let now = self.capture_dir_trash_identities(&[path.to_string()]).await;
+            still_the_captured_folder(now, path, identity)?;
+        }
+        if recursive {
+            self.rmdir_recursive(path).await
+        } else {
+            self.rmdir(path).await
+        }
     }
 
     /// Check if provider supports chmod

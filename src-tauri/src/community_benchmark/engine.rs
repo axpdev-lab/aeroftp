@@ -716,6 +716,14 @@ pub async fn run(
             return Err(message);
         }
     };
+    // The run folder's identity is read as soon as the folder is there, so
+    // the cleanup removes and purges that folder and not one another client
+    // put at its path during the run (CodeRabbit on #1745).
+    let mut run_identity = if scratch_created && !provider.purges_live_path() {
+        Some(capture_identity(&mut provider, &test_root).await)
+    } else {
+        None
+    };
 
     let total_start = Instant::now();
     let mut results: Vec<BenchmarkResult> = Vec::new();
@@ -1144,6 +1152,7 @@ pub async fn run(
         match remove_and_purge(
             &mut provider,
             &test_root,
+            run_identity.take(),
             &mut errors,
             &mut trash_notes,
             observer,
@@ -1185,6 +1194,7 @@ pub async fn run(
                     remove_and_purge(
                         &mut provider,
                         &test_root,
+                        None,
                         &mut errors,
                         &mut trash_notes,
                         observer
@@ -1450,7 +1460,7 @@ async fn capture_identity(
 async fn purge_from_trash(
     provider: &mut Box<dyn StorageProvider>,
     path: &str,
-    identity: Result<Option<String>, String>,
+    identity: Option<String>,
     errors: &mut Vec<String>,
     notes: &mut Vec<String>,
     observer: &dyn BenchmarkObserver,
@@ -1462,16 +1472,6 @@ async fn purge_from_trash(
         notes.push(trash_kept_note(path, reason));
         return;
     }
-    let identity = match identity {
-        Ok(identity) => identity,
-        Err(reason) => {
-            errors.push(format!(
-                "trash purge of {} skipped, check the provider's trash: its identity could not be captured: {}",
-                path, reason
-            ));
-            return;
-        }
-    };
     match bounded(provider.delete_permanent_dir_with_identity(path, identity.as_deref())).await {
         Some(outcome) => {
             if note_trash_purge(path, outcome, errors, notes) {
@@ -1486,6 +1486,14 @@ async fn purge_from_trash(
     }
 }
 
+/// The note for a folder whose removal found the path no longer holding the
+/// folder the run recorded: whatever is there now is someone else's.
+fn replaced_folder_note(dir: &str) -> String {
+    format!(
+        "the folder the benchmark made at {dir} was no longer there when it came to remove it; whatever is at that path now was left alone"
+    )
+}
+
 /// Remove the folder `path` with everything in it, and purge it from the
 /// trash where the client can. A recursive delete on consumer clouds (Google
 /// Drive, Dropbox, OneDrive, Box, MEGA, Yandex, FileLu, Internxt, kDrive,
@@ -1494,10 +1502,13 @@ async fn purge_from_trash(
 /// purge works on a live path (Proton's CLI) is asked to remove and purge in
 /// one step instead: after a plain delete its purge finds nothing, and the
 /// folder stayed in the trash without a word. `None` when the removal did not
-/// finish within the cleanup bound; purge outcomes go to `errors`.
-async fn remove_and_purge(
+/// finish within the cleanup bound; purge outcomes go to `errors`. The
+/// identity `captured` when the run made the folder is the one removed and
+/// purged; without one it is read now.
+pub(super) async fn remove_and_purge(
     provider: &mut Box<dyn StorageProvider>,
     path: &str,
+    captured: Option<Result<Option<String>, String>>,
     errors: &mut Vec<String>,
     notes: &mut Vec<String>,
     observer: &dyn BenchmarkObserver,
@@ -1525,11 +1536,37 @@ async fn remove_and_purge(
         }
     }
     let identity = if live {
-        Ok(None)
+        None
     } else {
-        capture_identity(provider, path).await
+        let read = match captured {
+            Some(captured) => captured,
+            None => capture_identity(provider, path).await,
+        };
+        // Without its identity the folder cannot be told from one another
+        // client put at the path, so it is not removed by path (CodeRabbit
+        // CLI on #1745).
+        match read {
+            Ok(identity) => identity,
+            Err(reason) => {
+                return Some(Err(ProviderError::Other(format!(
+                    "its identity could not be read ({reason}), so the benchmark cannot tell it is still the folder it made and did not remove it; remove it only if it holds nothing but the benchmark's files"
+                ))));
+            }
+        }
     };
-    let removed = bounded(provider.rmdir_recursive(path)).await;
+    // The folder captured is the one removed: a folder another client put
+    // at the path after the capture is left alone (CodeRabbit on #1745).
+    let removed = match &identity {
+        Some(id) => {
+            let removed =
+                bounded(provider.rmdir_with_identity(path, true, Some(id.as_str()))).await;
+            if matches!(removed, Some(Err(ProviderError::NotFound(_)))) {
+                notes.push(replaced_folder_note(path));
+            }
+            removed
+        }
+        None => bounded(provider.rmdir_recursive(path)).await,
+    };
     // A live purge can fail after it moved the folder to the trash: then the
     // path is gone, which the purge error above already reports.
     if live_purge_failed && matches!(removed, Some(Err(ProviderError::NotFound(_)))) {
@@ -1582,9 +1619,18 @@ pub(super) async fn remove_empty_folder(
     // `Err` is a capture that failed, timed out or answered for another
     // number of paths: it must not pass for a provider with no identity.
     let identity = capture_identity(provider, dir).await;
-    match bounded(provider.rmdir(dir)).await {
+    let removal = match &identity {
+        Ok(Some(id)) => provider.rmdir_with_identity(dir, false, Some(id.as_str())),
+        _ => provider.rmdir(dir),
+    };
+    match bounded(removal).await {
         Some(Ok(())) => {}
-        Some(Err(ProviderError::NotFound(_))) => return true,
+        Some(Err(ProviderError::NotFound(_))) => {
+            if matches!(identity, Ok(Some(_))) {
+                notes.push(replaced_folder_note(dir));
+            }
+            return true;
+        }
         Some(Err(ProviderError::DirectoryNotEmpty(_))) => {
             errors.push(format!(
                 "note: scratch folder '{}' left in place (not empty after cleanup)",

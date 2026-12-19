@@ -1324,53 +1324,63 @@ impl GoogleDriveProvider {
         )))
     }
 
-    /// The id of the folder at `path`, resolved as `list` resolves it
-    /// (through the folder cache).
-    async fn folder_id_at(&mut self, path: &str) -> Result<String, ProviderError> {
-        self.parent_folder_id(path.starts_with('/'), path.trim_matches('/'))
-            .await
-    }
-
-    /// The folder at `path` before a change to it: the id from the folder
-    /// cache or a lookup by name, checked against that item's own fresh
-    /// metadata (the name, the parent, a folder, not trashed). A cached id
-    /// of a folder another client has since moved, renamed or trashed is
-    /// dropped and the path looked up again by name once; a path that no
-    /// longer holds a folder is `NotFound`, and nothing is changed. The id
-    /// returned is the one checked and the one to change (CodeRabbit on
-    /// #1745).
+    /// The folder at `path` before a change to it, checked from the root
+    /// down: every folder on the way, the last one included, must be by its
+    /// own fresh metadata a live folder of that name inside the folder
+    /// checked before it. The ids come from the folder cache or a lookup by
+    /// name. A cached id that fails the check (a folder another client has
+    /// since moved, renamed or trashed, or one under a moved ancestor) is
+    /// dropped with everything cached under it, and the path is looked up
+    /// again once; a path that no longer holds such a chain of folders is
+    /// `NotFound`, and nothing is changed. The id returned is the one
+    /// checked and the one to change (CodeRabbit on #1745: checking only
+    /// the last folder and its parent let a folder whose grandparent had
+    /// moved pass).
     async fn verified_folder_id(&mut self, path: &str) -> Result<String, ProviderError> {
+        let absolute = self.absolute_path(path);
+        if absolute.trim_matches('/').is_empty() {
+            return Err(ProviderError::NotFound(path.trim_matches('/').to_string()));
+        }
         for fresh in [false, true] {
-            if fresh {
-                self.forget_folder(path);
-            }
-            let id = match self.folder_id_at(path).await {
-                Ok(id) => id,
+            match self.verified_chain(&absolute).await {
+                Ok(Ok(id)) => return Ok(id),
+                Ok(Err(stale)) => self.forget_folder(&stale),
                 Err(ProviderError::InvalidPath(_)) if fresh => break,
                 Err(e) => return Err(e),
-            };
-            if self.folder_still_at(&id, path).await? {
-                return Ok(id);
             }
         }
         Err(ProviderError::NotFound(path.trim_matches('/').to_string()))
     }
 
-    /// Whether the item `id` is, by its own metadata, the live folder at
-    /// `path`. The API lists a folder at the top of My Drive under the
-    /// root's real id, not the `root` alias, so that id is read first.
-    async fn folder_still_at(&mut self, id: &str, path: &str) -> Result<bool, ProviderError> {
-        let trimmed = path.trim_matches('/');
-        let (parent_path, name) = match trimmed.rfind('/') {
-            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
-            None => ("", trimmed),
-        };
-        let mut parent_id = self
-            .parent_folder_id(path.starts_with('/'), parent_path)
-            .await?;
-        if parent_id == "root" {
-            parent_id = self.root_folder_id().await?;
+    /// The walk of [`Self::verified_folder_id`] over the absolute `path`:
+    /// the id of its last folder when every folder on the way passes the
+    /// check, otherwise the first path that failed it.
+    async fn verified_chain(
+        &mut self,
+        path: &str,
+    ) -> Result<Result<String, String>, ProviderError> {
+        let mut parent_id = self.root_folder_id().await?;
+        let mut prefix = String::new();
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(part);
+            let id = self.resolve_path(&prefix).await?;
+            if !self.folder_is(&id, part, &parent_id).await? {
+                return Ok(Err(prefix));
+            }
+            parent_id = id;
         }
+        Ok(Ok(parent_id))
+    }
+
+    /// Whether the item `id` is, by its own fresh metadata, a live folder
+    /// named `name` inside the folder `parent_id`.
+    async fn folder_is(
+        &mut self,
+        id: &str,
+        name: &str,
+        parent_id: &str,
+    ) -> Result<bool, ProviderError> {
         let url = format!(
             "{}/files/{}?fields=id,name,mimeType,parents,trashed",
             self.drive_api(),
@@ -1396,7 +1406,7 @@ impl GoogleDriveProvider {
         Ok(file.name == name
             && is_drive_folder(&file)
             && !file.trashed
-            && file.parents.contains(&parent_id))
+            && file.parents.iter().any(|parent| parent == parent_id))
     }
 
     /// The real id of My Drive's root, which the `root` alias stands for.
@@ -2568,12 +2578,7 @@ impl StorageProvider for GoogleDriveProvider {
         // (`live_folder_id` resolves it the same way): Drive keeps a file and
         // folders of one name side by side, and a fresh lookup by name could
         // pick another of them (CodeRabbit on #1745).
-        let id = self.verified_folder_id(path).await?;
-        let children = self.list_folder(&id).await?;
-        if !children.is_empty() {
-            return Err(super::directory_not_empty(path, children.len()));
-        }
-        self.trash_id(&id, path).await
+        self.rmdir_with_identity(path, false, None).await
     }
 
     async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -2581,7 +2586,30 @@ impl StorageProvider for GoogleDriveProvider {
         // one `verified_folder_id` checked, never a file of its name beside
         // it, and the id is the identity `capture_dir_trash_identities`
         // returned, which the purge then takes (CodeRabbit on #1745).
+        self.rmdir_with_identity(path, true, None).await
+    }
+
+    /// The folder `verified_folder_id` checks at `path` is the one listed
+    /// (when not `recursive`) and the one trashed, by its id; with an
+    /// `identity`, only while that id is the identity, so a folder another
+    /// client put at the path after the capture is never touched (CodeRabbit
+    /// on #1745).
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
         let id = self.verified_folder_id(path).await?;
+        if identity.is_some_and(|identity| identity != id) {
+            return Err(ProviderError::NotFound(path.trim_matches('/').to_string()));
+        }
+        if !recursive {
+            let children = self.list_folder(&id).await?;
+            if !children.is_empty() {
+                return Err(super::directory_not_empty(path, children.len()));
+            }
+        }
         self.trash_id(&id, path).await
     }
 
@@ -5445,6 +5473,42 @@ mod tests {
         );
     }
 
+    /// CodeRabbit on #1745: a removal tied to an identity captured before
+    /// takes that folder only. Another folder of the name at the path by
+    /// then (`D` was replaced by `R`) is never trashed, with or without its
+    /// content; the folder that is still the captured one goes.
+    #[tokio::test]
+    async fn a_removal_by_identity_leaves_a_replaced_folder_alone() {
+        for recursive in [false, true] {
+            let (mut p, changes) =
+                provider_on_drive(&[("N", "new", "root"), ("R", "x", "N")]).await;
+            for (path, id) in [("/new", "N"), ("/new/x", "R")] {
+                p.folder_cache.insert(path.to_string(), (id.to_string(), 0));
+            }
+            let outcome = p.rmdir_with_identity("/new/x", recursive, Some("D")).await;
+            assert!(
+                matches!(outcome, Err(ProviderError::NotFound(_))),
+                "recursive={recursive} {outcome:?}"
+            );
+            assert!(
+                changes.lock().unwrap().is_empty(),
+                "recursive={recursive} {:?}",
+                changes.lock().unwrap()
+            );
+
+            let (mut p, changes) =
+                provider_on_drive(&[("N", "new", "root"), ("D", "x", "N")]).await;
+            for (path, id) in [("/new", "N"), ("/new/x", "D")] {
+                p.folder_cache.insert(path.to_string(), (id.to_string(), 0));
+            }
+            p.rmdir_with_identity("/new/x", recursive, Some("D"))
+                .await
+                .expect("still the captured folder");
+            let seen = changes.lock().unwrap().clone();
+            assert!(seen.len() == 1 && seen[0].starts_with("D "), "{seen:?}");
+        }
+    }
+
     /// CodeRabbit on #1745: the double answers a listing by parent, so the
     /// emptiness check is real: `D` lists empty, `OLD` lists `keep.txt`,
     /// and a non-empty `D` is refused with nothing changed.
@@ -5555,6 +5619,53 @@ mod tests {
         p.rmdir_recursive("/x").await.expect("still at the top");
         let seen = changes.lock().unwrap().clone();
         assert!(seen.len() == 1 && seen[0].starts_with("A "), "{seen:?}");
+    }
+
+    /// CodeRabbit on #1745: a cached folder whose grandparent another client
+    /// moved keeps its name and its parent, and is still never changed: the
+    /// check walks every folder from the root. The same chain left in place
+    /// is removed.
+    #[tokio::test]
+    async fn a_cached_folder_under_a_moved_ancestor_is_never_changed() {
+        let moved: &[(&str, &str, &str)] = &[
+            ("O", "other", "root"),
+            ("T", "team", "O"),
+            ("D", "docs", "T"),
+            ("A", "archive", "D"),
+        ];
+        let in_place: &[(&str, &str, &str)] = &[
+            ("T", "team", "root"),
+            ("D", "docs", "T"),
+            ("A", "archive", "D"),
+        ];
+        for (files, expect_removed) in [(moved, false), (in_place, true)] {
+            for recursive in [false, true] {
+                let (mut p, changes) = provider_on_drive(files).await;
+                for (path, id) in [
+                    ("/team", "T"),
+                    ("/team/docs", "D"),
+                    ("/team/docs/archive", "A"),
+                ] {
+                    p.folder_cache.insert(path.to_string(), (id.to_string(), 0));
+                }
+                let outcome = if recursive {
+                    p.rmdir_recursive("/team/docs/archive").await
+                } else {
+                    p.rmdir("/team/docs/archive").await
+                };
+                let seen = changes.lock().unwrap().clone();
+                if expect_removed {
+                    assert!(outcome.is_ok(), "{outcome:?}");
+                    assert!(seen.len() == 1 && seen[0].starts_with("A "), "{seen:?}");
+                } else {
+                    assert!(
+                        matches!(outcome, Err(ProviderError::NotFound(_))),
+                        "recursive={recursive} {outcome:?}"
+                    );
+                    assert!(seen.is_empty(), "recursive={recursive} {seen:?}");
+                }
+            }
+        }
     }
 
     /// CodeRabbit on #1745: the recursive removal of the run's folder trashes

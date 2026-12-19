@@ -1089,6 +1089,33 @@ fn redact_urls(text: String) -> String {
     out
 }
 
+/// [`redact_urls`] over the decoded value of every string in the JSON text
+/// `serialized`, each one encoded again in place, so the layout and the key
+/// order stay. Run over the encoded text, the URL pattern took the letter of
+/// an escape before a URL (`\nhttps://` matched from its `n`) and left a lone
+/// backslash before the placeholder: invalid JSON (CodeRabbit on #1745).
+fn redact_urls_in_json(serialized: String) -> String {
+    let Ok(strings) = regex::Regex::new(r#""(?:[^"\\]|\\.)*""#) else {
+        return serialized;
+    };
+    strings
+        .replace_all(&serialized, |caps: &regex::Captures<'_>| {
+            let literal = &caps[0];
+            match serde_json::from_str::<String>(literal) {
+                Ok(decoded) => {
+                    let redacted = redact_urls(decoded.clone());
+                    if redacted == decoded {
+                        literal.to_string()
+                    } else {
+                        serde_json::to_string(&redacted).unwrap_or_else(|_| literal.to_string())
+                    }
+                }
+                Err(_) => literal.to_string(),
+            }
+        })
+        .into_owned()
+}
+
 /// Replacement pass: substitutes any PII match with a fixed placeholder so
 /// the rest of the report (provider hint, error strings, summary) stays
 /// usable. Errors emitted by remote providers often contain the username
@@ -1099,7 +1126,7 @@ pub fn benchmark_sanitize(serialized: String) -> String {
     // Whole URLs first: a placeholder another pattern put inside a URL (an
     // IPv4 host, a token in the path) ends the URL match at its `<`, and the
     // rest of the URL (path, file id, signed query) stayed in clear (#368).
-    let mut out = redact_urls(serialized);
+    let mut out = redact_urls_in_json(serialized);
     // IPv6 next, so an address with an IPv4 tail (`::ffff:192.0.2.1`) goes
     // whole rather than losing only its tail to the IPv4 pattern.
     out = redact_ipv6(&out);
@@ -1208,7 +1235,7 @@ fn sanitized_report_json_scrubbing<T: Serialize + ?Sized>(
     // URLs go whole before the run's paths: a path placeholder put inside a
     // URL (`<run-folder>`) ends the URL match at its `<`, and the rest of the
     // URL, a file name and a signed query, stayed in clear (#368).
-    let serialized = scrub_private_paths(redact_urls(serialized), private_paths);
+    let serialized = scrub_private_paths(redact_urls_in_json(serialized), private_paths);
     // First pass: substitute any PII (emails, IPs, OS path prefixes, cloud
     // tokens) with placeholders. Provider error strings frequently embed the
     // account email or a server IP that has no place in a public benchmark

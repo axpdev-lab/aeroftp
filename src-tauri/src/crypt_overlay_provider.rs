@@ -1885,8 +1885,37 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, false, None).await
+    }
+
+    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, true, None).await
+    }
+
+    /// The identity is the inner backend's, of the folder's on-wire name,
+    /// so it goes to the inner removal with that name: on a backend that
+    /// removes by id (Google Drive) the check and the removal take one id.
+    /// Without the content, it is checked once more before the overlay
+    /// deletes the rclone sentinel, so a replacement keeps its own
+    /// (CodeRabbit on #1745).
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
         self.settle_scope_alias().await?;
         let enc = self.map(path, true, AccessKind::Write)?;
+        if recursive {
+            return self.inner.rmdir_with_identity(&enc, true, identity).await;
+        }
+        if let Some(identity) = identity {
+            let now = self
+                .inner
+                .capture_dir_trash_identities(std::slice::from_ref(&enc))
+                .await;
+            crate::providers::still_the_captured_folder(now, path, identity)?;
+        }
         // Round 2 of the 4.2.1 review: the folder is judged through the
         // overlay first, so a file it holds refuses the removal. On the wire
         // it can still hold what the overlay hides: an rclone dirIV sentinel
@@ -1910,13 +1939,7 @@ impl StorageProvider for CryptOverlayProvider {
                 self.inner.delete(&entry.path).await?;
             }
         }
-        self.inner.rmdir(&enc).await
-    }
-
-    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
-        self.settle_scope_alias().await?;
-        let enc = self.map(path, true, AccessKind::Write)?;
-        self.inner.rmdir_recursive(&enc).await
+        self.inner.rmdir_with_identity(&enc, false, identity).await
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {

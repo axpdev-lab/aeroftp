@@ -717,6 +717,14 @@ mod engine_runs {
         /// Identities are captured (`id:<path>`) and a purge with one
         /// takes only the item it names.
         with_ids: bool,
+        /// After its first identity capture this folder is replaced by
+        /// another of the name holding `theirs.bin`, as another client may
+        /// do; its later captures name the replacement. Ending in `-`, it
+        /// names the first folder captured whose name starts with it, in
+        /// the folder it is in (the run folder `aeroftp-bench-<id>`).
+        swap_after_capture: Option<String>,
+        /// Whether `swap_after_capture` has happened.
+        swapped: bool,
         /// Every path a purge was asked for, in order.
         purges: Vec<String>,
         /// Items of these paths were in the trash before the run, not put
@@ -1068,16 +1076,27 @@ mod engine_runs {
             for p in paths {
                 self.log("capture", p);
             }
-            let (fail, ids) = {
-                let r = self.0.lock().unwrap();
-                (r.fail_capture, r.with_ids)
-            };
+            let mut r = self.0.lock().unwrap();
+            let (fail, ids) = (r.fail_capture, r.with_ids);
             paths
                 .iter()
                 .map(|p| {
                     if fail {
                         Err(ProviderError::ConnectionFailed("connection reset".into()))
                     } else if ids {
+                        if r.swap_after_capture.as_deref().is_some_and(|swap| {
+                            swap == p
+                                || (swap.ends_with('-')
+                                    && p.strip_prefix(swap).is_some_and(|rest| !rest.contains('/')))
+                        }) {
+                            r.swap_after_capture = Some(p.clone());
+                            if r.swapped {
+                                return Ok(Some(format!("id:{p}#replacement")));
+                            }
+                            r.swapped = true;
+                            r.files
+                                .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+                        }
                         Ok(Some(format!("id:{p}")))
                     } else {
                         Ok(None)
@@ -1754,6 +1773,170 @@ mod engine_runs {
             directory_name_encryption: false,
         });
         Box::new(CryptOverlayProvider::new(inner, keys, "/"))
+    }
+
+    /// CodeRabbit on #1745: the folder removed is the one whose identity was
+    /// captured. Another client replaces it after the capture; its
+    /// replacement and what it holds stay, with and without the content
+    /// (the base and the run folder), and the run says so.
+    #[tokio::test]
+    async fn a_folder_replaced_after_its_capture_is_left_alone() {
+        // Directly, then behind rclone-crypt (`off` mode keeps the folder
+        // name on the wire), whose removal must pass the identity on.
+        for (recursive, crypt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let state = Arc::new(Mutex::new(Remote::default()));
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = true;
+                r.dirs
+                    .extend(["/data".to_string(), "/data/aeroftp-bench".to_string()]);
+                r.swap_after_capture = Some("/data/aeroftp-bench".into());
+            }
+            let mut provider: Box<dyn StorageProvider> = if crypt {
+                off_mode_overlay(&state)
+            } else {
+                Box::new(MemRemote(state.clone()))
+            };
+            let (mut errors, mut notes) = (Vec::new(), Vec::new());
+            if recursive {
+                let removed = super::super::engine::remove_and_purge(
+                    &mut provider,
+                    "/data/aeroftp-bench",
+                    None,
+                    &mut errors,
+                    &mut notes,
+                    &Silent,
+                )
+                .await;
+                assert!(
+                    matches!(removed, Some(Err(ProviderError::NotFound(_)))),
+                    "{removed:?}"
+                );
+            } else {
+                super::super::engine::remove_empty_folder(
+                    &mut provider,
+                    "/data/aeroftp-bench",
+                    true,
+                    &mut errors,
+                    &mut notes,
+                    &Silent,
+                )
+                .await;
+            }
+            let r = state.lock().unwrap();
+            assert!(
+                r.files.contains_key("/data/aeroftp-bench/theirs.bin")
+                    && r.dirs.contains("/data/aeroftp-bench"),
+                "recursive {recursive}, crypt {crypt}: the replacement was touched"
+            );
+            assert!(
+                r.rmdirs.is_empty() && r.recursive_removals.is_empty() && r.purges.is_empty(),
+                "recursive {recursive}, crypt {crypt}: {:?} {:?} {:?}",
+                r.rmdirs,
+                r.recursive_removals,
+                r.purges
+            );
+            assert!(
+                notes.iter().any(|n| n.contains("left alone")),
+                "recursive {recursive}, crypt {crypt}: {notes:?} {errors:?}"
+            );
+        }
+    }
+
+    /// CodeRabbit CLI on #1745: the run folder's identity is read when the
+    /// run makes it, not when the cleanup starts. Another client replaces
+    /// the folder during the run; the cleanup leaves the replacement and
+    /// what it holds, purges nothing, and says so.
+    #[tokio::test]
+    async fn a_run_folder_replaced_during_the_run_is_left_alone() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.swap_after_capture = Some("/data/aeroftp-bench-".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        let r = state.lock().unwrap();
+        let folder = r.swap_after_capture.clone().expect("swap");
+        assert!(folder.starts_with("/data/aeroftp-bench-"), "{folder}");
+        let at = |op: String| r.ops.iter().position(|o| *o == op);
+        assert!(
+            matches!(
+                (
+                    at(format!("capture {folder}")),
+                    r.ops.iter().position(|o| o.starts_with(&format!("upload {folder}/")))
+                ),
+                (Some(c), Some(u)) if c < u
+            ),
+            "the identity is read before the run uses its folder: {:?}",
+            r.ops
+        );
+        assert!(
+            r.files.contains_key(&format!("{folder}/theirs.bin")) && r.dirs.contains(&folder),
+            "{:?} {:?}",
+            r.dirs,
+            r.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !r.recursive_removals.contains(&folder)
+                && !r.rmdirs.contains(&folder)
+                && !r.purges.contains(&folder),
+            "{:?}",
+            r.ops
+        );
+        let said = outcome
+            .report
+            .summary
+            .errors
+            .iter()
+            .chain(outcome.report.notes.iter())
+            .any(|n| n.contains("left alone"));
+        assert!(said, "{:?}", outcome.report.summary.errors);
+    }
+
+    /// CodeRabbit CLI on #1745: a backend that records identities but could
+    /// not read the run folder's is never asked to remove that folder by
+    /// path, since a folder another client put there could not be told
+    /// apart; the folder stays and is named.
+    #[tokio::test]
+    async fn a_run_folder_whose_identity_could_not_be_read_is_not_removed_by_path() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.fail_capture = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        let r = state.lock().unwrap();
+        let folder = r
+            .mkdirs
+            .iter()
+            .find(|d| d.starts_with("/data/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        assert!(
+            !r.recursive_removals.contains(&folder) && !r.rmdirs.contains(&folder),
+            "{:?}",
+            r.ops
+        );
+        assert!(
+            outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.contains(&folder)
+                    && e.contains("did not remove it")
+                    && e.contains("connection reset")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
     }
 
     /// Onda R3 on #1745: behind rclone-crypt `off` with a `.bin` suffix the
@@ -3423,4 +3606,22 @@ fn benchmark_redaction_takes_urls_whole_whatever_they_carry() {
             assert!(!error.contains(fragment), "{fragment} survived in {error}");
         }
     }
+}
+
+/// CodeRabbit on #1745: a URL right after a newline or a tab goes whole and
+/// the separator stays, in the text output and in the report, which stays
+/// valid JSON. Redacted over the encoded text, the URL match took the `n` of
+/// `\n` and left a lone backslash before the placeholder.
+#[test]
+fn a_url_after_a_newline_or_a_tab_is_redacted_whole_in_valid_json() {
+    let text = "failed:\nhttps://host.example/x?sig=SYNTHSIG1\tsftp://u@host.example/y end";
+    let expected = "failed:\n<redacted-url>\t<redacted-url> end";
+    assert_eq!(benchmark_redact_text(text), expected);
+
+    let report = serde_json::json!({ "error": text, "notes": [text] });
+    let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+    let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+    assert_eq!(parsed["error"], expected);
+    assert_eq!(parsed["notes"][0], expected);
+    assert!(!serialized.contains("SYNTHSIG1"), "{serialized}");
 }
