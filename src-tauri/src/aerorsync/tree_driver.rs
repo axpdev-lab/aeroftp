@@ -815,7 +815,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 /// tokens are read from it one block at a time and checked against the
 /// full sum, so a file changed in place meanwhile is caught on the block
 /// (`changed`) and never publishes bytes that were not signed; the disk
-/// holds the basis and the incoming file, as in rsync.
+/// holds the basis and the incoming file, as in rsync. Keeping the full
+/// sums costs `strong_len` bytes per block whatever the s2length sent
+/// (16 MB for a million blocks of a 16-byte checksum), next to the
+/// signature table the request already holds.
 struct SignedBasis {
     source: Option<FileBaseline>,
     block_size: usize,
@@ -840,8 +843,8 @@ struct BasisSignature {
 
 /// rsync's `sum_sizes_sqroot` strong-sum length for a `len`-byte basis
 /// signed in `blength`-byte blocks (generator.c:726-737, protocol 27 and
-/// later): about one bit per doubling of the file and none per doubling of
-/// the block, so a false block match stays unlikely as files grow; never
+/// later): two bits more per doubling of the file, one less per doubling
+/// of the block, so a false block match stays unlikely as files grow; never
 /// below `SHORT_SUM_LENGTH` (2) nor above `SUM_LENGTH` (16). A redo signs
 /// with the full `SUM_LENGTH` instead (generator.c:2159,
 /// `csum_length = SUM_LENGTH`).
@@ -869,7 +872,7 @@ pub(crate) fn tree_s2length(len: u64, blength: u64) -> i32 {
 
 /// rsync's `SHORT_SUM_LENGTH` and `SUM_LENGTH` (rsync.h:713-714).
 const TREE_SHORT_SUM_LENGTH: i32 = 2;
-pub(crate) const TREE_SUM_LENGTH: i32 = 16;
+const TREE_SUM_LENGTH: i32 = 16;
 
 /// A directory whose mode and mtime are applied after its children.
 struct PendingDir {
@@ -1174,6 +1177,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// p9-dl-inc row 0x1a, NAS 3282); no done goes out after the LAST list.
     /// In inc recursion directory and symlink list entries are served
     /// locally without a wire request; specials fail without one (D3).
+    /// The session opens with the receiver's empty filter list, which the
+    /// sender reads before it sends the file list (`main.c` `client_run`).
     /// While waiting for an echo, new segments and NDX_DONE echoes may
     /// arrive; an item ndx different from the requested one is a stream
     /// error. After NDX_FLIST_EOF: the 4 pre-stats phase markers, then
@@ -2867,11 +2872,13 @@ mod tests {
 
     /// Lane 3 wrapper: an SSH transport whose stream runs `act` once, right
     /// after the first write of at least [`LIVE_SIGNED_REQUEST_BYTES`]: in a
-    /// tree download that is the request carrying a basis's signatures.
+    /// tree download that is the request carrying a basis's signatures (one
+    /// request is one data frame, one write). `signed` counts those writes.
     #[cfg(ci_lane3)]
     struct ActAfterSignedRequest<T> {
         inner: T,
         act: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[cfg(ci_lane3)]
@@ -2881,6 +2888,7 @@ mod tests {
     struct ActAfterSignedRequestStream<S> {
         inner: S,
         act: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[cfg(ci_lane3)]
@@ -2894,6 +2902,8 @@ mod tests {
         async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), AerorsyncError> {
             self.inner.write_bytes(bytes).await?;
             if bytes.len() >= LIVE_SIGNED_REQUEST_BYTES {
+                self.signed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let act = self.act.lock().unwrap().take();
                 if let Some(act) = act {
                     act();
@@ -2945,12 +2955,13 @@ mod tests {
             Ok(ActAfterSignedRequestStream {
                 inner: self.inner.open_raw_stream(request).await?,
                 act: self.act.clone(),
+                signed: self.signed.clone(),
             })
         }
     }
 
-    /// Lane 3, independent review of B3a: a tree download from real rsync
-    /// 3.2.7 (`--server --sender`, the product argv, zstd negotiated),
+    /// Lane 3, independent review of B3a: a tree download from stock rsync
+    /// (3.2.7 in CI; `--server --sender`, the product argv, zstd negotiated),
     /// into a destination that already holds an older copy of one file.
     /// That basis is changed in place right after its signed request goes
     /// out, so the blocks the sender copies are not the ones that were
@@ -3058,8 +3069,10 @@ mod tests {
         let transport = ActAfterSignedRequest {
             inner: SshRemoteShellTransport::new(ssh_config),
             act: std::sync::Arc::new(std::sync::Mutex::new(Some(act))),
+            signed: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let act_slot = transport.act.clone();
+        let signed = transport.signed.clone();
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
         d.open_raw_stream_internal(&RemoteCommandSpec::download(format!("/workspace/{name}/")))
             .await
@@ -3086,6 +3099,11 @@ mod tests {
             assert_eq!(*result, EntryResult::Committed, "entry {ndx}");
         }
         assert_eq!(std::fs::read(dest.path().join("a.bin")).unwrap(), a);
+        assert_eq!(
+            signed.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "b is requested with signatures twice: the request and its redo"
+        );
         assert_eq!(
             std::fs::read(&local_b).unwrap(),
             b,

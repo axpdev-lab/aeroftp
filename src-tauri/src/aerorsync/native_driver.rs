@@ -3603,6 +3603,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
+    /// The receiver's filter list with no rules: its closing zero length,
+    /// which a remote sender reads before it sends the file list.
     pub(super) async fn send_download_receiver_phase_prefix(
         &mut self,
     ) -> Result<(), AerorsyncError> {
