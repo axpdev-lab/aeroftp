@@ -443,12 +443,15 @@ pub enum EntryFailure {
     /// entry is opened or changed, and the earlier entry stays as it landed.
     Alias { of: i32 },
     /// The directory at this entry's path was not the one the download
-    /// found or made there: when it was prepared (another directory put at
-    /// the path in between), or when the final pass was due to set its
-    /// metadata (moved, removed, or replaced by another directory, a file
-    /// or a link). Nothing is applied to what is there now. Entries below
-    /// it are still written to whatever the path names, as with any change
-    /// made to the destination during the walk.
+    /// found there, or read back right after making it: when it was
+    /// prepared (another directory put at the path in between), or when
+    /// the final pass was due to set its metadata (moved, removed, or
+    /// replaced by another directory, a file or a link). Nothing is
+    /// applied to what is there now. A directory swapped in between this
+    /// download's own mkdir and that read is not seen (see
+    /// [`AerorsyncDriver::drive_download_tree`]). Entries below it are
+    /// still written to whatever the path names, as with any change made
+    /// to the destination during the walk.
     DirectoryReplaced,
     /// A directory's requested ACLs or xattrs were not applied: a write
     /// failed, or with `fail_on_metadata_loss` the destination does not
@@ -1290,18 +1293,26 @@ struct WidenedDir {
     follow: bool,
     identity: LocalIdentity,
     mode: u32,
+    /// The mode this walk set. A directory found with any other mode when
+    /// it is restored was changed since by someone else (another session,
+    /// a user's chmod) and is left as it is.
+    wide: u32,
 }
 
-/// The directories this walk widened. An entry is added before its
-/// directory's mode is first changed, inside the blocking task that
-/// changes it, and the guard travels with the task's result, into the
+/// The directories this walk widened. An entry is added right after its
+/// directory's mode is first changed, with the mode read back, inside the
+/// blocking task that changes it, and the guard travels with the task's result, into the
 /// walk, then into the deferred pass, which releases each directory only
 /// once its final mode is set. Whatever drops it with entries left (an
 /// error return, a cancel that drops the walk's future, a dropped task
 /// result nobody waited for) gives each of those directories the mode
 /// recorded for it, deepest first, through a handle on it and only if the
-/// path still names that directory: an object put in its place is never
-/// changed. A directory moved away meanwhile keeps the mode the walk gave
+/// path still names that directory and the directory still has the mode
+/// this walk set: an object put in its place is never changed, and nor is
+/// a mode someone else set since (another session on the same tree, a
+/// user's chmod). That check is a best effort, not a lock: a mode set to
+/// the very value this walk set, or set between the check and the
+/// restore, is not told apart. A directory moved away meanwhile keeps the mode the walk gave
 /// it, which adds only its owner's rwx bits (see [`prepare_tree_dir`]):
 /// finding it needs a descriptor kept open for every widened directory,
 /// and a tree of read-only directories (a Go module cache, 0555 throughout)
@@ -1342,6 +1353,16 @@ impl WidenedDirs {
     fn release(&mut self, identity: &LocalIdentity) {
         self.dirs.remove(identity);
     }
+
+    /// The final pass changed this directory's mode to `mode`, read through
+    /// its verified handle, and then failed: that mode is this walk's own,
+    /// so the restore still runs.
+    #[cfg(unix)]
+    fn rewiden(&mut self, identity: &LocalIdentity, mode: u32) {
+        if let Some(dir) = self.dirs.get_mut(identity) {
+            dir.wide = mode;
+        }
+    }
 }
 
 impl Drop for WidenedDirs {
@@ -1357,10 +1378,9 @@ impl Drop for WidenedDirs {
                 let Ok(file) = open_tree_dir(&dir.path, dir.follow) else {
                     continue;
                 };
-                if file
-                    .metadata()
-                    .is_ok_and(|md| identity_of(&md) == dir.identity)
-                {
+                if file.metadata().is_ok_and(|md| {
+                    identity_of(&md) == dir.identity && md.permissions().mode() & 0o7777 == dir.wide
+                }) {
                     let _ = file.set_permissions(std::fs::Permissions::from_mode(dir.mode));
                 }
             }
@@ -1378,6 +1398,16 @@ pub(crate) enum PrepareStage {
     AfterWiden,
     /// In the final pass, before the directory is opened and set.
     BeforeFinalize,
+    /// In the final pass, right before the final mode is set.
+    BeforeFinalMode,
+    /// In the final pass, after setting the directory failed.
+    FinalizeFailed,
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Test seam: the next final-pass mode set on this thread fails.
+    pub(crate) static FAIL_FINAL_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, unix))]
@@ -1568,8 +1598,8 @@ fn prepare_tree_dir(
     mtime_nsec: Option<i32>,
     meta: DirMetadata,
 ) -> PreparedDir {
-    // Armed before the first change: whatever drops it unreleased
-    // restores the directory (see `WidenedDirs`).
+    // Armed with the first change: whatever drops it unreleased restores
+    // the directory (see `WidenedDirs`).
     let mut widened = WidenedDirs::default();
     #[cfg(unix)]
     let identity = {
@@ -1596,28 +1626,44 @@ fn prepare_tree_dir(
         // peer's mode itself waits for the final pass, so a walk that ends
         // early, or a directory moved away meanwhile (which is not
         // restored), is never left wider than that plus its owner's rwx.
+        // The setuid, setgid and sticky bits are the directory's own (a
+        // sticky shared directory, a setgid one inherited from its parent)
+        // and are kept; the peer's are never applied.
+        let special = original & 0o7000;
         let wide = if existed {
             original | 0o0700
         } else {
-            (original & mode & 0o0777) | 0o0700
+            special | (original & mode & 0o0777) | 0o0700
         };
-        let restore = if existed { original } else { mode & 0o0777 };
-        if restore != wide {
-            widened.arm(WidenedDir {
-                path: local.clone(),
-                follow,
-                identity,
-                mode: restore,
-            });
-        }
+        let restore = if existed {
+            original
+        } else {
+            special | (mode & 0o0777)
+        };
         // Unix only, masked to the rwx bits: the mode comes from the
         // peer's file list, so setuid/setgid/sticky are attacker-supplied,
         // the same rule as the single-file writer (streaming_writer.rs).
+        // A failed set leaves the mode as it was: nothing to restore.
         if set_mode_by_ref(&reference, wide).is_err() {
             return PreparedDir {
                 widened,
                 ..PreparedDir::failed(EntryFailure::LocalIo)
             };
+        }
+        if restore != wide {
+            // The mode as it reads back, not as asked: the kernel can
+            // clear the setgid bit on a chmod by an owner outside the
+            // directory's group, and the restore compares with this.
+            let wide = reference.metadata().map_or(wide, |md| {
+                std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777
+            });
+            widened.arm(WidenedDir {
+                path: local.clone(),
+                follow,
+                identity,
+                mode: restore,
+                wide,
+            });
         }
         #[cfg(all(test, unix))]
         prepare_hook(&local, PrepareStage::AfterWiden);
@@ -1905,29 +1951,43 @@ fn writer_acls(
 /// and the ones left are restored when the blocking task drops it. A pass
 /// that could not run is an error, never a pass with nothing to report.
 ///
-/// Dropping this future (a cancel) does not stop a blocking task already
-/// running: it tells the pass to stop before its next directory, and the
-/// pass then restores the directories it did not reach. The directory it
-/// is setting when told finishes on the blocking pool after the drop.
+/// Two ways stop the pass before its next directory, and the pass then
+/// restores the directories it did not reach (those whose mode nobody
+/// changed since, see [`WidenedDirs`]): the driver's cancel handle
+/// (`cancel`), checked before each directory, which
+/// makes this return `Cancelled` if the pass did not finish, and dropping
+/// this future, which nobody is left to hear about. Either way the
+/// directory being set when the stop comes finishes; after a drop it does
+/// so on the blocking pool. A cancel that comes after the last directory
+/// changes nothing: the tree is whole, and the result is `Ok`.
 async fn apply_pending_dirs(
     pending: Vec<PendingDir>,
     widened: WidenedDirs,
     results: &mut [(i32, EntryResult)],
     warnings: &mut Vec<String>,
+    cancel: crate::aerorsync::transport::CancelHandle,
 ) -> Result<(), AerorsyncError> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _stop_on_drop = StopOnDrop(std::sync::Arc::clone(&stop));
+    let handle = cancel.clone();
     // The test seam that makes ACL writes answer ENOTSUP is per thread,
     // and the pass runs on a blocking one.
     #[cfg(all(test, target_os = "linux"))]
     let forced_enotsup = crate::aerorsync::acl_fs::forced_enotsup();
-    let (failures, lost) = tokio::task::spawn_blocking(move || {
+    let (failures, lost, stopped) = tokio::task::spawn_blocking(move || {
         #[cfg(all(test, target_os = "linux"))]
         crate::aerorsync::acl_fs::set_forced_enotsup(forced_enotsup);
-        finalize_pending_dirs(pending, widened, &stop)
+        finalize_pending_dirs(pending, widened, &|| {
+            stop.load(std::sync::atomic::Ordering::Relaxed) || handle.requested()
+        })
     })
     .await
     .map_err(|e| AerorsyncError::invalid_frame(format!("directory finalization: {e}")))?;
+    if stopped {
+        return Err(AerorsyncError::cancelled(
+            "driver cancelled during the directory metadata pass",
+        ));
+    }
     warnings.extend(lost);
     let rows: std::collections::HashMap<i32, usize> = results
         .iter()
@@ -1952,19 +2012,21 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// The blocking half of [`apply_pending_dirs`]: the failures, by ndx, and
-/// the metadata lost with the options' leave. Stops before the next
-/// directory once `stop` is set.
+/// The blocking half of [`apply_pending_dirs`]: the failures, by ndx, the
+/// metadata lost with the options' leave, and whether `stop` cut the pass
+/// short. Asks `stop` before each directory.
 fn finalize_pending_dirs(
     mut pending: Vec<PendingDir>,
     #[cfg_attr(not(unix), allow(unused_mut))] mut widened: WidenedDirs,
-    stop: &std::sync::atomic::AtomicBool,
-) -> (Vec<(i32, EntryFailure)>, Vec<String>) {
+    stop: &dyn Fn() -> bool,
+) -> (Vec<(i32, EntryFailure)>, Vec<String>, bool) {
     pending.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
     let mut failures = Vec::new();
     let mut warnings = Vec::new();
+    let mut stopped = false;
     for dir in &pending {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if stop() {
+            stopped = true;
             break;
         }
         match finalize_dir(dir, &mut warnings) {
@@ -1975,19 +2037,48 @@ fn finalize_pending_dirs(
                     failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
                 }
             }
-            Err(failure) => failures.push((dir.ndx, failure)),
+            Err((failure, _changed_to)) => {
+                #[cfg(all(test, unix))]
+                prepare_hook(&dir.path, PrepareStage::FinalizeFailed);
+                // This pass changed the mode before it failed: the restore
+                // compares with the mode it left. A failure before any
+                // change leaves the comparison as it was, so a mode set by
+                // someone else meanwhile is still not undone.
+                #[cfg(unix)]
+                if let Some(mode) = _changed_to {
+                    widened.rewiden(&dir.identity, mode);
+                }
+                failures.push((dir.ndx, failure));
+            }
         }
     }
     // The directories left (a failed set, a directory replaced, the ones a
     // stop left out) are restored here, as at any other end before their
     // final mode.
     drop(widened);
-    (failures, warnings)
+    (failures, warnings, stopped)
 }
 
 /// Set one prepared directory's metadata. `Ok(false)`: its mode and time
 /// are set, some of its ACLs or xattrs are not.
-fn finalize_dir(dir: &PendingDir, warnings: &mut Vec<String>) -> Result<bool, EntryFailure> {
+/// What [`apply_dir_metadata`] did to one directory.
+#[derive(Default)]
+struct DirMetadataSet {
+    /// Every ACL and xattr asked for is set, or its loss is allowed.
+    applied: bool,
+    /// The access ACL was written, which sets the mode's group bits (the
+    /// mask) from the list's mode.
+    access_acl_set: bool,
+}
+
+/// A failure carries the mode this pass left on the directory, read
+/// through the verified handle, when it is this pass that changed it (the
+/// access ACL, or the final mode before a failed time set), and `None`
+/// when it failed before changing it.
+fn finalize_dir(
+    dir: &PendingDir,
+    warnings: &mut Vec<String>,
+) -> Result<bool, (EntryFailure, Option<u32>)> {
     #[cfg(all(test, unix))]
     prepare_hook(&dir.path, PrepareStage::BeforeFinalize);
     let mtime = filetime::FileTime::from_unix_time(dir.mtime, dir.mtime_nsec.unwrap_or(0) as u32);
@@ -2003,27 +2094,60 @@ fn finalize_dir(dir: &PendingDir, warnings: &mut Vec<String>) -> Result<bool, En
                     Some(libc::ENOENT | libc::ELOOP | libc::EMLINK | libc::ENOTDIR)
                 ) =>
             {
-                return Err(EntryFailure::DirectoryReplaced)
+                return Err((EntryFailure::DirectoryReplaced, None))
             }
-            Err(_) => return Err(EntryFailure::LocalIo),
+            Err(_) => return Err((EntryFailure::LocalIo, None)),
         };
-        let md = file.metadata().map_err(|_| EntryFailure::LocalIo)?;
+        let md = file.metadata().map_err(|_| (EntryFailure::LocalIo, None))?;
         if identity_of(&md) != dir.identity {
-            return Err(EntryFailure::DirectoryReplaced);
+            return Err((EntryFailure::DirectoryReplaced, None));
         }
-        let applied = apply_dir_metadata(&file, dir, warnings);
-        file.set_permissions(std::fs::Permissions::from_mode(dir.mode & 0o0777))
-            .map_err(|_| EntryFailure::LocalIo)?;
-        filetime::set_file_handle_times(&file, None, Some(mtime))
-            .map_err(|_| EntryFailure::LocalIo)?;
-        Ok(applied)
+        let found = md.permissions().mode() & 0o7777;
+        let mode_now = || {
+            file.metadata()
+                .ok()
+                .map(|md| md.permissions().mode() & 0o7777)
+        };
+        let set = apply_dir_metadata(&file, dir, warnings);
+        // The peer's rwx bits; the setuid, setgid and sticky bits stay the
+        // directory's own (a shared directory keeps its sticky bit), and the
+        // peer's are never applied.
+        let special = found & 0o7000;
+        #[cfg(all(test, unix))]
+        prepare_hook(&dir.path, PrepareStage::BeforeFinalMode);
+        #[cfg(all(test, unix))]
+        let forced = FAIL_FINAL_MODE.with(|f| f.replace(false));
+        #[cfg(not(all(test, unix)))]
+        let forced = false;
+        if forced
+            || file
+                .set_permissions(std::fs::Permissions::from_mode(
+                    special | (dir.mode & 0o0777),
+                ))
+                .is_err()
+        {
+            // The mode was changed here only if the access ACL was
+            // written; otherwise a mode other than `found` is someone
+            // else's, and taking it would undo it.
+            return Err((
+                EntryFailure::LocalIo,
+                set.access_acl_set.then(mode_now).flatten(),
+            ));
+        }
+        if filetime::set_file_handle_times(&file, None, Some(mtime)).is_err() {
+            return Err((EntryFailure::LocalIo, mode_now()));
+        }
+        Ok(set.applied)
     }
     #[cfg(not(unix))]
     {
-        let applied = apply_dir_metadata(&dir.handle, dir, warnings);
+        let set = apply_dir_metadata(&dir.handle, dir, warnings);
+        // No access ACL is applied here (see `acl_fs`), so the mode is
+        // never changed before the time set.
+        debug_assert!(!set.access_acl_set);
         filetime::set_file_handle_times(&dir.handle, None, Some(mtime))
-            .map_err(|_| EntryFailure::LocalIo)?;
-        Ok(applied)
+            .map_err(|_| (EntryFailure::LocalIo, None))?;
+        Ok(set.applied)
     }
 }
 
@@ -2032,34 +2156,65 @@ fn finalize_dir(dir: &PendingDir, warnings: &mut Vec<String>) -> Result<bool, En
 /// still has the owner's rwx bits, then the access ACL, which sets the
 /// mode bits from the list's mode, then the default ACL: xattrs before
 /// ACLs, as in rsync's `set_file_attrs` (rsync.c); the caller sets the
-/// mode and time last, as rsync's `touch_up_dirs` does. `false` when one could not be set
-/// and the options do not allow the loss.
-fn apply_dir_metadata(file: &std::fs::File, dir: &PendingDir, warnings: &mut Vec<String>) -> bool {
+/// mode and time last, as rsync's `touch_up_dirs` does. `applied` is
+/// `false` when one could not be set and the options do not allow the
+/// loss.
+fn apply_dir_metadata(
+    file: &std::fs::File,
+    dir: &PendingDir,
+    warnings: &mut Vec<String>,
+) -> DirMetadataSet {
     use crate::aerorsync::acl_fs::AclApplyOutcome;
     use crate::aerorsync::xattr_fs::XattrApplyOutcome;
     let meta = &dir.meta;
     let mut applied = true;
-    if let Some(pairs) = &meta.xattrs {
-        // A directory is not requested from the sender in a tree download,
-        // so a value too large to ride in the list never arrives: only the
-        // inline ones can be set.
-        let (inline, deferred): (Vec<_>, Vec<_>) =
-            pairs.iter().partition(|pair| pair.datum.bytes().is_some());
+    let mut access_acl_set = false;
+    // A directory is not requested from the sender in a tree download, so
+    // an xattr value too large to ride in the list never arrives: only the
+    // inline ones can be set.
+    let (inline, deferred): (Vec<XattrPair>, Vec<XattrPair>) = meta
+        .xattrs
+        .iter()
+        .flatten()
+        .cloned()
+        .partition(|pair| pair.datum.bytes().is_some());
+    // Whatever can be refused before a write is checked first, so such a
+    // refusal leaves the directory's xattrs and ACLs as they were instead
+    // of half set: a strict loss of an out-of-band value, xattrs the
+    // sanitizer refuses, ACLs that cannot be built for the list's mode.
+    // What is left is a write the system itself refuses after an earlier
+    // one succeeded, which is reported and not rolled back, as in rsync.
+    if (meta.fail_on_metadata_loss && !deferred.is_empty())
+        || crate::aerorsync::xattr_fs::sanitize_xattrs_for_apply(&inline).is_err()
+    {
+        return DirMetadataSet::default();
+    }
+    // ACLs are a Linux feature here: elsewhere they always fail (see
+    // `acl_fs`), so nothing is written either.
+    #[cfg(not(target_os = "linux"))]
+    if meta.access_acl.is_some() || meta.default_acl.is_some() {
+        return DirMetadataSet::default();
+    }
+    #[cfg(target_os = "linux")]
+    if crate::aerorsync::acl_fs::check_dir_acls(
+        meta.access_acl.as_ref(),
+        meta.default_acl.as_ref(),
+        dir.mode,
+    )
+    .is_err()
+    {
+        return DirMetadataSet::default();
+    }
+    if meta.xattrs.is_some() {
         if !deferred.is_empty() {
             let names: Vec<&str> = deferred.iter().map(|pair| pair.name.as_str()).collect();
-            let message = format!(
+            warnings.push(format!(
                 "{}: the value of {} is sent out of band, which a directory of a tree download does not request",
                 dir.path.display(),
                 names.join(", ")
-            );
-            if meta.fail_on_metadata_loss {
-                applied = false;
-            } else {
-                warnings.push(message);
-            }
+            ));
         }
         if !inline.is_empty() {
-            let inline: Vec<XattrPair> = inline.into_iter().cloned().collect();
             match crate::aerorsync::xattr_fs::apply_dir_xattrs(
                 file,
                 &dir.path,
@@ -2099,6 +2254,9 @@ fn apply_dir_metadata(file: &std::fs::File, dir: &PendingDir, warnings: &mut Vec
                 message: crate::aerorsync::acl_fs::AclFsError::Unsupported.to_string(),
             }
         };
+        // Only a written access ACL changes the mode bits (from the
+        // list's mode); the caller relies on knowing it did.
+        access_acl_set = matches!(outcome, AclApplyOutcome::Applied);
         acl_outcome(outcome);
     }
     if let Some(default) = &meta.default_acl {
@@ -2115,7 +2273,10 @@ fn apply_dir_metadata(file: &std::fs::File, dir: &PendingDir, warnings: &mut Vec
             meta.fail_on_metadata_loss,
         ));
     }
-    applied
+    DirMetadataSet {
+        applied,
+        access_acl_set,
+    }
 }
 
 /// Refuse if any parent component of `local` under `root` is a symlink
@@ -2189,17 +2350,40 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   cancel): the destination is partial and no per-entry ledger is
     ///   returned. Entries committed before the error stay; a directory
     ///   widened for its children is given back the mode it had, or the
-    ///   entry's mode if this download made it, without its time; no
+    ///   entry's mode if this download made it, without its time, unless
+    ///   its mode was changed by someone else since (see `WidenedDirs`); no
     ///   temporary of this download is left behind. A directory's ACLs,
-    ///   xattrs, mode and time are set only after the session completed,
-    ///   so a download that fails leaves an existing directory's ACLs and
-    ///   xattrs as they were.
-    /// - A cancel returns at once, but a blocking step already running
-    ///   ends on the blocking pool: one directory's preparation, or the
-    ///   final pass, which stops before its next directory and gives the
-    ///   ones it did not reach their recorded mode. A caller that repairs
-    ///   the same directories right after a cancel can race those last
-    ///   changes.
+    ///   xattrs, mode and time are set only in the final pass, after the
+    ///   session completed, so a download that fails before that pass
+    ///   leaves an existing directory's ACLs and xattrs as they were. The
+    ///   final pass is not undone: a cancel or a drop during it leaves the
+    ///   directories it reached with their new metadata, and a write the
+    ///   system refuses partway through a directory leaves what was
+    ///   already written there (its row is `MetadataNotApplied`).
+    /// - A cancel through the driver's cancel handle is also seen by the
+    ///   final pass, before each directory: it stops,
+    ///   gives the directories it did not reach their recorded mode (as
+    ///   for an `Err`), and returns `Cancelled` once all of that is done,
+    ///   so awaiting the call after a cancel is the acknowledgment that
+    ///   the destination is no longer being changed; one that comes after
+    ///   the last directory changes nothing and the result is `Ok`.
+    ///   Dropping the future returns at once with no such acknowledgment:
+    ///   a blocking step already running ends on the blocking pool (one
+    ///   directory's preparation, or the final pass, which stops in the
+    ///   same way), and a caller that repairs the same directories right
+    ///   after a drop can race those last changes.
+    /// - A directory this download makes is read back by path right after
+    ///   its mkdir (`std` has no mkdir that returns a handle), so another
+    ///   directory put at that path in between is taken for it and given
+    ///   the entry's metadata. After that read, `DirectoryReplaced`
+    ///   covers the replacements the platform's identity can tell apart:
+    ///   on Unix device, inode, owner and birth time, so a directory the
+    ///   same user makes again at the path, on a filesystem with no birth
+    ///   time that reuses the inode, is not seen (see `LocalIdentity`); on
+    ///   Windows the creation time, compared after opening the handle
+    ///   against the creation time observed before the open, which NTFS
+    ///   tunneling can carry over to a directory made at the same path
+    ///   within seconds (see `prepare_tree_dir`).
     /// - `Ok`: the walk completed, not every entry. Read
     ///   [`TreeDownloadOutcome::results`] (a row per entry),
     ///   [`TreeDownloadOutcome::io_error`] (the sender's I/O error flags,
@@ -2519,6 +2703,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             std::mem::take(&mut widened),
             &mut results,
             &mut warnings,
+            self.cancel_handle(),
         )
         .await?;
         Ok(TreeDownloadOutcome {
@@ -4821,6 +5006,7 @@ mod tests {
                 follow: false,
                 identity: identity_of(&md),
                 mode: m,
+                wide: md.permissions().mode() & 0o7777,
             }
         };
         let root = tempfile::tempdir().unwrap();
@@ -4862,6 +5048,16 @@ mod tests {
             0o755,
             "nor is the moved one, which the path no longer names: it keeps its owner's bits (see WidenedDirs)"
         );
+
+        // CodeRabbit on #1648 (review 6426508488, architecture): a mode
+        // someone else set since this walk widened the directory (another
+        // session that completed, a user's chmod) is theirs, and stays.
+        set(&child, 0o755);
+        let mut guard = WidenedDirs::default();
+        guard.arm(widened(&child, 0o555));
+        set(&child, 0o750);
+        drop(guard);
+        assert_eq!(mode(&child), 0o750, "a mode changed since is not undone");
     }
 
     #[cfg(unix)]
@@ -5086,11 +5282,10 @@ mod tests {
             !has(&dir),
             "nothing but the owner's bits before the final pass"
         );
-        let stop = std::sync::atomic::AtomicBool::new(false);
-        let (failures, lost) = finalize_pending_dirs(
+        let (failures, lost, _) = finalize_pending_dirs(
             prepared.pending.into_iter().collect(),
             prepared.widened,
-            &stop,
+            &|| false,
         );
         assert!(failures.is_empty(), "{failures:?}");
         if !lost.is_empty() {
@@ -5098,6 +5293,181 @@ mod tests {
             return;
         }
         assert!(has(&dir), "the final pass sets them");
+    }
+
+    /// CodeRabbit on #1648 (review 6426508488, tree_driver.rs:5068-5071):
+    /// the same for ACLs. A directory whose own access and default ACLs
+    /// differ from the source keeps both through a preparation that is
+    /// abandoned, and takes the source's in the final pass. The source has
+    /// no default ACL, so the final pass removes the directory's, as rsync
+    /// does (review 6426508488, architecture: strict mode used to fail
+    /// there after the access ACL was already written).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_keeps_its_own_acls_until_the_final_pass() {
+        use crate::aerorsync::real_wire::{AclNamedEntry, AclPrincipal, RsyncAcl};
+        use posix_acl::{PosixACL, Qualifier, ACL_EXECUTE, ACL_READ};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let mut own = PosixACL::read_acl(&dir).unwrap();
+        own.set(Qualifier::User(65534), ACL_READ);
+        if own.write_acl(&dir).is_err() || PosixACL::new(0o750).write_default_acl(&dir).is_err() {
+            eprintln!("SKIP: {} carries no POSIX ACLs", root.path().display());
+            return;
+        }
+        let acls = |p: &Path| {
+            (
+                PosixACL::read_acl(p).unwrap().as_text(),
+                PosixACL::read_default_acl(p).unwrap().as_text(),
+            )
+        };
+        let own_acls = acls(&dir);
+        let meta = || DirMetadata {
+            // Stripped, as a sender sends an access ACL.
+            access_acl: Some(RsyncAcl {
+                user_obj: None,
+                group_obj: None,
+                mask_obj: Some(5),
+                other_obj: None,
+                names: vec![AclNamedEntry {
+                    id: uid,
+                    principal: AclPrincipal::User,
+                    access: 5,
+                    name: None,
+                }],
+            }),
+            // rsync's NO_ENTRY: the source directory has no default ACL.
+            default_acl: Some(RsyncAcl::empty()),
+            xattrs: None,
+            fail_on_metadata_loss: true,
+        };
+        let prepare = || {
+            let seen = std::fs::symlink_metadata(&dir).unwrap();
+            prepare_tree_dir(
+                dir.clone(),
+                false,
+                true,
+                seen,
+                1,
+                0o040755,
+                1_000_000,
+                None,
+                meta(),
+            )
+        };
+        let abandoned = prepare();
+        assert_eq!(abandoned.result, EntryResult::Committed);
+        assert_eq!(acls(&dir), own_acls, "unchanged by the preparation");
+        drop(abandoned);
+        assert_eq!(acls(&dir), own_acls, "unchanged once it is abandoned");
+
+        let prepared = prepare();
+        let (failures, lost, stopped) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &|| false,
+        );
+        assert!(
+            failures.is_empty() && lost.is_empty() && !stopped,
+            "{failures:?} {lost:?}"
+        );
+        let access = PosixACL::read_acl(&dir).unwrap();
+        assert_eq!(
+            access.get(Qualifier::User(uid)),
+            Some(ACL_READ | ACL_EXECUTE)
+        );
+        assert_eq!(
+            access.get(Qualifier::User(65534)),
+            None,
+            "the source's, not its own"
+        );
+        assert!(
+            PosixACL::read_default_acl(&dir)
+                .unwrap()
+                .entries()
+                .is_empty(),
+            "the default ACL the source does not have is removed"
+        );
+    }
+
+    /// CodeRabbit on #1648 (review 6426508488, architecture): the final
+    /// mode took the peer's rwx bits over the whole mode, so a shared
+    /// directory lost its sticky bit. The setuid, setgid and sticky bits
+    /// are the directory's own, kept through the widening and the final
+    /// pass; the peer's are never applied.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_keeps_its_own_special_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let seen = std::fs::symlink_metadata(&dir).unwrap();
+        // The peer asks for 0755 with its own setuid bit.
+        let prepared = prepare_tree_dir(
+            dir.clone(),
+            false,
+            true,
+            seen,
+            1,
+            0o044755,
+            1_000_000,
+            None,
+            no_dir_metadata(),
+        );
+        assert_eq!(prepared.result, EntryResult::Committed);
+        assert_eq!(mode(&dir), 0o1777, "the widening keeps the sticky bit");
+        let (failures, _, _) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &|| false,
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(
+            mode(&dir),
+            0o1755,
+            "the peer's rwx, the directory's sticky bit"
+        );
+
+        // A directory this download makes under a setgid parent inherits
+        // the setgid bit from its mkdir, and keeps it.
+        let parent = root.path().join("team");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o2755)).unwrap();
+        if mode(&parent) & 0o2000 == 0 {
+            eprintln!("SKIP the setgid half: the setgid bit does not stick here");
+            return;
+        }
+        let made = parent.join("made");
+        std::fs::create_dir(&made).unwrap();
+        std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o2755)).unwrap();
+        let seen = std::fs::symlink_metadata(&made).unwrap();
+        let prepared = prepare_tree_dir(
+            made.clone(),
+            false,
+            false,
+            seen,
+            2,
+            0o040750,
+            1_000_000,
+            None,
+            no_dir_metadata(),
+        );
+        assert_eq!(prepared.result, EntryResult::Committed);
+        assert_eq!(mode(&made), 0o2750, "the widening keeps the setgid bit");
+        let (failures, _, _) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &|| false,
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(mode(&made), 0o2750, "the final pass keeps it too");
     }
 
     /// CodeRabbit on #1648 (review 6422950006, tree_driver.rs:1980-1981):
@@ -5125,6 +5495,7 @@ mod tests {
                 follow: false,
                 identity: identity_of(&std::fs::symlink_metadata(dir).unwrap()),
                 mode: 0o500,
+                wide: 0o755,
             });
         }
         let pending = vec![
@@ -5142,7 +5513,14 @@ mod tests {
         });
         let task = tokio::spawn(async move {
             let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
-            apply_pending_dirs(pending, widened, &mut results, &mut Vec::new()).await
+            apply_pending_dirs(
+                pending,
+                widened,
+                &mut results,
+                &mut Vec::new(),
+                crate::aerorsync::transport::CancelHandle::inert(),
+            )
+            .await
         });
         let reached = tokio::task::spawn_blocking(move || reached_rx.recv_timeout(WAIT))
             .await
@@ -5173,6 +5551,171 @@ mod tests {
         set(&child, 0o755);
     }
 
+    /// External review of round 10: a final pass that fails before it
+    /// changes a directory's mode (here its open, refused once) must not
+    /// take a mode someone else set meanwhile for its own, or the restore
+    /// would undo it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_before_the_final_mode_does_not_undo_another_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("p");
+        let dir = parent.join("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        set(&parent, 0o000);
+        let refused = open_tree_dir(&dir, false).is_err();
+        set(&parent, 0o755);
+        if !refused {
+            eprintln!("SKIP: a 0000 parent does not stop the open here (root)");
+            return;
+        }
+        set(&dir, 0o755);
+        let mut widened = WidenedDirs::default();
+        widened.arm(WidenedDir {
+            path: dir.clone(),
+            follow: false,
+            identity: identity_of(&std::fs::symlink_metadata(&dir).unwrap()),
+            mode: 0o555,
+            wide: 0o755,
+        });
+        let pending = vec![pending_dir_at(1, &dir, 0o040555, 1_000_000)];
+        let (p, d) = (parent.clone(), dir.clone());
+        on_prepare(&dir, move |stage| match stage {
+            PrepareStage::BeforeFinalize => {
+                // Another session sets its own mode, then the open fails.
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o750)).unwrap();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            PrepareStage::FinalizeFailed => {
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            _ => {}
+        });
+        let (failures, _, stopped) = finalize_pending_dirs(pending, widened, &|| false);
+        set(&parent, 0o755);
+        assert_eq!(failures, vec![(1, EntryFailure::LocalIo)]);
+        assert!(!stopped);
+        assert_eq!(mode(&dir), 0o750, "the other session's mode is kept");
+    }
+
+    /// External review of round 10, second pass: a final mode set that
+    /// fails with no access ACL written must not take a mode someone else
+    /// set since the open for the pass's own, or the restore would undo it.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_final_mode_without_an_acl_does_not_undo_another_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut widened = WidenedDirs::default();
+        widened.arm(WidenedDir {
+            path: dir.clone(),
+            follow: false,
+            identity: identity_of(&std::fs::symlink_metadata(&dir).unwrap()),
+            mode: 0o555,
+            wide: 0o755,
+        });
+        let pending = vec![pending_dir_at(1, &dir, 0o040555, 1_000_000)];
+        let d = dir.clone();
+        on_prepare(&dir, move |stage| {
+            if stage == PrepareStage::BeforeFinalMode {
+                // Another session sets its own mode, then the set fails.
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o750)).unwrap();
+                FAIL_FINAL_MODE.with(|f| f.set(true));
+            }
+        });
+        let (failures, _, stopped) = finalize_pending_dirs(pending, widened, &|| false);
+        assert_eq!(failures, vec![(1, EntryFailure::LocalIo)]);
+        assert!(!stopped);
+        assert_eq!(mode(&dir), 0o750, "the other session's mode is kept");
+    }
+
+    /// CodeRabbit on #1648 (review 6426508488, tree_driver.rs:2517): the
+    /// driver's cancel handle reaches the final pass too. Cancelled while
+    /// the future is still awaited and a child is being set, the pass
+    /// finishes that child, does not set its parent, gives the parent its
+    /// recorded mode back and returns `Cancelled`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_cancel_handle_stops_the_final_pass_before_its_next_directory() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("p");
+        let child = parent.join("c");
+        std::fs::create_dir_all(&child).unwrap();
+        let mut widened = WidenedDirs::default();
+        for dir in [&parent, &child] {
+            set(dir, 0o755);
+            widened.arm(WidenedDir {
+                path: dir.clone(),
+                follow: false,
+                identity: identity_of(&std::fs::symlink_metadata(dir).unwrap()),
+                mode: 0o500,
+                wide: 0o755,
+            });
+        }
+        let pending = vec![
+            pending_dir_at(1, &parent, 0o040555, 1_000_000),
+            pending_dir_at(2, &child, 0o040555, 1_000_000),
+        ];
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        on_prepare(&child, move |stage| {
+            if stage == PrepareStage::BeforeFinalize {
+                let _ = reached_tx.send(());
+                let _ = go_rx.recv_timeout(WAIT);
+            }
+        });
+        let cancel = crate::aerorsync::transport::CancelHandle::inert();
+        let handle = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
+            apply_pending_dirs(pending, widened, &mut results, &mut Vec::new(), handle).await
+        });
+        let reached = tokio::task::spawn_blocking(move || reached_rx.recv_timeout(WAIT))
+            .await
+            .unwrap();
+        if reached.is_err() {
+            task.abort();
+            panic!("the final pass never reached the child");
+        }
+        cancel.cancel();
+        go_tx.send(()).unwrap();
+        let result = tokio::time::timeout(WAIT, task)
+            .await
+            .expect("the pass ends")
+            .unwrap();
+        assert!(
+            matches!(
+                &result,
+                Err(e) if matches!(e.kind, crate::aerorsync::types::AerorsyncErrorKind::Cancelled)
+            ),
+            "{result:?}"
+        );
+        assert_eq!(mode(&child), 0o555, "the directory being set finishes");
+        assert_eq!(
+            mode(&parent),
+            0o500,
+            "the next one gets its recorded mode back"
+        );
+        assert_ne!(std::fs::metadata(&parent).unwrap().mtime(), 1_000_000);
+        set(&parent, 0o755);
+        set(&child, 0o755);
+    }
+
     /// Independent review of B3a: directory modes are applied after the
     /// children, deepest first. The parent here loses its search bit, so
     /// its child can be reached only if the child is set first.
@@ -5194,6 +5737,7 @@ mod tests {
             WidenedDirs::default(),
             &mut results,
             &mut Vec::new(),
+            crate::aerorsync::transport::CancelHandle::inert(),
         )
         .await
         .unwrap();

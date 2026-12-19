@@ -5905,7 +5905,9 @@ mod b3_2_reactive {
         /// [`two_remote_names_for_one_local_object_land_once`] on a
         /// destination that folds case on Linux too: a casefolded tmpfs in
         /// a user namespace, where the kernel allows one (it runs this test
-        /// again in there); elsewhere it says why it is skipped.
+        /// again in there); elsewhere it says why it is skipped. The run in
+        /// there is bounded (`timeout`, exit 124), so a child that hangs
+        /// fails this test with its output instead of hanging the suite.
         #[cfg(target_os = "linux")]
         #[tokio::test]
         async fn aliases_are_refused_on_a_casefolded_destination() {
@@ -5927,7 +5929,7 @@ mod b3_2_reactive {
             );
             let mnt = tempfile::tempdir().unwrap();
             let script = r#"mount -t tmpfs -o casefold tmpfs "$1" && mkdir "$1/cf" && chattr +F "$1/cf" || exit 77
-AERORSYNC_CASEFOLD_DIR="$1/cf" exec "$2" --exact "$3" --nocapture --test-threads=1"#;
+AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocapture --test-threads=1"#;
             let run = std::process::Command::new("unshare")
                 .args(["-rm", "sh", "-c", script, "sh"])
                 .arg(mnt.path())

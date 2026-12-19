@@ -392,15 +392,17 @@ pub fn apply_xattrs(
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return XattrApplyOutcome::Failed {
-                message: format!(
-                    "xattr apply: path contains interior NUL: {}",
-                    path.display()
-                ),
-            };
-        };
+        // The path is read only when there is something to write: an empty
+        // set is a no-op whatever the path holds.
         apply_sanitized(pairs, |sanitized| {
+            let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+                return XattrApplyOutcome::Failed {
+                    message: format!(
+                        "xattr apply: path contains interior NUL: {}",
+                        path.display()
+                    ),
+                };
+            };
             apply_xattrs_unix(
                 XattrTarget::Path(&c_path),
                 path,
@@ -1032,5 +1034,26 @@ mod tests {
             !names(&path).iter().any(|n| n == "user.aeroftp.by_fd"),
             "what its path names now does not"
         );
+    }
+
+    /// CodeRabbit on #1648 (review 6426508488, xattr_fs.rs:395): an empty
+    /// set is a no-op that never reads the path; a set with something to
+    /// write still refuses a path with an interior NUL.
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_set_never_reads_the_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/nul\0name"));
+        assert!(matches!(
+            apply_xattrs(bad, &[], false),
+            XattrApplyOutcome::Applied { count: 0 }
+        ));
+        let pairs = [XattrPair::inline("user.aeroftp.nul", b"v".to_vec())];
+        match apply_xattrs(bad, &pairs, false) {
+            XattrApplyOutcome::Failed { message } => {
+                assert!(message.contains("interior NUL"), "{message}")
+            }
+            other => panic!("a path with a NUL was used: {other:?}"),
+        }
     }
 }

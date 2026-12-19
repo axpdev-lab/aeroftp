@@ -410,23 +410,7 @@ mod linux {
                 AclApplyOutcome::Unsupported { warning }
             };
         }
-        let reconstructed = match wire_acl_to_filesystem(acls, mode) {
-            Ok(acl) => acl,
-            Err(err) => {
-                return AclApplyOutcome::Failed {
-                    message: err.to_string(),
-                };
-            }
-        };
-        let full = match full_from_reconstructed(reconstructed) {
-            Ok(full) => full,
-            Err(err) => {
-                return AclApplyOutcome::Failed {
-                    message: err.to_string(),
-                };
-            }
-        };
-        let posix = match posix_from_entries(&full) {
+        let posix = match access_posix(acls, mode) {
             Ok(posix) => posix,
             Err(err) => {
                 return AclApplyOutcome::Failed {
@@ -498,8 +482,9 @@ mod linux {
     /// for it, as rsync's `set_rsync_acl` does with `SMB_ACL_TYPE_DEFAULT`
     /// (acls.c:935-1001). A `NO_ENTRY` default means the source directory
     /// has none: rsync then deletes the local one (`sys_acl_delete_def_file`),
-    /// which this module does not bind, so a default ACL found there (one a
-    /// new directory inherits from its parent) is reported as not applied.
+    /// and so does this, by storing an empty default ACL, which is how
+    /// Linux removes it (a default ACL found there, one a new directory
+    /// inherits from its parent for example, is removed and read back).
     /// The ACL is written as the list gives it, mask included (see
     /// [`write_default_acl_as_is`]), then read back, and one that reads
     /// back different is reported too. A filesystem without ACLs is
@@ -525,12 +510,31 @@ mod linux {
             );
         }
         if is_no_entry(default) {
+            // The source has no default ACL: the one here is removed (see
+            // the doc above).
             return match PosixACL::read_default_acl(path) {
                 Ok(found) if found.entries().is_empty() => AclApplyOutcome::Applied,
-                Ok(_) => loss(format!(
-                    "{} keeps a default ACL its source directory does not have",
-                    path.display()
-                )),
+                Ok(_) => match write_default_acl_as_is(path, PosixACL::empty()) {
+                    Ok(()) => match PosixACL::read_default_acl(path) {
+                        Ok(back) if back.entries().is_empty() => AclApplyOutcome::Applied,
+                        Ok(_) => loss(format!(
+                            "{} keeps a default ACL its source directory does not have",
+                            path.display()
+                        )),
+                        Err(err) => AclApplyOutcome::Failed {
+                            message: format!("read default ACL of {}: {err}", path.display()),
+                        },
+                    },
+                    Err(err) => {
+                        let message =
+                            format!("remove the default ACL of {}: {err}", path.display());
+                        if io_is_enotsup(&err) {
+                            loss(message)
+                        } else {
+                            AclApplyOutcome::Failed { message }
+                        }
+                    }
+                },
                 // No ACLs on this filesystem: nothing to remove.
                 Err(err) if err.as_io_error().is_some_and(io_is_enotsup) => {
                     AclApplyOutcome::Applied
@@ -540,18 +544,8 @@ mod linux {
                 },
             };
         }
-        let wanted = match reconstruct_from_wire(default, mode) {
-            Ok(acl) => acl,
-            Err(err) => {
-                return AclApplyOutcome::Failed {
-                    message: err.to_string(),
-                }
-            }
-        };
-        let posix = match full_from_reconstructed(wanted.clone())
-            .and_then(|full| posix_from_entries(&full))
-        {
-            Ok(posix) => posix,
+        let (wanted, posix) = match default_posix(default, mode) {
+            Ok(built) => built,
             Err(err) => {
                 return AclApplyOutcome::Failed {
                     message: err.to_string(),
@@ -577,6 +571,48 @@ mod linux {
             )),
             Err(message) => AclApplyOutcome::Failed { message },
         }
+    }
+
+    /// Whether a directory's access ACL and default ACL from the list can
+    /// be written at all for the list's `mode`: the checks
+    /// [`apply_access_acl_fd`] and [`apply_default_acl_path`] make before
+    /// their write, made up front by the tree download so that a refusal
+    /// known before any write leaves the directory's ACLs and xattrs as
+    /// they were instead of half set.
+    pub(crate) fn check_dir_acls(
+        access: Option<&RsyncAcl>,
+        default: Option<&RsyncAcl>,
+        mode: u32,
+    ) -> Result<(), String> {
+        if let Some(access) = access {
+            let acls = FileListAcls {
+                access: crate::aerorsync::real_wire::AclWireEntry::Literal(access.clone()),
+                default: None,
+            };
+            access_posix(&acls, mode).map_err(|err| err.to_string())?;
+        }
+        if let Some(default) = default.filter(|default| !is_no_entry(default)) {
+            default_posix(default, mode).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The access ACL [`apply_access_acl_fd`] writes, built from the list
+    /// for `mode`; [`check_dir_acls`] builds it the same way.
+    fn access_posix(acls: &FileListAcls, mode: u32) -> Result<PosixACL, AclFsError> {
+        wire_acl_to_filesystem(acls, mode)
+            .and_then(full_from_reconstructed)
+            .and_then(|full| posix_from_entries(&full))
+    }
+
+    /// The default ACL [`apply_default_acl_path`] writes, with the entries
+    /// it compares the read-back with; [`check_dir_acls`] builds it the
+    /// same way.
+    fn default_posix(default: &RsyncAcl, mode: u32) -> Result<(RsyncAcl, PosixACL), AclFsError> {
+        let wanted = reconstruct_from_wire(default, mode)?;
+        let posix =
+            full_from_reconstructed(wanted.clone()).and_then(|full| posix_from_entries(&full))?;
+        Ok((wanted, posix))
     }
 
     /// Store `acl` as the default ACL of the directory at `path`, its mask
@@ -627,6 +663,8 @@ mod linux {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::check_dir_acls;
 #[cfg(target_os = "linux")]
 pub use linux::{
     apply_access_acl_fd, apply_default_acl_path, read_access_acl_fd, read_access_acl_model_fd,

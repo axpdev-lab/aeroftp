@@ -84,6 +84,12 @@ jobs:
     # own: 27 + 12 = 39, and 45 keeps the job cap a backstop behind it.
     timeout-minutes: 45
     steps:
+      # Read by scripts/before-job-deadline.sh: the test steps stop 3
+      # minutes before this job's cap (45), so a hang fails its step with
+      # the log kept instead of the whole job being cancelled without one.
+      # First, before the checkout: the deadline counts from the job's start.
+      - name: Record the job deadline
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
@@ -151,10 +157,14 @@ jobs:
       # measured locally with this exact command on the B3a tree download); a
       # floor, because the module is meant to grow.
       - name: Mock + unit test suite
+        # Stopped before the job's cap (see "Record the job deadline"): a job
+        # cancelled at its own timeout loses the log, twice on #1648
+        # (2026-12-19), and a step timeout counts from the step's start,
+        # which a late start pushes past the cap.
         working-directory: src-tauri
         run: |
           set -o pipefail
-          cargo test --features aerorsync --lib aerorsync | tee /tmp/aerorsync-unit.log
+          ../scripts/before-job-deadline.sh cargo test --features aerorsync --lib aerorsync | tee /tmp/aerorsync-unit.log
           ../scripts/assert-tests-ran.sh /tmp/aerorsync-unit.log 985 \
             "aerorsync mock + unit suite"
       - name: Default build regression (feature off)
@@ -310,6 +320,12 @@ jobs:
     timeout-minutes: 45
     needs: [check]
     steps:
+      # Read by scripts/before-job-deadline.sh: the test steps stop 3
+      # minutes before this job's cap (45), so a hang fails its step with
+      # the log kept instead of the whole job being cancelled without one.
+      # First, before the checkout: the deadline counts from the job's start.
+      - name: Record the job deadline
+        run: echo "AERORSYNC_JOB_DEADLINE=$(( $(date +%s) + 45 * 60 - 180 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
@@ -432,6 +448,7 @@ jobs:
           echo "::error::real-rsync harness failed to open port 2224"
           exit 1
       - name: Run lane 3 live tests (bulk + streaming)
+        # Stopped before the job's cap, as the mock suite in the check job.
         working-directory: src-tauri
         env:
           RUSTFLAGS: '--cfg ci_lane3'
@@ -439,7 +456,7 @@ jobs:
         # positional TESTNAME, libtest ORs multiple filters.
         run: |
           set -o pipefail
-          cargo test --features aerorsync --lib -- \
+          ../scripts/before-job-deadline.sh cargo test --features aerorsync --lib -- \
             aerorsync::native_driver::tests::driver_upload_live_lane_3_real_rsync_byte_identical \
             aerorsync::native_driver::tests::driver_upload_streaming_live_lane_3_real_rsync_byte_identical \
             aerorsync::delta_transport_impl::tests::delta_upload_symlink_live_lane_3_readlink_identical \
@@ -494,6 +511,7 @@ jobs:
               open(f'/tmp/aerorsync-lane/local{suffix}.bin', 'wb').write(bytes(basis))
           PY
       - name: Run the real-rsync lane (checksum matrix, upload + download)
+        # Stopped before the job's cap, as the mock suite in the check job.
         working-directory: src-tauri
         env:
           RSNP_TEST_REAL_REQUIRED: '1'
@@ -523,7 +541,7 @@ jobs:
         # once per lane.
         run: |
           set -o pipefail
-          cargo test --features aerorsync --lib aerorsync::live_tests -- \
+          ../scripts/before-job-deadline.sh cargo test --features aerorsync --lib aerorsync::live_tests -- \
             --ignored --nocapture --test-threads=1 | tee /tmp/aerorsync-live.log
           ../scripts/assert-tests-ran.sh /tmp/aerorsync-live.log 8 \
             "aerorsync live checksum-matrix tests"
