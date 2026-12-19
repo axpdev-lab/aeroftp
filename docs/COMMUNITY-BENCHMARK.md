@@ -145,11 +145,22 @@ spent in the provider calls only, not the time spent preparing each file.
 
 ## What Happens Remotely
 
-The benchmark creates temporary files under the profile's configured remote
-base path:
+Without `--test-root-prefix`, the benchmark creates temporary files under the
+profile's configured remote base path (with a prefix, under that prefix
+instead):
 
 ```text
 aeroftp-bench/<random-report-id>/
+```
+
+That layout is used on FTP, FTPS and SFTP, where the server itself refuses to
+remove a folder that is not empty. On every other provider (WebDAV, the cloud
+APIs, MEGA, the encrypted and compressed overlays) the run works in one folder
+of its own instead, directly under the base path, and never touches a shared
+`aeroftp-bench` folder:
+
+```text
+aeroftp-bench-<random-report-id>/
 ```
 
 It uploads test payloads, downloads them back, measures metadata operations when
@@ -162,9 +173,14 @@ limits are controlled by the provider.
 After a run, the scratch base directory is removed when it is empty. With
 `--test-root-prefix`, the folders of the prefix that the run itself created
 (they did not exist before it) are removed too, deepest first and only when
-empty; a folder that was already there is never touched. The scratch tree is
-created with parent directories in one step, which fixes pCloud WebDAV refusing
-a nested collection whose parent did not yet exist.
+empty, on FTP, FTPS and SFTP, whose servers remove a folder only while it is
+empty; a folder that was already there is never touched. On the other
+providers, and behind an encrypted overlay, the benchmark cannot confirm that a
+removal takes only an empty folder (many keep a trash or list a folder before
+they delete it), so those prefix folders stay even after a clean run, and the
+report names each of them in a note. The scratch tree is created with parent
+directories in one step, which fixes pCloud WebDAV refusing a nested
+collection whose parent did not yet exist.
 
 Cleanup also runs when the run stops early. Ctrl+C stops the benchmark after
 its current step, removes the scratch folder and exits with 130 (a second
@@ -454,9 +470,27 @@ That gate prevents us from maintaining empty infrastructure.
 If the command says the report failed sanitization, do not bypass it. Open a bug
 report and include the error message. The sweep is intentionally strict.
 
-If cleanup fails, delete the leftover folder manually before running another
-benchmark: `aeroftp-bench/` under the profile's base path, or the run folder
-under your `--test-root-prefix`. The report names it in its warnings.
+If cleanup fails, the report names the leftover run folder in its warnings:
+`aeroftp-bench/<id>/` or `aeroftp-bench-<id>/` under the profile's base path,
+or the run folder under your `--test-root-prefix`. Check that the named path is
+the one you expect and holds only the benchmark's own files before you remove
+it: its `payload-*` files and, after a `--file-count` run, a `manyfiles/`
+folder of `f<number>-<id>` files. Leave anything else in it alone. Running the benchmark again
+does not need it gone: every run uses a new id, and so a new folder. Remove
+the shared `aeroftp-bench/` folder itself only when it is empty: other run
+folders may still be in it. The report also
+names, in its notes, the folders of your `--test-root-prefix` that the run
+created and left on a provider where it cannot confirm an empty-only removal:
+check that each one is a folder you did not have before the run and that it is
+empty, then remove it, deepest first.
+
+A run folder the benchmark could not identify (its identity could not be read,
+or another client put a folder at its path during the run), a folder that was
+at the run folder's path again after a stop and held files, and a folder
+already at the run's own unique path before it started are left alone and
+named rather than removed by path; in the last case the run writes nothing. Look at what it holds before you remove it:
+remove it only if it holds nothing but the benchmark's own files (`payload-*`,
+and `manyfiles/` after a `--file-count` run).
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:

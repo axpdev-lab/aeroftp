@@ -685,9 +685,103 @@ mod engine_runs {
         kind: Option<ProviderType>,
         /// Every folder asked for, in order.
         mkdirs: Vec<String>,
+        /// A folder whose parent does not exist is refused, as Koofr and
+        /// most WebDAV servers do (#368).
+        require_parent: bool,
+        /// This folder is refused as forbidden (403).
+        deny_mkdir: Option<String>,
+        /// Every existence check waits forever.
+        hang_exists: bool,
+        /// A file that lands right after its folder is listed, as one
+        /// written by someone else between the check and the removal.
+        arrive_after_list: Option<String>,
+        /// This folder is refused with a server error, as a base Koofr
+        /// would not create.
+        fail_mkdir_of: Option<String>,
+        /// Creating a folder inside this one never answers.
+        hang_mkdir_under: Option<String>,
+        /// A mkdir of a path starting with this finds a folder already there.
+        collide_mkdir_prefix: Option<String>,
+        /// The mkdir of this folder makes it on the server and then never
+        /// answers, as a reply lost after the server acted.
+        commit_then_hang_mkdir: Option<String>,
+        /// Listing a folder that does not exist is an error, not an empty
+        /// list.
+        list_missing_not_found: bool,
+        /// Every trash identity capture fails.
+        fail_capture: bool,
+        /// A removed folder goes to `trash`, as on a cloud with a bin.
+        has_trash: bool,
+        /// What the trash holds, by the path each item had.
+        trash: BTreeSet<String>,
+        /// Identities are captured (`id:<path>`) and a purge with one
+        /// takes only the item it names.
+        with_ids: bool,
+        /// After its first identity capture this folder is replaced by
+        /// another of the name holding `theirs.bin`, as another client may
+        /// do; its later captures name the replacement. Ending in `-`, it
+        /// names the first folder captured whose name starts with it, in
+        /// the folder it is in (the run folder `aeroftp-bench-<id>`).
+        swap_after_capture: Option<String>,
+        /// Whether `swap_after_capture` has happened.
+        swapped: bool,
+        /// A folder made whose name starts with this is moved away by
+        /// another client as soon as it is made; with `with_ids`, a capture
+        /// of a path that holds nothing then finds no identity.
+        moved_away_after_mkdir: Option<String>,
+        /// Every identity capture waits forever.
+        hang_capture: bool,
+        /// Every recursive removal is refused, as by a server that denies it.
+        refuse_recursive_removal: bool,
+        /// The first upload of each run waits at this barrier, so two runs
+        /// both have their folder before either goes on; the second run then
+        /// holds after its first upload until `upload_hold` gets a permit.
+        upload_gate: Option<Arc<tokio::sync::Barrier>>,
+        upload_hold: Option<Arc<tokio::sync::Semaphore>>,
+        /// The folders whose first upload went through the gate, in order.
+        gated: Vec<String>,
+        /// The first removal of a folder whose name starts with this is
+        /// followed by another folder of the name holding `theirs.bin`, or
+        /// empty with `reappear_empty`.
+        reappear_after_removal: Option<String>,
+        reappear_empty: bool,
+        /// Every path a purge was asked for, in order.
+        purges: Vec<String>,
+        /// Items of these paths were in the trash before the run, not put
+        /// there by it. A purge that looks the trash up by path takes one of
+        /// them first, as a search by name may.
+        older_trash: BTreeSet<String>,
+        /// The first mkdir of this folder fails with a transport error
+        /// (`network` or `timeout`), as a connection that dropped.
+        transport_error_once: Option<(String, &'static str)>,
+        /// Matching mkdirs let through before `transport_error_once` fires.
+        transport_skip: usize,
+        /// The first existence check of this path fails with a transport
+        /// error (`network`, `timeout` or `target`).
+        transport_on_exists: Option<(String, &'static str)>,
+        /// `rmdir` works as on WebDAV: a listing refuses a folder that holds
+        /// anything, then a DELETE takes the folder with whatever it holds by
+        /// then (recorded in `recursive_removals`).
+        rmdir_lists_first: bool,
+        /// A file that lands in its folder between the listing and the DELETE
+        /// of a `rmdir_lists_first` removal.
+        arrive_during_rmdir: Option<String>,
+        /// Every request the run sent (`op path`), reads included, in order;
+        /// `disconnect` is not one.
+        ops: Vec<String>,
+        /// Every folder removed without its content, in order.
+        rmdirs: Vec<String>,
+        /// Every folder removed with its content, in order.
+        recursive_removals: Vec<String>,
     }
 
     struct MemRemote(Arc<Mutex<Remote>>);
+
+    impl MemRemote {
+        fn log(&self, op: &str, p: &str) {
+            self.0.lock().unwrap().ops.push(format!("{op} {p}"));
+        }
+    }
 
     fn under(path: &str, dir: &str) -> bool {
         path.starts_with(&format!("{}/", dir.trim_end_matches('/')))
@@ -714,23 +808,36 @@ mod engine_runs {
             true
         }
         async fn list(&mut self, p: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-            let r = self.0.lock().unwrap();
+            self.log("list", p);
+            let mut r = self.0.lock().unwrap();
+            let p = p.trim_end_matches('/');
+            if r.list_missing_not_found && !r.dirs.contains(p) {
+                return Err(ProviderError::NotFound(p.into()));
+            }
             let child = |q: &String| under(q, p) && !q[p.len() + 1..].contains('/');
+            let name = |q: &String| q.rsplit('/').next().unwrap_or(q).to_string();
             let mut out: Vec<RemoteEntry> = r
                 .files
                 .iter()
                 .filter(|(q, _)| child(q))
-                .map(|(q, b)| RemoteEntry::file(q.clone(), q.clone(), b.len() as u64))
+                .map(|(q, b)| RemoteEntry::file(name(q), q.clone(), b.len() as u64))
                 .collect();
             out.extend(
                 r.dirs
                     .iter()
                     .filter(|q| child(q))
-                    .map(|q| RemoteEntry::directory(q.clone(), q.clone())),
+                    .map(|q| RemoteEntry::directory(name(q), q.clone())),
             );
+            if let Some(file) = r.arrive_after_list.clone() {
+                if child(&file) {
+                    r.arrive_after_list = None;
+                    r.files.insert(file, b"someone else's".to_vec());
+                }
+            }
             Ok(out)
         }
         async fn pwd(&mut self) -> Result<String, ProviderError> {
+            self.log("pwd", "");
             if self.0.lock().unwrap().hang_pwd {
                 std::future::pending::<()>().await;
             }
@@ -754,6 +861,7 @@ mod engine_runs {
             l: &str,
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.log("download", r);
             if self.0.lock().unwrap().hang_downloads {
                 std::future::pending::<()>().await;
             }
@@ -768,6 +876,7 @@ mod engine_runs {
             std::fs::write(l, bytes).map_err(|e| ProviderError::Other(e.to_string()))
         }
         async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+            self.log("download", r);
             self.0
                 .lock()
                 .unwrap()
@@ -782,29 +891,136 @@ mod engine_runs {
             r: &str,
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            self.log("upload", r);
             if self.0.lock().unwrap().refuse_uploads {
                 return Err(ProviderError::Other("quota exceeded".into()));
             }
+            let folder = r.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+            let gate = {
+                let mut remote = self.0.lock().unwrap();
+                match remote.upload_gate.clone() {
+                    Some(gate) if !remote.gated.contains(&folder) => {
+                        remote.gated.push(folder.clone());
+                        let hold = (remote.gated.len() == 2)
+                            .then(|| remote.upload_hold.clone())
+                            .flatten();
+                        Some((gate, hold))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((gate, _)) = &gate {
+                gate.wait().await;
+            }
             let bytes = std::fs::read(l).map_err(|e| ProviderError::Other(e.to_string()))?;
-            let mut remote = self.0.lock().unwrap();
-            remote.uploads += 1;
-            remote.files.insert(r.into(), bytes);
+            {
+                let mut remote = self.0.lock().unwrap();
+                remote.uploads += 1;
+                remote.files.insert(r.into(), bytes);
+            }
+            if let Some((_, Some(hold))) = gate {
+                let _ = hold.acquire().await.expect("hold").forget();
+            }
             Ok(())
         }
         async fn mkdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("mkdir", p);
             self.0.lock().unwrap().mkdirs.push(p.into());
+            if self.0.lock().unwrap().deny_mkdir.as_deref() == Some(p) {
+                return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
+            }
+            if self.0.lock().unwrap().fail_mkdir_of.as_deref() == Some(p) {
+                return Err(ProviderError::NotFound("Folder not found".into()));
+            }
+            let transport = {
+                let mut r = self.0.lock().unwrap();
+                match r.transport_error_once.take() {
+                    Some((dir, kind)) if dir == p && r.transport_skip > 0 => {
+                        r.transport_skip -= 1;
+                        r.transport_error_once = Some((dir, kind));
+                        None
+                    }
+                    Some((dir, kind)) if dir == p => Some(kind),
+                    other => {
+                        r.transport_error_once = other;
+                        None
+                    }
+                }
+            };
+            if transport == Some("created-then-lost") {
+                self.0.lock().unwrap().dirs.insert(p.into());
+                return Err(ProviderError::NetworkError("response lost".into()));
+            }
+            match transport {
+                Some("timeout") => return Err(ProviderError::Timeout),
+                Some("target") => return Err(ProviderError::TargetChanged),
+                Some(_) => return Err(ProviderError::NetworkError("connection reset".into())),
+                None => {}
+            }
+            if self
+                .0
+                .lock()
+                .unwrap()
+                .collide_mkdir_prefix
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                return Err(ProviderError::AlreadyExists(p.into()));
+            }
+            let committed = {
+                let mut r = self.0.lock().unwrap();
+                let hit = r.commit_then_hang_mkdir.as_deref() == Some(p);
+                if hit {
+                    r.dirs.insert(p.into());
+                }
+                hit
+            };
+            if committed {
+                std::future::pending::<()>().await;
+            }
+            let hang = self
+                .0
+                .lock()
+                .unwrap()
+                .hang_mkdir_under
+                .as_deref()
+                .is_some_and(|dir| under(p, dir));
+            if hang {
+                std::future::pending::<()>().await;
+            }
             if self.0.lock().unwrap().refuse_mkdir {
                 return Err(ProviderError::ServerError("Folder not found".into()));
             }
             if self.0.lock().unwrap().refuse_deep_mkdir && p.matches('/').count() >= 3 {
                 return Err(ProviderError::ServerError("Folder not found".into()));
             }
+            if self.0.lock().unwrap().require_parent {
+                let parent = p
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent);
+                if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
+                    if !self.0.lock().unwrap().dirs.contains(parent) {
+                        return Err(ProviderError::NotFound(
+                            "Parent directory does not exist".into(),
+                        ));
+                    }
+                }
+            }
             if !self.0.lock().unwrap().dirs.insert(p.into()) {
                 return Err(ProviderError::AlreadyExists(p.into()));
+            }
+            let mut r = self.0.lock().unwrap();
+            if r.moved_away_after_mkdir
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                r.dirs.remove(p);
             }
             Ok(())
         }
         async fn delete(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("delete", p);
             self.0
                 .lock()
                 .unwrap()
@@ -814,19 +1030,64 @@ mod engine_runs {
                 .ok_or_else(|| ProviderError::NotFound(p.into()))
         }
         async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
-            self.0.lock().unwrap().dirs.remove(p);
+            self.log("rmdir", p);
+            let mut r = self.0.lock().unwrap();
+            if r.files.keys().chain(r.dirs.iter()).any(|q| under(q, p)) {
+                return Err(ProviderError::DirectoryNotEmpty(p.into()));
+            }
+            if r.rmdir_lists_first {
+                if let Some(file) = r.arrive_during_rmdir.take() {
+                    if under(&file, p) {
+                        r.files.insert(file, b"someone else's".to_vec());
+                    } else {
+                        r.arrive_during_rmdir = Some(file);
+                    }
+                }
+                r.recursive_removals.push(p.into());
+                r.files.retain(|q, _| !under(q, p));
+                r.dirs.retain(|q| q != p && !under(q, p));
+                if r.has_trash {
+                    r.trash.insert(p.into());
+                }
+                return Ok(());
+            }
+            r.rmdirs.push(p.into());
+            r.dirs.remove(p);
+            if r.has_trash {
+                r.trash.insert(p.into());
+            }
             Ok(())
         }
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
+            self.log("rmdir_recursive", p);
             let mut r = self.0.lock().unwrap();
+            if r.refuse_recursive_removal {
+                return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
+            }
+            r.recursive_removals.push(p.into());
+            if r.has_trash {
+                r.trash.insert(p.into());
+            }
             r.files.retain(|q, _| !under(q, p));
             r.dirs.retain(|q| q != p && !under(q, p));
+            if r.reappear_after_removal
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                r.reappear_after_removal = None;
+                r.dirs.insert(p.into());
+                if !r.reappear_empty {
+                    r.files
+                        .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+                }
+            }
             Ok(())
         }
         async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
             Err(ProviderError::NotSupported("rename".into()))
         }
         async fn stat(&mut self, p: &str) -> Result<RemoteEntry, ProviderError> {
+            self.log("stat", p);
             let r = self.0.lock().unwrap();
             r.files
                 .get(p)
@@ -834,6 +1095,7 @@ mod engine_runs {
                 .ok_or_else(|| ProviderError::NotFound(p.into()))
         }
         async fn size(&mut self, p: &str) -> Result<u64, ProviderError> {
+            self.log("size", p);
             Ok(self
                 .0
                 .lock()
@@ -843,7 +1105,22 @@ mod engine_runs {
                 .map_or(0, |b| b.len() as u64))
         }
         async fn exists(&mut self, p: &str) -> Result<bool, ProviderError> {
-            let r = self.0.lock().unwrap();
+            self.log("exists", p);
+            if self.0.lock().unwrap().hang_exists {
+                std::future::pending::<()>().await;
+            }
+            let mut r = self.0.lock().unwrap();
+            if r.transport_on_exists
+                .as_ref()
+                .is_some_and(|(dir, _)| dir == p)
+            {
+                let (_, kind) = r.transport_on_exists.take().unwrap();
+                return Err(match kind {
+                    "timeout" => ProviderError::Timeout,
+                    "target" => ProviderError::TargetChanged,
+                    _ => ProviderError::NetworkError("connection reset".into()),
+                });
+            }
             if r.fail_exists {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
             }
@@ -854,6 +1131,79 @@ mod engine_runs {
         }
         async fn server_info(&mut self) -> Result<String, ProviderError> {
             Ok("mem".into())
+        }
+        async fn capture_trash_identities(
+            &mut self,
+            paths: &[String],
+        ) -> Vec<Result<Option<String>, ProviderError>> {
+            for p in paths {
+                self.log("capture", p);
+            }
+            if self.0.lock().unwrap().hang_capture {
+                std::future::pending::<()>().await;
+            }
+            let mut r = self.0.lock().unwrap();
+            let (fail, ids) = (r.fail_capture, r.with_ids);
+            paths
+                .iter()
+                .map(|p| {
+                    let absent = !r.dirs.contains(p) && !r.files.contains_key(p);
+                    if fail {
+                        Err(ProviderError::ConnectionFailed("connection reset".into()))
+                    } else if ids && absent && r.moved_away_after_mkdir.is_some() {
+                        Ok(None)
+                    } else if ids {
+                        if r.swap_after_capture.as_deref().is_some_and(|swap| {
+                            swap == p
+                                || (swap.ends_with('-')
+                                    && p.strip_prefix(swap).is_some_and(|rest| !rest.contains('/')))
+                        }) {
+                            r.swap_after_capture = Some(p.clone());
+                            if r.swapped {
+                                return Ok(Some(format!("id:{p}#replacement")));
+                            }
+                            r.swapped = true;
+                            r.files
+                                .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+                        }
+                        Ok(Some(format!("id:{p}")))
+                    } else {
+                        Ok(None)
+                    }
+                })
+                .collect()
+        }
+        fn rmdir_is_final_and_empty_only(&self) -> bool {
+            let r = self.0.lock().unwrap();
+            !r.rmdir_lists_first && !r.has_trash
+        }
+        fn records_dir_identities(&self) -> bool {
+            self.0.lock().unwrap().with_ids
+        }
+        async fn delete_permanent(&mut self, p: &str) -> Result<bool, ProviderError> {
+            self.log("purge", p);
+            let mut r = self.0.lock().unwrap();
+            r.purges.push(p.into());
+            if r.older_trash.remove(p) {
+                return Ok(true);
+            }
+            Ok(r.trash.remove(p))
+        }
+        async fn delete_permanent_with_identity(
+            &mut self,
+            p: &str,
+            identity: Option<&str>,
+        ) -> Result<bool, ProviderError> {
+            self.log("purge", p);
+            let mut r = self.0.lock().unwrap();
+            r.purges.push(p.into());
+            if r.with_ids && identity != Some(format!("id:{p}").as_str()) {
+                return Ok(false);
+            }
+            if !r.with_ids && r.older_trash.remove(p) {
+                return Ok(true);
+            }
+            Ok(r.trash.remove(p))
         }
     }
 
@@ -933,6 +1283,261 @@ mod engine_runs {
         assert!(error.contains("Folder not found"), "{error}");
         let r = state.lock().unwrap();
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit and Onda on #1745: on a backend whose folder removal
+    /// lists and then deletes, a run without a prefix works in one folder of
+    /// its own directly in the start folder and removes only that: an older
+    /// `aeroftp-bench` with a file in it is never listed, removed or purged.
+    /// Where the server refuses a folder that is not empty, the shared base
+    /// stays the layout, and an empty one goes at the end.
+    #[tokio::test]
+    async fn a_run_where_removal_lists_first_works_in_a_folder_of_its_own() {
+        for lists_first in [true, false] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.rmdir_lists_first = lists_first;
+                if lists_first {
+                    r.dirs.insert("/data/aeroftp-bench".into());
+                    r.files
+                        .insert("/data/aeroftp-bench/theirs.txt".into(), b"keep".to_vec());
+                }
+            }
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+            assert!(
+                outcome.report.summary.errors.is_empty(),
+                "{lists_first}: {:?}",
+                outcome.report.summary.errors
+            );
+            let r = state.lock().unwrap();
+            if lists_first {
+                let made: Vec<&String> = r.mkdirs.iter().collect();
+                assert!(
+                    made.len() == 1 && made[0].starts_with("/data/aeroftp-bench-"),
+                    "{made:?}"
+                );
+                assert!(!r.dirs.contains(made[0].as_str()), "{:?}", r.dirs);
+                // The folder's identity is read before its removal, for the
+                // purge to take that folder only.
+                let at = |op: String| r.ops.iter().position(|o| *o == op);
+                assert!(
+                    matches!(
+                        (at(format!("capture {}", made[0])), at(format!("rmdir_recursive {}", made[0]))),
+                        (Some(c), Some(d)) if c < d
+                    ),
+                    "{:?}",
+                    r.ops
+                );
+                assert!(r.dirs.contains("/data/aeroftp-bench"));
+                assert!(r.files.contains_key("/data/aeroftp-bench/theirs.txt"));
+                assert!(
+                    !r.ops.iter().any(|op| op.ends_with(" /data/aeroftp-bench")
+                        || op.contains(" /data/aeroftp-bench/")),
+                    "{:?}",
+                    r.ops
+                );
+                assert!(!r.purges.iter().any(|p| p == "/data/aeroftp-bench"));
+            } else {
+                assert!(
+                    r.mkdirs.iter().any(|d| d == "/data/aeroftp-bench"),
+                    "{:?}",
+                    r.mkdirs
+                );
+                assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+            }
+        }
+    }
+
+    /// Two runs at once on a backend whose removal lists first: each works
+    /// in its own folder, and neither removes the other's. Both runs have
+    /// their folder before either goes on; the second then holds after its
+    /// first upload while the first runs to its end, and its folder and file
+    /// are checked still there before it is let go (CodeRabbit on #1745: the
+    /// overlap is pinned, not left to the scheduler).
+    #[tokio::test]
+    async fn two_concurrent_runs_never_remove_each_others_folder() {
+        let (state, first) = remote();
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.upload_gate = Some(Arc::new(tokio::sync::Barrier::new(2)));
+            r.upload_hold = Some(hold.clone());
+        }
+        let second: Box<dyn StorageProvider> = Box::new(MemRemote(state.clone()));
+        let a = tokio::spawn(run(
+            first,
+            "/data",
+            options(BenchmarkLevel::Quick, "1K", None),
+            &Silent,
+        ));
+        let b = tokio::spawn(run(
+            second,
+            "/data",
+            options(BenchmarkLevel::Quick, "1K", None),
+            &Silent,
+        ));
+        // Whichever run went through the gate first finishes while the
+        // other is held.
+        // A short bound: a gate that never opens fails the test, it does
+        // not hang the suite.
+        let limit = std::time::Duration::from_secs(20);
+        let (mut a, mut b) = (a, b);
+        let (done, held) = tokio::time::timeout(limit, async {
+            tokio::select! {
+                outcome = &mut a => (outcome, b),
+                outcome = &mut b => (outcome, a),
+            }
+        })
+        .await
+        .expect("no run finished: the gate held both");
+        let done = done.expect("run").unwrap();
+        assert!(
+            done.report.summary.errors.is_empty(),
+            "{:?}",
+            done.report.summary.errors
+        );
+        {
+            let r = state.lock().unwrap();
+            assert_eq!(r.gated.len(), 2, "{:?}", r.gated);
+            let other = &r.gated[1];
+            assert!(r.dirs.contains(other), "{other} {:?}", r.dirs);
+            assert!(
+                r.files.keys().any(|f| f.starts_with(&format!("{other}/"))),
+                "{other} {:?}",
+                r.files.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !r.recursive_removals.contains(other),
+                "{:?}",
+                r.recursive_removals
+            );
+        }
+        hold.add_permits(1);
+        let other = tokio::time::timeout(limit, held)
+            .await
+            .expect("the held run did not finish once let go")
+            .expect("run")
+            .unwrap();
+        assert!(
+            other.report.summary.errors.is_empty(),
+            "{:?}",
+            other.report.summary.errors
+        );
+        let r = state.lock().unwrap();
+        let made: BTreeSet<&String> = r.mkdirs.iter().collect();
+        assert_eq!(made.len(), 2, "{made:?}");
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+        assert!(
+            r.recursive_removals.iter().all(|d| made.contains(d)),
+            "{:?}",
+            r.recursive_removals
+        );
+    }
+
+    /// A folder of the run's own unique name that is already there is not
+    /// this run's: the run stops, and neither uses nor removes it.
+    #[tokio::test]
+    async fn a_work_folder_already_there_is_neither_used_nor_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.collide_mkdir_prefix = Some("/data/aeroftp-bench-".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/data", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run used a folder it did not make"),
+        };
+        assert!(error.contains("already existed on the server"), "{error}");
+        let r = state.lock().unwrap();
+        assert!(
+            !r.ops.iter().any(|op| op.starts_with("rmdir")
+                || op.starts_with("delete")
+                || op.starts_with("purge")
+                || op.starts_with("upload")),
+            "{:?}",
+            r.ops
+        );
+    }
+
+    /// Onda on #1745: a run folder already at the run's own unique path is
+    /// refused also under a prefix and in the shared FTP/SFTP base: no
+    /// upload, no removal, no purge, and the error names it.
+    #[tokio::test]
+    async fn a_run_folder_already_there_is_refused_under_a_prefix_and_in_the_shared_base() {
+        for (prefix, collide) in [
+            (None, "/data/aeroftp-bench/"),
+            (Some("/data/mine"), "/data/mine/"),
+            (Some("/data/new/mine"), "/data/new/mine/"),
+        ] {
+            let (state, provider) = remote();
+            state.lock().unwrap().collide_mkdir_prefix = Some(collide.into());
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let error = match run(provider, "/data", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{prefix:?}: the run used a folder it did not make"),
+            };
+            assert!(
+                error.starts_with(&format!("the benchmark folder {collide}"))
+                    && error.contains(
+                        "already existed on the server, so this run neither used nor removed it"
+                    ),
+                "{prefix:?}: {error}"
+            );
+            if prefix == Some("/data/new/mine") {
+                assert!(
+                    error.contains("these folders created by the run stay on the server, since the folder found already there is in them: /data/new, /data/new/mine"),
+                    "{error}"
+                );
+            }
+            let r = state.lock().unwrap();
+            assert!(
+                !r.ops.iter().any(|op| op.starts_with("rmdir")
+                    || op.starts_with("delete")
+                    || op.starts_with("purge")
+                    || op.starts_with("upload")),
+                "{prefix:?}: {:?}",
+                r.ops
+            );
+        }
+    }
+
+    /// CodeRabbit on #1745: a run that reaches the benchmark's deadline while
+    /// creating its folder in an existing start folder, on a backend whose
+    /// removal lists first, names the folder that may have been left and
+    /// sends no removal or purge.
+    #[tokio::test]
+    async fn a_deadline_before_the_run_names_the_folder_that_may_remain() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.hang_mkdir_under = Some("/data".into());
+        }
+        let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+        opts.profile_timeout_secs = 1;
+        let error = match run(provider, "/data", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the mkdir never answered"),
+        };
+        assert!(
+            error.contains("the benchmark folder /data/aeroftp-bench-")
+                && error.contains("may have been left on the server"),
+            "{error}"
+        );
+        let r = state.lock().unwrap();
+        assert!(
+            !r.ops.iter().any(|op| op.starts_with("rmdir")
+                || op.starts_with("delete")
+                || op.starts_with("purge")),
+            "{:?}",
+            r.ops
+        );
     }
 
     /// A refused scratch folder under a relative start folder names that
@@ -1098,6 +1703,1064 @@ mod engine_runs {
             let r = state.lock().unwrap();
             assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{kind:?}");
         }
+    }
+
+    /// #368, Koofr: a start folder missing on the server (Koofr then opens at
+    /// its root) made the plain mkdir of the base fail with a warning, and the
+    /// run folder's mkdir -p created the start folder, which then stayed on
+    /// the drive. The run now creates it knowingly, says so, and removes it.
+    #[tokio::test]
+    async fn a_missing_start_folder_is_created_for_the_run_and_removed() {
+        let (state, provider) = remote();
+        state.lock().unwrap().require_parent = true;
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.summary.errors.is_empty(),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        assert!(
+            outcome
+                .report
+                .notes
+                .iter()
+                .any(|n| n.contains("start folder Enc did not exist")),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert_eq!(r.mkdirs[0], "Enc/aeroftp-bench");
+        assert!(r.files.is_empty(), "{:?}", r.files.keys());
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "left behind");
+    }
+
+    /// Onda R2 on #1745: a folder above the base is created only when the
+    /// server says its parent is absent. A refusal (403) is no such answer,
+    /// and neither is a check that never comes back: then nothing above the
+    /// base is created, and nothing is left.
+    #[tokio::test]
+    async fn a_refused_or_unanswered_base_never_creates_the_start_folder() {
+        for case in ["403", "hang"] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = true;
+                match case {
+                    "403" => r.deny_mkdir = Some("Enc/aeroftp-bench".into()),
+                    _ => r.hang_exists = true,
+                }
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.profile_timeout_secs = 1;
+            let error = match run(provider, "Enc", opts, &Silent).await {
+                Err(error) => error,
+                Ok(outcome) => panic!("{case}: ran: {:?}", outcome.report.summary.errors),
+            };
+            let r = state.lock().unwrap();
+            assert!(
+                !r.mkdirs.iter().any(|dir| dir == "Enc"),
+                "{case}: {:?} ({error})",
+                r.mkdirs
+            );
+            assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]), "{case}");
+        }
+    }
+
+    /// Onda R2 on #1745: the run folder refused after the run made the base
+    /// and the start folder above it. Both go, the base first, each without
+    /// its content; the order matters, a parent still holding the base would
+    /// be refused.
+    #[tokio::test]
+    async fn a_refused_run_folder_removes_the_base_then_the_start_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.refuse_deep_mkdir = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run folder was refused"),
+        };
+        assert!(error.contains("Folder not found"), "{error}");
+        assert!(!error.contains("left in place"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc/aeroftp-bench", "/Enc"]);
+        assert!(
+            r.recursive_removals.is_empty(),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit CLI on #1745: the server stops answering while the run
+    /// folder is created, after the run made the start folder and the base.
+    /// Both go before the error is returned, as on a refusal.
+    #[tokio::test]
+    async fn a_run_folder_that_never_answers_still_removes_the_folders_made() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.hang_mkdir_under = Some("/Enc/aeroftp-bench".into());
+        }
+        let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+        opts.profile_timeout_secs = 1;
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run folder never answered"),
+        };
+        assert!(error.contains("timed out"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc/aeroftp-bench", "/Enc"]);
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit on #1745: the server makes a missing start folder, or a
+    /// folder of an explicit prefix, and its answer never comes before the
+    /// profile deadline. That folder was named nowhere: neither confirmed
+    /// nor failed. The error names it as one that may exist, and it is not
+    /// removed, since nothing confirms what it holds.
+    #[tokio::test]
+    async fn a_mkdir_cut_off_by_the_deadline_is_named_and_kept() {
+        for (start, prefix, folder) in [
+            ("/Enc", None, "/Enc"),
+            ("/data", Some("/data/live-tests"), "/data/live-tests"),
+        ] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = prefix.is_none();
+                r.commit_then_hang_mkdir = Some(folder.into());
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.profile_timeout_secs = 1;
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let error = match run(provider, start, opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{folder}: the mkdir never answered"),
+            };
+            assert!(
+                error.contains("timed out")
+                    && error.contains(&format!(
+                        "the request creating '{folder}' was cut off before the server answered, so that folder may exist"
+                    )),
+                "{folder}: {error}"
+            );
+            let r = state.lock().unwrap();
+            assert!(r.dirs.contains(folder), "{folder}: {:?}", r.dirs);
+            assert!(
+                !r.rmdirs.iter().any(|dir| dir == folder),
+                "{folder}: {:?}",
+                r.rmdirs
+            );
+        }
+    }
+
+    /// CodeRabbit CLI on #1745: the run made the start folder, but the base
+    /// was refused both times. A base the server says is not there is
+    /// already gone, so the start folder above it is still removed.
+    #[tokio::test]
+    async fn a_base_never_created_does_not_keep_the_start_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.list_missing_not_found = true;
+            r.fail_mkdir_of = Some("/Enc/aeroftp-bench".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the base was refused"),
+        };
+        assert!(!error.contains("left in place"), "{error}");
+        let r = state.lock().unwrap();
+        assert_eq!(r.rmdirs, vec!["/Enc"]);
+        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit CLI on #1745: a trash identity capture that fails is not
+    /// a provider without identities. The benchmark's own base is removed,
+    /// and the purge it could not do is reported, not skipped in silence.
+    #[tokio::test]
+    async fn a_failed_identity_capture_is_reported_when_it_skips_a_purge() {
+        let (state, mut provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.fail_capture = true;
+            r.dirs.insert("/data/aeroftp-bench".into());
+        }
+        let (mut errors, mut notes) = (Vec::new(), Vec::new());
+        let gone = super::super::engine::remove_empty_folder(
+            &mut provider,
+            "/data/aeroftp-bench",
+            true,
+            &mut errors,
+            &mut notes,
+            &Silent,
+        )
+        .await;
+        assert!(gone);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("identity could not be captured")
+                    && e.contains("connection reset")),
+            "{errors:?} {notes:?}"
+        );
+        assert!(!state.lock().unwrap().dirs.contains("/data/aeroftp-bench"));
+    }
+
+    /// rclone-crypt keys in `off` mode with a `.bin` suffix: a folder keeps
+    /// its name on the wire and a file gets `.bin`.
+    fn off_mode_overlay(state: &Arc<Mutex<Remote>>) -> Box<dyn StorageProvider> {
+        off_mode_overlay_over(Box::new(MemRemote(state.clone())))
+    }
+
+    /// The same keys over `inner`.
+    fn off_mode_overlay_over(inner: Box<dyn StorageProvider>) -> Box<dyn StorageProvider> {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
+        let (name_key, data_key, name_tweak) =
+            rclone_crypt::derive_keys_with_tweak("overlay-pass", "overlay-salt").unwrap();
+        let keys = OverlayKeys::Rclone(RcloneCryptKeys {
+            name_key,
+            data_key,
+            name_tweak,
+            filename_encryption: FilenameEncryption::Off,
+            off_suffix: ".bin".into(),
+            directory_name_encryption: false,
+        });
+        Box::new(CryptOverlayProvider::new(inner, keys, "/"))
+    }
+
+    /// CodeRabbit on #1745: the folder removed is the one whose identity was
+    /// captured. Another client replaces it after the capture; its
+    /// replacement and what it holds stay, with and without the content
+    /// (the base and the run folder), and the run says so.
+    #[tokio::test]
+    async fn a_folder_replaced_after_its_capture_is_left_alone() {
+        // Directly, then behind rclone-crypt (`off` mode keeps the folder
+        // name on the wire), whose removal must pass the identity on.
+        for (recursive, crypt) in [(false, false), (true, false), (false, true), (true, true)] {
+            let state = Arc::new(Mutex::new(Remote::default()));
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = true;
+                r.dirs
+                    .extend(["/data".to_string(), "/data/aeroftp-bench".to_string()]);
+                r.swap_after_capture = Some("/data/aeroftp-bench".into());
+            }
+            let mut provider: Box<dyn StorageProvider> = if crypt {
+                off_mode_overlay(&state)
+            } else {
+                Box::new(MemRemote(state.clone()))
+            };
+            let (mut errors, mut notes) = (Vec::new(), Vec::new());
+            if recursive {
+                let removed = super::super::engine::remove_and_purge(
+                    &mut provider,
+                    "/data/aeroftp-bench",
+                    None,
+                    &mut errors,
+                    &mut notes,
+                    &Silent,
+                )
+                .await;
+                assert!(
+                    matches!(removed, Some(Err(ProviderError::NotFound(_)))),
+                    "{removed:?}"
+                );
+            } else {
+                super::super::engine::remove_empty_folder(
+                    &mut provider,
+                    "/data/aeroftp-bench",
+                    true,
+                    &mut errors,
+                    &mut notes,
+                    &Silent,
+                )
+                .await;
+            }
+            let r = state.lock().unwrap();
+            assert!(
+                r.files.contains_key("/data/aeroftp-bench/theirs.bin")
+                    && r.dirs.contains("/data/aeroftp-bench"),
+                "recursive {recursive}, crypt {crypt}: the replacement was touched"
+            );
+            assert!(
+                r.rmdirs.is_empty() && r.recursive_removals.is_empty() && r.purges.is_empty(),
+                "recursive {recursive}, crypt {crypt}: {:?} {:?} {:?}",
+                r.rmdirs,
+                r.recursive_removals,
+                r.purges
+            );
+            assert!(
+                notes.iter().any(|n| n.contains("left alone")),
+                "recursive {recursive}, crypt {crypt}: {notes:?} {errors:?}"
+            );
+        }
+    }
+
+    /// CodeRabbit CLI on #1745: the run folder's identity is read when the
+    /// run makes it, not when the cleanup starts. Another client replaces
+    /// the folder during the run; the cleanup leaves the replacement and
+    /// what it holds, purges nothing, and says so.
+    #[tokio::test]
+    async fn a_run_folder_replaced_during_the_run_is_left_alone() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.swap_after_capture = Some("/data/aeroftp-bench-".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        let r = state.lock().unwrap();
+        let folder = r.swap_after_capture.clone().expect("swap");
+        assert!(folder.starts_with("/data/aeroftp-bench-"), "{folder}");
+        let at = |op: String| r.ops.iter().position(|o| *o == op);
+        assert!(
+            matches!(
+                (
+                    at(format!("capture {folder}")),
+                    r.ops.iter().position(|o| o.starts_with(&format!("upload {folder}/")))
+                ),
+                (Some(c), Some(u)) if c < u
+            ),
+            "the identity is read before the run uses its folder: {:?}",
+            r.ops
+        );
+        assert!(
+            r.files.contains_key(&format!("{folder}/theirs.bin")) && r.dirs.contains(&folder),
+            "{:?} {:?}",
+            r.dirs,
+            r.files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !r.recursive_removals.contains(&folder)
+                && !r.rmdirs.contains(&folder)
+                && !r.purges.contains(&folder),
+            "{:?}",
+            r.ops
+        );
+        let said = outcome
+            .report
+            .summary
+            .errors
+            .iter()
+            .chain(outcome.report.notes.iter())
+            .any(|n| n.contains("left alone"));
+        assert!(said, "{:?}", outcome.report.summary.errors);
+    }
+
+    /// CodeRabbit CLI on #1745: a backend that records identities but could
+    /// not read the run folder's is never asked to remove that folder by
+    /// path, since a folder another client put there could not be told
+    /// apart; the folder stays and is named.
+    #[tokio::test]
+    async fn a_run_folder_whose_identity_could_not_be_read_is_not_removed_by_path() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.fail_capture = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let refused = run(provider, "/data", opts, &Silent)
+            .await
+            .err()
+            .expect("stop");
+        let r = state.lock().unwrap();
+        let folder = r
+            .mkdirs
+            .iter()
+            .find(|d| d.starts_with("/data/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        // CodeRabbit on #1745: the run stops before it writes anything.
+        assert_eq!(r.uploads, 0, "{:?}", r.ops);
+        assert!(
+            r.recursive_removals.is_empty() && r.rmdirs.is_empty() && r.purges.is_empty(),
+            "{:?}",
+            r.ops
+        );
+        assert!(
+            refused.contains(&folder)
+                && refused.contains("removed nothing")
+                && refused.contains("connection reset"),
+            "{refused}"
+        );
+    }
+
+    /// CodeRabbit on #1745: a backend that records identities and finds no
+    /// folder at the run's path right after the run made it (another client
+    /// moved it away) cannot tell that path from one a replacement takes
+    /// later, so the run writes nothing and removes nothing by path.
+    #[tokio::test]
+    async fn a_run_folder_gone_before_its_identity_is_read_is_not_used_or_removed() {
+        // Directly, then behind rclone-crypt and behind compression over it,
+        // which must both say that the backend records identities.
+        for overlay in ["none", "crypt", "compress"] {
+            let (state, plain) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = true;
+                r.moved_away_after_mkdir = Some("/data/aeroftp-bench-".into());
+            }
+            let provider: Box<dyn StorageProvider> = match overlay {
+                "none" => plain,
+                "crypt" => off_mode_overlay(&state),
+                _ => Box::new(
+                    crate::compress_overlay_provider::CompressOverlayProvider::new(
+                        off_mode_overlay(&state),
+                        3,
+                    ),
+                ),
+            };
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let refused = run(provider, "/data", opts, &Silent)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{overlay}: the run must stop"));
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
+                .iter()
+                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .cloned()
+                .expect("run folder");
+            assert_eq!(r.uploads, 0, "{overlay}: {:?}", r.ops);
+            assert!(
+                !r.ops
+                    .iter()
+                    .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
+                "{overlay}: {:?}",
+                r.ops
+            );
+            assert!(
+                refused.contains(&folder) && refused.contains("not found right after"),
+                "{overlay}: {refused}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #1745: the stop ends a run whose identity read hangs
+    /// after its folder was made; nothing is written or removed, and the
+    /// folder is named as one that may remain.
+    #[tokio::test]
+    async fn a_stop_during_the_setup_identity_read_ends_the_run_and_names_the_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.hang_capture = true;
+        }
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+        let opts = options(BenchmarkLevel::Quick, "1K", Some(token));
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(provider, "/data", opts, &Silent),
+        )
+        .await
+        .expect("the stop ends the identity read")
+        .err()
+        .expect("stop");
+        let r = state.lock().unwrap();
+        let folder = r
+            .mkdirs
+            .iter()
+            .find(|d| d.starts_with("/data/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        assert_eq!(r.uploads, 0, "{:?}", r.ops);
+        assert!(
+            !r.ops
+                .iter()
+                .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
+            "{:?}",
+            r.ops
+        );
+        assert!(
+            refused.contains(&folder) && refused.contains("stopped while it read the identity"),
+            "{refused}"
+        );
+    }
+
+    /// CodeRabbit and Onda on #1745: after a stop the run folder is looked
+    /// for again, and a folder found at the path is never removed with its
+    /// contents. Where the run removed its own folder by its identity, it
+    /// stays, named. Without identities an empty one (Koofr: an upload cut
+    /// short brings the run folder back) is removed with the empty-folder
+    /// removal, and one that holds a file stays with it, named.
+    #[tokio::test]
+    async fn a_folder_back_at_the_run_path_after_a_stop_never_loses_its_files() {
+        for (with_ids, empty) in [(true, false), (true, true), (false, false), (false, true)] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = with_ids;
+                r.reappear_after_removal = Some("/data/aeroftp-bench-".into());
+                r.reappear_empty = empty;
+            }
+            let token = CancellationToken::new();
+            let observer = CancelOn {
+                operation: "download",
+                token: token.clone(),
+            };
+            let outcome = run(
+                provider,
+                "/data",
+                options(BenchmarkLevel::Quick, "1K", Some(token)),
+                &observer,
+            )
+            .await
+            .unwrap();
+            assert!(outcome.cancelled);
+            let case = format!("ids {with_ids}, empty {empty}");
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
+                .iter()
+                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .cloned()
+                .expect("run folder");
+            let removals = r
+                .recursive_removals
+                .iter()
+                .filter(|d| **d == folder)
+                .count();
+            let errors = &outcome.report.summary.errors;
+            let left_alone = errors
+                .iter()
+                .any(|e| e.contains(&folder) && e.contains("left alone"));
+            // Only the run's own folder ever goes recursively.
+            assert_eq!(removals, 1, "{case}: {:?}", r.ops);
+            if !empty {
+                assert!(
+                    r.files.contains_key(&format!("{folder}/theirs.bin")),
+                    "{case}: {:?}",
+                    r.files.keys().collect::<Vec<_>>()
+                );
+            }
+            if with_ids || !empty {
+                assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+                assert!(left_alone, "{case}: {errors:?}");
+            } else {
+                assert!(!r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+                assert!(r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
+                assert!(!left_alone, "{case}: {errors:?}");
+            }
+        }
+    }
+
+    /// Onda R3 on #1745: behind rclone-crypt `off` with a `.bin` suffix the
+    /// base `aeroftp-bench` and a file `aeroftp-bench.bin` are two names on
+    /// the wire, and the generic purge tries the file first. An old
+    /// `aeroftp-bench.bin` in the trash stays; only the folder is purged,
+    /// with and without a captured identity.
+    #[tokio::test]
+    async fn a_folder_purge_behind_an_overlay_never_takes_a_file_of_its_name() {
+        // Crypt alone, then compression outside it, which must forward the
+        // folder calls instead of the generic ones.
+        for (with_ids, compressed) in [(false, false), (true, false), (false, true), (true, true)] {
+            let state = Arc::new(Mutex::new(Remote::default()));
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = with_ids;
+                r.dirs
+                    .extend(["/data".to_string(), "/data/aeroftp-bench".to_string()]);
+                r.trash.insert("/data/aeroftp-bench.bin".into());
+            }
+            let mut overlay = off_mode_overlay(&state);
+            if compressed {
+                overlay = Box::new(
+                    crate::compress_overlay_provider::CompressOverlayProvider::new(overlay, 3),
+                );
+            }
+            let (mut errors, mut notes) = (Vec::new(), Vec::new());
+            let gone = super::super::engine::remove_empty_folder(
+                &mut overlay,
+                "/data/aeroftp-bench",
+                true,
+                &mut errors,
+                &mut notes,
+                &Silent,
+            )
+            .await;
+            assert!(gone, "{with_ids} {compressed}: {errors:?}");
+            let r = state.lock().unwrap();
+            assert_eq!(
+                r.purges,
+                vec!["/data/aeroftp-bench"],
+                "ids {with_ids}, compressed {compressed}"
+            );
+            assert_eq!(
+                r.trash,
+                BTreeSet::from(["/data/aeroftp-bench.bin".to_string()]),
+                "ids {with_ids}, compressed {compressed}"
+            );
+        }
+    }
+
+    /// Onda R3 on #1745: the run folder too is purged in its folder form
+    /// behind an `off`-mode overlay, never as `<run folder>.bin`.
+    #[tokio::test]
+    async fn a_run_behind_an_overlay_purges_its_run_folder_as_a_folder() {
+        let state = Arc::new(Mutex::new(Remote::default()));
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.dirs.insert("/data".into());
+        }
+        let provider = off_mode_overlay(&state);
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.summary.errors.is_empty(),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        let r = state.lock().unwrap();
+        let run_folder = r
+            .mkdirs
+            .iter()
+            .find(|dir| dir.starts_with("/data/aeroftp-bench-"))
+            .expect("the run made its folder")
+            .clone();
+        assert!(r.purges.contains(&run_folder), "{:?}", r.purges);
+        assert!(
+            !r.purges
+                .iter()
+                .any(|p| *p == format!("{run_folder}.bin") || p == "/data/aeroftp-bench.bin"),
+            "{:?}",
+            r.purges
+        );
+    }
+
+    /// Onda R3 on #1745: a first mkdir of the base that fails on the
+    /// connection, or times out, says nothing about the folder above it. The
+    /// run creates no folder above the base and writes nothing more, even
+    /// when the existence checks answer afterwards.
+    #[tokio::test]
+    async fn a_transport_error_on_the_base_creates_nothing_and_stops() {
+        for kind in ["network", "timeout", "created-then-lost"] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.require_parent = true;
+                r.transport_error_once = Some(("Enc/aeroftp-bench".into(), kind));
+            }
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let error = match run(provider, "Enc", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{kind}: the run went on"),
+            };
+            // The server may have made the folder before the answer was
+            // lost: the message does not say nothing was written.
+            assert!(
+                error.contains("cannot create its base folder")
+                    && error.contains("could not be confirmed")
+                    && !error.contains("Nothing was written"),
+                "{kind}: {error}"
+            );
+            let r = state.lock().unwrap();
+            assert_eq!(r.mkdirs, vec!["Enc/aeroftp-bench"], "{kind}");
+            assert!(!r.dirs.contains("Enc"), "{kind}: {:?}", r.dirs);
+            // Nothing follows the failed request, a read included.
+            assert_eq!(
+                r.ops.last().map(String::as_str),
+                Some("mkdir Enc/aeroftp-bench"),
+                "{kind}: {:?}",
+                r.ops
+            );
+        }
+    }
+
+    /// One setup step of the transport-error matrix: where the run starts,
+    /// the explicit prefix if any, the path whose request fails, how many
+    /// earlier matching mkdirs are let through, the mkdirs expected in the
+    /// log, and the folders the error must name as possibly left.
+    struct SetupCase {
+        step: &'static str,
+        start: &'static str,
+        prefix: Option<&'static str>,
+        path: &'static str,
+        skip: usize,
+        mkdirs: Vec<&'static str>,
+        named: Vec<&'static str>,
+    }
+
+    /// Onda R4 on #1745: a connection failure, a provider timeout or a
+    /// changed destination on any later step of the setup stops it too: the
+    /// mkdir of the start folder, the retry of the base, the base mkdir
+    /// before the run folder, a check of the start folder, and a folder of
+    /// an explicit prefix. The last request sent is the one that failed, no
+    /// removal follows, and the error keeps its cause and names what may
+    /// exist.
+    #[tokio::test]
+    async fn a_transport_error_anywhere_in_the_setup_stops_every_later_request() {
+        let base = "Enc/aeroftp-bench";
+        for kind in ["network", "timeout", "target"] {
+            let cause = match kind {
+                "network" => ProviderError::NetworkError("connection reset".into()),
+                "timeout" => ProviderError::Timeout,
+                _ => ProviderError::TargetChanged,
+            }
+            .to_string();
+            let cases = [
+                SetupCase {
+                    step: "start folder",
+                    start: "Enc",
+                    prefix: None,
+                    path: "Enc",
+                    skip: 0,
+                    mkdirs: vec![base, "Enc"],
+                    named: vec!["Enc"],
+                },
+                SetupCase {
+                    step: "base retry",
+                    start: "Enc",
+                    prefix: None,
+                    path: base,
+                    skip: 1,
+                    mkdirs: vec![base, "Enc", base],
+                    named: vec!["Enc", base],
+                },
+                SetupCase {
+                    step: "scratch base",
+                    start: "Enc",
+                    prefix: None,
+                    path: base,
+                    skip: 2,
+                    mkdirs: vec![base, "Enc", base, base],
+                    named: vec!["Enc", base],
+                },
+                SetupCase {
+                    step: "check",
+                    start: "Enc",
+                    prefix: None,
+                    path: "Enc",
+                    skip: 0,
+                    mkdirs: vec![base],
+                    named: vec![],
+                },
+                SetupCase {
+                    step: "prefix",
+                    start: "/data",
+                    prefix: Some("/data/live-tests"),
+                    path: "/data/live-tests",
+                    skip: 0,
+                    mkdirs: vec!["/data", "/data/live-tests"],
+                    named: vec!["/data/live-tests"],
+                },
+                // `/data` was there before: a failed mkdir of it made
+                // nothing, and it is never offered for removal.
+                SetupCase {
+                    step: "existing prefix",
+                    start: "/data",
+                    prefix: Some("/data/live-tests"),
+                    path: "/data",
+                    skip: 0,
+                    mkdirs: vec!["/data"],
+                    named: vec![],
+                },
+            ];
+            for SetupCase {
+                step,
+                start,
+                prefix,
+                path,
+                skip,
+                mkdirs,
+                named,
+            } in cases
+            {
+                let (state, provider) = remote();
+                {
+                    let mut r = state.lock().unwrap();
+                    r.require_parent = prefix.is_none();
+                    if step == "check" {
+                        r.transport_on_exists = Some((path.into(), kind));
+                    } else {
+                        r.transport_error_once = Some((path.into(), kind));
+                        r.transport_skip = skip;
+                    }
+                }
+                let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+                opts.test_root_prefix = prefix.map(str::to_string);
+                let error = match run(provider, start, opts, &Silent).await {
+                    Err(error) => error,
+                    Ok(_) => panic!("{kind} on {step}: the run went on"),
+                };
+                assert!(
+                    error.contains(&format!("'{path}' failed ({cause})"))
+                        && error.contains("could not be confirmed"),
+                    "{kind} on {step}: {error}"
+                );
+                // The clause is there exactly when folders are expected, and
+                // names those folders and no other.
+                let clause = "; these folders may have been created by this run: ";
+                let listed = error.split_once(clause).map(|(_, rest)| {
+                    rest.split_once(". Check them")
+                        .map_or(rest, |(list, _)| list)
+                        .to_string()
+                });
+                if named.is_empty() {
+                    assert_eq!(listed, None, "{kind} on {step}: {error}");
+                } else {
+                    assert_eq!(
+                        listed.as_deref(),
+                        Some(named.join(", ").as_str()),
+                        "{kind} on {step}: {error}"
+                    );
+                }
+                assert_eq!(
+                    error.contains("check that the profile still points"),
+                    kind == "target",
+                    "{kind} on {step}: {error}"
+                );
+                let r = state.lock().unwrap();
+                assert_eq!(r.mkdirs, mkdirs, "{kind} on {step}");
+                // The failed request is the last one sent, reads included:
+                // no check is retried after it.
+                let failed = if step == "check" {
+                    format!("exists {path}")
+                } else {
+                    format!("mkdir {path}")
+                };
+                assert_eq!(r.ops.last(), Some(&failed), "{kind} on {step}: {:?}", r.ops);
+                assert!(
+                    r.rmdirs.is_empty() && r.recursive_removals.is_empty() && r.purges.is_empty(),
+                    "{kind} on {step}: {:?} {:?} {:?}",
+                    r.rmdirs,
+                    r.recursive_removals,
+                    r.purges
+                );
+            }
+        }
+    }
+
+    /// Onda R2 on #1745: a file that lands in the created start folder after
+    /// the run checked it is empty stays, with its folder: the folder goes
+    /// through the provider's non-recursive removal, which refuses it, and
+    /// the report says the folder was left.
+    #[tokio::test]
+    async fn a_file_landing_in_the_created_start_folder_is_never_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.arrive_after_list = Some("Enc/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.contains("'Enc' left in place")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        let r = state.lock().unwrap();
+        assert!(
+            r.files.contains_key("Enc/theirs.txt"),
+            "{:?}",
+            r.files.keys()
+        );
+        assert!(r.dirs.contains("Enc"));
+        assert!(
+            r.recursive_removals
+                .iter()
+                .all(|dir| dir.starts_with("Enc/aeroftp-bench/")),
+            "{:?}",
+            r.recursive_removals
+        );
+    }
+
+    /// CodeRabbit on #1745: on WebDAV `rmdir` lists the folder and then
+    /// sends a DELETE that takes whatever it holds by then, so a file written
+    /// in the created start folder after that listing went with it. Where
+    /// the server cannot refuse a folder that is not empty at removal time,
+    /// the start folders the run created stay and are named; the run's own
+    /// base still goes.
+    #[tokio::test]
+    async fn a_created_start_folder_stays_where_removal_lists_then_deletes() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.rmdir_lists_first = true;
+            r.arrive_during_rmdir = Some("Enc/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome.report.notes.iter().any(|n| n.starts_with(
+                "this folder created by the run stays on the server: Enc. The benchmark cannot confirm that this provider removes a folder only while it is empty"
+            )),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert!(r.dirs.contains("Enc"), "{:?}", r.dirs);
+        assert!(!r.dirs.contains("Enc/aeroftp-bench"), "{:?}", r.dirs);
+        assert!(
+            !r.recursive_removals.iter().any(|dir| dir == "Enc"),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert!(r.rmdirs.is_empty(), "{:?}", r.rmdirs);
+        // Nothing arrived: no removal of the start folder ever ran.
+        assert_eq!(
+            r.arrive_during_rmdir.as_deref(),
+            Some("Enc/theirs.txt"),
+            "a removal of the start folder ran"
+        );
+    }
+
+    /// CodeRabbit on #1745: a run that created a missing start folder and
+    /// could not remove its own folder still names the start folder it
+    /// leaves, beside the cleanup error, and removes nothing else.
+    #[tokio::test]
+    async fn a_created_start_folder_is_named_when_the_run_folder_cannot_be_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.rmdir_lists_first = true;
+            r.refuse_recursive_removal = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.starts_with("cleanup of Enc/aeroftp-bench-") && e.contains("403")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        assert!(
+            outcome
+                .report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("this folder created by the run stays on the server: Enc.")),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert!(r.dirs.contains("Enc"), "{:?}", r.dirs);
+        assert!(r.rmdirs.is_empty(), "{:?}", r.rmdirs);
+    }
+
+    /// Onda R2 on #1745: through a real rclone-crypt overlay, a created
+    /// folder that holds a name the overlay cannot decrypt lists empty, and
+    /// a recursive delete would have taken that file. The removal goes
+    /// through the overlay's own `rmdir`, which sees the hidden name and
+    /// refuses: the file and its folder stay.
+    #[tokio::test]
+    async fn a_hidden_file_under_an_overlay_keeps_its_folder() {
+        use crate::crypt_overlay_provider::{CryptOverlayProvider, OverlayKeys};
+        use crate::rclone_crypt::{self, FilenameEncryption, RcloneCryptKeys};
+        let (name_key, data_key, name_tweak) =
+            rclone_crypt::derive_keys_with_tweak("overlay-pass", "overlay-salt").unwrap();
+        let keys = OverlayKeys::Rclone(RcloneCryptKeys {
+            name_key,
+            data_key,
+            name_tweak,
+            filename_encryption: FilenameEncryption::Standard,
+            off_suffix: String::new(),
+            directory_name_encryption: true,
+        });
+        let state = Arc::new(Mutex::new(Remote::default()));
+        let mut overlay: Box<dyn StorageProvider> = Box::new(CryptOverlayProvider::new(
+            Box::new(MemRemote(state.clone())),
+            keys,
+            "/",
+        ));
+        overlay.mkdir("/Enc").await.unwrap();
+        let wire = state.lock().unwrap().dirs.iter().next().unwrap().clone();
+        let foreign = format!("{wire}/not-an-encrypted-name");
+        state
+            .lock()
+            .unwrap()
+            .files
+            .insert(foreign.clone(), b"x".to_vec());
+        assert!(overlay.list("/Enc").await.unwrap().is_empty(), "premise");
+        let (mut errors, mut notes) = (Vec::new(), Vec::new());
+        let gone = super::super::engine::remove_empty_folder(
+            &mut overlay,
+            "/Enc",
+            false,
+            &mut errors,
+            &mut notes,
+            &Silent,
+        )
+        .await;
+        assert!(!gone, "{errors:?}");
+        let r = state.lock().unwrap();
+        assert!(
+            r.files.contains_key(&foreign),
+            "the hidden file was removed"
+        );
+        assert!(r.dirs.contains(&wire));
+        assert!(
+            r.recursive_removals.is_empty(),
+            "{:?}",
+            r.recursive_removals
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("left in place")),
+            "{errors:?}"
+        );
+    }
+
+    /// A start folder that exists is the user's: it is never removed.
+    #[tokio::test]
+    async fn an_existing_start_folder_stays_after_the_run() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.dirs.insert("Enc".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(outcome.report.summary.errors.is_empty());
+        assert!(!outcome
+            .report
+            .notes
+            .iter()
+            .any(|n| n.contains("start folder")));
+        assert_eq!(
+            state.lock().unwrap().dirs,
+            BTreeSet::from(["/data".to_string(), "Enc".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -1435,8 +3098,10 @@ mod engine_runs {
         let mut opts = options(BenchmarkLevel::Quick, "1K", None);
         opts.test_root_prefix = Some("/tests/run".into());
         let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
-        // The run folder and the two prefix folders the run created were
-        // purged where they stood, never moved to the trash by a plain delete.
+        // The run folder was purged where it stood, never moved to the trash
+        // by a plain delete. The two prefix folders the run created stay and
+        // are named: this backend's removal is not refused by the server for
+        // a folder that is not empty (CodeRabbit on #1745).
         {
             let seen_trash = trash.lock().unwrap().clone();
             assert!(seen_trash.is_empty(), "{:?}", seen_trash);
@@ -1446,8 +3111,18 @@ mod engine_runs {
             "{:?}",
             outcome.report.summary.errors
         );
+        assert!(
+            outcome.report.notes.iter().any(|n| n.starts_with(
+                "these folders created by the run stay on the server: /tests, /tests/run."
+            )),
+            "{:?}",
+            outcome.report.notes
+        );
         let r = state.lock().unwrap();
-        assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+        assert_eq!(
+            r.dirs,
+            BTreeSet::from(["/data", "/tests", "/tests/run"].map(String::from))
+        );
     }
 
     #[tokio::test]
@@ -1796,6 +3471,56 @@ mod engine_runs {
         assert!(r.files.is_empty(), "{:?}", r.files.keys());
     }
 
+    /// CodeRabbit on #1745: MEGAcmd's `rmdir` lists the folder and then
+    /// moves it to the bin, and its purge goes by a handle read before a
+    /// move addressed by path, so neither proves which folder went or that
+    /// it was still empty. A prefix folder the run created on such a
+    /// backend stays and is named, as a start folder does, whether or not a
+    /// file lands in it: nothing of it reaches the trash, nothing is purged,
+    /// and an older item of its name in the trash stays. On a server that
+    /// refuses a folder that is not empty, it is removed.
+    #[tokio::test]
+    async fn a_created_prefix_stays_where_removal_lists_then_deletes() {
+        for arrival in [None, Some("/keep/new/theirs.txt")] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.dirs.insert("/keep".into());
+                r.has_trash = true;
+                r.rmdir_lists_first = true;
+                r.arrive_during_rmdir = arrival.map(str::to_string);
+                r.older_trash.insert("/keep/new".into());
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = Some("/keep/new/deeper".into());
+            let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+            let r = state.lock().unwrap();
+            assert!(r.dirs.contains("/keep/new"), "{arrival:?}: {:?}", r.dirs);
+            assert!(
+                !r.recursive_removals.iter().any(|d| d == "/keep/new"),
+                "{arrival:?}: {:?}",
+                r.recursive_removals
+            );
+            assert!(
+                !r.purges.iter().any(|d| d == "/keep/new"),
+                "{arrival:?}: {:?}",
+                r.purges
+            );
+            assert!(r.older_trash.contains("/keep/new"), "{arrival:?}");
+            assert!(
+                outcome
+                    .report
+                    .notes
+                    .iter()
+                    .any(|n| n.contains(
+                        "created by the run stay on the server: /keep/new, /keep/new/deeper"
+                    ) || n.contains("created by the run stays on the server: /keep/new")),
+                "{arrival:?}: {:?}",
+                outcome.report.notes
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_upload_is_a_failed_row_and_a_failed_run() {
         let (state, provider) = remote();
@@ -1849,6 +3574,42 @@ mod engine_runs {
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
     }
 
+    /// Onda R2 on #1745: a URL that runs through the run folder lost only
+    /// its head, because the run folder became `<run-folder>` first and the
+    /// URL match stopped at its `<`; the file name and the signed query
+    /// stayed in the report. Single run and comparison, as the CLI writes
+    /// them to the file, the JSON output and the publish block.
+    #[tokio::test]
+    async fn a_url_through_the_run_folder_leaves_nothing_of_it_in_the_json() {
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            let (state, provider) = remote();
+            state.lock().unwrap().dirs.insert("Enc".into());
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let mut report = run(provider, "Enc", opts, &Silent).await.unwrap().report;
+            let run_folder = report
+                .private_paths
+                .iter()
+                .map(|(path, _)| path.clone())
+                .max_by_key(String::len)
+                .expect("the run records its folders");
+            report.summary.errors.push(format!(
+                "download failed for url (https://example.test/{run_folder}/FILE42?sig=SYNTH77)"
+            ));
+            reports.push(report);
+        }
+        let single = sanitized_reports_json(&reports[0], &[&reports[0]]).unwrap();
+        let all: Vec<&BenchmarkReport> = reports.iter().collect();
+        let compare = sanitized_reports_json(&all, &all).unwrap();
+        for json in [single, compare] {
+            serde_json::from_str::<serde_json::Value>(&json).unwrap();
+            assert!(json.contains("<redacted-url>"), "{json}");
+            for leak in ["FILE42", "SYNTH77", "example.test", "Enc/"] {
+                assert!(!json.contains(leak), "{leak}: {json}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn the_json_of_a_run_names_none_of_its_remote_paths() {
         let (_state, provider) = remote();
@@ -1863,6 +3624,73 @@ mod engine_runs {
         let json = sanitized_reports_json(&report, &[&report]).unwrap();
         assert!(!json.contains("Private Stuff"), "{json}");
         assert!(json.contains("<bench-folder>"), "{json}");
+    }
+
+    /// Onda on #1745: a remote path is replaced only in free text and only
+    /// whole. A prefix named like a figure, a word of the report or the start
+    /// of a token leaves the report's numbers, ids and fixed fields as they
+    /// were and does not hide a token from its pattern, in the JSON of one
+    /// run and in the comparison of several.
+    #[tokio::test]
+    async fn a_remote_path_named_like_a_figure_or_a_field_keeps_the_report_schema() {
+        let mut reports = Vec::new();
+        for prefix in ["1024", "id", "ghp", "quick", "upload"] {
+            let (_state, provider) = remote();
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = Some(prefix.into());
+            let mut report = run(provider, "/data", opts, &Silent).await.unwrap().report;
+            report.summary.errors.push(format!(
+                "delete of {prefix} failed, token ghp_{} refused",
+                "A".repeat(36)
+            ));
+            reports.push(report);
+        }
+        let single = sanitized_reports_json(&reports[0], &[&reports[0]]).unwrap();
+        let all: Vec<&BenchmarkReport> = reports.iter().collect();
+        let compare = sanitized_reports_json(&all, &all).unwrap();
+        let plain = |r: &BenchmarkReport| serde_json::to_value(r).unwrap();
+        let check = |got: &serde_json::Value, report: &BenchmarkReport| {
+            let want = plain(report);
+            for key in ["report_id", "level", "access", "service", "schema_version"] {
+                assert_eq!(got[key], want[key], "{key}");
+            }
+            assert_eq!(
+                got["summary"]["total_bytes_transferred"],
+                want["summary"]["total_bytes_transferred"]
+            );
+            assert_eq!(
+                got["results"].as_array().map(Vec::len),
+                want["results"].as_array().map(Vec::len)
+            );
+            for (g, w) in got["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(want["results"].as_array().unwrap())
+            {
+                for key in [
+                    "payload_size_bytes",
+                    "operation",
+                    "protocol",
+                    "runs",
+                    "file_count",
+                ] {
+                    assert_eq!(g[key], w[key], "{key}");
+                }
+            }
+            let errors = got["summary"]["errors"].to_string();
+            assert!(
+                errors.contains("delete of <bench-folder> failed"),
+                "{errors}"
+            );
+            assert!(errors.contains("ghp_<redacted>"), "{errors}");
+            assert!(!errors.contains("AAAA"), "{errors}");
+        };
+        check(&serde_json::from_str(&single).unwrap(), &reports[0]);
+        let compared: serde_json::Value = serde_json::from_str(&compare).unwrap();
+        for (got, report) in compared.as_array().unwrap().iter().zip(&reports) {
+            check(got, report);
+        }
     }
 }
 
@@ -1965,6 +3793,22 @@ fn private_paths_are_replaced_longest_first_and_the_root_is_left_alone() {
         &paths,
     );
     assert_eq!(out, "cleanup of <run-folder> and <bench-folder> at /");
+}
+
+#[test]
+fn a_private_path_is_replaced_only_where_it_stands_whole() {
+    let paths = vec![
+        ("/data".to_string(), "<start-path>"),
+        ("bench".to_string(), "<bench-folder>"),
+    ];
+    let out = scrub_private_paths(
+        "kept /database, bench.txt and benches; removed /data/x, bench. and (bench)".to_string(),
+        &paths,
+    );
+    assert_eq!(
+        out,
+        "kept /database, bench.txt and benches; removed <start-path>/x, <bench-folder>. and (<bench-folder>)"
+    );
 }
 
 #[test]
@@ -2104,5 +3948,185 @@ fn each_client_gets_its_own_protocol_label_and_signal_kind() {
             (access.to_string(), bridge, cached),
             "{client:?}"
         );
+    }
+}
+
+/// The five provider values Ehud masked by hand in his #368 report, with
+/// synthetic stand-ins: the text a benchmark prints must not carry them.
+#[test]
+fn benchmark_redact_text_masks_the_values_of_the_368_report() {
+    let cases = [
+        (
+            "upload of 10.0 MB failed: Transfer failed: error sending request for url (https://dev.opendrive.com/api/v1/upload/upload_file_chunk2.json/SYNTHFILEID42?temp_location=SYNTHTEMP77&chunk_offset=0)",
+            &["SYNTHFILEID42", "SYNTHTEMP77", "dev.opendrive.com"][..],
+        ),
+        (
+            "upload of 10.0 MB failed: Network error: error sending request for url (https://webdav.opendrive.com/SYNTHDIR/aeroftp-bench/payload.bin): connection error",
+            &["SYNTHDIR", "webdav.opendrive.com"][..],
+        ),
+        (
+            "upload of 10.0 MB failed: Transfer failed: error sending request for url (https://uploader793synth.disk.yandex.net/upload-target/20261031T132456.789.utd.SYNTHSIGNATURE)",
+            &["SYNTHSIGNATURE", "uploader793synth"][..],
+        ),
+        (
+            "trash purge of aeroftp-bench failed: Error in call to API function \"files/permanently_delete\": Your app (ID: 9876543) is not permitted to access this endpoint",
+            &["9876543"][..],
+        ),
+    ];
+    for (text, secrets) in cases {
+        let out = benchmark_redact_text(text);
+        for secret in secrets {
+            assert!(!out.contains(secret), "{secret} survived in {out}");
+        }
+        // What failed and why stays readable.
+        assert!(out.contains("failed"), "{out}");
+    }
+    assert!(benchmark_redact_text(cases[0].0).contains("<redacted-url>"));
+    assert!(benchmark_redact_text(cases[3].0).contains("app (ID: <redacted>)"));
+}
+
+#[test]
+fn benchmark_redact_text_keeps_user_paths_and_plain_text() {
+    // A note names the folder the user configured: it is the remedy, and stays.
+    let note = "EncryptedRemotePath/aeroftp-bench/04169503-dcb2-43fd-9b65-cbe8d924a41a was deleted and stays in the provider's trash: empty it from Koofr";
+    assert_eq!(benchmark_redact_text(note), note);
+    // Quotes, backslashes and non-ASCII come back as they went in.
+    let plain = "could not create 'a\\b \"c\"' (Ünïcode): Path not found";
+    assert_eq!(benchmark_redact_text(plain), plain);
+    // A Windows user folder is redacted in plain text too, not only in JSON.
+    let win = r"cannot read C:\Users\Synth Person\AppData\x.bin";
+    assert!(!benchmark_redact_text(win).contains("Synth Person"));
+}
+
+/// A URL whose host is an address, or whose path carries a token, went
+/// partly in clear: the address or token placeholder stopped the URL match at
+/// its `<` and the path, id and signed query stayed (#368, Onda review).
+/// A URL in single quotes loses the URL, not the quotes nor the text after
+/// them; plain quoted words are left as they are.
+#[test]
+fn benchmark_redaction_keeps_the_quotes_around_a_url() {
+    assert_eq!(
+        benchmark_redact_text(
+            "GET 'https://example.test/a?sig=SYNTH77' failed, scope 'files.read'"
+        ),
+        "GET '<redacted-url>' failed, scope 'files.read'"
+    );
+}
+
+#[test]
+fn benchmark_redaction_takes_urls_whole_whatever_they_carry() {
+    let urls = [
+        "https://192.0.2.1/FILE42?sig=SYNTH77",
+        "https://example.test/192.0.2.1/FILE42?sig=SYNTH77",
+        "https://[2001:db8::1]:8443/FILE42?sig=SYNTH77",
+        "https://example.test/ghp_abcdefghijklmnopqrstuvwxyz0123456789/FILE42?sig=SYNTH77",
+        "https://example.test/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SYNTHSIG/FILE42?sig=SYNTH77",
+        "webdavs://user@example.test/FILE42?sig=SYNTH77",
+        // An apostrophe is valid in a path; the signed query after it went
+        // in clear (CodeRabbit CLI on #1745).
+        "https://example.test/it's/FILE42?sig=SYNTH77",
+        "'https://example.test/it's/FILE42?sig=SYNTH77'",
+        "'https://example.test/it's/FILE42?sig=SYNTH77",
+    ];
+    for url in urls {
+        let text = format!("upload failed: error sending request for url ({url}): closed");
+        // Plain text, as the console gets it.
+        let out = benchmark_redact_text(&text);
+        for fragment in [
+            "FILE42",
+            "SYNTH77",
+            "192.0.2.1",
+            "2001:db8",
+            "ghp_",
+            "SYNTHSIG",
+        ] {
+            assert!(!out.contains(fragment), "{fragment} survived in {out}");
+        }
+        assert!(out.contains("<redacted-url>"), "{out}");
+        // A JSON report, serialized, redacted, swept and parsed back.
+        let json = sanitized_report_json(&serde_json::json!({ "errors": [text] }))
+            .expect("the redacted report passes the sweep");
+        let back: serde_json::Value = serde_json::from_str(&json).expect("still JSON");
+        let error = back["errors"][0].as_str().unwrap();
+        for fragment in [
+            "FILE42",
+            "SYNTH77",
+            "192.0.2.1",
+            "2001:db8",
+            "ghp_",
+            "SYNTHSIG",
+        ] {
+            assert!(!error.contains(fragment), "{fragment} survived in {error}");
+        }
+    }
+}
+
+/// CodeRabbit on #1745: a URL right after a newline or a tab goes whole and
+/// the separator stays, in the text output and in the report, which stays
+/// valid JSON. Redacted over the encoded text, the URL match took the `n` of
+/// `\n` and left a lone backslash before the placeholder.
+#[test]
+fn a_url_after_a_newline_or_a_tab_is_redacted_whole_in_valid_json() {
+    let text = "failed:\nhttps://host.example/x?sig=SYNTHSIG1\tsftp://u@host.example/y end";
+    let expected = "failed:\n<redacted-url>\t<redacted-url> end";
+    assert_eq!(benchmark_redact_text(text), expected);
+
+    let report = serde_json::json!({ "error": text, "notes": [text] });
+    let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+    let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+    assert_eq!(parsed["error"], expected);
+    assert_eq!(parsed["notes"][0], expected);
+    assert!(!serialized.contains("SYNTHSIG1"), "{serialized}");
+}
+
+/// CodeRabbit on #1745: the URL pattern never runs over an encoded string,
+/// where it took the letter of an escape as a scheme: `x\nh://host` was
+/// matched as `nh://host` and `\n://host` could lose its `n`, leaving a lone
+/// backslash and an invalid report. A URL after an escape still goes whole,
+/// a URL outside any string (a text that is not JSON) too, and the sweep,
+/// which reads decoded strings, still refuses one left in a string.
+#[test]
+fn the_url_pattern_never_takes_the_letter_of_an_escape() {
+    for (text, expected) in [
+        ("x\nh://host", "x\nh://host"),
+        ("\n://host", "\n://host"),
+        ("x\nab://host/p?sig=SYNTHSIG2", "x\n<redacted-url>"),
+    ] {
+        let report = serde_json::json!({ "error": text });
+        let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+        assert_eq!(parsed["error"], expected, "{serialized}");
+        assert!(!serialized.contains("SYNTHSIG2"), "{serialized}");
+    }
+    assert_eq!(
+        benchmark_sanitize("plain text https://host.example/x end".to_string()),
+        "plain text <redacted-url> end"
+    );
+    assert!(benchmark_sanitization_sweep(r#"{"e":"x\nab://host/p"}"#).is_err());
+    assert!(benchmark_sanitization_sweep(r#"{"e":"x\nh://host"}"#).is_ok());
+}
+
+/// Every sanitization pattern reads decoded strings, never encoded ones
+/// (the class of the URL finding, seen reviewing it): after `\n` or `\t` an
+/// IPv4 address and a Dropbox app id were not redacted nor swept, an email
+/// lost the escape letter to the placeholder (invalid JSON), and a Windows
+/// user folder is matched in its decoded form.
+#[test]
+fn no_sanitization_pattern_takes_or_misses_text_after_an_escape() {
+    let text =
+        "a\n192.0.2.7 b\tuser@example.com c\napp (ID: 1234567) d\nC:\\Users\\Synth Person\\x";
+    let report = serde_json::json!({ "error": text, "notes": [text] });
+    let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+    let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+    let expected = "a\n<redacted-ip> b\t<redacted>@<redacted> c\napp (ID: <redacted>) d\nC:\\Users\\<redacted>\\x";
+    assert_eq!(parsed["error"], expected, "{serialized}");
+    assert_eq!(parsed["notes"][0], expected, "{serialized}");
+    assert_eq!(benchmark_redact_text(text), expected);
+    for leaked in [
+        r#"{"e":"a\n192.0.2.7"}"#,
+        r#"{"e":"c\napp (ID: 1234567)"}"#,
+        r#"{"e":"b\tuser@example.com"}"#,
+    ] {
+        assert!(benchmark_sanitization_sweep(leaked).is_err(), "{leaked}");
     }
 }
