@@ -469,9 +469,11 @@ mod linux {
 
     /// The same ACL entry for entry, named entries in any order and their
     /// names (a wire detail) aside. Without named entries a mask equal to
-    /// the group entry grants exactly what no mask grants, and libacl adds
-    /// one to every ACL it writes (`acl_calc_mask`, measured on
-    /// `u::rwx,g::r-x,o::---`), so the two read as the same.
+    /// the group entry grants exactly what no mask grants, and an access
+    /// ACL written through posix-acl gets one (its `fix_mask` calls
+    /// libacl's `acl_calc_mask`; measured on `u::rwx,g::r-x,o::---`), so
+    /// the two read as the same. A default ACL is stored as it came
+    /// (`write_default_acl_as_is`), mask included.
     fn same_entries(a: &RsyncAcl, b: &RsyncAcl) -> bool {
         let key = |acl: &RsyncAcl| {
             let mut names: Vec<_> = acl
@@ -498,10 +500,11 @@ mod linux {
     /// has none: rsync then deletes the local one (`sys_acl_delete_def_file`),
     /// which this module does not bind, so a default ACL found there (one a
     /// new directory inherits from its parent) is reported as not applied.
-    /// libacl recalculates the mask when it writes (`acl_calc_mask`), so the
-    /// ACL is read back, and one that differs from the list's is reported
-    /// too. A filesystem without ACLs is `Unsupported`, or `Failed` with
-    /// `fail_on_metadata_loss`, like [`apply_access_acl_fd`].
+    /// The ACL is written as the list gives it, mask included (see
+    /// [`write_default_acl_as_is`]), then read back, and one that reads
+    /// back different is reported too. A filesystem without ACLs is
+    /// `Unsupported`, or `Failed` with `fail_on_metadata_loss`, like
+    /// [`apply_access_acl_fd`].
     pub fn apply_default_acl_path(
         path: &Path,
         default: &RsyncAcl,
@@ -545,7 +548,7 @@ mod linux {
                 }
             }
         };
-        let mut posix = match full_from_reconstructed(wanted.clone())
+        let posix = match full_from_reconstructed(wanted.clone())
             .and_then(|full| posix_from_entries(&full))
         {
             Ok(posix) => posix,
@@ -555,9 +558,9 @@ mod linux {
                 }
             }
         };
-        if let Err(err) = posix.write_default_acl(path) {
+        if let Err(err) = write_default_acl_as_is(path, posix) {
             let message = format!("set default ACL of {}: {err}", path.display());
-            return if err.as_io_error().is_some_and(io_is_enotsup) {
+            return if io_is_enotsup(&err) {
                 loss(message)
             } else {
                 AclApplyOutcome::Failed { message }
@@ -569,11 +572,51 @@ mod linux {
         {
             Ok(back) if same_entries(&back, &wanted) => AclApplyOutcome::Applied,
             Ok(_) => loss(format!(
-                "the default ACL of {} differs from its source after libacl recalculated the mask",
+                "the default ACL of {} reads back different from its source",
                 path.display()
             )),
             Err(message) => AclApplyOutcome::Failed { message },
         }
+    }
+
+    /// Store `acl` as the default ACL of the directory at `path`, its mask
+    /// entry as given. Why not `PosixACL::write_default_acl`: posix-acl
+    /// 1.2.0 calls `fix_mask` before every write (src/acl.rs:173), which
+    /// sets the mask to the union of the group-class entries. A source
+    /// default ACL `u::rwx,u:65534:rwx,g::---,m::r-x,o::---` would be stored
+    /// with `m::rwx`, and a file made later in the directory would give
+    /// write access the source mask denied (CWE-732). posix-acl has no write
+    /// that keeps the mask, and libacl's `acl_set_file` is the only call
+    /// that stores a default ACL, so this calls it directly. The kernel
+    /// validates the ACL it is given (EINVAL for one it refuses, a list
+    /// with named entries and no mask for example), so nothing invalid is
+    /// stored. The path is `/proc/self/fd/<n>` in a tree download: the
+    /// directory the download checked.
+    fn write_default_acl_as_is(path: &Path, acl: PosixACL) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let raw = acl.into_raw();
+        // SAFETY: `c_path` is a live NUL-terminated C string. `raw` is the
+        // unique non-NULL acl_t `into_raw` just yielded; `acl_set_file` only
+        // reads it. errno is read before anything else can set it, and
+        // `from_raw` makes a PosixACL the only owner again, which frees the
+        // acl_t on drop whatever the call returned.
+        let (rc, err, _owner) = unsafe {
+            let rc = acl_sys::acl_set_file(c_path.as_ptr(), acl_sys::ACL_TYPE_DEFAULT, raw);
+            let err = io::Error::last_os_error();
+            (rc, err, PosixACL::from_raw(raw))
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_for_test(acl: &PosixACL) -> RsyncAcl {
+        entries_to_rsync(&acl.entries()).expect("a readable ACL")
     }
 
     pub fn read_access_acl_model_fd(fd: RawFd) -> Result<RsyncAcl, AclFsError> {
@@ -866,6 +909,48 @@ mod tests {
                 .iter()
                 .any(|n| n.principal == AclPrincipal::User && n.id == 65534 && n.access == 4),
             "named nobody/r-- must survive an fd-bound apply: {reread:?}"
+        );
+    }
+
+    /// The default ACL is stored with the source's mask, not the one
+    /// posix-acl's `fix_mask` would compute (`rwx`, the union of the
+    /// group-class entries), and a file made in the directory afterwards
+    /// gets no write access the source mask denied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_acl_keeps_its_restrictive_mask() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = RsyncAcl {
+            user_obj: Some(7),
+            group_obj: Some(0),
+            mask_obj: Some(5),
+            other_obj: Some(0),
+            names: vec![named_user(65534, 7)],
+        };
+        match apply_default_acl_path(dir.path(), &source, 0o040_700, true) {
+            AclApplyOutcome::Applied => {}
+            AclApplyOutcome::Failed { message }
+                if message.contains("Operation not supported") || message.contains("ENOTSUP") =>
+            {
+                eprintln!("skipping default ACL mask test: {message}");
+                return;
+            }
+            other => panic!("the default ACL must land as given: {other:?}"),
+        }
+        let stored = posix_acl::PosixACL::read_default_acl(dir.path()).expect("read back");
+        let stored = linux::entries_for_test(&stored);
+        assert_eq!(stored.mask_obj, Some(5), "stored default mask: {stored:?}");
+        let child = std::fs::File::create(dir.path().join("child")).expect("child");
+        let inherited = read_access_acl_model_fd(child.as_raw_fd()).expect("child ACL");
+        let mask = inherited
+            .mask_obj
+            .expect("an inherited named entry brings a mask");
+        assert_eq!(
+            mask & 2,
+            0,
+            "a new child must not give the named user write access: {inherited:?}"
         );
     }
 

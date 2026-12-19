@@ -5325,7 +5325,8 @@ mod b3_2_reactive {
         }
 
         /// `e` with its own `mtime`, sent in full: `XMIT_SAME_TIME` would
-        /// claim the previous entry's time.
+        /// claim the previous entry's time. Unix only, like its tests.
+        #[cfg(unix)]
         fn timed(mut e: FileListEntry, mtime: i64) -> FileListEntry {
             e.mtime = mtime;
             e.flags &= !XMIT_SAME_TIME;
@@ -5590,8 +5591,9 @@ mod b3_2_reactive {
         /// CodeRabbit on #1648 (review 6422015136, tree_driver.rs:1839-1846
         /// and the architecture note): a directory's resolved ACLs and
         /// xattrs never reached it, and its row said Committed even with
-        /// `fail_on_metadata_loss`. They are applied when the directory is
-        /// made, as rsync's `set_file_attrs` does, and checked on the
+        /// `fail_on_metadata_loss`. They are applied in the final pass,
+        /// once the session has completed (review 6422950006), xattrs
+        /// before ACLs as in rsync's `set_file_attrs`, and checked on the
         /// filesystem; with preservation off only the mode and the time
         /// are applied, as before.
         #[cfg(target_os = "linux")]

@@ -26,6 +26,7 @@ import gzip
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -212,8 +213,7 @@ class DecoderTests(unittest.TestCase):
     def test_compressed_token_grammar_synthetic(self):
         # One synthetic sender token stream: a DEFLATED_DATA chunk, a
         # TOKENRUN_REL match, a TOKENRUN_LONG match and END_FLAG.
-        sys.path.insert(0, str(HERE))
-        import decode_rsync_wire as d
+        d = load_decoder()
         payload = d.ZSTD_MAGIC + b"\x00" * 9
         stream = bytes([0x40, len(payload)]) + payload
         stream += bytes([0xC5, 0x03, 0x00])                    # TOKENRUN_REL rel=5 run=3
@@ -240,8 +240,7 @@ class DecoderTests(unittest.TestCase):
     def test_compressed_literals_are_counted(self):
         # With the zstandard module the decoder inflates each DEFLATED_DATA
         # payload and counts the literal bytes it carries.
-        sys.path.insert(0, str(HERE))
-        import decode_rsync_wire as d
+        d = load_decoder()
         if d._zstd is None:
             self.skipTest("the zstandard module is not installed")
         literal = b"literal bytes of one file"
@@ -265,8 +264,7 @@ class DecoderTests(unittest.TestCase):
         # complete outer framing do not validate the payload. A payload that
         # does not inflate used to be counted as zero literal bytes; the
         # count is now unavailable, for that payload and for the stream.
-        sys.path.insert(0, str(HERE))
-        import decode_rsync_wire as d
+        d = load_decoder()
         if d._zstd is None:
             self.skipTest("the zstandard module is not installed")
         good = d._zstd.ZstdCompressor().compress(b"literal bytes of one file")
@@ -292,8 +290,7 @@ class DecoderTests(unittest.TestCase):
         # CodeRabbit on #1648 (review 6422015136, ruff BLE001): only what
         # zstd raises for a payload means the payload does not inflate; any
         # other exception is a bug of this decoder and must surface.
-        sys.path.insert(0, str(HERE))
-        import decode_rsync_wire as d
+        d = load_decoder()
         if d._zstd is None:
             self.skipTest("the zstandard module is not installed")
 
@@ -309,6 +306,25 @@ class DecoderTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             d.decode_compressed_file_data(out, d.Reader(stream), out, comp)
         self.assertFalse(comp["inflate_failed"])
+
+    def test_the_in_process_cases_load_the_decoder_under_test(self):
+        # CodeRabbit on #1648 (review 6422950006): the in-process cases
+        # imported the checkout's decoder whatever DECODER_UNDER_TEST named,
+        # so they could pass without checking the selected one. A copy under
+        # another name stands for the decoder under test here.
+        with tempfile.TemporaryDirectory(prefix="decoder-under-test-") as tmp:
+            chosen = Path(tmp) / "other_decoder.py"
+            shutil.copyfile(HERE / "decode_rsync_wire.py", chosen)
+            probe = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                     "import test_capture_tools as t; print(t.load_decoder().__file__)")
+            env = dict(os.environ, DECODER_UNDER_TEST=str(chosen))
+            r = subprocess.run([sys.executable, "-I", "-c", probe, str(HERE)],
+                               capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+            self.assertEqual(Path(r.stdout.strip()).resolve(), chosen.resolve())
+        # And no case goes around the helper with a plain import.
+        direct = re.compile(r"^\s*(import|from)\s+" + "decode_rsync_wire" + r"\b", re.M)
+        self.assertEqual(direct.findall(Path(__file__).read_text()), [])
 
     def test_every_frozen_campaign_capture_decodes(self):
         runs = sorted(p for p in (FROZEN / "b0c0").iterdir() if p.is_dir())

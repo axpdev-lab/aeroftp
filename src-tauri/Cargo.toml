@@ -448,7 +448,7 @@ gtk = "0.18"
 # `web-process-terminated` signal appears.
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
 # AeroRsync ACL B2: POSIX.1e access ACLs, Linux fd-bound only.
-# posix-acl owns the safe model; acl-sys exposes acl_get_fd/acl_set_fd.
+# posix-acl owns the safe model; acl-sys exposes acl_get_fd/acl_set_fd and acl_set_file (a directory default ACL, written through /proc/self/fd/<n> with its own mask).
 # Optional: owned by feature `aerorsync`, so `--no-default-features` does
 # not link libacl. Do not use path-following helpers (exacl, getfacl/setfacl).
 posix-acl = { version = "1.2.0", optional = true }

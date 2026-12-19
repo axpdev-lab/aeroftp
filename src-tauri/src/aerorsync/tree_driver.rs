@@ -442,10 +442,13 @@ pub enum EntryFailure {
     /// path inside a directory entry that failed this way. Nothing of this
     /// entry is opened or changed, and the earlier entry stays as it landed.
     Alias { of: i32 },
-    /// The directory prepared for this entry was no longer at its path when
-    /// its deferred mode and time were due (moved, removed, or replaced by
-    /// another directory, a file or a link): nothing is applied to what is
-    /// there now.
+    /// The directory at this entry's path was not the one the download
+    /// found or made there: when it was prepared (another directory put at
+    /// the path in between), or when the final pass was due to set its
+    /// metadata (moved, removed, or replaced by another directory, a file
+    /// or a link). Nothing is applied to what is there now. Entries below
+    /// it are still written to whatever the path names, as with any change
+    /// made to the destination during the walk.
     DirectoryReplaced,
     /// A directory's requested ACLs or xattrs were not applied: a write
     /// failed, or with `fail_on_metadata_loss` the destination does not
@@ -1110,15 +1113,20 @@ pub(crate) fn tree_s2length(len: u64, blength: u64) -> i32 {
 const TREE_SHORT_SUM_LENGTH: i32 = 2;
 const TREE_SUM_LENGTH: i32 = 16;
 
-/// A directory whose mode and mtime are applied after its children.
+/// A directory whose ACLs, xattrs, mode and mtime are applied after its
+/// children, once the session has completed.
 struct PendingDir {
     ndx: i32,
     path: PathBuf,
     mode: u32,
     mtime: i64,
     mtime_nsec: Option<i32>,
+    /// What the entry asks for besides its mode and time.
+    meta: DirMetadata,
     /// A final symlink is followed only at the download root `.`, the
-    /// folder the user chose (see `serve_tree_dir`).
+    /// folder the user chose (see `serve_tree_dir`). Unix only: Windows
+    /// keeps the handle it opened, and opens nothing again.
+    #[cfg(unix)]
     follow: bool,
     /// The directory this download prepared, read on the handle that
     /// prepared it: the deferred pass applies the mode and time only to
@@ -1133,22 +1141,25 @@ struct PendingDir {
 }
 
 /// What identifies a local object between two looks at its path: on Unix
-/// its device, its inode and, where the filesystem records one, its birth
-/// time, read without following a final symlink; its canonical path
-/// elsewhere, which Windows resolves through case, short names and links
-/// the way the filesystem does. The birth time tells a directory created
-/// again at the same path, which can get the inode number of the one
-/// removed, from the one this download prepared (APFS, ext4, xfs, btrfs
-/// and tmpfs record it; where none is recorded, device and inode decide).
+/// its device, its inode, its owner and, where the filesystem records one,
+/// its birth time, read without following a final symlink; its canonical
+/// path elsewhere, which Windows resolves through case, short names and
+/// links the way the filesystem does. A directory created again at the
+/// same path can get the inode number of the one removed: the birth time
+/// tells them apart (APFS, ext4, xfs, btrfs and tmpfs record it), and the
+/// owner tells apart one another user made. What is left, a filesystem
+/// that records no birth time and reuses the inode for a directory the same
+/// user made again in between, is taken for the prepared one; that user
+/// could change it anyway, so nobody gains a right this way.
 #[cfg(unix)]
-type LocalIdentity = (u64, u64, Option<std::time::SystemTime>);
+type LocalIdentity = (u64, u64, u32, Option<std::time::SystemTime>);
 #[cfg(not(unix))]
 type LocalIdentity = PathBuf;
 
 #[cfg(unix)]
 fn identity_of(md: &std::fs::Metadata) -> LocalIdentity {
     use std::os::unix::fs::MetadataExt;
-    (md.dev(), md.ino(), md.created().ok())
+    (md.dev(), md.ino(), md.uid(), md.created().ok())
 }
 
 /// The identity of what `path` names now: `None` when nothing is there (a
@@ -1267,7 +1278,7 @@ fn tree_local_error(what: &str, path: &Path, e: impl std::fmt::Display) -> Aeror
     )
 }
 
-/// A directory this walk set to the owner's rwx bits so its children can
+/// A directory this walk gave its owner's rwx bits so its children can
 /// be written, with the mode it gets if the walk ends before the deferred
 /// pass sets its own: the mode it had, for a directory that was there
 /// before this download; the entry's mode, for one this download made
@@ -1290,18 +1301,38 @@ struct WidenedDir {
 /// result nobody waited for) gives each of those directories the mode
 /// recorded for it, deepest first, through a handle on it and only if the
 /// path still names that directory: an object put in its place is never
-/// changed.
+/// changed. A directory moved away meanwhile keeps the mode the walk gave
+/// it, which adds only its owner's rwx bits (see [`prepare_tree_dir`]):
+/// finding it needs a descriptor kept open for every widened directory,
+/// and a tree of read-only directories (a Go module cache, 0555 throughout)
+/// would run out of descriptors (`RLIMIT_NOFILE`, 1024 by default on Linux,
+/// 256 on macOS) and fail its own entries. The bits it keeps are its
+/// owner's, who can set them anyway: nobody else gains access. (Windows
+/// keeps one handle per prepared directory instead: its handle table is
+/// not bounded by a small per-process soft limit.)
+///
+/// Keyed by identity, so the deferred pass releases a directory in
+/// constant time; one identity is recorded once, with the mode it had
+/// before this walk first widened it.
 #[derive(Default)]
 struct WidenedDirs {
     #[cfg(unix)]
-    dirs: Vec<WidenedDir>,
+    dirs: std::collections::HashMap<LocalIdentity, WidenedDir>,
 }
 
 impl WidenedDirs {
+    /// Record a directory before its mode is first changed.
+    #[cfg(unix)]
+    fn arm(&mut self, dir: WidenedDir) {
+        self.dirs.entry(dir.identity).or_insert(dir);
+    }
+
     /// Take over `other`'s directories, which it then no longer restores.
     fn absorb(&mut self, mut other: WidenedDirs) {
         #[cfg(unix)]
-        self.dirs.append(&mut other.dirs);
+        for (identity, dir) in other.dirs.drain() {
+            self.dirs.entry(identity).or_insert(dir);
+        }
         #[cfg(not(unix))]
         let _ = &mut other;
     }
@@ -1309,7 +1340,7 @@ impl WidenedDirs {
     /// The deferred pass set this directory's final mode.
     #[cfg(unix)]
     fn release(&mut self, identity: &LocalIdentity) {
-        self.dirs.retain(|d| d.identity != *identity);
+        self.dirs.remove(identity);
     }
 }
 
@@ -1318,9 +1349,9 @@ impl Drop for WidenedDirs {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            self.dirs
-                .sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
-            for dir in &self.dirs {
+            let mut dirs: Vec<&WidenedDir> = self.dirs.values().collect();
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
+            for dir in dirs {
                 // Synchronous on purpose: a cancel drops the future, and
                 // nothing async runs after that.
                 let Ok(file) = open_tree_dir(&dir.path, dir.follow) else {
@@ -1345,6 +1376,8 @@ pub(crate) enum PrepareStage {
     BeforeOpen,
     /// After its owner's rwx bits are set, before the result is returned.
     AfterWiden,
+    /// In the final pass, before the directory is opened and set.
+    BeforeFinalize,
 }
 
 #[cfg(all(test, unix))]
@@ -1431,19 +1464,6 @@ fn set_mode_by_ref(reference: &std::fs::File, mode: u32) -> std::io::Result<()> 
     }
 }
 
-/// A readable handle on the directory `reference` holds.
-#[cfg(unix)]
-fn reopen_tree_dir(reference: &std::fs::File) -> std::io::Result<std::fs::File> {
-    #[cfg(target_os = "linux")]
-    {
-        open_tree_dir(&by_fd(reference), true)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        reference.try_clone()
-    }
-}
-
 /// Open the directory at `path` to read or set its metadata through the
 /// handle, never through a final symlink unless `follow` (the download
 /// root). Unix: `O_DIRECTORY | O_NOFOLLOW`, so a link or a file at the
@@ -1505,7 +1525,6 @@ struct PreparedDir {
     identity: Option<LocalIdentity>,
     /// Armed: dropped with the result, it restores the directory.
     widened: WidenedDirs,
-    warnings: Vec<String>,
 }
 
 impl PreparedDir {
@@ -1516,21 +1535,24 @@ impl PreparedDir {
             pending: None,
             identity: None,
             widened: WidenedDirs::default(),
-            warnings: Vec::new(),
         }
     }
 }
 
-/// The directory at `local` exists (made or found by `serve_tree_dir`):
-/// read its identity, apply the entry's ACLs and xattrs through a handle
-/// on it, give it the owner's rwx bits so its children can be written, and
-/// queue its mode and time for the deferred pass. rsync does the same in
-/// this order: `set_file_attrs` (ACLs, xattrs) when the directory is made,
-/// then the owner's rwx bits while its children land, then
-/// `touch_up_dirs` for the mode and time (generator.c). The ACL goes
-/// before the widening because setting it sets the mode bits from the
-/// list's mode. Every change goes through a handle opened before the
-/// first one, so an object put at the path in between is never changed.
+/// The directory at `local` exists, made or found by `serve_tree_dir`,
+/// which saw it as `seen`: open a handle on it, check that it is still the
+/// directory `serve_tree_dir` saw, give it the owner's rwx bits so its
+/// children can be written, and queue its ACLs, xattrs, mode and time for
+/// the deferred pass ([`finalize_dir`]), which runs once the session has
+/// completed. Nothing but the owner's bits changes before then, and those
+/// are given back if the walk ends first, so a download that fails leaves
+/// an existing directory's ACLs and xattrs as they were. rsync sets a
+/// directory's ACLs and xattrs when it makes it (`set_file_attrs`) and its
+/// mode and time in `touch_up_dirs` (generator.c); here the files of a
+/// session that preserves ACLs carry their own access ACL, so they do not
+/// need the default ACL in place while they land. Every change goes
+/// through a handle opened before the first one, so an object put at the
+/// path in between is never changed.
 /// `existed`: the directory was there before this download, so a widening
 /// is undone to its own mode if the walk ends before the deferred pass; a
 /// directory this download made gets the entry's mode instead.
@@ -1539,28 +1561,18 @@ fn prepare_tree_dir(
     local: PathBuf,
     follow: bool,
     existed: bool,
+    seen: std::fs::Metadata,
     ndx: i32,
     mode: u32,
     mtime: i64,
     mtime_nsec: Option<i32>,
     meta: DirMetadata,
 ) -> PreparedDir {
-    use crate::aerorsync::acl_fs::AclApplyOutcome;
-    use crate::aerorsync::xattr_fs::XattrApplyOutcome;
-    let mut warnings = Vec::new();
-    let mut metadata_failed = false;
-    let mut acl_outcome = |outcome: AclApplyOutcome, warnings: &mut Vec<String>| match outcome {
-        AclApplyOutcome::Applied => {}
-        AclApplyOutcome::Unsupported { warning } => warnings.push(warning),
-        AclApplyOutcome::Failed { .. } => metadata_failed = true,
-    };
     // Armed before the first change: whatever drops it unreleased
     // restores the directory (see `WidenedDirs`).
     let mut widened = WidenedDirs::default();
     #[cfg(unix)]
-    let wide = (mode & 0o0777) | 0o0700;
-    #[cfg(unix)]
-    let (file, identity) = {
+    let identity = {
         use std::os::unix::fs::MetadataExt;
         #[cfg(all(test, unix))]
         prepare_hook(&local, PrepareStage::BeforeOpen);
@@ -1572,37 +1584,47 @@ fn prepare_tree_dir(
             _ => return PreparedDir::failed(EntryFailure::LocalIo),
         };
         let identity = identity_of(&before);
+        // Another directory put at the path since `serve_tree_dir` looked
+        // is not this entry's: nothing of it is changed.
+        if identity != identity_of(&seen) {
+            return PreparedDir::failed(EntryFailure::DirectoryReplaced);
+        }
         let original = before.mode() & 0o7777;
+        // Only the owner's rwx bits are added. An existing directory keeps
+        // its own group and other bits; one this download made keeps only
+        // those both its mkdir (the umask) and the peer's mode grant. The
+        // peer's mode itself waits for the final pass, so a walk that ends
+        // early, or a directory moved away meanwhile (which is not
+        // restored), is never left wider than that plus its owner's rwx.
+        let wide = if existed {
+            original | 0o0700
+        } else {
+            (original & mode & 0o0777) | 0o0700
+        };
         let restore = if existed { original } else { mode & 0o0777 };
         if restore != wide {
-            widened.dirs.push(WidenedDir {
+            widened.arm(WidenedDir {
                 path: local.clone(),
                 follow,
                 identity,
                 mode: restore,
             });
         }
-        // A directory its owner cannot read or search opens to read only
-        // once widened, through the reference already held.
-        if original & 0o0500 != 0o0500 && set_mode_by_ref(&reference, wide).is_err() {
+        // Unix only, masked to the rwx bits: the mode comes from the
+        // peer's file list, so setuid/setgid/sticky are attacker-supplied,
+        // the same rule as the single-file writer (streaming_writer.rs).
+        if set_mode_by_ref(&reference, wide).is_err() {
             return PreparedDir {
                 widened,
                 ..PreparedDir::failed(EntryFailure::LocalIo)
             };
         }
-        let file = match reopen_tree_dir(&reference) {
-            Ok(file) if file.metadata().is_ok_and(|md| identity_of(&md) == identity) => file,
-            _ => {
-                return PreparedDir {
-                    widened,
-                    ..PreparedDir::failed(EntryFailure::LocalIo)
-                }
-            }
-        };
-        (file, identity)
+        #[cfg(all(test, unix))]
+        prepare_hook(&local, PrepareStage::AfterWiden);
+        identity
     };
     #[cfg(not(unix))]
-    let file = {
+    let handle = {
         let _ = (existed, &mut widened);
         let Ok(file) = open_tree_dir(&local, follow) else {
             return PreparedDir::failed(EntryFailure::LocalIo);
@@ -1618,105 +1640,17 @@ fn prepare_tree_dir(
                 return PreparedDir::failed(EntryFailure::LocalIo);
             }
         }
+        // The directory `serve_tree_dir` saw: `std` gives no file id here,
+        // so the creation time stands in for it. It narrows the window
+        // between that look and this open, no more: NTFS tunneling can give
+        // a name made again within 15 seconds its old creation time. From
+        // here on the handle, opened without FILE_SHARE_DELETE, keeps the
+        // directory at its path.
+        let created = file.metadata().ok().and_then(|md| md.created().ok());
+        if created != seen.created().ok() {
+            return PreparedDir::failed(EntryFailure::DirectoryReplaced);
+        }
         file
-    };
-    // Linux reaches the checked directory again by its handle through
-    // procfs, for the calls that take a path (default ACL, xattrs).
-    #[cfg(target_os = "linux")]
-    let by_handle = by_fd(&file);
-    #[cfg(not(target_os = "linux"))]
-    let by_handle = local.clone();
-    if let Some(access) = meta.access_acl {
-        #[cfg(unix)]
-        let outcome = {
-            use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls};
-            use std::os::unix::io::AsRawFd;
-            crate::aerorsync::acl_fs::apply_access_acl_fd(
-                file.as_raw_fd(),
-                &FileListAcls {
-                    access: AclWireEntry::Literal(access),
-                    default: None,
-                },
-                mode,
-                meta.fail_on_metadata_loss,
-            )
-        };
-        #[cfg(not(unix))]
-        let outcome = {
-            let _ = access;
-            AclApplyOutcome::Failed {
-                message: crate::aerorsync::acl_fs::AclFsError::Unsupported.to_string(),
-            }
-        };
-        acl_outcome(outcome, &mut warnings);
-    }
-    if let Some(default) = meta.default_acl {
-        acl_outcome(
-            crate::aerorsync::acl_fs::apply_default_acl_path(
-                &by_handle,
-                &default,
-                mode,
-                meta.fail_on_metadata_loss,
-            ),
-            &mut warnings,
-        );
-    }
-    if let Some(pairs) = meta.xattrs {
-        // A directory is not requested from the sender in a tree download,
-        // so a value too large to ride in the list never arrives: only the
-        // inline ones can be set.
-        let (inline, deferred): (Vec<_>, Vec<_>) = pairs
-            .into_iter()
-            .partition(|pair| pair.datum.bytes().is_some());
-        if !deferred.is_empty() {
-            let names: Vec<&str> = deferred.iter().map(|pair| pair.name.as_str()).collect();
-            let message = format!(
-                "{}: the value of {} is sent out of band, which a directory of a tree download does not request",
-                local.display(),
-                names.join(", ")
-            );
-            if meta.fail_on_metadata_loss {
-                metadata_failed = true;
-            } else {
-                warnings.push(message);
-            }
-        }
-        if !inline.is_empty() {
-            match crate::aerorsync::xattr_fs::apply_xattrs_at(
-                &by_handle,
-                Some(&local),
-                &inline,
-                meta.fail_on_metadata_loss,
-            ) {
-                XattrApplyOutcome::Applied { .. } => {}
-                XattrApplyOutcome::Unsupported { warnings: lost } => warnings.extend(lost),
-                XattrApplyOutcome::Failed { .. } => metadata_failed = true,
-            }
-        }
-    }
-    // Unix only, masked to the rwx bits: the mode comes from the peer's
-    // file list, so setuid/setgid/sticky are attacker-supplied, the same
-    // rule as the single-file writer (streaming_writer.rs).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if file
-            .set_permissions(std::fs::Permissions::from_mode(wide))
-            .is_err()
-        {
-            return PreparedDir {
-                widened,
-                warnings,
-                ..PreparedDir::failed(EntryFailure::LocalIo)
-            };
-        }
-        #[cfg(all(test, unix))]
-        prepare_hook(&local, PrepareStage::AfterWiden);
-    }
-    let result = if metadata_failed {
-        EntryResult::Failed(EntryFailure::MetadataNotApplied)
-    } else {
-        EntryResult::Committed
     };
     #[cfg(unix)]
     let alias_identity = Some(identity);
@@ -1725,30 +1659,26 @@ fn prepare_tree_dir(
     #[cfg(not(unix))]
     let alias_identity = match std::fs::canonicalize(&local) {
         Ok(path) => Some(path),
-        Err(_) => {
-            return PreparedDir {
-                warnings,
-                ..PreparedDir::failed(EntryFailure::LocalIo)
-            }
-        }
+        Err(_) => return PreparedDir::failed(EntryFailure::LocalIo),
     };
     PreparedDir {
-        result,
+        result: EntryResult::Committed,
         pending: Some(PendingDir {
             ndx,
             path: local,
             mode,
             mtime,
             mtime_nsec,
+            meta,
+            #[cfg(unix)]
             follow,
             #[cfg(unix)]
             identity,
             #[cfg(not(unix))]
-            handle: file,
+            handle,
         }),
         identity: alias_identity,
         widened,
-        warnings,
     }
 }
 
@@ -1959,27 +1889,46 @@ fn writer_acls(
     })
 }
 
-/// Apply the deferred directory modes and mtimes, deepest first, so a
-/// read-only parent is set after its read-only children (rsync creates
-/// directories with the owner's rwx bits and fixes the mode last). Each is
-/// applied through a handle on the directory this download prepared: on
-/// Unix the path is opened again without following a link and must still
-/// name the prepared device and inode, on Windows the handle kept since
-/// the preparation is used. A directory that is no longer there, or whose
-/// path now names something else, is `Failed(DirectoryReplaced)` and
-/// what is there is left alone; a failed set is `Failed(LocalIo)` (D4).
-/// `widened` comes along: each directory is released from it once its
-/// final mode is set, and the ones left are restored when the blocking
-/// task drops it, so a cancel during this pass restores them too. A pass
+/// Apply the deferred directory metadata, deepest first, so a read-only
+/// parent is set after its read-only children (rsync creates directories
+/// with the owner's rwx bits and fixes the mode last). Called once the
+/// session has completed. Each directory is set through a handle on the
+/// directory this download prepared: on Unix the path is opened again
+/// without following a link and must still name the prepared directory
+/// (see [`LocalIdentity`]), on Windows the handle kept since the
+/// preparation is used. A directory that is no longer there, or whose path
+/// now names something else, is `Failed(DirectoryReplaced)` and what is
+/// there is left alone; ACLs or xattrs the destination refused are
+/// `Failed(MetadataNotApplied)`, or a warning if the options allow the
+/// loss; a failed mode or time is `Failed(LocalIo)` (D4). `widened` comes
+/// along: each directory is released from it once its final mode is set,
+/// and the ones left are restored when the blocking task drops it. A pass
 /// that could not run is an error, never a pass with nothing to report.
+///
+/// Dropping this future (a cancel) does not stop a blocking task already
+/// running: it tells the pass to stop before its next directory, and the
+/// pass then restores the directories it did not reach. The directory it
+/// is setting when told finishes on the blocking pool after the drop.
 async fn apply_pending_dirs(
     pending: Vec<PendingDir>,
     widened: WidenedDirs,
     results: &mut [(i32, EntryResult)],
+    warnings: &mut Vec<String>,
 ) -> Result<(), AerorsyncError> {
-    let failures = tokio::task::spawn_blocking(move || finalize_pending_dirs(pending, widened))
-        .await
-        .map_err(|e| AerorsyncError::invalid_frame(format!("directory finalization: {e}")))?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(std::sync::Arc::clone(&stop));
+    // The test seam that makes ACL writes answer ENOTSUP is per thread,
+    // and the pass runs on a blocking one.
+    #[cfg(all(test, target_os = "linux"))]
+    let forced_enotsup = crate::aerorsync::acl_fs::forced_enotsup();
+    let (failures, lost) = tokio::task::spawn_blocking(move || {
+        #[cfg(all(test, target_os = "linux"))]
+        crate::aerorsync::acl_fs::set_forced_enotsup(forced_enotsup);
+        finalize_pending_dirs(pending, widened, &stop)
+    })
+    .await
+    .map_err(|e| AerorsyncError::invalid_frame(format!("directory finalization: {e}")))?;
+    warnings.extend(lost);
     let rows: std::collections::HashMap<i32, usize> = results
         .iter()
         .enumerate()
@@ -1993,29 +1942,54 @@ async fn apply_pending_dirs(
     Ok(())
 }
 
-/// The blocking half of [`apply_pending_dirs`]: the failures, by ndx.
+/// Sets its flag when dropped: the future of [`apply_pending_dirs`] owns
+/// one, so a cancel reaches the blocking pass.
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The blocking half of [`apply_pending_dirs`]: the failures, by ndx, and
+/// the metadata lost with the options' leave. Stops before the next
+/// directory once `stop` is set.
 fn finalize_pending_dirs(
     mut pending: Vec<PendingDir>,
     #[cfg_attr(not(unix), allow(unused_mut))] mut widened: WidenedDirs,
-) -> Vec<(i32, EntryFailure)> {
+    stop: &std::sync::atomic::AtomicBool,
+) -> (Vec<(i32, EntryFailure)>, Vec<String>) {
     pending.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
     let mut failures = Vec::new();
+    let mut warnings = Vec::new();
     for dir in &pending {
-        match finalize_dir(dir) {
-            #[cfg(unix)]
-            Ok(()) => widened.release(&dir.identity),
-            #[cfg(not(unix))]
-            Ok(()) => {}
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        match finalize_dir(dir, &mut warnings) {
+            Ok(metadata_applied) => {
+                #[cfg(unix)]
+                widened.release(&dir.identity);
+                if !metadata_applied {
+                    failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
+                }
+            }
             Err(failure) => failures.push((dir.ndx, failure)),
         }
     }
-    // The directories left (a failed set, a directory replaced) are
-    // restored here, as at any other end before their final mode.
+    // The directories left (a failed set, a directory replaced, the ones a
+    // stop left out) are restored here, as at any other end before their
+    // final mode.
     drop(widened);
-    failures
+    (failures, warnings)
 }
 
-fn finalize_dir(dir: &PendingDir) -> Result<(), EntryFailure> {
+/// Set one prepared directory's metadata. `Ok(false)`: its mode and time
+/// are set, some of its ACLs or xattrs are not.
+fn finalize_dir(dir: &PendingDir, warnings: &mut Vec<String>) -> Result<bool, EntryFailure> {
+    #[cfg(all(test, unix))]
+    prepare_hook(&dir.path, PrepareStage::BeforeFinalize);
     let mtime = filetime::FileTime::from_unix_time(dir.mtime, dir.mtime_nsec.unwrap_or(0) as u32);
     #[cfg(unix)]
     {
@@ -2037,16 +2011,111 @@ fn finalize_dir(dir: &PendingDir) -> Result<(), EntryFailure> {
         if identity_of(&md) != dir.identity {
             return Err(EntryFailure::DirectoryReplaced);
         }
+        let applied = apply_dir_metadata(&file, dir, warnings);
         file.set_permissions(std::fs::Permissions::from_mode(dir.mode & 0o0777))
             .map_err(|_| EntryFailure::LocalIo)?;
-        filetime::set_file_handle_times(&file, None, Some(mtime)).map_err(|_| EntryFailure::LocalIo)
+        filetime::set_file_handle_times(&file, None, Some(mtime))
+            .map_err(|_| EntryFailure::LocalIo)?;
+        Ok(applied)
     }
     #[cfg(not(unix))]
     {
-        let _ = dir.mode;
+        let applied = apply_dir_metadata(&dir.handle, dir, warnings);
         filetime::set_file_handle_times(&dir.handle, None, Some(mtime))
-            .map_err(|_| EntryFailure::LocalIo)
+            .map_err(|_| EntryFailure::LocalIo)?;
+        Ok(applied)
     }
+}
+
+/// The ACLs and xattrs `dir` asks for, through `file`, the handle on the
+/// directory this download prepared: xattrs first, while the directory
+/// still has the owner's rwx bits, then the access ACL, which sets the
+/// mode bits from the list's mode, then the default ACL: xattrs before
+/// ACLs, as in rsync's `set_file_attrs` (rsync.c); the caller sets the
+/// mode and time last, as rsync's `touch_up_dirs` does. `false` when one could not be set
+/// and the options do not allow the loss.
+fn apply_dir_metadata(file: &std::fs::File, dir: &PendingDir, warnings: &mut Vec<String>) -> bool {
+    use crate::aerorsync::acl_fs::AclApplyOutcome;
+    use crate::aerorsync::xattr_fs::XattrApplyOutcome;
+    let meta = &dir.meta;
+    let mut applied = true;
+    if let Some(pairs) = &meta.xattrs {
+        // A directory is not requested from the sender in a tree download,
+        // so a value too large to ride in the list never arrives: only the
+        // inline ones can be set.
+        let (inline, deferred): (Vec<_>, Vec<_>) =
+            pairs.iter().partition(|pair| pair.datum.bytes().is_some());
+        if !deferred.is_empty() {
+            let names: Vec<&str> = deferred.iter().map(|pair| pair.name.as_str()).collect();
+            let message = format!(
+                "{}: the value of {} is sent out of band, which a directory of a tree download does not request",
+                dir.path.display(),
+                names.join(", ")
+            );
+            if meta.fail_on_metadata_loss {
+                applied = false;
+            } else {
+                warnings.push(message);
+            }
+        }
+        if !inline.is_empty() {
+            let inline: Vec<XattrPair> = inline.into_iter().cloned().collect();
+            match crate::aerorsync::xattr_fs::apply_dir_xattrs(
+                file,
+                &dir.path,
+                &inline,
+                meta.fail_on_metadata_loss,
+            ) {
+                XattrApplyOutcome::Applied { .. } => {}
+                XattrApplyOutcome::Unsupported { warnings: lost } => warnings.extend(lost),
+                XattrApplyOutcome::Failed { .. } => applied = false,
+            }
+        }
+    }
+    let mut acl_outcome = |outcome: AclApplyOutcome| match outcome {
+        AclApplyOutcome::Applied => {}
+        AclApplyOutcome::Unsupported { warning } => warnings.push(warning),
+        AclApplyOutcome::Failed { .. } => applied = false,
+    };
+    if let Some(access) = &meta.access_acl {
+        #[cfg(unix)]
+        let outcome = {
+            use crate::aerorsync::real_wire::{AclWireEntry, FileListAcls};
+            use std::os::unix::io::AsRawFd;
+            crate::aerorsync::acl_fs::apply_access_acl_fd(
+                file.as_raw_fd(),
+                &FileListAcls {
+                    access: AclWireEntry::Literal(access.clone()),
+                    default: None,
+                },
+                dir.mode,
+                meta.fail_on_metadata_loss,
+            )
+        };
+        #[cfg(not(unix))]
+        let outcome = {
+            let _ = access;
+            AclApplyOutcome::Failed {
+                message: crate::aerorsync::acl_fs::AclFsError::Unsupported.to_string(),
+            }
+        };
+        acl_outcome(outcome);
+    }
+    if let Some(default) = &meta.default_acl {
+        // Linux names the checked directory by its handle through procfs;
+        // elsewhere a default ACL is refused without the path being used.
+        #[cfg(target_os = "linux")]
+        let at = by_fd(file);
+        #[cfg(not(target_os = "linux"))]
+        let at = dir.path.clone();
+        acl_outcome(crate::aerorsync::acl_fs::apply_default_acl_path(
+            &at,
+            default,
+            dir.mode,
+            meta.fail_on_metadata_loss,
+        ));
+    }
+    applied
 }
 
 /// Refuse if any parent component of `local` under `root` is a symlink
@@ -2121,7 +2190,16 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   returned. Entries committed before the error stay; a directory
     ///   widened for its children is given back the mode it had, or the
     ///   entry's mode if this download made it, without its time; no
-    ///   temporary of this download is left behind.
+    ///   temporary of this download is left behind. A directory's ACLs,
+    ///   xattrs, mode and time are set only after the session completed,
+    ///   so a download that fails leaves an existing directory's ACLs and
+    ///   xattrs as they were.
+    /// - A cancel returns at once, but a blocking step already running
+    ///   ends on the blocking pool: one directory's preparation, or the
+    ///   final pass, which stops before its next directory and gives the
+    ///   ones it did not reach their recorded mode. A caller that repairs
+    ///   the same directories right after a cancel can race those last
+    ///   changes.
     /// - `Ok`: the walk completed, not every entry. Read
     ///   [`TreeDownloadOutcome::results`] (a row per entry),
     ///   [`TreeDownloadOutcome::io_error`] (the sender's I/O error flags,
@@ -2289,14 +2367,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     continue 'outer;
                 }
                 let (result, identity) = self
-                    .serve_tree_dir(
-                        dest_root,
-                        &entry,
-                        &options,
-                        &mut pending_dirs,
-                        &mut widened,
-                        &mut warnings,
-                    )
+                    .serve_tree_dir(dest_root, &entry, &options, &mut pending_dirs, &mut widened)
                     .await?;
                 if let Some(identity) = identity {
                     aliases.record(entry.ndx, identity);
@@ -2440,9 +2511,16 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
         self.emit_ndx_done_marker().await?;
         self.read_trailing_ndx_done(sink).await?;
-        // Directory modes and mtimes last, after their children, like rsync;
-        // the pass takes the guard and releases each directory it sets.
-        apply_pending_dirs(pending_dirs, std::mem::take(&mut widened), &mut results).await?;
+        // Directory metadata last, after their children and once the
+        // session has completed; the pass takes the guard and releases each
+        // directory it sets.
+        apply_pending_dirs(
+            pending_dirs,
+            std::mem::take(&mut widened),
+            &mut results,
+            &mut warnings,
+        )
+        .await?;
         Ok(TreeDownloadOutcome {
             results,
             summary,
@@ -2795,14 +2873,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
     }
 
-    /// Serve a directory entry: mkdir (path rules of step 1) with the
-    /// owner's rwx bits on, so its children can be written whatever its
-    /// mode; the real mode and the mtime are applied at the end, after the
-    /// children (rsync creates with `S_IRWXU` and fixes the mode last).
     /// Serve a directory entry: make it (or keep the one there), then
-    /// [`prepare_tree_dir`]. The result, and the identity of the prepared
-    /// directory for the alias check of the entries after it.
-    #[allow(clippy::too_many_arguments)]
+    /// [`prepare_tree_dir`] with what this step saw there. The result, and
+    /// the identity of the prepared directory for the alias check of the
+    /// entries after it.
     async fn serve_tree_dir(
         &mut self,
         dest_root: &Path,
@@ -2810,7 +2884,6 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         options: &TreeDownloadOptions,
         pending_dirs: &mut Vec<PendingDir>,
         widened: &mut WidenedDirs,
-        warnings: &mut Vec<String>,
     ) -> Result<(EntryResult, Option<LocalIdentity>), AerorsyncError> {
         let local = tree_entry_local_path(dest_root, &entry.entry.path)?;
         if windows_refuses_name(&entry.entry.path) {
@@ -2818,13 +2891,30 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         }
         ensure_no_symlink_parents(dest_root, &local).await?;
         let follow = local == dest_root;
+        // A directory read where it is: `.` through a final symlink (the
+        // download root the user chose), any other entry without following.
+        let look = |local: PathBuf| async move {
+            if follow {
+                tokio::fs::metadata(&local).await
+            } else {
+                tokio::fs::symlink_metadata(&local).await
+            }
+        };
         let mut existed = false;
-        if follow {
+        // What this step found or made at the path: the preparation acts
+        // only on that directory. For a directory made here it is read
+        // right after the mkdir, by path, since `std` has no mkdir that
+        // returns a handle: a replacement in that gap is taken for it,
+        // and is then given only the bits a made directory gets.
+        let seen = if follow {
             // `.` is the download root the user chose: a symlink to a
             // directory there is followed, as rsync's chdir into the
             // destination does, and never replaced.
             match tokio::fs::metadata(&local).await {
-                Ok(meta) if meta.is_dir() => existed = true,
+                Ok(meta) if meta.is_dir() => {
+                    existed = true;
+                    meta
+                }
                 Ok(_) => {
                     return Ok((
                         EntryResult::Failed(EntryFailure::NotADirectoryLocally),
@@ -2835,24 +2925,40 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     if tokio::fs::create_dir(&local).await.is_err() {
                         return Ok((EntryResult::Failed(EntryFailure::LocalIo), None));
                     }
+                    match look(local.clone()).await {
+                        Ok(meta) => meta,
+                        Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
+                    }
                 }
                 Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
             }
         } else {
             match tokio::fs::create_dir(&local).await {
-                Ok(()) => {}
+                Ok(()) => match look(local.clone()).await {
+                    Ok(meta) => meta,
+                    Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
+                },
                 // A directory already there is this entry. A symlink is
                 // replaced, never followed, as rsync does (the remote
                 // turned a link into a directory). Anything else (a
                 // regular file) is left untouched, mode and dates included.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     match tokio::fs::symlink_metadata(&local).await {
-                        Ok(meta) if meta.is_dir() => existed = true,
+                        Ok(meta) if meta.is_dir() => {
+                            existed = true;
+                            meta
+                        }
                         Ok(meta) if meta.file_type().is_symlink() => {
                             if tokio::fs::remove_file(&local).await.is_err()
                                 || tokio::fs::create_dir(&local).await.is_err()
                             {
                                 return Ok((EntryResult::Failed(EntryFailure::LocalIo), None));
+                            }
+                            match look(local.clone()).await {
+                                Ok(meta) => meta,
+                                Err(_) => {
+                                    return Ok((EntryResult::Failed(EntryFailure::LocalIo), None))
+                                }
                             }
                         }
                         Ok(_) => {
@@ -2866,7 +2972,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 }
                 Err(_) => return Ok((EntryResult::Failed(EntryFailure::LocalIo), None)),
             }
-        }
+        };
         let meta = DirMetadata {
             access_acl: entry
                 .resolved
@@ -2891,18 +2997,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             entry.entry.mtime,
             entry.entry.mtime_nsec,
         );
-        // The test seam that makes ACL writes answer ENOTSUP is per thread,
-        // and the preparation runs on a blocking one.
-        #[cfg(all(test, target_os = "linux"))]
-        let forced_enotsup = crate::aerorsync::acl_fs::forced_enotsup();
         let prepared = tokio::task::spawn_blocking(move || {
-            #[cfg(all(test, target_os = "linux"))]
-            crate::aerorsync::acl_fs::set_forced_enotsup(forced_enotsup);
-            prepare_tree_dir(local, follow, existed, ndx, mode, mtime, mtime_nsec, meta)
+            prepare_tree_dir(
+                local, follow, existed, seen, ndx, mode, mtime, mtime_nsec, meta,
+            )
         })
         .await
         .map_err(|e| AerorsyncError::invalid_frame(format!("directory preparation: {e}")))?;
-        warnings.extend(prepared.warnings);
         widened.absorb(prepared.widened);
         pending_dirs.extend(prepared.pending);
         Ok((prepared.result, prepared.identity))
@@ -4693,6 +4794,7 @@ mod tests {
             mode,
             mtime,
             mtime_nsec: None,
+            meta: no_dir_metadata(),
             follow: false,
             identity: identity_of(&md),
         }
@@ -4728,8 +4830,8 @@ mod tests {
         // The parent's own mode has no search bit: restored first, the
         // child could no longer be reached.
         let mut guard = WidenedDirs::default();
-        guard.dirs.push(widened(&parent, 0o600));
-        guard.dirs.push(widened(&child, 0o555));
+        guard.arm(widened(&parent, 0o600));
+        guard.arm(widened(&child, 0o555));
         drop(guard);
         assert_eq!(mode(&parent), 0o600);
         set(&parent, 0o755);
@@ -4737,10 +4839,10 @@ mod tests {
 
         set(&child, 0o755);
         let mut guard = WidenedDirs::default();
-        guard.dirs.push(widened(&parent, 0o600));
+        guard.arm(widened(&parent, 0o600));
         let released = widened(&child, 0o555);
         let identity = released.identity;
-        guard.dirs.push(released);
+        guard.arm(released);
         guard.release(&identity);
         drop(guard);
         assert_eq!(mode(&parent), 0o600, "the others still are");
@@ -4748,7 +4850,7 @@ mod tests {
         assert_eq!(mode(&child), 0o755, "a released directory is not restored");
 
         let mut guard = WidenedDirs::default();
-        guard.dirs.push(widened(&child, 0o555));
+        guard.arm(widened(&child, 0o555));
         let moved = parent.join("moved");
         std::fs::rename(&child, &moved).unwrap();
         std::fs::create_dir(&child).unwrap();
@@ -4758,10 +4860,11 @@ mod tests {
         assert_eq!(
             mode(&moved),
             0o755,
-            "nor is the moved one, which the path no longer names"
+            "nor is the moved one, which the path no longer names: it keeps its owner's bits (see WidenedDirs)"
         );
     }
 
+    #[cfg(unix)]
     fn no_dir_metadata() -> DirMetadata {
         DirMetadata {
             access_acl: None,
@@ -4796,30 +4899,38 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
         let root = tempfile::tempdir().unwrap();
-        for (name, existed, entry_mode, own, want, panics) in [
-            ("existing", true, 0o040555, 0o555, 0o555, false),
-            ("made", false, 0o040500, 0o755, 0o500, false),
-            ("failed", true, 0o040555, 0o555, 0o555, true),
+        for (name, existed, entry_mode, own, wide, want, panics) in [
+            ("existing", true, 0o040555, 0o555, 0o755, 0o555, false),
+            ("made", false, 0o040500, 0o755, 0o700, 0o500, false),
+            // The peer asks for 0777: none of its group or other bits
+            // reach the directory before the final pass.
+            ("failed", true, 0o040777, 0o500, 0o700, 0o500, true),
         ] {
             let dir = root.path().join(name);
             std::fs::create_dir(&dir).unwrap();
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(own)).unwrap();
             let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
             let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            // Both waits are bounded: a preparation that fails before
+            // `AfterWiden` never signals, and a failed assertion must not
+            // leave the hook's blocking task waiting forever.
+            const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
             on_prepare(&dir, move |stage| {
                 if stage == PrepareStage::AfterWiden {
                     let _ = reached_tx.send(());
-                    let _ = go_rx.recv();
+                    let _ = go_rx.recv_timeout(WAIT);
                     assert!(!panics, "the preparation fails after the widening");
                 }
             });
             let path = dir.clone();
+            let seen = std::fs::symlink_metadata(&dir).unwrap();
             let task = tokio::spawn(async move {
                 tokio::task::spawn_blocking(move || {
                     prepare_tree_dir(
                         path,
                         false,
                         existed,
+                        seen,
                         0,
                         entry_mode,
                         1_000_000,
@@ -4829,13 +4940,17 @@ mod tests {
                 })
                 .await
             });
-            tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            let reached = tokio::task::spawn_blocking(move || reached_rx.recv_timeout(WAIT))
                 .await
                 .unwrap();
+            if reached.is_err() {
+                task.abort();
+                panic!("{name}: the preparation never reached AfterWiden");
+            }
             assert_eq!(
                 mode(&dir),
-                (entry_mode & 0o777) | 0o700,
-                "{name}: widened while out"
+                wide,
+                "{name}: only the owner's bits added while out"
             );
             if panics {
                 go_tx.send(()).unwrap();
@@ -4857,46 +4972,205 @@ mod tests {
     /// Independent review of round 8 (x7): the directory is opened before
     /// anything of it changes, and everything goes through that handle. A
     /// link put at the path before the first open fails the entry, and
-    /// what the link points to keeps its mode and time.
+    /// what the link points to keeps its mode and time. CodeRabbit on #1648
+    /// (review 6422950006, tree_driver.rs:1574): another real directory put
+    /// there instead is not the one `serve_tree_dir` saw, so the entry is
+    /// `DirectoryReplaced` and the replacement is not touched either.
     #[cfg(unix)]
     #[test]
     fn a_link_put_before_the_first_open_is_never_changed() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for (replacement, want) in [
+            ("symlink", EntryFailure::LocalIo),
+            ("directory", EntryFailure::DirectoryReplaced),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("d");
+            let other = root.path().join("other");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let seen = std::fs::symlink_metadata(&dir).unwrap();
+            let looked_at = if replacement == "symlink" {
+                other.clone()
+            } else {
+                dir.clone()
+            };
+            // Read in the hook, after the swap: the rename itself changes
+            // the moved directory's ctime.
+            let swapped = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (at, to, look, slot) = (
+                dir.clone(),
+                other.clone(),
+                looked_at.clone(),
+                std::sync::Arc::clone(&swapped),
+            );
+            on_prepare(&dir, move |stage| {
+                if stage == PrepareStage::BeforeOpen {
+                    std::fs::remove_dir(&at).unwrap();
+                    if replacement == "symlink" {
+                        std::os::unix::fs::symlink(&to, &at).unwrap();
+                    } else {
+                        std::fs::rename(&to, &at).unwrap();
+                    }
+                    *slot.lock().unwrap() = Some(std::fs::metadata(&look).unwrap());
+                }
+            });
+            let prepared = prepare_tree_dir(
+                dir,
+                false,
+                false,
+                seen,
+                0,
+                0o040500,
+                1_000_000,
+                None,
+                no_dir_metadata(),
+            );
+            assert_eq!(prepared.result, EntryResult::Failed(want), "{replacement}");
+            assert!(prepared.pending.is_none(), "{replacement}");
+            drop(prepared);
+            let before = swapped
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the hook ran before the first open");
+            let after = std::fs::metadata(&looked_at).unwrap();
+            assert_eq!(after.ino(), before.ino(), "{replacement}: the same object");
+            assert_eq!(after.permissions().mode() & 0o7777, 0o555, "{replacement}");
+            assert_eq!(after.mtime(), before.mtime(), "{replacement}");
+            assert_eq!(
+                (after.ctime(), after.ctime_nsec()),
+                (before.ctime(), before.ctime_nsec()),
+                "{replacement}: not even a mode set to the same value"
+            );
+        }
+    }
+
+    /// CodeRabbit on #1648 (review 6422950006, architecture): a directory
+    /// prepared by a download that then fails kept the ACLs and xattrs it
+    /// was given, which a restored mode does not take back. The
+    /// preparation now sets only the owner's bits; the final pass, which
+    /// runs once the session has completed, sets the rest.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_gets_its_acls_and_xattrs_only_in_the_final_pass() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("d");
-        let other = root.path().join("other");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::create_dir(&other).unwrap();
-        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let before = std::fs::metadata(&other).unwrap();
-        let (at, to) = (dir.clone(), other.clone());
-        on_prepare(&dir, move |stage| {
-            if stage == PrepareStage::BeforeOpen {
-                std::fs::remove_dir(&at).unwrap();
-                std::os::unix::fs::symlink(&to, &at).unwrap();
-            }
-        });
+        const NAME: &str = "user.aerorsync.final-pass";
+        let has = |p: &Path| {
+            crate::aerorsync::xattr_fs::read_user_xattrs(p)
+                .unwrap_or_default()
+                .iter()
+                .any(|pair| pair.name == NAME)
+        };
+        let meta = DirMetadata {
+            xattrs: Some(vec![XattrPair::inline(NAME, b"v".to_vec())]),
+            ..no_dir_metadata()
+        };
+        let seen = std::fs::symlink_metadata(&dir).unwrap();
         let prepared = prepare_tree_dir(
-            dir,
+            dir.clone(),
             false,
-            false,
-            0,
-            0o040500,
+            true,
+            seen,
+            1,
+            0o040755,
             1_000_000,
             None,
-            no_dir_metadata(),
+            meta,
         );
-        assert_eq!(prepared.result, EntryResult::Failed(EntryFailure::LocalIo));
-        assert!(prepared.pending.is_none());
-        drop(prepared);
-        let after = std::fs::metadata(&other).unwrap();
-        assert_eq!(after.permissions().mode() & 0o7777, 0o555);
-        assert_eq!(after.mtime(), before.mtime());
-        assert_eq!(
-            after.ctime(),
-            before.ctime(),
-            "not even a mode set to the same value"
+        assert_eq!(prepared.result, EntryResult::Committed);
+        assert!(
+            !has(&dir),
+            "nothing but the owner's bits before the final pass"
         );
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (failures, lost) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &stop,
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        if !lost.is_empty() {
+            eprintln!("skipping the positive half, no user xattrs here: {lost:?}");
+            return;
+        }
+        assert!(has(&dir), "the final pass sets them");
+    }
+
+    /// CodeRabbit on #1648 (review 6422950006, tree_driver.rs:1980-1981):
+    /// a cancel does not stop a blocking pass already running. Dropping
+    /// the pass's future while it sets one directory tells it to stop:
+    /// that directory finishes, the next one (its parent, deepest first)
+    /// is not set, and gets the mode recorded for it back.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_final_pass_stops_before_its_next_directory_and_restores() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let set = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("p");
+        let child = parent.join("c");
+        std::fs::create_dir_all(&child).unwrap();
+        let mut widened = WidenedDirs::default();
+        for dir in [&parent, &child] {
+            set(dir, 0o755);
+            widened.arm(WidenedDir {
+                path: dir.clone(),
+                follow: false,
+                identity: identity_of(&std::fs::symlink_metadata(dir).unwrap()),
+                mode: 0o500,
+            });
+        }
+        let pending = vec![
+            pending_dir_at(1, &parent, 0o040555, 1_000_000),
+            pending_dir_at(2, &child, 0o040555, 1_000_000),
+        ];
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        on_prepare(&child, move |stage| {
+            if stage == PrepareStage::BeforeFinalize {
+                let _ = reached_tx.send(());
+                let _ = go_rx.recv_timeout(WAIT);
+            }
+        });
+        let task = tokio::spawn(async move {
+            let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
+            apply_pending_dirs(pending, widened, &mut results, &mut Vec::new()).await
+        });
+        let reached = tokio::task::spawn_blocking(move || reached_rx.recv_timeout(WAIT))
+            .await
+            .unwrap();
+        if reached.is_err() {
+            task.abort();
+            panic!("the final pass never reached the child");
+        }
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        go_tx.send(()).unwrap();
+        assert!(
+            eventually(|| mode(&child) == 0o555).await,
+            "the directory being set when the future was dropped finishes: {:o}",
+            mode(&child)
+        );
+        assert!(
+            eventually(|| mode(&parent) == 0o500).await,
+            "the next one is not set and gets its recorded mode back: {:o}",
+            mode(&parent)
+        );
+        assert_ne!(
+            std::fs::metadata(&parent).unwrap().mtime(),
+            1_000_000,
+            "nor its time"
+        );
+        set(&parent, 0o755);
+        set(&child, 0o755);
     }
 
     /// Independent review of B3a: directory modes are applied after the
@@ -4915,9 +5189,14 @@ mod tests {
             pending_dir_at(2, &child, 0o040500, 2_000_000),
         ];
         let mut results = vec![(1, EntryResult::Committed), (2, EntryResult::Committed)];
-        apply_pending_dirs(pending, WidenedDirs::default(), &mut results)
-            .await
-            .unwrap();
+        apply_pending_dirs(
+            pending,
+            WidenedDirs::default(),
+            &mut results,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         let mtime = |p: &Path| {
             std::fs::metadata(p)

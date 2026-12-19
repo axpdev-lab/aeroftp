@@ -3359,7 +3359,6 @@ pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_PAIRS: usize
 pub const aerorsync::aerorsync::xattr_fs::MAX_XATTR_TOTAL_BYTES: usize
 pub const aerorsync::aerorsync::xattr_fs::USER_XATTR_PREFIX: &str
 pub fn aerorsync::aerorsync::xattr_fs::apply_xattrs(&std::path::Path, &[aerorsync::aerorsync::real_wire::XattrPair], bool) -> aerorsync::aerorsync::xattr_fs::XattrApplyOutcome
-pub fn aerorsync::aerorsync::xattr_fs::apply_xattrs_at(&std::path::Path, core::option::Option<&std::path::Path>, &[aerorsync::aerorsync::real_wire::XattrPair], bool) -> aerorsync::aerorsync::xattr_fs::XattrApplyOutcome
 pub fn aerorsync::aerorsync::xattr_fs::check_xattrs_for_send(&[aerorsync::aerorsync::real_wire::XattrPair]) -> core::result::Result<(), aerorsync::aerorsync::xattr_fs::XattrSanitizeError>
 pub fn aerorsync::aerorsync::xattr_fs::fs_supports_xattrs(&std::path::Path) -> bool
 pub fn aerorsync::aerorsync::xattr_fs::read_user_xattrs(&std::path::Path) -> core::option::Option<alloc::vec::Vec<aerorsync::aerorsync::real_wire::XattrPair>>

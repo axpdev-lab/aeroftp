@@ -207,6 +207,8 @@ pub fn read_user_xattrs(path: &Path) -> Option<Vec<XattrPair>> {
 ///
 /// The **write** side keeps following, because `apply_xattrs` is documented to
 /// run on the temp file before rename, which is a regular file by construction.
+/// A tree download's directories are written through the descriptor the
+/// download checked (`fsetxattr`), which has no link to follow.
 #[cfg(unix)]
 mod sys {
     use std::os::raw::{c_char, c_void};
@@ -273,6 +275,33 @@ mod sys {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         {
             libc::setxattr(path, name, value, size, 0)
+        }
+    }
+
+    /// `setxattr` on an open descriptor, for the directories of a tree
+    /// download. Why it exists: a path call resolves the name again at the
+    /// moment of the write, so a directory replaced or moved after the
+    /// download checked it would receive the attributes; the descriptor
+    /// reaches only the object that was checked. Linux could reach it
+    /// through `/proc/self/fd/<n>` with the path call, macOS and the BSDs
+    /// have no such name, and `std` has no xattr API at all (this module is
+    /// also the standalone crate, so no extra dependency either): the libc
+    /// call is the only way. Caller contract: `fd` is open for the whole
+    /// call, `name` is NUL-terminated, `value` points to `size` readable
+    /// bytes.
+    pub unsafe fn fsetxattr(
+        fd: std::os::raw::c_int,
+        name: *const c_char,
+        value: *const c_void,
+        size: usize,
+    ) -> i32 {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            libc::fsetxattr(fd, name, value, size, 0, 0)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            libc::fsetxattr(fd, name, value, size, 0)
         }
     }
 
@@ -360,19 +389,69 @@ pub fn apply_xattrs(
     pairs: &[XattrPair],
     fail_on_metadata_loss: bool,
 ) -> XattrApplyOutcome {
-    apply_xattrs_at(path, path.parent(), pairs, fail_on_metadata_loss)
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return XattrApplyOutcome::Failed {
+                message: format!(
+                    "xattr apply: path contains interior NUL: {}",
+                    path.display()
+                ),
+            };
+        };
+        apply_sanitized(pairs, |sanitized| {
+            apply_xattrs_unix(
+                XattrTarget::Path(&c_path),
+                path,
+                path.parent(),
+                sanitized,
+                fail_on_metadata_loss,
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        apply_sanitized(pairs, |_| unsupported_here(fail_on_metadata_loss))
+    }
 }
 
-/// [`apply_xattrs`] with the two roles of the path apart: the calls go to
-/// `path`, the filesystem question (the support probe and its cache) is
-/// asked of `fs_dir`. The tree download sets a directory's attributes
-/// through `/proc/self/fd/<n>`, the handle it checked, whose own parent
-/// is procfs and would answer for the wrong filesystem.
-pub fn apply_xattrs_at(
-    path: &Path,
-    fs_dir: Option<&Path>,
+/// [`apply_xattrs`] for a directory of a tree download, through the open
+/// handle it checked: the attributes reach the object the handle holds,
+/// never what its path names by then (`shown` only names it in messages).
+/// No support probe: its cache is keyed by path, and the real call is the
+/// authority anyway (see [`probe_xattr_support`]).
+pub(crate) fn apply_dir_xattrs(
+    dir: &std::fs::File,
+    shown: &Path,
     pairs: &[XattrPair],
     fail_on_metadata_loss: bool,
+) -> XattrApplyOutcome {
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        apply_sanitized(pairs, |sanitized| {
+            apply_xattrs_unix(
+                XattrTarget::Fd(dir.as_raw_fd()),
+                shown,
+                None,
+                sanitized,
+                fail_on_metadata_loss,
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, shown);
+        apply_sanitized(pairs, |_| unsupported_here(fail_on_metadata_loss))
+    }
+}
+
+/// Sanitize, then hand the pairs left to `apply`.
+fn apply_sanitized(
+    pairs: &[XattrPair],
+    apply: impl FnOnce(&[(String, Vec<u8>)]) -> XattrApplyOutcome,
 ) -> XattrApplyOutcome {
     let sanitized = match sanitize_xattrs_for_apply(pairs) {
         Ok(v) => v,
@@ -385,38 +464,42 @@ pub fn apply_xattrs_at(
     if sanitized.is_empty() {
         return XattrApplyOutcome::Applied { count: 0 };
     }
+    apply(&sanitized)
+}
 
-    #[cfg(unix)]
-    {
-        apply_xattrs_unix(path, fs_dir, &sanitized, fail_on_metadata_loss)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, fs_dir);
-        if fail_on_metadata_loss {
-            XattrApplyOutcome::Failed {
-                message: "xattr apply is not supported on this platform".into(),
-            }
-        } else {
-            XattrApplyOutcome::Unsupported {
-                warnings: vec![
-                    "xattr apply skipped: extended attributes are not supported on this platform"
-                        .into(),
-                ],
-            }
+#[cfg(not(unix))]
+fn unsupported_here(fail_on_metadata_loss: bool) -> XattrApplyOutcome {
+    if fail_on_metadata_loss {
+        XattrApplyOutcome::Failed {
+            message: "xattr apply is not supported on this platform".into(),
+        }
+    } else {
+        XattrApplyOutcome::Unsupported {
+            warnings: vec![
+                "xattr apply skipped: extended attributes are not supported on this platform"
+                    .into(),
+            ],
         }
     }
 }
 
+/// Where [`apply_xattrs_unix`] writes: a path, or an open descriptor.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum XattrTarget<'a> {
+    Path(&'a std::ffi::CStr),
+    Fd(std::os::raw::c_int),
+}
+
 #[cfg(unix)]
 fn apply_xattrs_unix(
-    path: &Path,
+    target: XattrTarget<'_>,
+    shown: &Path,
     fs_dir: Option<&Path>,
     pairs: &[(String, Vec<u8>)],
     fail_on_metadata_loss: bool,
 ) -> XattrApplyOutcome {
     use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
 
     if let Some(parent) = fs_dir {
         if !fs_supports_xattrs(parent) {
@@ -425,7 +508,7 @@ fn apply_xattrs_unix(
                  skipping {} xattr(s) on {}",
                 parent.display(),
                 pairs.len(),
-                path.display()
+                shown.display()
             );
             return if fail_on_metadata_loss {
                 XattrApplyOutcome::Failed { message: warning }
@@ -437,15 +520,6 @@ fn apply_xattrs_unix(
         }
     }
 
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return XattrApplyOutcome::Failed {
-            message: format!(
-                "xattr apply: path contains interior NUL: {}",
-                path.display()
-            ),
-        };
-    };
-
     let mut applied = 0usize;
     for (name, value) in pairs {
         let Ok(c_name) = CString::new(name.as_bytes()) else {
@@ -453,15 +527,18 @@ fn apply_xattrs_unix(
                 message: format!("xattr apply: name contains interior NUL: {name:?}"),
             };
         };
-        // SAFETY: c_path and c_name are live NUL-terminated CStrings in this
-        // scope, and value is the live slice passed with its exact length.
+        let value_ptr = value.as_ptr() as *const libc::c_void;
+        // SAFETY: c_name and a path target are live NUL-terminated C
+        // strings in this scope, an fd target is a descriptor the caller
+        // holds open for the call, and value is the live slice passed with
+        // its exact length.
         let rc = unsafe {
-            sys::setxattr(
-                c_path.as_ptr(),
-                c_name.as_ptr(),
-                value.as_ptr() as *const libc::c_void,
-                value.len(),
-            )
+            match target {
+                XattrTarget::Path(path) => {
+                    sys::setxattr(path.as_ptr(), c_name.as_ptr(), value_ptr, value.len())
+                }
+                XattrTarget::Fd(fd) => sys::fsetxattr(fd, c_name.as_ptr(), value_ptr, value.len()),
+            }
         };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
@@ -474,7 +551,7 @@ fn apply_xattrs_unix(
                 }
                 let warning = format!(
                     "setxattr ENOTSUP on {} for {name:?}; destination does not support xattrs",
-                    path.display()
+                    shown.display()
                 );
                 return if fail_on_metadata_loss {
                     XattrApplyOutcome::Failed { message: warning }
@@ -485,7 +562,7 @@ fn apply_xattrs_unix(
                 };
             }
             return XattrApplyOutcome::Failed {
-                message: format!("setxattr({name:?}) on {}: {err}", path.display()),
+                message: format!("setxattr({name:?}) on {}: {err}", shown.display()),
             };
         }
         applied += 1;
@@ -913,6 +990,47 @@ mod tests {
                 .iter()
                 .any(|p| p.name == "user.aeroftp.symlink_probe"),
             "read through the symlink and picked up the target's attributes: {on_link:?}"
+        );
+    }
+
+    /// CodeRabbit on #1648 (review 6422950006, tree_driver.rs:1628): a
+    /// directory's xattrs go to the directory that was opened and checked,
+    /// through its descriptor, not to whatever its path names when they
+    /// are written. Here the opened directory is moved away and another
+    /// one made at its path before the write.
+    #[cfg(unix)]
+    #[test]
+    fn directory_xattrs_reach_the_opened_directory_not_its_path() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let path = root.path().join("d");
+        std::fs::create_dir(&path).expect("mkdir");
+        let opened = std::fs::File::open(&path).expect("open the directory");
+        let moved = root.path().join("moved");
+        std::fs::rename(&path, &moved).expect("move it away");
+        std::fs::create_dir(&path).expect("another directory at the path");
+        let pairs = [XattrPair::inline("user.aeroftp.by_fd", b"v".to_vec())];
+        match apply_dir_xattrs(&opened, &path, &pairs, false) {
+            XattrApplyOutcome::Applied { count } => assert_eq!(count, 1),
+            XattrApplyOutcome::Unsupported { warnings } => {
+                eprintln!("skipping: no user xattrs here: {warnings:?}");
+                return;
+            }
+            XattrApplyOutcome::Failed { message } => panic!("apply failed: {message}"),
+        }
+        let names = |p: &Path| -> Vec<String> {
+            read_user_xattrs(p)
+                .expect("read")
+                .into_iter()
+                .map(|pair| pair.name)
+                .collect()
+        };
+        assert!(
+            names(&moved).iter().any(|n| n == "user.aeroftp.by_fd"),
+            "the opened directory has it"
+        );
+        assert!(
+            !names(&path).iter().any(|n| n == "user.aeroftp.by_fd"),
+            "what its path names now does not"
         );
     }
 }
