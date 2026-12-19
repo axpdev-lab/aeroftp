@@ -882,13 +882,14 @@ impl StreamingAtomicWriter {
         })
         .await
         .map_err(io::Error::other)??;
+        let remove_on_drop = Some(temp.clone());
         Ok(Self {
             target: target.to_path_buf(),
             temp,
             file: ClaimedFile {
                 file: Some(tokio::fs::File::from_std(file)),
                 locked: false,
-                remove_on_drop: Some(temp.clone()),
+                remove_on_drop,
             },
             bytes_written: 0,
             committed: false,
