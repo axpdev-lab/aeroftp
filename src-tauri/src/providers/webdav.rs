@@ -6996,6 +6996,11 @@ impl StorageProvider for WebDavProvider {
         self.purge_nextcloud_trash(path, identity).await
     }
 
+    /// A Nextcloud folder has its file id; another WebDAV server's has none.
+    fn records_dir_identities(&self) -> bool {
+        self.is_nextcloud()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],

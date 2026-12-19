@@ -4051,6 +4051,15 @@ pub trait StorageProvider: Send + Sync {
         self.delete_permanent(path).await
     }
 
+    /// Whether [`Self::capture_dir_trash_identities`] names a directory that
+    /// is there by an identity of its own (a Google Drive folder id, a
+    /// Nextcloud file id), so that its `None` means no directory is at the
+    /// path. `false`, the default, for a backend whose `None` says only that
+    /// it records no identity.
+    fn records_dir_identities(&self) -> bool {
+        false
+    }
+
     /// [`Self::capture_trash_identities`] for paths the caller knows are
     /// directories. A backend names a file and a directory of the same path
     /// alike, so the default is that call; an overlay whose on-wire name of a

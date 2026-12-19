@@ -1895,9 +1895,11 @@ impl StorageProvider for CryptOverlayProvider {
     /// The identity is the inner backend's, of the folder's on-wire name,
     /// so it goes to the inner removal with that name: on a backend that
     /// removes by id (Google Drive) the check and the removal take one id.
-    /// Without the content, it is checked once more before the overlay
-    /// deletes the rclone sentinel, so a replacement keeps its own
-    /// (CodeRabbit on #1745).
+    /// Without the content, it is checked once more before the folder is
+    /// judged. An rclone sentinel is deleted by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity
+    /// leaves a folder that holds one in place instead (CodeRabbit on
+    /// #1745); the overlays AeroFTP writes carry none.
     async fn rmdir_with_identity(
         &mut self,
         path: &str,
@@ -1933,6 +1935,12 @@ impl StorageProvider for CryptOverlayProvider {
                 return Err(ProviderError::DirectoryNotEmpty(format!(
                     "{path} holds {} on the remote, which the encrypted view does not show",
                     other.name
+                )));
+            }
+            if let (Some(sentinel), Some(_)) = (raw.first(), identity) {
+                return Err(ProviderError::DirectoryNotEmpty(format!(
+                    "{path} holds the rclone sentinel {} on the remote, which a removal bound to the folder's identity cannot delete by that identity",
+                    sentinel.name
                 )));
             }
             for entry in raw {
@@ -2004,6 +2012,10 @@ impl StorageProvider for CryptOverlayProvider {
 
     fn purges_live_path(&self) -> bool {
         self.inner.purges_live_path()
+    }
+
+    fn records_dir_identities(&self) -> bool {
+        self.inner.records_dir_identities()
     }
 
     async fn capture_trash_identities(
@@ -7375,6 +7387,45 @@ pub(crate) mod tests {
         assert!(
             names.iter().any(|(n, d)| *n == "AeroCryptTest" && *d),
             "anchor folder must survive listing parent as plaintext dir"
+        );
+    }
+
+    /// CodeRabbit on #1745: a sentinel goes by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity leaves
+    /// a folder holding one in place, sentinel included; a plain removal
+    /// still takes the sentinel and the folder.
+    #[tokio::test]
+    async fn an_identity_bound_removal_never_deletes_a_sentinel_by_path() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");
+        let enc_dir = keys.encode_name("sub", true).unwrap();
+        let wire_dir = format!("/AeroCryptTest/{enc_dir}");
+        let mut mem = MemProvider::new();
+        mem.seed_raw_dir("/AeroCryptTest");
+        mem.seed_raw_dir(&wire_dir);
+        mem.seed_raw_file(&format!("{wire_dir}/dirIV"), b"sentinel");
+        let mut provider = CryptOverlayProvider::new(Box::new(mem), keys, "/AeroCryptTest");
+
+        let refused = provider
+            .rmdir_with_identity("/AeroCryptTest/sub", false, Some("UID"))
+            .await;
+        assert!(
+            matches!(&refused, Err(ProviderError::DirectoryNotEmpty(m)) if m.contains("dirIV")),
+            "{refused:?}"
+        );
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            listed.iter().any(|entry| entry.name == "dirIV"),
+            "the sentinel stays with its folder: {listed:?}"
+        );
+
+        provider
+            .rmdir("/AeroCryptTest/sub")
+            .await
+            .expect("plain removal");
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "dirIV"),
+            "a plain removal takes the sentinel: {listed:?}"
         );
     }
 

@@ -172,9 +172,14 @@ limits are controlled by the provider.
 After a run, the scratch base directory is removed when it is empty. With
 `--test-root-prefix`, the folders of the prefix that the run itself created
 (they did not exist before it) are removed too, deepest first and only when
-empty; a folder that was already there is never touched. The scratch tree is
-created with parent directories in one step, which fixes pCloud WebDAV refusing
-a nested collection whose parent did not yet exist.
+empty, on FTP, FTPS and SFTP, whose servers remove a folder only while it is
+empty; a folder that was already there is never touched. On the other
+providers, and behind an encrypted overlay, the benchmark cannot confirm that a
+removal takes only an empty folder (many keep a trash or list a folder before
+they delete it), so those prefix folders stay even after a clean run, and the
+report names each of them in a note. The scratch tree is created with parent
+directories in one step, which fixes pCloud WebDAV refusing a nested
+collection whose parent did not yet exist.
 
 Cleanup also runs when the run stops early. Ctrl+C stops the benchmark after
 its current step, removes the scratch folder and exits with 130 (a second
@@ -468,7 +473,16 @@ If cleanup fails, delete the leftover run folder the report names in its
 warnings before running another benchmark: `aeroftp-bench/<id>/` or
 `aeroftp-bench-<id>/` under the profile's base path, or the run folder under
 your `--test-root-prefix`. Remove the shared `aeroftp-bench/` folder itself
-only when it is empty: other run folders may still be in it.
+only when it is empty: other run folders may still be in it. The report also
+names, in its notes, the folders of your `--test-root-prefix` that the run
+created and left on a provider where it cannot confirm an empty-only removal:
+check that each one is a folder you did not have before the run and that it is
+empty, then remove it, deepest first.
+
+A run folder the benchmark could not identify (its identity could not be read,
+or another client put a folder at its path during the run) is left alone and
+named rather than removed by path. Look at what it holds before you remove it:
+remove it only if it holds nothing but the benchmark's `payload-*` files.
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:

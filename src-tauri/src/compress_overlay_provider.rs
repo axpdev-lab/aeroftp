@@ -577,6 +577,10 @@ impl StorageProvider for CompressOverlayProvider {
         self.inner.purges_live_path()
     }
 
+    fn records_dir_identities(&self) -> bool {
+        self.inner.records_dir_identities()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],

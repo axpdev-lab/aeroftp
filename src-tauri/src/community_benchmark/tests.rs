@@ -725,6 +725,15 @@ mod engine_runs {
         swap_after_capture: Option<String>,
         /// Whether `swap_after_capture` has happened.
         swapped: bool,
+        /// A folder made whose name starts with this is moved away by
+        /// another client as soon as it is made; with `with_ids`, a capture
+        /// of a path that holds nothing then finds no identity.
+        moved_away_after_mkdir: Option<String>,
+        /// Every identity capture waits forever.
+        hang_capture: bool,
+        /// The first removal of a folder whose name starts with this is
+        /// followed by another folder of the name holding `theirs.bin`.
+        reappear_after_removal: Option<String>,
         /// Every path a purge was asked for, in order.
         purges: Vec<String>,
         /// Items of these paths were in the trash before the run, not put
@@ -968,6 +977,13 @@ mod engine_runs {
             if !self.0.lock().unwrap().dirs.insert(p.into()) {
                 return Err(ProviderError::AlreadyExists(p.into()));
             }
+            let mut r = self.0.lock().unwrap();
+            if r.moved_away_after_mkdir
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                r.dirs.remove(p);
+            }
             Ok(())
         }
         async fn delete(&mut self, p: &str) -> Result<(), ProviderError> {
@@ -1018,6 +1034,15 @@ mod engine_runs {
             }
             r.files.retain(|q, _| !under(q, p));
             r.dirs.retain(|q| q != p && !under(q, p));
+            if r.reappear_after_removal
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix))
+            {
+                r.reappear_after_removal = None;
+                r.dirs.insert(p.into());
+                r.files
+                    .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+            }
             Ok(())
         }
         async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
@@ -1076,13 +1101,19 @@ mod engine_runs {
             for p in paths {
                 self.log("capture", p);
             }
+            if self.0.lock().unwrap().hang_capture {
+                std::future::pending::<()>().await;
+            }
             let mut r = self.0.lock().unwrap();
             let (fail, ids) = (r.fail_capture, r.with_ids);
             paths
                 .iter()
                 .map(|p| {
+                    let absent = !r.dirs.contains(p) && !r.files.contains_key(p);
                     if fail {
                         Err(ProviderError::ConnectionFailed("connection reset".into()))
+                    } else if ids && absent && r.moved_away_after_mkdir.is_some() {
+                        Ok(None)
                     } else if ids {
                         if r.swap_after_capture.as_deref().is_some_and(|swap| {
                             swap == p
@@ -1107,6 +1138,9 @@ mod engine_runs {
         fn rmdir_is_final_and_empty_only(&self) -> bool {
             let r = self.0.lock().unwrap();
             !r.rmdir_lists_first && !r.has_trash
+        }
+        fn records_dir_identities(&self) -> bool {
+            self.0.lock().unwrap().with_ids
         }
         async fn delete_permanent(&mut self, p: &str) -> Result<bool, ProviderError> {
             self.log("purge", p);
@@ -1911,7 +1945,10 @@ mod engine_runs {
             r.fail_capture = true;
         }
         let opts = options(BenchmarkLevel::Quick, "1K", None);
-        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        let refused = run(provider, "/data", opts, &Silent)
+            .await
+            .err()
+            .expect("stop");
         let r = state.lock().unwrap();
         let folder = r
             .mkdirs
@@ -1920,23 +1957,184 @@ mod engine_runs {
             .cloned()
             .expect("run folder");
         assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        // CodeRabbit on #1745: the run stops before it writes anything.
+        assert_eq!(r.uploads, 0, "{:?}", r.ops);
         assert!(
-            !r.recursive_removals.contains(&folder) && !r.rmdirs.contains(&folder),
+            r.recursive_removals.is_empty() && r.rmdirs.is_empty() && r.purges.is_empty(),
             "{:?}",
             r.ops
         );
         assert!(
-            outcome
+            refused.contains(&folder)
+                && refused.contains("removed nothing")
+                && refused.contains("connection reset"),
+            "{refused}"
+        );
+    }
+
+    /// CodeRabbit on #1745: a backend that records identities and finds no
+    /// folder at the run's path right after the run made it (another client
+    /// moved it away) cannot tell that path from one a replacement takes
+    /// later, so the run writes nothing and removes nothing by path.
+    #[tokio::test]
+    async fn a_run_folder_gone_before_its_identity_is_read_is_not_used_or_removed() {
+        // Directly, then behind rclone-crypt and behind compression over it,
+        // which must both say that the backend records identities.
+        for overlay in ["none", "crypt", "compress"] {
+            let (state, plain) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = true;
+                r.moved_away_after_mkdir = Some("/data/aeroftp-bench-".into());
+            }
+            let provider: Box<dyn StorageProvider> = match overlay {
+                "none" => plain,
+                "crypt" => off_mode_overlay(&state),
+                _ => Box::new(
+                    crate::compress_overlay_provider::CompressOverlayProvider::new(
+                        off_mode_overlay(&state),
+                        3,
+                    ),
+                ),
+            };
+            let opts = options(BenchmarkLevel::Quick, "1K", None);
+            let refused = run(provider, "/data", opts, &Silent)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{overlay}: the run must stop"));
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
+                .iter()
+                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .cloned()
+                .expect("run folder");
+            assert_eq!(r.uploads, 0, "{overlay}: {:?}", r.ops);
+            assert!(
+                !r.ops
+                    .iter()
+                    .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
+                "{overlay}: {:?}",
+                r.ops
+            );
+            assert!(
+                refused.contains(&folder) && refused.contains("not found right after"),
+                "{overlay}: {refused}"
+            );
+        }
+    }
+
+    /// CodeRabbit on #1745: the stop ends a run whose identity read hangs
+    /// after its folder was made; nothing is written or removed, and the
+    /// folder is named as one that may remain.
+    #[tokio::test]
+    async fn a_stop_during_the_setup_identity_read_ends_the_run_and_names_the_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.hang_capture = true;
+        }
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            cancel.cancel();
+        });
+        let opts = options(BenchmarkLevel::Quick, "1K", Some(token));
+        let refused = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(provider, "/data", opts, &Silent),
+        )
+        .await
+        .expect("the stop ends the identity read")
+        .err()
+        .expect("stop");
+        let r = state.lock().unwrap();
+        let folder = r
+            .mkdirs
+            .iter()
+            .find(|d| d.starts_with("/data/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        assert_eq!(r.uploads, 0, "{:?}", r.ops);
+        assert!(
+            !r.ops
+                .iter()
+                .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
+            "{:?}",
+            r.ops
+        );
+        assert!(
+            refused.contains(&folder) && refused.contains("stopped while it read the identity"),
+            "{refused}"
+        );
+    }
+
+    /// CodeRabbit on #1745: after a stop the run folder is looked for again.
+    /// Where the run removed its own folder by its identity, a folder found
+    /// at the path then is not the run's and stays, named; on a backend that
+    /// records no identity, where an upload cut short brings the folder back
+    /// (Koofr), it is removed again as before.
+    #[tokio::test]
+    async fn a_folder_back_at_the_run_path_after_a_stop_is_removed_only_without_identities() {
+        for with_ids in [true, false] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = with_ids;
+                r.reappear_after_removal = Some("/data/aeroftp-bench-".into());
+            }
+            let token = CancellationToken::new();
+            let observer = CancelOn {
+                operation: "download",
+                token: token.clone(),
+            };
+            let outcome = run(
+                provider,
+                "/data",
+                options(BenchmarkLevel::Quick, "1K", Some(token)),
+                &observer,
+            )
+            .await
+            .unwrap();
+            assert!(outcome.cancelled);
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
+                .iter()
+                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .cloned()
+                .expect("run folder");
+            let removals = r
+                .recursive_removals
+                .iter()
+                .filter(|d| **d == folder)
+                .count();
+            let left_alone = outcome
                 .report
                 .summary
                 .errors
                 .iter()
-                .any(|e| e.contains(&folder)
-                    && e.contains("did not remove it")
-                    && e.contains("connection reset")),
-            "{:?}",
-            outcome.report.summary.errors
-        );
+                .any(|e| e.contains(&folder) && e.contains("left alone"));
+            if with_ids {
+                assert_eq!(removals, 1, "{:?}", r.ops);
+                assert!(
+                    r.files.contains_key(&format!("{folder}/theirs.bin")),
+                    "{:?}",
+                    r.files.keys().collect::<Vec<_>>()
+                );
+                assert!(left_alone, "{:?}", outcome.report.summary.errors);
+            } else {
+                assert_eq!(removals, 2, "{:?}", r.ops);
+                assert!(!r.dirs.contains(&folder), "{:?}", r.dirs);
+                assert!(!left_alone, "{:?}", outcome.report.summary.errors);
+            }
+        }
     }
 
     /// Onda R3 on #1745: behind rclone-crypt `off` with a `.bin` suffix the
@@ -3624,4 +3822,31 @@ fn a_url_after_a_newline_or_a_tab_is_redacted_whole_in_valid_json() {
     assert_eq!(parsed["error"], expected);
     assert_eq!(parsed["notes"][0], expected);
     assert!(!serialized.contains("SYNTHSIG1"), "{serialized}");
+}
+
+/// CodeRabbit on #1745: the URL pattern never runs over an encoded string,
+/// where it took the letter of an escape as a scheme: `x\nh://host` was
+/// matched as `nh://host` and `\n://host` could lose its `n`, leaving a lone
+/// backslash and an invalid report. A URL after an escape still goes whole,
+/// a URL outside any string (a text that is not JSON) too, and the sweep,
+/// which reads decoded strings, still refuses one left in a string.
+#[test]
+fn the_url_pattern_never_takes_the_letter_of_an_escape() {
+    for (text, expected) in [
+        ("x\nh://host", "x\nh://host"),
+        ("\n://host", "\n://host"),
+        ("x\nab://host/p?sig=SYNTHSIG2", "x\n<redacted-url>"),
+    ] {
+        let report = serde_json::json!({ "error": text });
+        let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+        let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+        assert_eq!(parsed["error"], expected, "{serialized}");
+        assert!(!serialized.contains("SYNTHSIG2"), "{serialized}");
+    }
+    assert_eq!(
+        benchmark_sanitize("plain text https://host.example/x end".to_string()),
+        "plain text <redacted-url> end"
+    );
+    assert!(benchmark_sanitization_sweep(r#"{"e":"x\nab://host/p"}"#).is_err());
+    assert!(benchmark_sanitization_sweep(r#"{"e":"x\nh://host"}"#).is_ok());
 }

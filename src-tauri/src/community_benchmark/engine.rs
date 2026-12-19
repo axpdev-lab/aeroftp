@@ -718,12 +718,37 @@ pub async fn run(
     };
     // The run folder's identity is read as soon as the folder is there, so
     // the cleanup removes and purges that folder and not one another client
-    // put at its path during the run (CodeRabbit on #1745).
+    // put at its path during the run (CodeRabbit on #1745). A run that
+    // cannot read it, or is stopped while it reads it, writes nothing and
+    // removes nothing by path: the folder at that path could be another
+    // client's by the time a cleanup came, so it is named instead.
     let mut run_identity = if scratch_created && !provider.purges_live_path() {
-        Some(capture_identity(&mut provider, &test_root).await)
+        let read = until_stopped(&stop, setup_identity(&mut provider, &test_root)).await;
+        match read {
+            Some(Ok(identity)) => Some(Ok(identity)),
+            unread => {
+                stopper.abort();
+                let mut may_remain = created_by_run.clone();
+                if opts.test_root_prefix.is_none() && !may_remain.contains(&bench_base) {
+                    may_remain.push(bench_base.clone());
+                }
+                if !may_remain.contains(&test_root) {
+                    may_remain.push(test_root.clone());
+                }
+                let _ = bounded(provider.disconnect()).await;
+                return Err(unread_identity_stop(
+                    &test_root,
+                    unread.and_then(Result::err).as_deref(),
+                    &may_remain,
+                ));
+            }
+        }
     } else {
         None
     };
+    // Whether the cleanup below removes the run folder by an identity: a
+    // folder at its path after that removal is then another one.
+    let removed_by_identity = matches!(run_identity, Some(Ok(Some(_))));
 
     let total_start = Instant::now();
     let mut results: Vec<BenchmarkResult> = Vec::new();
@@ -1189,6 +1214,15 @@ pub async fn run(
         // did not finish proves nothing, and the report says so (L2B-06).
         match bounded(provider.exists(&test_root)).await {
             Some(Ok(false)) => {}
+            // The run's own folder went by its identity: a folder at the
+            // path now cannot be told to be the run's, and on a backend
+            // that records identities an upload cut short does not bring
+            // the folder back (its parent went with it), so it stays
+            // (CodeRabbit on #1745).
+            Some(Ok(true)) if removed_by_identity => errors.push(format!(
+                "after the stop a folder was at {} again; the run removed its own folder by its identity, so this one is not known to be the run's and was left alone: remove it only if it holds nothing but the benchmark's files",
+                test_root
+            )),
             Some(Ok(true)) => {
                 if !matches!(
                     remove_and_purge(
@@ -1451,6 +1485,42 @@ async fn capture_identity(
             CLEANUP_STEP_TIMEOUT.as_secs()
         )),
     }
+}
+
+/// The identity of the run folder `dir`, read right after the run made it.
+/// `Ok(None)` only from a backend that records no identity: one that does
+/// answers `None` for a folder it does not find, which a run cannot tell
+/// from a folder another client puts at the path later, so that is an `Err`
+/// naming why (CodeRabbit on #1745).
+async fn setup_identity(
+    provider: &mut Box<dyn StorageProvider>,
+    dir: &str,
+) -> Result<Option<String>, String> {
+    match capture_identity(provider, dir).await? {
+        None if provider.records_dir_identities() => {
+            Err("the folder was not found right after the run made it".to_string())
+        }
+        identity => Ok(identity),
+    }
+}
+
+/// Why a run stopped after it made its folder `test_root` and before it
+/// wrote anything: its identity could not be read (`reason`), or the run was
+/// stopped while it was read (`None`). The folders that may remain are named,
+/// none was removed.
+fn unread_identity_stop(test_root: &str, reason: Option<&str>, may_remain: &[String]) -> String {
+    let why = match reason {
+        Some(reason) => {
+            format!("the identity of its scratch folder {test_root} could not be read ({reason})")
+        }
+        None => {
+            format!("it was stopped while it read the identity of its scratch folder {test_root}")
+        }
+    };
+    format!(
+        "benchmark stopped before writing anything: {why}, so it cannot tell that folder from one another client may put at its path and removed nothing; these folders may remain: {}. Remove them only if they hold nothing but the benchmark's files",
+        may_remain.join(", ")
+    )
 }
 
 /// Purge the run's own folder `path` from the trash after its removal: only

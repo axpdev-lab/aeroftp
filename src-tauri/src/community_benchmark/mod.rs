@@ -935,10 +935,6 @@ fn benchmark_pii_patterns() -> &'static [(&'static str, &'static str, &'static s
             "<redacted-ip>",
             "IPv4 address",
         ),
-        // Any URL: a provider error quotes the request it failed on
-        // (`for url (https://host/path)`), which names the host of a
-        // self-hosted server and the remote path.
-        (BENCHMARK_URL_PATTERN, "<redacted-url>", "URL"),
         // The id of the Dropbox app a profile signs in with, which Dropbox
         // quotes in an endpoint refusal ("Your app (ID: 1234567) is not
         // permitted ...", #368).
@@ -1089,31 +1085,69 @@ fn redact_urls(text: String) -> String {
     out
 }
 
+/// The pieces of the JSON text `serialized` a URL is looked for in: the
+/// decoded value of every string, and the text between strings as it is.
+/// Each piece is given with whether it was a string literal.
+fn json_text_pieces(serialized: &str) -> Vec<(std::borrow::Cow<'_, str>, bool)> {
+    let Ok(strings) = regex::Regex::new(r#""(?:[^"\\]|\\.)*""#) else {
+        return vec![(serialized.into(), false)];
+    };
+    let mut pieces = Vec::new();
+    let mut last = 0;
+    for literal in strings.find_iter(serialized) {
+        pieces.push((serialized[last..literal.start()].into(), false));
+        pieces.push((literal.as_str().into(), true));
+        last = literal.end();
+    }
+    pieces.push((serialized[last..].into(), false));
+    pieces
+}
+
 /// [`redact_urls`] over the decoded value of every string in the JSON text
 /// `serialized`, each one encoded again in place, so the layout and the key
-/// order stay. Run over the encoded text, the URL pattern took the letter of
-/// an escape before a URL (`\nhttps://` matched from its `n`) and left a lone
-/// backslash before the placeholder: invalid JSON (CodeRabbit on #1745).
+/// order stay, and over the text between strings as it is, which holds the
+/// URLs of a text that is not JSON. Run over the encoded text, the URL
+/// pattern took the letter of an escape before a URL (`\nhttps://` matched
+/// from its `n`, `x\nh://host` as `nh://host`) and left a lone backslash
+/// before the placeholder: invalid JSON (CodeRabbit on #1745). The URL
+/// pattern is therefore never run over encoded strings, here or in the sweep.
 fn redact_urls_in_json(serialized: String) -> String {
-    let Ok(strings) = regex::Regex::new(r#""(?:[^"\\]|\\.)*""#) else {
-        return serialized;
-    };
-    strings
-        .replace_all(&serialized, |caps: &regex::Captures<'_>| {
-            let literal = &caps[0];
-            match serde_json::from_str::<String>(literal) {
-                Ok(decoded) => {
-                    let redacted = redact_urls(decoded.clone());
-                    if redacted == decoded {
-                        literal.to_string()
-                    } else {
-                        serde_json::to_string(&redacted).unwrap_or_else(|_| literal.to_string())
-                    }
+    let mut out = String::with_capacity(serialized.len());
+    for (piece, literal) in json_text_pieces(&serialized) {
+        if !literal {
+            out.push_str(&redact_urls(piece.into_owned()));
+            continue;
+        }
+        match serde_json::from_str::<String>(&piece) {
+            Ok(decoded) => {
+                let redacted = redact_urls(decoded.clone());
+                if redacted == decoded {
+                    out.push_str(&piece);
+                } else {
+                    out.push_str(
+                        &serde_json::to_string(&redacted).unwrap_or_else(|_| piece.to_string()),
+                    );
                 }
-                Err(_) => literal.to_string(),
             }
+            Err(_) => out.push_str(&piece),
+        }
+    }
+    out
+}
+
+/// Whether a URL is left in the JSON text `serialized`, looked for where
+/// [`redact_urls_in_json`] redacts: in decoded strings and between them.
+fn url_in_json(serialized: &str) -> bool {
+    let Ok(re) = regex::Regex::new(BENCHMARK_URL_PATTERN) else {
+        return true;
+    };
+    json_text_pieces(serialized)
+        .into_iter()
+        .any(|(piece, literal)| match literal {
+            true => serde_json::from_str::<String>(&piece)
+                .map_or_else(|_| re.is_match(&piece), |decoded| re.is_match(&decoded)),
+            false => re.is_match(&piece),
         })
-        .into_owned()
 }
 
 /// Replacement pass: substitutes any PII match with a fixed placeholder so
@@ -1167,6 +1201,12 @@ pub fn benchmark_redact_text(text: &str) -> String {
 pub fn benchmark_sanitization_sweep(serialized: &str) -> Result<(), String> {
     if first_ipv6_span(serialized).is_some() {
         return Err("sanitization sweep matched IPv6 address".to_string());
+    }
+    // Any URL: a provider error quotes the request it failed on
+    // (`for url (https://host/path)`), which names the host of a
+    // self-hosted server and the remote path.
+    if url_in_json(serialized) {
+        return Err("sanitization sweep matched URL".to_string());
     }
     for (pat, _repl, label) in benchmark_pii_patterns() {
         let re = regex::Regex::new(pat)

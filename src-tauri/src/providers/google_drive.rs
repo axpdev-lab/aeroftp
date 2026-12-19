@@ -1327,11 +1327,11 @@ impl GoogleDriveProvider {
     /// The folder at `path` before a change to it, checked from the root
     /// down: every folder on the way, the last one included, must be by its
     /// own fresh metadata a live folder of that name inside the folder
-    /// checked before it. The ids come from the folder cache or a lookup by
-    /// name. A cached id that fails the check (a folder another client has
-    /// since moved, renamed or trashed, or one under a moved ancestor) is
-    /// dropped with everything cached under it, and the path is looked up
-    /// again once; a path that no longer holds such a chain of folders is
+    /// checked before it. The ids come from the folder cache or a lookup of
+    /// the name among the folders of that parent. A cached id that fails the
+    /// check (a folder another client has since moved, renamed or trashed,
+    /// or one under a moved ancestor) is dropped with everything cached
+    /// under it, and the path is looked up again once; a path that no longer holds such a chain of folders is
     /// `NotFound`, and nothing is changed. The id returned is the one
     /// checked and the one to change (CodeRabbit on #1745: checking only
     /// the last folder and its parent let a folder whose grandparent had
@@ -1344,8 +1344,8 @@ impl GoogleDriveProvider {
         for fresh in [false, true] {
             match self.verified_chain(&absolute).await {
                 Ok(Ok(id)) => return Ok(id),
-                Ok(Err(stale)) => self.forget_folder(&stale),
-                Err(ProviderError::InvalidPath(_)) if fresh => break,
+                Ok(Err(stale)) if !fresh => self.forget_folder(&stale),
+                Ok(Err(_)) | Err(ProviderError::NotFound(_)) => break,
                 Err(e) => return Err(e),
             }
         }
@@ -1364,7 +1364,26 @@ impl GoogleDriveProvider {
         for part in path.split('/').filter(|part| !part.is_empty()) {
             prefix.push('/');
             prefix.push_str(part);
-            let id = self.resolve_path(&prefix).await?;
+            // An id the cache has is checked below; one it lacks is looked up
+            // among the folders of the parent just checked, never by a name
+            // lookup a file of the name could answer first (CodeRabbit on
+            // #1745: a cold cache refused a folder a warm one removed).
+            let id = match self.folder_cache.get(&prefix) {
+                Some((cached, _)) => cached.clone(),
+                None => {
+                    let found = self
+                        .find_folder_by_name(part, &parent_id)
+                        .await?
+                        .ok_or_else(|| ProviderError::NotFound(prefix.clone()))?;
+                    self.trim_cache_if_needed();
+                    self.cache_access_counter += 1;
+                    self.folder_cache.insert(
+                        prefix.clone(),
+                        (found.id.clone(), self.cache_access_counter),
+                    );
+                    found.id
+                }
+            };
             if !self.folder_is(&id, part, &parent_id).await? {
                 return Ok(Err(prefix));
             }
@@ -2615,6 +2634,10 @@ impl StorageProvider for GoogleDriveProvider {
 
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
         self.purge_trashed(path, false, None).await
+    }
+
+    fn records_dir_identities(&self) -> bool {
+        true
     }
 
     /// The id of the live folder at each path, read before `rmdir` trashes
@@ -4515,7 +4538,15 @@ mod tests {
                         let parent = rest
                             .strip_prefix('\'')
                             .and_then(|r| r.split_once("' in parents"))
-                            .map(|(p, _)| p.to_string());
+                            .map(|(p, _)| p.to_string())
+                            // Drive takes the root's real id for its alias.
+                            .map(|p| {
+                                if p == "ROOT-ID" {
+                                    "root".to_string()
+                                } else {
+                                    p
+                                }
+                            });
                         Some((name.to_string(), parent))
                     });
                     let files: Vec<serde_json::Value> = match name {
@@ -5706,14 +5737,16 @@ mod tests {
         assert!(matches!(outcome, Ok(false)), "{outcome:?}");
         assert_eq!(changes.lock().unwrap().len(), 1);
 
+        // A cold cache finds the folder among the folders of its parent, a
+        // file of the name listed first notwithstanding, and removes the
+        // folder a warm cache removes (CodeRabbit on #1745).
         let (mut p, changes) =
             provider_on_drive(&[("N", "new", "root"), ("file:F", "x", "N"), ("D", "x", "N")]).await;
-        assert!(p.rmdir_recursive("/new/x").await.is_err());
-        assert!(
-            changes.lock().unwrap().is_empty(),
-            "{:?}",
-            changes.lock().unwrap()
-        );
+        p.rmdir_recursive("/new/x")
+            .await
+            .expect("cold-cache removal");
+        let seen = changes.lock().unwrap().clone();
+        assert!(seen.len() == 1 && seen[0].starts_with("D "), "{seen:?}");
     }
 
     /// The benchmark purges its own `aeroftp-bench` folder by path. If
