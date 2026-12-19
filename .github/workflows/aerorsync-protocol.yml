@@ -140,15 +140,15 @@ jobs:
       # `aerorsync` is a substring filter over the whole lib, which is the shape
       # that prints "test result: ok" and exits 0 when it matches nothing: rename
       # the module and this step passes having compiled the crate and run no
-      # test. 677 is what it executes today (692 selected, 15 of them ignored,
-      # measured on run 33436715702 and reproduced locally); a floor, because the
-      # module is meant to grow.
+      # test. 985 is what it executes today (1001 selected, 16 of them ignored,
+      # measured locally with this exact command on the B3a tree download); a
+      # floor, because the module is meant to grow.
       - name: Mock + unit test suite
         working-directory: src-tauri
         run: |
           set -o pipefail
           cargo test --features aerorsync --lib aerorsync | tee /tmp/aerorsync-unit.log
-          ../scripts/assert-tests-ran.sh /tmp/aerorsync-unit.log 677 \
+          ../scripts/assert-tests-ran.sh /tmp/aerorsync-unit.log 985 \
             "aerorsync mock + unit suite"
       - name: Default build regression (feature off)
         working-directory: src-tauri

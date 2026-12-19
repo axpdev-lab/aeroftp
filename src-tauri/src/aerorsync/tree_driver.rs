@@ -2877,17 +2877,22 @@ mod tests {
     #[cfg(ci_lane3)]
     struct ActAfterSignedRequest<T> {
         inner: T,
-        act: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        act: LiveAct,
         signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     #[cfg(ci_lane3)]
     const LIVE_SIGNED_REQUEST_BYTES: usize = 2048;
 
+    /// The one-shot action both lane 3 wrappers share: taken by the first
+    /// signed request, so it runs once.
+    #[cfg(ci_lane3)]
+    type LiveAct = std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
     #[cfg(ci_lane3)]
     struct ActAfterSignedRequestStream<S> {
         inner: S,
-        act: std::sync::Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+        act: LiveAct,
         signed: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 

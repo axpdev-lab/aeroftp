@@ -220,7 +220,14 @@ class DecoderTests(unittest.TestCase):
         stream += b"\x00"                                     # END_FLAG
         out, comp = d.Out(), {"is_zstd": None, "dctx": None, "comp_bytes": 0, "lit_bytes": 0}
         reader = d.Reader(stream)
-        d.decode_compressed_file_data(out, reader, out, comp)
+        # The grammar alone: without the optional zstandard module the
+        # decoder names no literal count, so the note is the same on every
+        # host. test_compressed_literals_are_counted covers the module.
+        saved, d._zstd = d._zstd, None
+        try:
+            d.decode_compressed_file_data(out, reader, out, comp)
+        finally:
+            d._zstd = saved
         text = "\n".join(out.lines)
         self.assertIn(f"DEFLATED_DATA len={len(payload)} (zstd, session CCtx)", text)
         self.assertIn("match token -1-rx_token=-6", text)
@@ -228,6 +235,27 @@ class DecoderTests(unittest.TestCase):
         self.assertIn("END_FLAG", text)
         self.assertEqual(reader.left(), 0)
         self.assertEqual(comp["comp_bytes"], len(payload))
+
+    def test_compressed_literals_are_counted(self):
+        # With the zstandard module the decoder inflates each DEFLATED_DATA
+        # payload and counts the literal bytes it carries.
+        sys.path.insert(0, str(HERE))
+        import decode_rsync_wire as d
+        if d._zstd is None:
+            self.skipTest("the zstandard module is not installed")
+        literal = b"literal bytes of one file"
+        payload = d._zstd.ZstdCompressor().compress(literal)
+        stream = bytes([0x40 | (len(payload) >> 8), len(payload) & 0xFF]) + payload + b"\x00"
+        out, comp = d.Out(), {"is_zstd": None, "dctx": None, "comp_bytes": 0, "lit_bytes": 0}
+        reader = d.Reader(stream)
+        d.decode_compressed_file_data(out, reader, out, comp)
+        text = "\n".join(out.lines)
+        self.assertIn(
+            f"DEFLATED_DATA len={len(payload)} (zstd, session CCtx, {len(literal)} literal bytes out)",
+            text,
+        )
+        self.assertEqual(comp["lit_bytes"], len(literal))
+        self.assertEqual(reader.left(), 0)
 
     def test_every_frozen_campaign_capture_decodes(self):
         runs = sorted(p for p in (FROZEN / "b0c0").iterdir() if p.is_dir())

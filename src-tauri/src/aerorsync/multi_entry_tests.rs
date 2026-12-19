@@ -4589,8 +4589,9 @@ mod b3_2_reactive {
         // (b) total NDX_DONE = S+5, and the placement rules.
         assert_eq!(our_dones, gen_dones, "total NDX_DONE must be S+5");
         check_done_placement(&events_out, &lists);
-        // p10-dl point (d): the xattrs on disk.
-        if run == "p10-dl" {
+        // p10-dl point (d): the xattrs on disk. Only a Unix receiver
+        // writes them: elsewhere xattr_fs applies none and reads none.
+        if run == "p10-dl" && cfg!(unix) {
             check_p10_xattrs(dest.path());
         }
         let mut served = std::collections::BTreeMap::new();
