@@ -194,7 +194,10 @@ has its own two-minute bound) and exits with 8.
 On providers whose delete is a soft delete, the run folder is also purged from
 the trash where the provider allows it. pCloud does not allow it through an
 OAuth login, OneDrive Personal does not expose its recycle bin through
-Microsoft Graph, and Koofr is not supported yet; in those cases the report
+Microsoft Graph, Koofr is not supported yet, and on Google Drive the run
+folder stays in the trash because Drive's delete takes no precondition, so a
+folder another client restored in the meantime would be deleted with
+everything in it; in those cases the report
 carries a note (not an error) saying that the folder was deleted and stays in
 the provider's trash, and where to empty it. Dropbox purges only with the
 `files.permanent_delete` permission granted at authorization; without it the
@@ -491,9 +494,7 @@ made by it: the run writes nothing there and removes nothing, and you should
 leave it alone. A run folder the benchmark could not identify (its identity
 could not be read, or another client put a folder at its path during the run)
 and a folder that was at the run folder's path again after a stop are also left
-alone and named rather than removed by path. The one exception is an empty
-folder back at that path on FTP, FTPS or SFTP, whose server itself refuses to
-remove a folder that holds anything: it is removed. File names such as `payload-*` or
+alone and named rather than removed by path, also when it is empty. File names such as `payload-*` or
 `manyfiles/` do not prove who made a folder or what is in it: remove such a
 folder only if you can confirm by other means (the provider's activity log, or
 knowing that nothing else writes there) that this run created it and

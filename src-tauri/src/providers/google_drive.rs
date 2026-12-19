@@ -101,6 +101,9 @@ fn runner_part_size(total_size: u64) -> u64 {
 
 const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
+/// Why a folder the benchmark removed on Drive stays in the trash.
+const DRIVE_FOLDER_KEPT_IN_TRASH: &str = "Google Drive offers no conditional delete, so AeroFTP does not delete a folder from its trash: one another client restored in the meantime would go with everything in it. Empty the trash from Google Drive to free the space";
+
 /// A Google Docs, Sheets or Slides file (or another Workspace type).
 fn is_workspace_file(file: &DriveFile) -> bool {
     file.mime_type.starts_with("application/vnd.google-apps.")
@@ -1277,13 +1280,11 @@ impl GoogleDriveProvider {
     /// it). The folder matters: the search went by name alone, so with
     /// `/old/a.txt` and `/new/a.txt` both in the trash a purge of
     /// `/new/a.txt` could delete `/old/a.txt` for good (the crypt overlay
-    /// gives the same names in many folders). With `folders_only`, only
-    /// trashed folders count: a file of the name is never a match.
+    /// gives the same names in many folders).
     async fn find_trashed_in(
         &mut self,
         name: &str,
         parent_id: &str,
-        folders_only: bool,
     ) -> Result<Vec<String>, ProviderError> {
         // Escape single quotes per Drive query syntax (\').
         let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
@@ -1330,7 +1331,6 @@ impl GoogleDriveProvider {
                 list.files
                     .into_iter()
                     .filter(|f| f.name == name)
-                    .filter(|f| !folders_only || f.mime_type == DRIVE_FOLDER_MIME)
                     .map(|f| f.id),
             );
             match list.next_page_token {
@@ -1546,14 +1546,8 @@ impl GoogleDriveProvider {
         );
     }
 
-    /// The purge of [`StorageProvider::delete_permanent`], of a folder only
-    /// when `folders_only`, and of the item `identity` only when one is given.
-    async fn purge_trashed(
-        &mut self,
-        path: &str,
-        folders_only: bool,
-        identity: Option<&str>,
-    ) -> Result<bool, ProviderError> {
+    /// The purge of [`StorageProvider::delete_permanent`].
+    async fn purge_trashed(&mut self, path: &str) -> Result<bool, ProviderError> {
         // After `delete()` the item lives in trash with no usable path; look
         // it up by its name in the trash, among the items of its folder,
         // and call `permanent_delete` by file id. If nothing matches the path
@@ -1576,58 +1570,12 @@ impl GoogleDriveProvider {
             Err(ProviderError::NotFound(_)) => return Ok(false),
             Err(e) => return Err(e),
         };
-        let matches = self
-            .find_trashed_in(basename, &parent_id, folders_only)
-            .await?;
-        let target = match identity {
-            Some(identity) if matches.iter().any(|id| id == identity) => identity.to_string(),
-            Some(_) => return Ok(false),
-            None => match super::the_one_trashed_item(path, matches)? {
-                Some(id) => id,
-                None => return Ok(false),
-            },
-        };
-        if folders_only && !self.still_in_trash(&target).await? {
+        let matches = self.find_trashed_in(basename, &parent_id).await?;
+        let Some(target) = super::the_one_trashed_item(path, matches)? else {
             return Ok(false);
-        }
+        };
         self.permanent_delete(&target).await?;
         Ok(true)
-    }
-
-    /// Whether the item `id` is, by its own fresh metadata, still in the
-    /// trash, read just before a folder is purged: the trash search can
-    /// predate a restore by another client, and Drive's delete takes a live
-    /// folder with all its content just as well. A restored folder, or one
-    /// no longer there, is `false` and is not purged; a read that did not
-    /// answer is an error, and nothing is purged either (CodeRabbit on
-    /// #1745). Drive offers no conditional delete, so one request round
-    /// trip remains between this read and the delete, in which a restore is
-    /// still taken along.
-    async fn still_in_trash(&mut self, id: &str) -> Result<bool, ProviderError> {
-        let url = format!("{}/files/{}?fields=id,trashed", self.drive_api(), id);
-        let response = self
-            .client
-            .get(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
-            .send()
-            .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
-        }
-        if !response.status().is_success() {
-            return Err(drive_error_from_response(response, "Trash check failed:").await);
-        }
-        #[derive(Deserialize)]
-        struct Trashed {
-            #[serde(default)]
-            trashed: bool,
-        }
-        let item: Trashed = response
-            .json()
-            .await
-            .map_http_err(|e| ProviderError::ParseError(e.to_string()))?;
-        Ok(item.trashed)
     }
 
     /// Permanently delete a file by file ID (bypasses trash)
@@ -2715,19 +2663,16 @@ impl StorageProvider for GoogleDriveProvider {
                     .and_then(|id| id.as_str())
                     .map(str::to_string)
             });
-        // The id is also the one later requests resolve the path to, so an
-        // upload into the folder or its removal goes to the folder made, not
-        // to another of the name another client adds (CodeRabbit on #1745).
+        // The id is not yet the one later requests resolve the path to: the
+        // folder may be moved before it is used, and a write for the path
+        // would then follow it. Its identity check (`created_folder_at`)
+        // caches it once its own metadata shows it at the path, so an upload
+        // into the folder or its removal goes to the folder made, not to
+        // another of the name another client adds (CodeRabbit and Onda on
+        // #1745).
         self.forget_folder(&absolute);
-        match created {
-            Some(id) => {
-                self.cache_folder(&absolute, &id);
-                self.created_folder_ids.insert(absolute, id);
-            }
-            None => {
-                self.created_folder_ids.insert(absolute, String::new());
-            }
-        }
+        self.created_folder_ids
+            .insert(absolute, created.unwrap_or_default());
 
         info!("Created folder: {}", path);
         Ok(())
@@ -2789,7 +2734,7 @@ impl StorageProvider for GoogleDriveProvider {
     }
 
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
-        self.purge_trashed(path, false, None).await
+        self.purge_trashed(path).await
     }
 
     fn records_dir_identities(&self) -> bool {
@@ -2809,18 +2754,18 @@ impl StorageProvider for GoogleDriveProvider {
         identities
     }
 
-    /// Only a trashed folder of that name in that parent is purged, never a
-    /// file of the name; with the `identity` read before `rmdir`, only that
-    /// folder, so an older trashed folder of the name stays even when the
-    /// one removed was restored by another client in between. A folder the
-    /// trash search found but that was restored before the delete is not
-    /// purged either (see `still_in_trash`).
+    /// A removed folder stays in the trash: Drive's delete takes no
+    /// precondition, so a folder another client restored between any check
+    /// and the delete would be deleted live, with everything in it
+    /// (CodeRabbit and Onda on #1745). The benchmark says where it is.
     async fn delete_permanent_dir_with_identity(
         &mut self,
-        path: &str,
-        identity: Option<&str>,
+        _path: &str,
+        _identity: Option<&str>,
     ) -> Result<bool, ProviderError> {
-        self.purge_trashed(path, true, identity).await
+        Err(ProviderError::NotSupported(
+            DRIVE_FOLDER_KEPT_IN_TRASH.to_string(),
+        ))
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -5575,12 +5520,12 @@ mod tests {
 
     /// CodeRabbit CLI on #1745: Drive keeps a file and a folder of one name
     /// side by side, and `rmdir` trashed by name, so it could trash the file
-    /// beside the empty folder it had checked. It trashes the folder, the
-    /// folder's id is the identity captured before, and the purge with that
-    /// identity takes that folder only: never an older trashed folder of the
-    /// name, and nothing when that folder is not in the trash.
+    /// beside the empty folder it had checked. It trashes the folder, and
+    /// the folder's id is the identity captured before. The folder purge
+    /// deletes nothing from the trash, with or without that folder there:
+    /// Drive's delete takes no precondition (Onda on #1745).
     #[tokio::test]
-    async fn a_folder_removal_trashes_and_purges_that_folder_only() {
+    async fn a_folder_removal_trashes_that_folder_only_and_never_purges_it() {
         // The file comes first in a name search; the folder's path is known
         // from the cache, as for a folder this session made.
         let (mut p, changes) =
@@ -5603,29 +5548,28 @@ mod tests {
             "{seen:?}"
         );
 
-        let (mut p, changes) = provider_on_drive(&[
-            ("N", "new", "root"),
-            ("OLD", "x", "trash:N"),
-            ("D", "x", "trash:N"),
-        ])
-        .await;
-        let outcome = p
-            .delete_permanent_dir_with_identity("/new/x", Some("D"))
-            .await;
-        assert!(matches!(outcome, Ok(true)), "{outcome:?}");
-        assert_eq!(*changes.lock().unwrap(), ["DELETE D"]);
-
-        let (mut p, changes) =
-            provider_on_drive(&[("N", "new", "root"), ("OLD", "x", "trash:N")]).await;
-        let outcome = p
-            .delete_permanent_dir_with_identity("/new/x", Some("D"))
-            .await;
-        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
-        assert!(
-            changes.lock().unwrap().is_empty(),
-            "{:?}",
-            changes.lock().unwrap()
-        );
+        for trash in [
+            &[
+                ("N", "new", "root"),
+                ("OLD", "x", "trash:N"),
+                ("D", "x", "trash:N"),
+            ][..],
+            &[("N", "new", "root"), ("OLD", "x", "trash:N")][..],
+        ] {
+            let (mut p, changes) = provider_on_drive(trash).await;
+            let outcome = p
+                .delete_permanent_dir_with_identity("/new/x", Some("D"))
+                .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::NotSupported(_))),
+                "{outcome:?}"
+            );
+            assert!(
+                changes.lock().unwrap().is_empty(),
+                "{:?}",
+                changes.lock().unwrap()
+            );
+        }
     }
 
     /// CodeRabbit on #1745: with two folders of one name, the empty one `D`
@@ -5663,9 +5607,10 @@ mod tests {
     }
 
     /// Onda on #1745: the identity of a folder this session made is the id
-    /// its create answered with, checked by its own metadata. Once that
-    /// folder is not at the path, the identity is none, also when another
-    /// folder of the name is there now; it is never looked up by name.
+    /// its create answered with, checked by its own metadata, and the path
+    /// resolves to it only after that check. Once that folder is not at the
+    /// path, the identity is none, also when another folder of the name is
+    /// there now; it is never looked up by name.
     #[tokio::test]
     async fn the_identity_of_a_created_folder_is_the_id_the_create_returned() {
         let (mut p, changes) = provider_on_drive(&[("N", "new", "root")]).await;
@@ -5675,6 +5620,12 @@ mod tests {
         assert_eq!(
             p.created_folder_ids.get("/new/x").map(String::as_str),
             Some("CREATED")
+        );
+        // Kept apart from the path cache until its metadata is checked.
+        assert!(
+            !p.folder_cache.contains_key("/new/x"),
+            "{:?}",
+            p.folder_cache
         );
         assert!(changes
             .lock()
@@ -5933,13 +5884,13 @@ mod tests {
 
     /// CodeRabbit on #1745: the recursive removal of the run's folder trashes
     /// that folder by the id checked and captured, never a live file of its
-    /// name, and the purge with that identity takes that folder only: a
-    /// live file and an older trashed folder of the name stay. With nothing
+    /// name, and the folder purge deletes nothing: a live file and an older
+    /// trashed folder of the name stay. With nothing
     /// cached and a file of the name first in a name search, the lookup
     /// among the folders of the parent still finds the folder, and that
     /// folder is the one trashed.
     #[tokio::test]
-    async fn a_recursive_removal_trashes_and_purges_the_checked_folder_only() {
+    async fn a_recursive_removal_trashes_the_checked_folder_only() {
         let (mut p, changes) = provider_on_drive(&[
             ("N", "new", "root"),
             ("file:F", "x", "N"),
@@ -5962,12 +5913,14 @@ mod tests {
             let seen = changes.lock().unwrap().clone();
             assert!(seen.len() == 1 && seen[0].starts_with("D "), "{seen:?}");
         }
-        // The double's tree does not move D to the trash, so the trash holds
-        // only OLD: the purge with D's identity takes nothing.
+        // The folder stays in the trash: the purge sends nothing.
         let outcome = p
             .delete_permanent_dir_with_identity("/new/x", Some("D"))
             .await;
-        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(ProviderError::NotSupported(_))),
+            "{outcome:?}"
+        );
         assert_eq!(changes.lock().unwrap().len(), 1);
 
         // A cold cache finds the folder among the folders of its parent, a
@@ -6111,36 +6064,33 @@ mod tests {
         assert_eq!(lookups.load(Ordering::SeqCst), before + 1);
     }
 
-    /// CodeRabbit on #1745: Drive's delete has no precondition, so a folder
-    /// the trash search found and another client restored before the
-    /// delete was purged live, with its content. Its own metadata is read
-    /// just before: a restored folder is not purged, with or without an
-    /// identity, and one still in the trash is.
+    /// CodeRabbit and Onda on #1745: Drive's delete has no precondition, so
+    /// a folder the trash search found and another client restored before
+    /// the delete would be deleted live, with its content, and a re-read
+    /// just before only narrows that window. No folder is deleted from the
+    /// trash, restored or still there, with or without an identity: it
+    /// stays, and the reason is given.
     #[tokio::test]
-    async fn a_folder_restored_before_the_purge_is_not_deleted() {
+    async fn a_folder_is_never_deleted_from_the_trash() {
         for identity in [Some("D"), None] {
-            // The trash search still lists `D`; its own metadata shows it
-            // live in `N` again.
-            let (mut p, changes) =
-                provider_on_drive(&[("N", "new", "root"), ("D", "x", "N"), ("D", "x", "trash:N")])
+            for tree in [
+                &[("N", "new", "root"), ("D", "x", "N"), ("D", "x", "trash:N")][..],
+                &[("N", "new", "root"), ("D", "x", "trash:N")][..],
+            ] {
+                let (mut p, changes) = provider_on_drive(tree).await;
+                let outcome = p
+                    .delete_permanent_dir_with_identity("/new/x", identity)
                     .await;
-            let outcome = p
-                .delete_permanent_dir_with_identity("/new/x", identity)
-                .await;
-            assert!(matches!(outcome, Ok(false)), "{identity:?} {outcome:?}");
-            assert!(
-                changes.lock().unwrap().is_empty(),
-                "{identity:?} {:?}",
-                changes.lock().unwrap()
-            );
-
-            let (mut p, changes) =
-                provider_on_drive(&[("N", "new", "root"), ("D", "x", "trash:N")]).await;
-            let outcome = p
-                .delete_permanent_dir_with_identity("/new/x", identity)
-                .await;
-            assert!(matches!(outcome, Ok(true)), "{identity:?} {outcome:?}");
-            assert_eq!(*changes.lock().unwrap(), ["DELETE D"]);
+                assert!(
+                    matches!(&outcome, Err(ProviderError::NotSupported(why)) if why.contains("Empty the trash from Google Drive")),
+                    "{identity:?} {outcome:?}"
+                );
+                assert!(
+                    changes.lock().unwrap().is_empty(),
+                    "{identity:?} {:?}",
+                    changes.lock().unwrap()
+                );
+            }
         }
     }
 
@@ -6185,41 +6135,40 @@ mod tests {
         );
     }
 
-    /// The benchmark purges its own `aeroftp-bench` folder by path. If
+    /// The benchmark purged its own `aeroftp-bench` folder by path. If
     /// another client restores that folder after the delete, the trash may
     /// still hold an older FILE of the name in the same parent, and the
-    /// search by name and parent took it for good. A folder purge takes only
-    /// a trashed folder: the file stays, and with a trashed folder of the
-    /// name beside it, only that folder goes.
+    /// search by name and parent took it for good. A folder purge takes
+    /// nothing at all: the file stays, and so does a trashed folder of the
+    /// name.
     #[tokio::test]
     async fn a_folder_purge_never_takes_a_trashed_file_of_its_name() {
-        let (mut p, changes) = provider_on_drive(&[
-            ("N", "new", "root"),
-            ("B", "aeroftp-bench", "N"),
-            ("file:T", "aeroftp-bench", "trash:N"),
-        ])
-        .await;
-        let outcome = p
-            .delete_permanent_dir_with_identity("/new/aeroftp-bench", None)
-            .await;
-        assert!(matches!(outcome, Ok(false)), "{outcome:?}");
-        assert!(
-            changes.lock().unwrap().is_empty(),
-            "{:?}",
-            changes.lock().unwrap()
-        );
-
-        let (mut p, changes) = provider_on_drive(&[
-            ("N", "new", "root"),
-            ("file:T", "aeroftp-bench", "trash:N"),
-            ("TB", "aeroftp-bench", "trash:N"),
-        ])
-        .await;
-        let outcome = p
-            .delete_permanent_dir_with_identity("/new/aeroftp-bench", None)
-            .await;
-        assert!(matches!(outcome, Ok(true)), "{outcome:?}");
-        assert_eq!(*changes.lock().unwrap(), ["DELETE TB"]);
+        for tree in [
+            &[
+                ("N", "new", "root"),
+                ("B", "aeroftp-bench", "N"),
+                ("file:T", "aeroftp-bench", "trash:N"),
+            ][..],
+            &[
+                ("N", "new", "root"),
+                ("file:T", "aeroftp-bench", "trash:N"),
+                ("TB", "aeroftp-bench", "trash:N"),
+            ][..],
+        ] {
+            let (mut p, changes) = provider_on_drive(tree).await;
+            let outcome = p
+                .delete_permanent_dir_with_identity("/new/aeroftp-bench", None)
+                .await;
+            assert!(
+                matches!(outcome, Err(ProviderError::NotSupported(_))),
+                "{outcome:?}"
+            );
+            assert!(
+                changes.lock().unwrap().is_empty(),
+                "{:?}",
+                changes.lock().unwrap()
+            );
+        }
     }
 
     /// Drive keeps two trashed `a.txt` of one folder side by side, and the

@@ -1274,6 +1274,9 @@ const WEBDAV_LIST_MAX_SESSIONS: u16 = 8;
 /// the file browser; past this budget the refusal is returned at once.
 const LIST_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Why a folder of known identity is not removed over WebDAV.
+const WEBDAV_FOLDER_DELETE_UNCONDITIONAL: &str = "a WebDAV server takes no precondition on a folder's DELETE, so AeroFTP cannot remove it only while it is still the folder the benchmark made; remove it yourself once you have checked that it holds only the benchmark's files";
+
 /// The `oc:fileid` an `OC-FileId` header names: Nextcloud sends the id padded
 /// to eight digits and followed by the instance id (`00000123oc1a2b3c`), and
 /// `oc:fileid` is the number alone (`123`).
@@ -7431,7 +7434,13 @@ impl StorageProvider for WebDavProvider {
 
         let key = self.created_dir_key(path);
         self.created_dir_ids.remove(&key);
-        if response.status() == StatusCode::CREATED && self.is_nextcloud() {
+        // Every answer taken as success below: a folder made without an id
+        // in the answer has none, whatever the success status.
+        let made = matches!(
+            response.status(),
+            StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT
+        );
+        if made && self.is_nextcloud() {
             let id = response
                 .headers()
                 .get("OC-FileId")
@@ -7498,6 +7507,31 @@ impl StorageProvider for WebDavProvider {
         // WebDAV DELETE automatically deletes recursively. Trailing-slash
         // form for the same reason as `rmdir`.
         self.delete(&Self::collection_path(path)).await
+    }
+
+    /// Refused with an identity: a WebDAV DELETE of a collection takes no
+    /// precondition that names it (Sabre, under Nextcloud, compares
+    /// `If-Match` only with a file's ETag, `lib/DAV/Server.php`), so a
+    /// folder another client put at the path after the identity was read
+    /// would be deleted with everything in it (CodeRabbit and Onda on
+    /// #1745). The folder stays and the caller says so. Without an
+    /// identity, the plain removal.
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        if identity.is_some() {
+            return Err(ProviderError::NotSupported(
+                WEBDAV_FOLDER_DELETE_UNCONDITIONAL.to_string(),
+            ));
+        }
+        if recursive {
+            self.rmdir_recursive(path).await
+        } else {
+            self.rmdir(path).await
+        }
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -12571,7 +12605,7 @@ exit 1
     /// file id its MKCOL answer named. A folder another client put at the
     /// path after the MKCOL has another id, and the capture finds none of
     /// ours there; the run's own is found by its id. A MKCOL answer without
-    /// an id leaves the folder with none.
+    /// an id (201, 200 or 204) leaves the folder with none.
     #[tokio::test]
     async fn a_created_folder_is_identified_by_the_file_id_its_mkcol_returned() {
         use crate::providers::StorageProvider;
@@ -12586,7 +12620,14 @@ exit 1
                 async move {
                     match req.method().as_str() {
                         "MKCOL" if req.uri().path().contains("bare") => {
-                            axum::http::StatusCode::CREATED.into_response()
+                            let path = req.uri().path();
+                            if path.contains("bare200") {
+                                axum::http::StatusCode::OK.into_response()
+                            } else if path.contains("bare204") {
+                                axum::http::StatusCode::NO_CONTENT.into_response()
+                            } else {
+                                axum::http::StatusCode::CREATED.into_response()
+                            }
                         }
                         "MKCOL" => (
                             axum::http::StatusCode::CREATED,
@@ -12605,10 +12646,12 @@ exit 1
                                 )
                             };
                             let body = format!(
-                                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">{}{}{}</d:multistatus>"#,
+                                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">{}{}{}{}{}</d:multistatus>"#,
                                 row(&parent, 10),
                                 row(&format!("{parent}run/"), id),
-                                row(&format!("{parent}bare/"), 90)
+                                row(&format!("{parent}bare/"), 90),
+                                row(&format!("{parent}bare200/"), 91),
+                                row(&format!("{parent}bare204/"), 92)
                             );
                             (axum::http::StatusCode::MULTI_STATUS, body).into_response()
                         }
@@ -12633,13 +12676,62 @@ exit 1
         listed.store(78, Ordering::SeqCst);
         let replaced = provider.capture_dir_trash_identities(&paths).await;
         assert!(matches!(&replaced[..], [Ok(None)]), "{replaced:?}");
-        // An answer that named no id leaves the folder without one: the id
-        // listed at its path could be another folder's.
-        provider.mkdir("/bench/bare").await.expect("mkdir");
-        let bare = provider
-            .capture_dir_trash_identities(&["/bench/bare".to_string()])
-            .await;
-        assert!(matches!(&bare[..], [Ok(None)]), "{bare:?}");
+        // An answer that named no id leaves the folder without one, with any
+        // success status: the id listed at its path could be another
+        // folder's.
+        for folder in ["/bench/bare", "/bench/bare200", "/bench/bare204"] {
+            provider.mkdir(folder).await.expect("mkdir");
+            let bare = provider
+                .capture_dir_trash_identities(&[folder.to_string()])
+                .await;
+            assert!(matches!(&bare[..], [Ok(None)]), "{folder}: {bare:?}");
+        }
+        server.abort();
+    }
+
+    /// Onda on #1745: a WebDAV folder DELETE takes no precondition, so a
+    /// removal bound to an identity is refused before any request; without
+    /// an identity the plain DELETE goes out.
+    #[tokio::test]
+    async fn a_folder_removal_bound_to_an_identity_sends_no_delete() {
+        use crate::providers::StorageProvider;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&deletes);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if req.method().as_str() == "DELETE" {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    }
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = nextcloud_provider(&base).await;
+        for recursive in [true, false] {
+            let refused = provider
+                .rmdir_with_identity("/bench/run", recursive, Some("77"))
+                .await;
+            assert!(
+                matches!(refused, Err(ProviderError::NotSupported(_))),
+                "{recursive}: {refused:?}"
+            );
+        }
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        provider
+            .rmdir_with_identity("/bench/run", true, None)
+            .await
+            .expect("plain removal");
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
         server.abort();
     }
 

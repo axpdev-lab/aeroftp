@@ -505,15 +505,25 @@ pub async fn run(
         // The run's own folder is refused when a folder is already at its
         // unique path, also where the provider answers a mkdir of an
         // existing folder with success (Azure Blob, S3, CodeRabbit on #1745).
-        // Only a confirmed presence refuses it; a check that fails leaves the
-        // answer to the mkdir, as before.
-        let already_there = flat
-            && until_stopped(&stop, folder_already_at(&mut provider, &bench_base))
-                .await
-                .unwrap_or(false);
+        // Only a confirmed presence refuses it. A check that failed on the
+        // connection, a provider timeout or a changed destination stops the
+        // setup before any mkdir; another failed check leaves the answer to
+        // the mkdir, as before.
+        let already_there = if flat {
+            match until_stopped(&stop, folder_already_at(&mut provider, &bench_base)).await {
+                Some(Ok(found)) => found,
+                Some(Err((at, e))) => {
+                    setup_failure = Some((at, e, false));
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
         if already_there {
             work_collision = true;
-        } else {
+        } else if setup_failure.is_none() {
             let sent = !stop.is_cancelled();
             match until_stopped(&stop, provider.mkdir(&bench_base)).await {
                 None => {
@@ -657,7 +667,9 @@ pub async fn run(
         if work_created {
             Some(Ok(()))
         } else {
-            work_refusal.take().map(|e| Err((bench_base.clone(), e)))
+            work_refusal
+                .take()
+                .map(|e| Err((bench_base.clone(), e, true)))
         }
     } else {
         let mut pending = None;
@@ -683,7 +695,7 @@ pub async fn run(
         // a prefix or in the shared FTP/SFTP base: it is not this run's, so
         // nothing is written to it, and nothing is removed or purged (Onda on
         // #1745). The base and any folder this run made stay: they hold it.
-        Some(Err((_, ProviderError::AlreadyExists(_)))) => {
+        Some(Err((_, ProviderError::AlreadyExists(_), _))) => {
             stopper.abort();
             let mut message = format!(
                 "the benchmark folder {test_root} already existed on the server, so this run neither used nor removed it; run the benchmark again"
@@ -698,7 +710,7 @@ pub async fn run(
         // A connection failure, a provider timeout or a changed destination,
         // unlike the benchmark's own timeout below: no removal is sent on
         // this session, the folders that may exist are named.
-        Some(Err((failed, e))) if benchmark_transport_error(&e) => {
+        Some(Err((failed, e, sent_mkdir))) if benchmark_transport_error(&e) => {
             stopper.abort();
             let mut may_remain = created_by_run.clone();
             // Without a prefix the base is the run's own folder; with one,
@@ -706,7 +718,8 @@ pub async fn run(
             if opts.test_root_prefix.is_none() && !may_remain.contains(&bench_base) {
                 may_remain.push(bench_base.clone());
             }
-            if failed == test_root && !may_remain.contains(&failed) {
+            // Only a mkdir sent can have made the run folder, not its check.
+            if sent_mkdir && failed == test_root && !may_remain.contains(&failed) {
                 may_remain.push(failed.clone());
             }
             let _ = bounded(provider.disconnect()).await;
@@ -745,7 +758,7 @@ pub async fn run(
             let _ = bounded(provider.disconnect()).await;
             return Err(message);
         }
-        Some(Err((_, e))) => {
+        Some(Err((_, e, _))) => {
             stopper.abort();
             // The folders this run made before the refusal go too (#368,
             // FileLu left one).
@@ -1246,6 +1259,13 @@ pub async fn run(
         .await
         {
             Some(Ok(())) => true,
+            // A backend that cannot bind the removal to the folder the run
+            // made (a WebDAV folder DELETE takes no precondition) leaves it
+            // by design: a note, not a failed cleanup.
+            Some(Err(ProviderError::NotSupported(why))) => {
+                trash_notes.push(format!("{test_root} was left in place: {why}"));
+                false
+            }
             Some(Err(e)) => {
                 errors.push(format!(
                     "cleanup of {} returned error (manual review may be needed): {}",
@@ -1284,46 +1304,20 @@ pub async fn run(
             // the run's: a recursive removal by path would take them (Onda
             // on #1745, `theirs.bin`). Where the run removed its own folder
             // by its identity, the new one is not known to be the run's at
-            // all and stays, named. Otherwise only an empty folder on a
-            // server that refuses to remove a folder holding anything (FTP,
-            // FTPS, SFTP) is removed, with the run's empty-folder removal;
-            // any other stays, named.
+            // all and stays, named. Otherwise it stays too, named, empty or
+            // not: an empty folder at the path does not prove who made it,
+            // so no server gets a removal of it (Onda on #1745).
             Some(Ok(true)) if removed_by_identity => errors.push(format!(
                 "after the stop a folder was at {} again; the run removed its own folder by its identity, so this one is not known to be the run's and was left alone: remove it only if it holds nothing but the benchmark's files",
                 test_root
             )),
             Some(Ok(true)) => match bounded(provider.list(&test_root)).await {
-                // An empty listing does not say who made the folder, and a
-                // removal that lists before it deletes could take a file
-                // written after that listing (CodeRabbit on #1745): only a
-                // server that itself refuses to remove a folder holding
-                // anything gets the removal; elsewhere the folder stays,
-                // named.
-                Some(Ok(entries))
-                    if entries.is_empty() && !provider.rmdir_is_final_and_empty_only() =>
-                {
-                    errors.push(format!(
-                        "after the stop an empty folder was at {} again; the benchmark cannot tell it to be the run's or confirm that this provider removes a folder only while it is empty, so it was left alone: remove it if you do not need it",
-                        test_root
-                    ))
-                }
-                Some(Ok(entries)) if entries.is_empty() => {
-                    if !remove_empty_folder(
-                        &mut provider,
-                        &test_root,
-                        false,
-                        &mut errors,
-                        &mut trash_notes,
-                        observer,
-                    )
-                    .await
-                    {
-                        errors.push(format!(
-                            "cleanup of {} after the stop: it came back and could not be removed again (manual review may be needed)",
-                            test_root
-                        ));
-                    }
-                }
+                // An empty listing does not say who made the folder
+                // (CodeRabbit and Onda on #1745): it stays, named.
+                Some(Ok(entries)) if entries.is_empty() => errors.push(format!(
+                    "after the stop an empty folder was at {} again; the benchmark cannot tell it to be the run's, so it was left alone: remove it if you do not need it",
+                    test_root
+                )),
                 Some(Ok(_)) => errors.push(format!(
                     "after the stop a folder was at {} again and it holds files the run cannot tell to be its own, so it was left alone: remove it only if it holds nothing but the benchmark's files",
                     test_root
@@ -2017,17 +2011,28 @@ fn start_folders_left_note(created: &[String]) -> String {
 /// or from what it holds. Only a confirmed presence counts; a check that
 /// fails is no answer. A folder made between this check and the mkdir is
 /// not seen: the path holds the run's random report id, so only a client
-/// that knows that id could make it.
-async fn folder_already_at(provider: &mut Box<dyn StorageProvider>, path: &str) -> bool {
-    if matches!(provider.exists(path).await, Ok(true)) {
-        return true;
+/// that knows that id could make it. A check that failed on the connection,
+/// a provider timeout or a changed destination is returned with the path it
+/// asked about: nothing says where a mkdir would land then.
+async fn folder_already_at(
+    provider: &mut Box<dyn StorageProvider>,
+    path: &str,
+) -> Result<bool, (String, ProviderError)> {
+    match provider.exists(path).await {
+        Ok(true) => return Ok(true),
+        Err(e) if benchmark_transport_error(&e) => return Err((path.to_string(), e)),
+        _ => {}
     }
     let (parent, name) = match path.rsplit_once('/') {
         Some(("", name)) => ("/", name),
         Some(split) => split,
         None => (".", path),
     };
-    matches!(provider.list(parent).await, Ok(entries) if entries.iter().any(|e| e.name == name))
+    match provider.list(parent).await {
+        Ok(entries) => Ok(entries.iter().any(|e| e.name == name)),
+        Err(e) if benchmark_transport_error(&e) => Err((parent.to_string(), e)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Create the run's base folder, unless it is the root, then `test_root` in
@@ -2037,14 +2042,15 @@ async fn folder_already_at(provider: &mut Box<dyn StorageProvider>, path: &str) 
 /// a mkdir of an existing folder with success (Azure Blob). `pending` holds
 /// the path of the mkdir sent and not yet answered, so a stop that cuts it
 /// off can name it (`base_owned`: the base is the run's own, not a prefix
-/// the user configured).
+/// the user configured). An error names the path it is about and whether a
+/// mkdir of that path was sent, which alone can have made it.
 async fn mkdir_scratch(
     provider: &mut Box<dyn StorageProvider>,
     bench_base: &str,
     test_root: &str,
     base_owned: bool,
     pending: &mut Option<String>,
-) -> Result<(), (String, ProviderError)> {
+) -> Result<(), (String, ProviderError, bool)> {
     // A refused base is answered by the run folder's own mkdir; a transport
     // error is not, and stops here with the path it failed on.
     if bench_base != "/" {
@@ -2055,22 +2061,28 @@ async fn mkdir_scratch(
         *pending = None;
         if let Err(e) = made {
             if benchmark_transport_error(&e) {
-                return Err((bench_base.to_string(), e));
+                return Err((bench_base.to_string(), e, true));
             }
         }
     }
-    // Only a confirmed presence refuses it; a check that fails leaves the
-    // answer to the mkdir.
-    if folder_already_at(provider, test_root).await {
-        return Err((
-            test_root.to_string(),
-            ProviderError::AlreadyExists(test_root.to_string()),
-        ));
+    // Only a confirmed presence refuses it; a check that failed on the
+    // connection stops here, before the mkdir, and any other failed check
+    // leaves the answer to the mkdir.
+    match folder_already_at(provider, test_root).await {
+        Ok(true) => {
+            return Err((
+                test_root.to_string(),
+                ProviderError::AlreadyExists(test_root.to_string()),
+                false,
+            ))
+        }
+        Err((at, e)) => return Err((at, e, false)),
+        Ok(false) => {}
     }
     *pending = Some(test_root.to_string());
     let made = provider.mkdir(test_root).await;
     *pending = None;
-    made.map_err(|e| (test_root.to_string(), e))
+    made.map_err(|e| (test_root.to_string(), e, true))
 }
 
 /// The error for a setup stopped by a connection failure, a provider timeout

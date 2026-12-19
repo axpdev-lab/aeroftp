@@ -669,7 +669,8 @@ mod engine_runs {
         refuse_uploads: bool,
         /// Every download waits forever, as from an unreachable server.
         hang_downloads: bool,
-        /// Every existence check fails, as on a connection that dropped.
+        /// Every existence check after the first upload fails, as on a
+        /// connection that dropped during the run.
         fail_exists: bool,
         /// A folder three levels deep is refused, as FileLu refused the run
         /// folder under a prefix folder it had just created.
@@ -717,6 +718,14 @@ mod engine_runs {
         /// `exists` answers false for a folder, as an object store's HEAD of
         /// the key without its trailing slash does (Azure Blob, S3).
         exists_misses_dirs: bool,
+        /// The first existence check of a path starting with this, the
+        /// prefix itself aside, fails on the connection.
+        exists_transport_prefix: Option<String>,
+        /// The first listing of this folder fails on the connection.
+        list_transport_of: Option<String>,
+        /// A removal bound to an identity is refused as not supported, as
+        /// WebDAV refuses it: a folder DELETE takes no precondition.
+        identity_removal_unsupported: bool,
         /// Listing a folder that does not exist is an error, not an empty
         /// list.
         list_missing_not_found: bool,
@@ -839,6 +848,10 @@ mod engine_runs {
         async fn list(&mut self, p: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
             self.log("list", p);
             let mut r = self.0.lock().unwrap();
+            if r.list_transport_of.as_deref() == Some(p) {
+                r.list_transport_of = None;
+                return Err(ProviderError::NetworkError("connection reset".into()));
+            }
             let p = p.trim_end_matches('/');
             if r.list_missing_not_found && !r.dirs.contains(p) {
                 return Err(ProviderError::NotFound(p.into()));
@@ -1097,6 +1110,25 @@ mod engine_runs {
             }
             Ok(())
         }
+        async fn rmdir_with_identity(
+            &mut self,
+            p: &str,
+            recursive: bool,
+            identity: Option<&str>,
+        ) -> Result<(), ProviderError> {
+            if let Some(identity) = identity {
+                if self.0.lock().unwrap().identity_removal_unsupported {
+                    return Err(ProviderError::NotSupported("no precondition".into()));
+                }
+                let now = self.capture_dir_trash_identities(&[p.to_string()]).await;
+                crate::providers::still_the_captured_folder(now, p, identity)?;
+            }
+            if recursive {
+                self.rmdir_recursive(p).await
+            } else {
+                self.rmdir(p).await
+            }
+        }
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
             self.log("rmdir_recursive", p);
             let mut r = self.0.lock().unwrap();
@@ -1160,8 +1192,15 @@ mod engine_runs {
                     _ => ProviderError::NetworkError("connection reset".into()),
                 });
             }
-            if r.fail_exists {
+            if r.fail_exists && r.uploads > 0 {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
+            }
+            if r.exists_transport_prefix
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix) && p != prefix.trim_end_matches('/'))
+            {
+                r.exists_transport_prefix = None;
+                return Err(ProviderError::NetworkError("connection reset".into()));
             }
             r.plant_foreign_dir(p);
             Ok(r.files.contains_key(p) || (r.dirs.contains(p) && !r.exists_misses_dirs))
@@ -1598,6 +1637,64 @@ mod engine_runs {
                     || op.starts_with("delete")
                     || op.starts_with("purge")
                     || op.starts_with("upload")),
+                "{case}: {:?}",
+                r.ops
+            );
+        }
+    }
+
+    /// Onda on #1745: a check of the run's unique folder that fails on the
+    /// connection, its existence check or its parent's listing, stops the
+    /// setup there: no mkdir of the run folder and no write follows, and the
+    /// folder is not named as one the run may have made.
+    #[tokio::test]
+    async fn a_run_folder_check_that_fails_on_the_connection_stops_before_its_mkdir() {
+        for (prefix, planted, parent, on_list) in [
+            (None, "/data/aeroftp-bench-", "/data", false),
+            (None, "/data/aeroftp-bench-", "/data", true),
+            (Some("/data/mine"), "/data/mine/", "/data/mine", false),
+            (Some("/data/mine"), "/data/mine/", "/data/mine", true),
+            (None, "/data/aeroftp-bench/", "/data/aeroftp-bench", false),
+            (None, "/data/aeroftp-bench/", "/data/aeroftp-bench", true),
+        ] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = prefix.is_none() && planted.ends_with('-');
+                r.dirs.insert("/data/mine".into());
+                if on_list {
+                    r.list_transport_of = Some(parent.into());
+                } else {
+                    r.exists_transport_prefix = Some(planted.into());
+                }
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let case = format!("{planted}, on the listing {on_list}");
+            let error = match run(provider, "/data", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{case}: the run went on after a failed check"),
+            };
+            assert!(
+                error.contains("failed (") && error.contains("connection reset"),
+                "{case}: {error}"
+            );
+            let named = error
+                .split("may have been created by this run:")
+                .nth(1)
+                .unwrap_or("");
+            assert!(!named.contains(planted), "{case}: {error}");
+            let r = state.lock().unwrap();
+            assert!(
+                !r.mkdirs.iter().any(|d| d.starts_with(planted)),
+                "{case}: {:?}",
+                r.mkdirs
+            );
+            assert!(
+                !r.ops.iter().any(|op| op.starts_with("upload")
+                    || op.starts_with("rmdir")
+                    || op.starts_with("delete")
+                    || op.starts_with("purge")),
                 "{case}: {:?}",
                 r.ops
             );
@@ -2265,6 +2362,59 @@ mod engine_runs {
         }
     }
 
+    /// Onda on #1745: a backend that cannot bind the removal of the run's
+    /// folder to its identity (a WebDAV folder DELETE takes no
+    /// precondition) refuses it. The folder stays with what it holds, is
+    /// named in a note with the reason, and nothing is removed or purged by
+    /// path instead.
+    #[tokio::test]
+    async fn a_removal_the_backend_cannot_bind_to_the_identity_leaves_the_folder() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.has_trash = true;
+            r.with_ids = true;
+            r.identity_removal_unsupported = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "/data", opts, &Silent).await.unwrap();
+        let r = state.lock().unwrap();
+        let folder = r
+            .mkdirs
+            .iter()
+            .find(|d| d.starts_with("/data/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+        assert!(
+            !r.ops
+                .iter()
+                .any(|op| op.contains(&folder)
+                    && (op.starts_with("rmdir") || op.starts_with("purge"))),
+            "{:?}",
+            r.ops
+        );
+        assert!(
+            outcome
+                .report
+                .notes
+                .iter()
+                .any(|n| n.contains(&folder) && n.contains("left in place: no precondition")),
+            "{:?}",
+            outcome.report.notes
+        );
+        assert!(
+            !outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.contains("returned error")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+    }
+
     /// CodeRabbit CLI on #1745: the run folder's identity is read when the
     /// run makes it, not when the cleanup starts. Another client replaces
     /// the folder during the run; the cleanup leaves the replacement and
@@ -2475,12 +2625,10 @@ mod engine_runs {
 
     /// CodeRabbit and Onda on #1745: after a stop the run folder is looked
     /// for again, and a folder found at the path is never removed with its
-    /// contents. Where the run removed its own folder by its identity, it
-    /// stays, named. Without identities an empty one (Koofr: an upload cut
-    /// short brings the run folder back) is removed only by a server that
-    /// itself refuses to remove a folder holding anything (FTP, SFTP); on
-    /// any other it stays, named, and no second removal is sent. One that
-    /// holds a file always stays with it, named.
+    /// contents, nor removed at all: an empty one (Koofr: an upload cut
+    /// short brings the run folder back) does not prove who made it either,
+    /// also on a server that refuses to remove a folder holding anything
+    /// (FTP, SFTP). It stays, named, and no second removal is sent.
     #[tokio::test]
     async fn a_folder_back_at_the_run_path_after_a_stop_never_loses_its_files() {
         for (with_ids, empty, has_trash) in [
@@ -2546,15 +2694,9 @@ mod engine_runs {
                     r.files.keys().collect::<Vec<_>>()
                 );
             }
-            if with_ids || !empty || has_trash {
-                assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
-                assert!(!r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
-                assert!(left_alone, "{case}: {errors:?}");
-            } else {
-                assert!(!r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
-                assert!(r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
-                assert!(!left_alone, "{case}: {errors:?}");
-            }
+            assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+            assert!(!r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
+            assert!(left_alone, "{case}: {errors:?}");
         }
     }
 
