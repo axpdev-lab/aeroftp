@@ -652,7 +652,11 @@ def decode_compressed_file_data(out, r, tgt, comp):
 
     comp carries per-stream state: is_zstd is decided by the first payload's
     frame magic (a zstd CCtx writes its header first), dctx is the optional
-    streaming decompressor, comp_bytes/lit_bytes the running totals.
+    streaming decompressor, comp_bytes/lit_bytes the running totals, and
+    inflate_failed is set once a payload does not inflate: the magic and the
+    outer framing do not validate the zstd stream, so from then on the
+    stream's literal count is unavailable, never a partial number. Without
+    the zstandard module the decode is framing only and names no count.
     """
     rx_token = 0
     while True:
@@ -671,6 +675,7 @@ def decode_compressed_file_data(out, r, tgt, comp):
                         comp["dctx"] = _zstd.ZstdDecompressor().decompressobj()
                     except Exception:
                         comp["dctx"] = None
+                        comp["inflate_failed"] = True
             comp["comp_bytes"] += n
             note = "zstd, session CCtx"
             if comp.get("dctx") is not None:
@@ -679,7 +684,11 @@ def decode_compressed_file_data(out, r, tgt, comp):
                     comp["lit_bytes"] += len(produced)
                     note += f", {len(produced)} literal bytes out"
                 except Exception:
-                    pass
+                    # One session stream: after a payload that does not
+                    # inflate, later payloads cannot be counted either.
+                    comp["dctx"] = None
+                    comp["inflate_failed"] = True
+                    note += ", inflate failed"
             field_line(tgt, r, s, f"DEFLATED_DATA len={n} ({note})")
             continue
         if flag == 0:
@@ -700,7 +709,9 @@ def decode_compressed_file_data(out, r, tgt, comp):
             # consecutive block indexes follow.
             rx_token += nrun
     tail = f"compressed token data: {comp['comp_bytes']} bytes (zstd payloads)"
-    if _zstd is not None:
+    if comp.get("inflate_failed"):
+        tail += ", literal count unavailable (zstd inflate failed)"
+    elif _zstd is not None:
         tail += f", {comp['lit_bytes']} literal bytes"
     field_line(tgt, r, r.pos, tail)
 
@@ -708,7 +719,8 @@ def decode_compressed_file_data(out, r, tgt, comp):
 def transfer_phase(out: Out, r: Reader, o: Opts, st: FlistState, role: str, max_items: int):
     """Walk the post-list stream of one side. role is 'sender' or 'generator'."""
     ndxs = NdxState()
-    comp = {"is_zstd": None, "dctx": None, "comp_bytes": 0, "lit_bytes": 0}
+    comp = {"is_zstd": None, "dctx": None, "comp_bytes": 0, "lit_bytes": 0,
+            "inflate_failed": False}
     out(f"-- {role} stream after the initial file list")
     printed = 0
     counts = {"file": 0, "done": 0, "segments": 0}

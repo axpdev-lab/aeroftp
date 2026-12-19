@@ -44,13 +44,14 @@ use crate::aerorsync::native_driver::{
     LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
-    decode_id_list, decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_varint,
-    is_device_mode, is_directory_mode, is_regular_mode, is_special_mode, is_symlink_mode,
+    decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_varint, is_device_mode,
+    is_directory_mode, is_regular_mode, is_special_mode, is_symlink_mode,
     resolve_xattr_datum_section, DeltaStreamDecoder, DeltaStreamGrammar, FileListCodecState,
-    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdNameList, RealWireError,
+    FileListDecodeOutcome, FileListEntry, FileListStreamDecoder, IdListDecoder, IdNameList,
+    RealWireError,
     XattrPair, MAX_FILE_LIST_ENTRY_BYTES, NDX_DEL_STATS, NDX_DONE, NDX_FLIST_EOF, NDX_FLIST_OFFSET,
 };
-use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables};
+use crate::aerorsync::session_state::{ResolvedMetadata, SessionTables, MAX_SESSION_ID_NAMES};
 use crate::aerorsync::transport::RawRemoteShellTransport;
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 
@@ -80,13 +81,24 @@ pub struct TreeListLimits {
     /// Per-entry byte ceiling, handed to the segment decoder. Default
     /// [`MAX_FILE_LIST_ENTRY_BYTES`].
     pub max_entry_bytes: usize,
+    /// Session ceiling on the segments that follow the initial list,
+    /// empty ones included: an empty segment carries no entry, so the
+    /// entry ceiling alone does not bound how many the session retains.
+    /// Default [`DEFAULT_MAX_TREE_SEGMENTS`].
+    pub max_segments: usize,
 }
+
+/// Default [`TreeListLimits::max_segments`]. Each extra segment lists one
+/// directory the sender already sent as an entry, so a real tree never
+/// has more segments than the entry ceiling allows entries.
+pub const DEFAULT_MAX_TREE_SEGMENTS: usize = DEFAULT_MAX_TREE_ENTRIES;
 
 impl Default for TreeListLimits {
     fn default() -> Self {
         Self {
             max_entries: DEFAULT_MAX_TREE_ENTRIES,
             max_entry_bytes: MAX_FILE_LIST_ENTRY_BYTES,
+            max_segments: DEFAULT_MAX_TREE_SEGMENTS,
         }
     }
 }
@@ -485,6 +497,11 @@ pub struct TreeListState {
     pub next_ndx: i32,
     /// Entries decoded so far in this session.
     pub total_entries: usize,
+    /// Segments received after the initial list, empty ones included.
+    pub total_segments: usize,
+    /// The `dir_ndx` of every segment received: the sender lists each
+    /// directory once, so a second marker for one is refused.
+    pub(crate) segment_dirs: std::collections::HashSet<i32>,
     /// OR of every segment terminator's `io_error`; a segment that ends
     /// with an I/O error does not abort the tree (C3).
     pub io_error: i32,
@@ -513,6 +530,8 @@ impl TreeListState {
             codec_state: FileListCodecState::new(),
             next_ndx: if inc_recurse { 1 } else { 0 },
             total_entries: 0,
+            total_segments: 0,
+            segment_dirs: std::collections::HashSet::new(),
             io_error: 0,
             buffered: Vec::new(),
             zstd_rx: None,
@@ -705,6 +724,8 @@ pub fn tree_entry_local_path(
 pub enum TreeListError {
     /// The session decoded more entries than the caller's ceiling.
     TooManyEntries { limit: usize },
+    /// The session received more segments than the caller's ceiling.
+    TooManySegments { limit: usize },
 }
 
 impl fmt::Display for TreeListError {
@@ -712,6 +733,9 @@ impl fmt::Display for TreeListError {
         match self {
             TreeListError::TooManyEntries { limit } => {
                 write!(f, "tree list exceeds the {limit} entry session limit")
+            }
+            TreeListError::TooManySegments { limit } => {
+                write!(f, "tree list exceeds the {limit} segment session limit")
             }
         }
     }
@@ -727,6 +751,10 @@ impl From<TreeListError> for AerorsyncError {
             TreeListError::TooManyEntries { limit } => AerorsyncError::new(
                 AerorsyncErrorKind::InvalidFrame,
                 format!("tree list session limit exceeded: {limit} entries"),
+            ),
+            TreeListError::TooManySegments { limit } => AerorsyncError::new(
+                AerorsyncErrorKind::InvalidFrame,
+                format!("tree list segment limit exceeded: {limit} segments"),
             ),
         }
     }
@@ -809,6 +837,20 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             )));
         }
         let dir_ndx = NDX_FLIST_OFFSET - marker_ndx;
+        // Counted before anything is decoded or retained: a run of empty
+        // segment markers carries no entry for the entry ceiling to see.
+        state.total_segments += 1;
+        if state.total_segments > limits.max_segments {
+            return Err(TreeListError::TooManySegments {
+                limit: limits.max_segments,
+            }
+            .into());
+        }
+        if !state.segment_dirs.insert(dir_ndx) {
+            return Err(AerorsyncError::invalid_frame(format!(
+                "tree list segment for directory {dir_ndx} announced twice"
+            )));
+        }
         self.receive_tree_segment_inner(Some(dir_ndx), limits, state, bridge)
             .await
     }
@@ -947,23 +989,24 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         context: &'static str,
         bridge: &mut dyn EventSink,
     ) -> Result<IdNameList, AerorsyncError> {
+        // Every wire record counts against the budget, a repeated id
+        // included: a real list names each id once, and the session map
+        // keeps at most MAX_SESSION_ID_NAMES of them, so a longer list is
+        // refused before it grows instead of after it was all parsed.
+        let mut decoder = IdListDecoder::new(id0_names, MAX_SESSION_ID_NAMES);
         loop {
             self.check_cancel("receive_tree_list id list")?;
             if !state.buffered.is_empty() {
-                match decode_id_list(&state.buffered, id0_names) {
-                    Ok((list, consumed)) => {
-                        state.buffered.drain(..consumed);
-                        return Ok(list);
-                    }
-                    // Same incompleteness rule as the entry decoder: a
-                    // declared name length that overshoots the buffer is
-                    // recoverable by pulling another frame.
-                    Err(RealWireError::TruncatedBuffer { .. }) => {}
-                    Err(RealWireError::InvalidNameLen {
-                        declared,
-                        available,
-                    }) if available < declared => {}
-                    Err(other) => return Err(map_realwire_error(other, context)),
+                // Complete records are consumed once and leave the
+                // buffer; a record cut by the frame end stays for the next
+                // frame (the same incompleteness rule as the entry
+                // decoder).
+                let (consumed, done) = decoder
+                    .feed(&state.buffered)
+                    .map_err(|e| map_realwire_error(e, context))?;
+                state.buffered.drain(..consumed);
+                if done {
+                    return Ok(decoder.into_list());
                 }
             }
             match self.next_tree_data_frame(bridge).await? {
@@ -2362,6 +2405,19 @@ impl TreeFileSink {
         }
     }
 
+    /// Whether `len` more bytes take the file past its announced size,
+    /// where it fails `SizeMismatch` whatever those bytes are.
+    fn passes_announced(&self, len: u64) -> bool {
+        self.produced.saturating_add(len) > self.announced
+    }
+
+    /// Count `len` bytes past the announced size without producing them:
+    /// the file already fails, so nothing is read, hashed or kept.
+    fn count_past_announced(&mut self, len: u64) {
+        self.produced = self.produced.saturating_add(len);
+        self.pending = Vec::new();
+    }
+
     async fn put(&mut self, bytes: &[u8]) {
         self.produced = self.produced.saturating_add(bytes.len() as u64);
         if self.produced > self.announced {
@@ -2437,8 +2493,12 @@ impl TreeFileSink {
 /// gives back as it was signed (the file changed or shrank in place)
 /// marks the basis changed and fails the file, its length still counted,
 /// and the stream goes on; the later copies of that file are counted
-/// without reading the basis. A read error other than a short read fails
-/// the file as a local I/O error, the basis not marked changed.
+/// without reading the basis. A copy that takes the file past its
+/// announced size is counted the same way, never read or hashed: the file
+/// fails `SizeMismatch` whatever the block holds, and a run of copy tokens
+/// must not turn into that much local read work. A read error other than
+/// a short read fails the file as a local I/O error, the basis not marked
+/// changed.
 async fn write_tree_engine_ops(
     receive: &mut DeltaReceiveDecoder,
     basis: &mut SignedBasis,
@@ -2461,12 +2521,17 @@ async fn write_tree_engine_ops(
                         "tree file copy token {index} is outside the signed basis"
                     )));
                 }
+                if out.passes_announced(nominal) {
+                    out.count_past_announced(nominal);
+                    continue;
+                }
                 if basis.changed {
                     // The file already failed: its remaining copies are
                     // only counted, never read or hashed.
                     out.lose(nominal).await;
                     continue;
                 }
+                note_tree_basis_read();
                 let at = (index as usize).saturating_mul(basis.strong_len);
                 let signed = basis.strong.get(at..at.saturating_add(basis.strong_len));
                 match source.read_block(index, block_size as u32).await {
@@ -2490,6 +2555,28 @@ async fn write_tree_engine_ops(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Basis blocks the copy path read on this thread. Test-only, per
+    /// thread so parallel tests do not see each other's reads.
+    static TREE_BASIS_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_tree_basis_read() {
+    TREE_BASIS_READS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_tree_basis_read() {}
+
+/// This thread's basis block reads since the last reset, which it does.
+#[cfg(test)]
+pub(crate) fn take_tree_basis_reads() -> u64 {
+    TREE_BASIS_READS.with(|c| c.replace(0))
 }
 
 pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {

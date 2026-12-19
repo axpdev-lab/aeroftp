@@ -54,6 +54,11 @@ CONTAINER = "aeroftp-rsync-b0c0"
 PORT = int(os.environ.get("B0C0_PORT", "2234"))
 MTIME = 1_700_000_000
 NAMED_UID = 12345
+# The protocol of the frozen corpus. Measured on the frozen captures: every
+# b0c0 capture_out.bin opens with 32, the version the pinned 3.2.7 server
+# build advertises, and every capture_in.bin with 31, so the sessions ran
+# at 31 because the client advertised 31. See check_protocol.
+CORPUS_PROTOCOL = 31
 # Captures larger than this are frozen gzip-compressed.
 GZIP_OVER = 256 * 1024
 
@@ -299,10 +304,13 @@ def build_argv(run, key: Path, dest: Path) -> list:
     re-running the scenario."""
     rid, _, tree, direction, rel, opts, _ = run
     opts = [o.replace("@LIST@", str(dest / "files-from.txt")) for o in opts]
-    # The frozen corpus is protocol 31. Hosts whose rsync defaults to 32
-    # (3.4.x) must be pinned; older runs keep their recorded argv untouched.
-    if rid.startswith(("p10-", "p9z-")):
-        opts = ["--protocol=31", *opts]
+    # Every scenario is pinned to the corpus protocol: a client whose rsync
+    # speaks 32 (3.4.x and later) would otherwise negotiate 32 with the
+    # pinned server, which advertises 32 too (see CORPUS_PROTOCOL), and
+    # check_protocol would refuse the capture. A frozen argv recorded
+    # before this pin keeps its recorded shape until that run is captured
+    # again.
+    opts = [f"--protocol={CORPUS_PROTOCOL}", *opts]
     remote = "testuser@127.0.0.1:/workspace/b0c0"
     if direction == "up":
         if rid == "c12-up-mkpath":
@@ -360,20 +368,49 @@ def run_one(run, key: Path) -> Path:
         raise SystemExit(f"[b0c0] {rid}: expected exactly one proxied session, got {len(sessions)}")
     for f in sessions[0].iterdir():
         shutil.copy2(f, dest / f.name)
-    check_protocol_marker(dest, rid)
+    check_protocol(dest, rid)
     if r.returncode != 0:
         raise SystemExit(f"[b0c0] {rid}: rsync exited {r.returncode}: {r.stderr.decode(errors='replace')}")
     (dest / "point.txt").write_text(f"{point}\n")
     return dest
 
 
-def check_protocol_marker(dest: Path, rid: str):
-    """Fail the run unless capture_in.bin opens with the protocol-31 marker.
-    A session negotiated at protocol 32 writes 0x20 there; the corpus is 31."""
-    head = (dest / "capture_in.bin").read_bytes()[:4]
-    if head != b"\x1f\x00\x00\x00":
-        raise SystemExit(f"[b0c0] {rid}: capture_in.bin does not start with the "
-                         f"protocol-31 marker (got {head.hex()})")
+def advertised_protocol(path: Path) -> int:
+    """The protocol version one side advertised: the int32 LE that opens its
+    stream (compat.c setup_protocol, write_int(f_out, protocol_version)).
+    Reads a frozen .gz capture as well as a plain one."""
+    if path.exists():
+        data = path.read_bytes()[:4]
+    else:
+        data = gzip.decompress(path.with_name(path.name + ".gz").read_bytes())[:4]
+    if len(data) < 4:
+        raise SystemExit(f"[b0c0] {path}: no protocol version at the start of the stream")
+    return int.from_bytes(data, "little")
+
+
+def negotiated_protocol(dest: Path) -> tuple:
+    """(negotiated, client advertised, server advertised) of one capture.
+    Each side writes its own version and lowers its protocol to the
+    remote one when that is lower (compat.c setup_protocol), so the session
+    runs at the lower of the two."""
+    client = advertised_protocol(dest / "capture_in.bin")
+    server = advertised_protocol(dest / "capture_out.bin")
+    return min(client, server), client, server
+
+
+def check_protocol(dest: Path, rid: str):
+    """The one protocol policy of the capture tooling: a capture belongs to
+    the corpus iff its session NEGOTIATED CORPUS_PROTOCOL. One side's
+    advertisement decides nothing on its own: the pinned server advertises
+    32 and the 3.1.3 server 31, and a client advertises what its build
+    speaks unless pinned. run_one checks it right after the session, B1's
+    expected-exit path checks it again before it keeps a capture, and
+    freeze checks it before anything is published."""
+    got, client, server = negotiated_protocol(dest)
+    if got != CORPUS_PROTOCOL:
+        raise SystemExit(f"[b0c0] {rid}: the session negotiated protocol {got} (client "
+                         f"advertised {client}, server {server}); the corpus is protocol "
+                         f"{CORPUS_PROTOCOL}")
 
 
 def decode(run, dest: Path):
@@ -409,8 +446,10 @@ def freeze(only):
         src = OUT / run[0]
         if not src.exists():
             continue
-        # An out/ tree can outlive the run that checked it: decode again
-        # here and refuse to publish anything the decoder does not finish.
+        # An out/ tree can outlive the run that checked it: hold it to the
+        # protocol policy and decode it again here, and refuse to publish
+        # anything that fails either.
+        check_protocol(src, run[0])
         check = subprocess.run(
             [sys.executable, str(CAPTURE / "decode_rsync_wire.py"), str(src), *run[6]],
             capture_output=True, text=True)

@@ -1,18 +1,19 @@
 name: Aerorsync Windows Check
 
 # Cross-build sanity job for the `aerorsync` native rsync module on Windows.
-# Z.4.3 (PR-T11 G8) audit chiuso 2026-05-14: i 15 `cfg(unix)` residui in
-# `src-tauri/src/aerorsync/` sono safe per il build Windows (5 test gated,
-# 10 code path con fallback non-Unix). Questo workflow valida quell'audit
-# automaticamente PRIMA di accendere la postazione Windows reale.
+# The Z.4.3 (PR-T11 G8) audit, closed on 2026-05-14, found the 15
+# `cfg(unix)` sites then left in `src-tauri/src/aerorsync/` safe for the
+# Windows build (5 gated tests, 10 code paths with a non-Unix fallback).
+# This workflow checks that audit automatically, BEFORE the real Windows
+# station is switched on.
 #
-# Triggering policy: workflow_dispatch ONLY. Niente auto-trigger su push o
-# pull_request: la CI principale e' gia' satura. L'operatore lo lancia
-# manualmente dall'UI Actions quando un cambio Rust tocca `aerorsync/`,
-# `rsync_over_ssh.rs`, `delta_sync_rsync.rs`, `delta_transport.rs`, o le
-# dipendenze SSH (russh, ssh2). Quando la postazione Windows reale
-# diventa stabilmente disponibile e i runtime smoke sono parte del flusso
-# normale, questo workflow puo' essere rimosso (`git rm`).
+# Triggering policy: workflow_dispatch ONLY. No automatic trigger on push or
+# pull_request, because the main CI is already saturated. The operator runs
+# it by hand from the Actions UI when a Rust change touches `aerorsync/`,
+# `rsync_over_ssh.rs`, `delta_sync_rsync.rs`, `delta_transport.rs`, or the
+# SSH dependencies (russh, ssh2). Once the real Windows station is reliably
+# available and the runtime smoke tests are part of the normal flow, this
+# workflow can be removed (`git rm`).
 
 on:
   workflow_dispatch:

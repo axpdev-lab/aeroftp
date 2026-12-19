@@ -3067,10 +3067,11 @@ mod b3_1 {
                 other => panic!("unexpected ndx case {other:?}"),
             }
         };
-        // decoder (decode_rsync_wire.py su b0c0/p9big-dl-inc, estratto NAS
-        // 3112/3113): a 0x254c arriva ndx 2 (>= 0) dopo 18 segmenti extra
-        // (dir_ndx 0..=17); il marker dir 18 (-119) e' a 0x2550, DOPO il
-        // primo item. Quindi: initial + 18 extra = 19 segmenti, item 2.
+        // The decoder (decode_rsync_wire.py on b0c0/p9big-dl-inc, NAS
+        // 3112/3113): ndx 2 (>= 0) arrives at 0x254c after 18 extra
+        // segments (dir_ndx 0..=17); the marker of dir 18 (-119) is at
+        // 0x2550, AFTER the first item. So: the initial list plus 18 extra
+        // segments is 19 segments, and the first item is 2.
         println!("segment dir_ndx sequence: {dirs:?}");
         assert_eq!(dirs, (0..=17).collect::<Vec<i32>>());
         assert_eq!(
@@ -3081,11 +3082,11 @@ mod b3_1 {
         assert_eq!(
             first_item,
             Some(2),
-            "the first ndx >= 0 after the lookahead (decoder riga 0x254c)"
+            "the first ndx >= 0 after the lookahead (decoder line 0x254c)"
         );
-        // NAS 3113: il primo item e' proprio il buco del primo segmento
-        // extra (ndx_start 3, gap 2): il sender usa il buco come item
-        // ndx della directory del segmento.
+        // NAS 3113: the first item is exactly the gap of the first extra
+        // segment (ndx_start 3, gap 2): the sender uses the gap as the
+        // item ndx of the segment's directory.
         assert_eq!(segments[0].ndx_start, 3);
         assert_eq!(first_item, Some(segments[0].gap_ndx));
     }
@@ -3116,8 +3117,9 @@ mod b3_1 {
     }
 
     /// 5a. The session entry ceiling is a typed, final error (InvalidFrame,
-    /// never a retry): p8-dl carries 50.001 entries against the default
-    /// ceiling of 50.000, and the big segment trips it.
+    /// never a retry): p8-dl carries 50,001 entries (a small initial list
+    /// and one 50,000-entry segment), the test sets `max_entries` to 1,000,
+    /// and the big segment trips that ceiling.
     #[tokio::test]
     async fn b3_1_max_entries_trips_as_a_typed_error() {
         let mut d = driver_for_capture("p8-dl", 65_536).await;
@@ -3136,7 +3138,7 @@ mod b3_1 {
         let err = d
             .receive_tree_segment(ndx, &mut state, limits, &mut sink)
             .await
-            .expect_err("the 50.000-entry segment exceeds the explicit 1.000 ceiling");
+            .expect_err("the 50,000-entry segment exceeds the explicit 1,000 ceiling");
         assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
         assert!(
             err.detail.contains("session limit exceeded: 1000"),
@@ -3256,7 +3258,7 @@ mod b3_1 {
 }
 
 // ---------------------------------------------------------------------------
-// B3.1 (passo 4): session-wide references and the session entry ceiling
+// B3.1 (step 4): session-wide references and the session entry ceiling
 // ---------------------------------------------------------------------------
 
 mod b3_1_coverage {
@@ -3357,10 +3359,210 @@ mod b3_1_coverage {
             err.detail
         );
     }
+
+    /// A noinc stream: an initial list of one file, then a uid list of
+    /// `records` records (ids 1..=records, or id 1000 in every record when
+    /// `repeated`) and an empty gid list, re-muxed in frames of `chunk`
+    /// bytes, so records are cut by frame ends.
+    fn uid_list_stream(records: usize, repeated: bool, chunk: usize) -> Vec<u8> {
+        let (o, _) = options_from_capture("p9-dl-noinc");
+        let mut codec = FileListCodecState::new();
+        let mut payload = encode_file_list_entry(&sample_entry("a"), &o, &mut codec);
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
+        let names = (1..=records as i64)
+            .map(|i| (if repeated { 1000 } else { i }, "u".to_string()))
+            .collect();
+        let uids = IdNameList {
+            names,
+            id0_name: None,
+        };
+        payload.extend_from_slice(&encode_id_list(&uids, false).expect("uid list encodes"));
+        payload.extend_from_slice(
+            &encode_id_list(&IdNameList::default(), false).expect("gid list encodes"),
+        );
+        payload.chunks(chunk).flat_map(mux_frame).collect()
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136): the trailing uid and gid
+    /// lists were decoded again from their first byte at every frame, and
+    /// the name cap ran only once both were whole. Each record is now
+    /// consumed once, and the record budget (the session name cap,
+    /// `MAX_SESSION_ID_NAMES`) is enforced before the list grows, every
+    /// wire record counting, a repeated id included. A list at the budget,
+    /// cut into 4093-byte frames, decodes with each record decoded exactly
+    /// once.
+    #[tokio::test]
+    async fn a_fragmented_id_list_at_the_budget_decodes_each_record_once() {
+        use crate::aerorsync::real_wire::take_id_records_decoded;
+        use crate::aerorsync::session_state::MAX_SESSION_ID_NAMES;
+        for repeated in [false, true] {
+            let stream = uid_list_stream(MAX_SESSION_ID_NAMES, repeated, 4093);
+            let mut d = hand_driver(stream, 0x80, false).await;
+            let mut sink = CollectingSink::default();
+            take_id_records_decoded();
+            let start = d
+                .receive_initial_tree_list(TreeListLimits::default(), &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("repeated={repeated}: the list at the budget: {e}"));
+            assert_eq!(
+                take_id_records_decoded(),
+                MAX_SESSION_ID_NAMES as u64,
+                "repeated={repeated}: every record decoded once, never again at a later frame"
+            );
+            assert_eq!(start.uid_names.names.len(), MAX_SESSION_ID_NAMES);
+            let expected_name = if repeated { 1000 } else { MAX_SESSION_ID_NAMES as i64 };
+            assert_eq!(start.state.tables.uid_name(expected_name), Some("u"));
+        }
+    }
+
+    /// The other side of the budget: one record more is refused as a
+    /// typed, final InvalidFrame before that record's name is read, with
+    /// distinct ids (where the session name cap used to fire only after
+    /// the whole list) and with one id repeated (which the name cap never
+    /// counted).
+    #[tokio::test]
+    async fn a_fragmented_id_list_over_the_budget_is_refused_before_it_grows() {
+        use crate::aerorsync::real_wire::take_id_records_decoded;
+        use crate::aerorsync::session_state::MAX_SESSION_ID_NAMES;
+        for repeated in [false, true] {
+            let stream = uid_list_stream(MAX_SESSION_ID_NAMES + 1, repeated, 4093);
+            let mut d = hand_driver(stream, 0x80, false).await;
+            let mut sink = CollectingSink::default();
+            take_id_records_decoded();
+            let err = d
+                .receive_initial_tree_list(TreeListLimits::default(), &mut sink)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("repeated={repeated}: one record over the budget"));
+            assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+            assert!(
+                err.detail
+                    .contains(&format!("more than {MAX_SESSION_ID_NAMES} records")),
+                "repeated={repeated}: unexpected detail: {}",
+                err.detail
+            );
+            assert_eq!(
+                take_id_records_decoded(),
+                MAX_SESSION_ID_NAMES as u64,
+                "repeated={repeated}: the record past the budget is not decoded"
+            );
+        }
+    }
+
+    /// An inc-recursion stream: an initial list of one directory `d`, then
+    /// one empty segment per `dir_ndx` in `dirs`, each marker followed by
+    /// its terminator only.
+    fn empty_segments_stream(dirs: &[i32]) -> Vec<u8> {
+        let (o, _) = options_from_capture("p9-dl-inc");
+        let mut codec = FileListCodecState::new();
+        let mut dir = sample_entry("d");
+        dir.mode = DIR_MODE;
+        let mut payload = encode_file_list_entry(&dir, &o, &mut codec);
+        payload.extend_from_slice(&encode_file_list_terminator(&o));
+        let mut ns = NdxState::new();
+        for &dir_ndx in dirs {
+            payload.extend_from_slice(&encode_ndx(NDX_FLIST_OFFSET - dir_ndx, &mut ns));
+            payload.extend_from_slice(&encode_file_list_terminator(&o));
+        }
+        payload
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136): an empty segment carries
+    /// no entry, so the entry ceiling never saw a flood of empty segment
+    /// markers and every one was retained. The session counts segments:
+    /// with `max_segments` 4, four empty segments decode and the fifth is
+    /// a typed, final InvalidFrame.
+    #[tokio::test]
+    async fn empty_segments_past_the_segment_ceiling_are_refused() {
+        let dirs: Vec<i32> = (0..5).collect();
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&dirs)), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits {
+            max_segments: 4,
+            ..Default::default()
+        };
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        for k in 0..4 {
+            let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+            let seg = d
+                .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+                .await
+                .unwrap_or_else(|e| panic!("empty segment {k} is within the ceiling: {e}"));
+            assert!(seg.entries.is_empty());
+        }
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let err = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect_err("the fifth segment exceeds the ceiling of 4");
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(
+            err.detail.contains("segment limit exceeded: 4"),
+            "unexpected detail: {}",
+            err.detail
+        );
+    }
+
+    /// The other half of the ceiling: a real empty directory is one empty
+    /// segment, and it decodes within the ceiling (here exactly at it).
+    #[tokio::test]
+    async fn an_empty_directory_segment_within_the_ceiling_decodes() {
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&[0])), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits {
+            max_segments: 1,
+            ..Default::default()
+        };
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let seg = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect("one empty directory is within a ceiling of one segment");
+        assert_eq!(seg.dir_ndx, Some(0));
+        assert!(seg.entries.is_empty());
+    }
+
+    /// The sender lists each directory once: a second marker for the same
+    /// `dir_ndx` is refused, however high the ceiling.
+    #[tokio::test]
+    async fn a_directory_segment_announced_twice_is_refused() {
+        let mut d = hand_driver(mux_frame(&empty_segments_stream(&[0, 0])), 0x80 | 1, false).await;
+        let mut sink = CollectingSink::default();
+        let limits = TreeListLimits::default();
+        let start = d
+            .receive_initial_tree_list(limits, &mut sink)
+            .await
+            .expect("the initial list decodes");
+        let mut state = start.state;
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        d.receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect("the first segment for directory 0 decodes");
+        let ndx = read_next_ndx(&mut d, &mut state, &mut sink).await;
+        let err = d
+            .receive_tree_segment(ndx, &mut state, limits, &mut sink)
+            .await
+            .expect_err("a second segment for directory 0");
+        assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(
+            err.detail.contains("directory 0 announced twice"),
+            "unexpected detail: {}",
+            err.detail
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
-// B3.2 reactive replay (verdetto NAS 3179): the mock releases the capture's
+// B3.2 reactive replay (NAS 3179 verdict): the mock releases the capture's
 // sender events only when the generator's own outbound earns them.
 // ---------------------------------------------------------------------------
 
@@ -4488,6 +4690,37 @@ mod b3_2_reactive {
         }
     }
 
+    /// The regular files of the source tree each replayed capture was
+    /// made from, path to content, as `b0c0_wire_campaign.py` builds them
+    /// (`tree_p9`, `tree_p9big`, `tree_p10`, lines 143-170). Written out
+    /// by hand so the replay checks paths against a record that does not
+    /// depend on the list order the driver computes.
+    fn campaign_source_tree(run: &str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let files: Vec<(String, Vec<u8>)> = match run {
+            "p9-dl-inc" | "p9-dl-noinc" | "p9z-dl-inc" => vec![
+                ("r/top.txt".into(), b"top\n".to_vec()),
+                ("r/d1/f1".into(), b"1\n".to_vec()),
+                ("r/d1/f2".into(), b"2\n".to_vec()),
+                ("r/d2/f3".into(), b"3\n".to_vec()),
+                ("r/d2/sub/f4".into(), b"4\n".to_vec()),
+            ],
+            "p9big-dl-inc" => (0..40)
+                .flat_map(|d| (0..60).map(move |f| (format!("w/d{d:02}/f{f:02}"), b"x".to_vec())))
+                .collect(),
+            "p10-dl" => vec![
+                ("xm/d1/f1".into(), b"f1f1f1f1".to_vec()),
+                ("xm/d1/f2".into(), b"f2f2f2f2".to_vec()),
+                ("xm/d2/f3".into(), b"three\n".to_vec()),
+                ("xm/d2/f4".into(), b"four\n".to_vec()),
+            ],
+            other => panic!("{other}: no recorded source tree for this capture"),
+        };
+        files
+            .into_iter()
+            .map(|(path, content)| (path.split('/').collect::<PathBuf>(), content))
+            .collect()
+    }
+
     async fn replay_run(run: &'static str) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
         let parsed = parse_sender_events(run);
         let echo_total = parsed.echo_total;
@@ -4620,7 +4853,20 @@ mod b3_2_reactive {
             regular_entries,
             "{run}: the capture transfers every regular entry"
         );
-        let mut served_hashes: Vec<Vec<u8>> = served
+        // CodeRabbit on #1648 (review 6422015136): sorted multisets let two
+        // verified payloads published at each other's paths pass. The
+        // served tree is compared path by path with the source tree the
+        // campaign built, recorded here by hand from the campaign script,
+        // never derived with the comparator under test.
+        let expected = campaign_source_tree(run);
+        assert_eq!(
+            served, expected,
+            "{run}: every served path must hold that path's source content"
+        );
+        // The recorded tree is the capture's own: the real sender's
+        // trailers are the hashes of the recorded contents, and on a
+        // no-`-z` capture its literal bytes are those contents.
+        let mut expected_hashes: Vec<Vec<u8>> = expected
             .values()
             .map(|content| {
                 crate::aerorsync::native_driver::xxh128_wire_bytes(xxhash_rust::xxh3::xxh3_128(
@@ -4628,19 +4874,19 @@ mod b3_2_reactive {
                 ))
             })
             .collect();
-        served_hashes.sort();
+        expected_hashes.sort();
         trailers.sort();
         assert_eq!(
-            served_hashes, trailers,
-            "{run}: the served contents must hash to the sender's trailers"
+            expected_hashes, trailers,
+            "{run}: the recorded source tree must hash to the sender's trailers"
         );
         if !capture_compressed(run) {
-            let mut served_contents: Vec<Vec<u8>> = served.values().cloned().collect();
-            served_contents.sort();
+            let mut expected_contents: Vec<Vec<u8>> = expected.values().cloned().collect();
+            expected_contents.sort();
             literal_contents.sort();
             assert_eq!(
-                served_contents, literal_contents,
-                "{run}: the served contents must equal the capture's literal bytes"
+                expected_contents, literal_contents,
+                "{run}: the recorded source tree must equal the capture's literal bytes"
             );
         }
         served
@@ -5383,45 +5629,61 @@ mod b3_2_reactive {
         /// and over grew the receiver far past the announced size. The
         /// output now goes to disk as it is decoded and past the announced
         /// size is only counted: the entry fails alone, its old file stays,
-        /// and the next file lands.
+        /// and the next file lands. CodeRabbit on #1648 (review
+        /// 6422015136): a copy that takes the file past its announced size
+        /// is not read or hashed either, so 50 copy tokens of a 100-byte
+        /// block read the basis only while the file still fits: never for
+        /// 5 announced bytes, once for 150, twice for 200 (the second copy
+        /// ends exactly at the announced size).
         #[tokio::test]
         async fn copies_past_the_announced_size_fail_only_their_entry() {
+            use crate::aerorsync::tree_driver::take_tree_basis_reads;
             let basis = vec![b'B'; 100];
-            let announced = b"short".to_vec();
-            let other = b"the next file".to_vec();
-            let dest = tempfile::tempdir().unwrap();
-            std::fs::write(dest.path().join("a.bin"), &basis).unwrap();
-            let mut ns = NdxState::default();
-            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
-                file_entry("a.bin", &announced),
-                file_entry("b.bin", &other),
-            ]))];
-            let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
-            answer.extend_from_slice(&signed_head(basis.len()));
-            for _ in 0..50 {
-                answer.extend_from_slice(&(-1i32).to_le_bytes());
+            for (announced_len, expected_reads) in [(5usize, 0u64), (150, 1), (200, 2)] {
+                let announced = vec![b'a'; announced_len];
+                let other = b"the next file".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                std::fs::write(dest.path().join("a.bin"), &basis).unwrap();
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    file_entry("a.bin", &announced),
+                    file_entry("b.bin", &other),
+                ]))];
+                let mut answer = echo(0, TRANSFER_IFLAGS, &mut ns);
+                answer.extend_from_slice(&signed_head(basis.len()));
+                for _ in 0..50 {
+                    answer.extend_from_slice(&(-1i32).to_le_bytes());
+                }
+                answer.extend_from_slice(&0i32.to_le_bytes());
+                answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&announced)));
+                events.push(ReplayEvent::ItemAnswer(0, answer));
+                events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &other, &mut ns)));
+                events.extend(closing_events(
+                    (announced.len() + other.len()) as i64,
+                    false,
+                    &mut ns,
+                ));
+                take_tree_basis_reads();
+                let s = run_session_in(false, events, 3, dest).await;
+                let reads = take_tree_basis_reads();
+                let outcome = s.outcome.expect("the session goes on past the entry");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::SizeMismatch {
+                        announced: announced.len() as i64,
+                        received: 50 * basis.len() as u64,
+                    }),
+                    "announced {announced_len}"
+                );
+                assert_eq!(
+                    reads, expected_reads,
+                    "basis blocks read for {announced_len} announced bytes: a copy past the \
+                     announced size must be counted, never read"
+                );
+                assert_eq!(row(&outcome, 1), EntryResult::Committed);
+                assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
+                assert_eq!(std::fs::read(s.dest.path().join("b.bin")).unwrap(), other);
             }
-            answer.extend_from_slice(&0i32.to_le_bytes());
-            answer.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&announced)));
-            events.push(ReplayEvent::ItemAnswer(0, answer));
-            events.push(ReplayEvent::ItemAnswer(1, file_answer(1, &other, &mut ns)));
-            events.extend(closing_events(
-                (announced.len() + other.len()) as i64,
-                false,
-                &mut ns,
-            ));
-            let s = run_session_in(false, events, 3, dest).await;
-            let outcome = s.outcome.expect("the session goes on past the entry");
-            assert_eq!(
-                row(&outcome, 0),
-                EntryResult::Failed(EntryFailure::SizeMismatch {
-                    announced: announced.len() as i64,
-                    received: 50 * basis.len() as u64,
-                })
-            );
-            assert_eq!(row(&outcome, 1), EntryResult::Committed);
-            assert_eq!(std::fs::read(s.dest.path().join("a.bin")).unwrap(), basis);
-            assert_eq!(std::fs::read(s.dest.path().join("b.bin")).unwrap(), other);
         }
 
         /// Independent review of B3a: no tree test used deflate, so the
