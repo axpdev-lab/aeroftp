@@ -54832,7 +54832,10 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         ))
     );
     for note in &report.notes {
-        println!("Note: {}", community_benchmark::benchmark_redact_text(note));
+        println!(
+            "Note: {}",
+            community_benchmark::benchmark_redact_report_text(note, &report.private_paths)
+        );
     }
     if let Some(signal) = &report.signal {
         println!("{}", benchmark_signal_line(signal));
@@ -54930,7 +54933,10 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         println!();
         println!("Errors / warnings ({}):", report.summary.errors.len());
         for e in &report.summary.errors {
-            println!("  - {}", community_benchmark::benchmark_redact_text(e));
+            println!(
+                "  - {}",
+                community_benchmark::benchmark_redact_report_text(e, &report.private_paths)
+            );
         }
     }
 }
@@ -54989,7 +54995,9 @@ fn display_width(s: &str) -> usize {
 
 /// `text` cut into pieces of at most `width` terminal columns, at the last
 /// space that fits when there is one, else between two characters (never
-/// inside one, so a CJK character is not split). A zero width is taken as one.
+/// inside one, so a CJK character is not split, and never before a mark of
+/// no width of its own, so a variation selector or a combining accent stays
+/// with the character it belongs to). A zero width is taken as one.
 /// A single character wider than `width` is the one exception: it is kept
 /// whole as a piece of its own, wider than `width`, and the caller makes room
 /// for it ([`indent_within`]).
@@ -54999,28 +55007,46 @@ fn split_to_width(text: &str, width: usize) -> Vec<String> {
     let mut rest = text.trim_end();
     while display_width(rest) > width {
         let mut cut = 0;
-        let mut used = 0;
         let mut last_space = None;
-        for (at, ch) in rest.char_indices() {
-            let w = display_width(ch.encode_utf8(&mut [0u8; 4]));
-            if used + w > width {
+        // The width of the text so far, measured whole: a character's width
+        // alone can differ from what it takes next to the one before (an
+        // emoji presentation selector makes U+2764 two columns), and a sum of
+        // single widths would let a piece run past `width`.
+        let mut chars = rest.char_indices().peekable();
+        while let Some((at, ch)) = chars.next() {
+            let end = at + ch.len_utf8();
+            if display_width(&rest[..end]) > width {
                 break;
             }
-            used += w;
-            cut = at + ch.len_utf8();
             if ch == ' ' {
                 last_space = Some(at);
             }
+            if chars.peek().is_some_and(|&(_, next)| zero_width(next)) {
+                continue;
+            }
+            cut = end;
         }
+        // The first character with its marks, when not even that fits.
+        let first = rest
+            .char_indices()
+            .skip(1)
+            .find(|&(_, ch)| !zero_width(ch))
+            .map_or(rest.len(), |(at, _)| at);
         let cut = match last_space {
             Some(space) if space > 0 => space,
-            _ => cut.max(rest.chars().next().map_or(1, char::len_utf8)),
+            _ => cut.max(first),
         };
         pieces.push(rest[..cut].trim_end().to_string());
         rest = rest[cut..].trim_start();
     }
     pieces.push(rest.to_string());
     pieces
+}
+
+/// A character that takes no column of its own: it belongs to the one
+/// before it.
+fn zero_width(ch: char) -> bool {
+    display_width(ch.encode_utf8(&mut [0; 4])) == 0
 }
 
 /// `piece` after `indent` spaces, or fewer when the piece needs that room:
@@ -88437,6 +88463,19 @@ mod tests {
             assert!(joined.contains("1.00"), "{lines:#?}");
         }
         assert_eq!(split_to_width("ab cd", 0), vec!["a", "b", "c", "d"]);
+        // A selector that widens the character before it counts with it: no
+        // piece runs past the width, and none is cut from its character.
+        let hearts = "\u{2764}\u{FE0F}\u{2764}\u{FE0F}";
+        assert_eq!(display_width(hearts), 4);
+        assert_eq!(
+            split_to_width(hearts, 3),
+            vec!["\u{2764}\u{FE0F}", "\u{2764}\u{FE0F}"]
+        );
+        // A combining accent stays with its letter.
+        assert_eq!(
+            split_to_width("e\u{301}e\u{301}", 1),
+            vec!["e\u{301}", "e\u{301}"]
+        );
         assert_eq!(split_to_width("ab cd", 3), vec!["ab", "cd"]);
         // A character wider than the width is kept whole, never dropped.
         assert_eq!(split_to_width("\u{7f51}a", 1), vec!["\u{7f51}", "a"]);

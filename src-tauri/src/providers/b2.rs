@@ -3696,6 +3696,22 @@ impl StorageProvider for B2Provider {
         Ok(count > 0)
     }
 
+    /// A B2 folder is virtual: the only object it owns is its `.bzEmpty`
+    /// placeholder, which `rmdir` hides. Purging the folder purges the
+    /// versions of that placeholder only, never those of an object whose
+    /// name is exactly the folder's, which [`Self::delete_permanent`] of the
+    /// path would take (CodeRabbit on #1745). B2 records no identity, so
+    /// `identity` changes nothing.
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        _identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        let placeholder = format!("{}/{PLACEHOLDER_NAME}", path.trim_end_matches('/'));
+        let count = self.permanent_delete_path(&placeholder).await?;
+        Ok(count > 0)
+    }
+
     async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
@@ -8952,6 +8968,52 @@ mod tests {
             .filter(|c| c.contains("b2_delete_file_version"))
             .count();
         assert_eq!(deletes, 0, "{:?}", seen.lock().unwrap().len());
+    }
+
+    /// CodeRabbit on #1745: the purge of an emptied folder takes the
+    /// versions of its placeholder only; an object named exactly like the
+    /// folder keeps every version.
+    #[tokio::test]
+    async fn a_folder_purge_never_takes_an_object_of_the_folder_name() {
+        let (mut provider, seen) = b2_scripted_double(|path, body, _| {
+            if path.ends_with("b2_list_file_versions") {
+                let asked: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+                let name = asked["startFileName"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                return (
+                    200,
+                    serde_json::json!({
+                        "files": [
+                            {"fileId": "obj-1", "fileName": "bench", "action": "upload",
+                             "contentLength": 1, "uploadTimestamp": 1},
+                            {"fileId": format!("{name}-v"), "fileName": name, "action": "hide",
+                             "contentLength": 0, "uploadTimestamp": 1}
+                        ],
+                        "nextFileName": null, "nextFileId": null
+                    })
+                    .to_string(),
+                );
+            }
+            (200, "{}".to_string())
+        })
+        .await;
+        let purged = provider
+            .delete_permanent_dir_with_identity("/bench", None)
+            .await
+            .expect("purge");
+        assert!(purged);
+        let deleted: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.contains("b2_delete_file_version"))
+            .cloned()
+            .collect();
+        assert_eq!(deleted.len(), 1, "{deleted:?}");
+        assert!(deleted[0].contains("bench/.bzEmpty"), "{deleted:?}");
+        assert!(!deleted[0].contains("obj-1"), "{deleted:?}");
     }
 
     /// A delete refused after others went through says how many are gone

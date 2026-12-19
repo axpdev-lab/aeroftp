@@ -178,9 +178,11 @@ empty; a folder that was already there is never touched. On the other
 providers, and behind an encrypted overlay, the benchmark cannot confirm that a
 removal takes only an empty folder (many keep a trash or list a folder before
 they delete it), so those prefix folders stay even after a clean run, and the
-report names each of them in a note. The scratch tree is created with parent
-directories in one step, which fixes pCloud WebDAV refusing a nested
-collection whose parent did not yet exist.
+report names each of them in a note. The benchmark creates the parent folders
+it needs first, one request each, and then asks for the run folder, which fixes
+pCloud WebDAV refusing a nested collection whose parent did not yet exist. If a
+later request fails, the folders made before it may remain, and the report
+names them.
 
 Cleanup also runs when the run stops early. Ctrl+C stops the benchmark after
 its current step, removes the scratch folder and exits with 130 (a second
@@ -484,13 +486,19 @@ created and left on a provider where it cannot confirm an empty-only removal:
 check that each one is a folder you did not have before the run and that it is
 empty, then remove it, deepest first.
 
-A run folder the benchmark could not identify (its identity could not be read,
-or another client put a folder at its path during the run), a folder that was
-at the run folder's path again after a stop and held files, and a folder
-already at the run's own unique path before it started are left alone and
-named rather than removed by path; in the last case the run writes nothing. Look at what it holds before you remove it:
-remove it only if it holds nothing but the benchmark's own files (`payload-*`,
-and `manyfiles/` after a `--file-count` run).
+A folder already at the run's own unique path before the run started was not
+made by it: the run writes nothing there and removes nothing, and you should
+leave it alone. A run folder the benchmark could not identify (its identity
+could not be read, or another client put a folder at its path during the run)
+and a folder that was at the run folder's path again after a stop are also left
+alone and named rather than removed by path. The one exception is an empty
+folder back at that path on FTP, FTPS or SFTP, whose server itself refuses to
+remove a folder that holds anything: it is removed. File names such as `payload-*` or
+`manyfiles/` do not prove who made a folder or what is in it: remove such a
+folder only if you can confirm by other means (the provider's activity log, or
+knowing that nothing else writes there) that this run created it and
+everything it holds. Otherwise leave it in place and run the benchmark again,
+which uses a new folder.
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:

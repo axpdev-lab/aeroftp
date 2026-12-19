@@ -705,6 +705,18 @@ mod engine_runs {
         /// The mkdir of this folder makes it on the server and then never
         /// answers, as a reply lost after the server acted.
         commit_then_hang_mkdir: Option<String>,
+        /// The same for the mkdir of any folder directly in this one.
+        commit_then_hang_mkdir_in: Option<String>,
+        /// The first request about a path starting with this (its existence
+        /// check or its mkdir) finds a folder another client made there,
+        /// holding `theirs.bin`.
+        foreign_dir_prefix: Option<String>,
+        /// A mkdir of a folder that is already there answers success, as
+        /// Azure Blob does for its marker.
+        mkdir_ok_if_exists: bool,
+        /// `exists` answers false for a folder, as an object store's HEAD of
+        /// the key without its trailing slash does (Azure Blob, S3).
+        exists_misses_dirs: bool,
         /// Listing a folder that does not exist is an error, not an empty
         /// list.
         list_missing_not_found: bool,
@@ -773,6 +785,23 @@ mod engine_runs {
         rmdirs: Vec<String>,
         /// Every folder removed with its content, in order.
         recursive_removals: Vec<String>,
+    }
+
+    impl Remote {
+        /// [`Remote::foreign_dir_prefix`]: the folder another client made at
+        /// `p`, once.
+        fn plant_foreign_dir(&mut self, p: &str) {
+            if self
+                .foreign_dir_prefix
+                .as_deref()
+                .is_some_and(|prefix| p.starts_with(prefix) && p != prefix.trim_end_matches('/'))
+            {
+                self.foreign_dir_prefix = None;
+                self.dirs.insert(p.into());
+                self.files
+                    .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+            }
+        }
     }
 
     struct MemRemote(Arc<Mutex<Remote>>);
@@ -967,9 +996,19 @@ mod engine_runs {
             {
                 return Err(ProviderError::AlreadyExists(p.into()));
             }
+            {
+                let mut r = self.0.lock().unwrap();
+                r.plant_foreign_dir(p);
+                if r.mkdir_ok_if_exists && r.dirs.contains(p) {
+                    return Ok(());
+                }
+            }
             let committed = {
                 let mut r = self.0.lock().unwrap();
-                let hit = r.commit_then_hang_mkdir.as_deref() == Some(p);
+                let hit = r.commit_then_hang_mkdir.as_deref() == Some(p)
+                    || r.commit_then_hang_mkdir_in
+                        .as_deref()
+                        .is_some_and(|dir| under(p, dir) && !p[dir.len() + 1..].contains('/'));
                 if hit {
                     r.dirs.insert(p.into());
                 }
@@ -1124,7 +1163,8 @@ mod engine_runs {
             if r.fail_exists {
                 return Err(ProviderError::ConnectionFailed("connection reset".into()));
             }
-            Ok(r.files.contains_key(p) || r.dirs.contains(p))
+            r.plant_foreign_dir(p);
+            Ok(r.files.contains_key(p) || (r.dirs.contains(p) && !r.exists_misses_dirs))
         }
         async fn keep_alive(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -1507,6 +1547,169 @@ mod engine_runs {
         }
     }
 
+    /// CodeRabbit on #1745: a provider that answers a mkdir of an existing
+    /// folder with success (Azure Blob, S3) cannot prove the run made its
+    /// folder that way: a folder already at the run's unique path is refused
+    /// as on any backend, in its own folder, under a prefix and in the shared
+    /// base, and what it holds stays. Also where `exists` misses a folder, as
+    /// the HEAD of an object store's key does: the parent's listing shows it.
+    #[tokio::test]
+    async fn a_folder_already_at_the_run_path_is_refused_where_mkdir_answers_success() {
+        for (has_trash, prefix, planted, exists_misses_dirs) in [
+            (true, None, "/data/aeroftp-bench-", false),
+            (true, Some("/data/mine"), "/data/mine/", false),
+            (false, None, "/data/aeroftp-bench/", false),
+            (true, None, "/data/aeroftp-bench-", true),
+            (true, Some("/data/mine"), "/data/mine/", true),
+            (false, None, "/data/aeroftp-bench/", true),
+        ] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = has_trash;
+                r.mkdir_ok_if_exists = true;
+                r.exists_misses_dirs = exists_misses_dirs;
+                r.dirs.insert("/data/mine".into());
+                r.foreign_dir_prefix = Some(planted.into());
+            }
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let case = format!("{planted}, exists misses folders {exists_misses_dirs}");
+            let error = match run(provider, "/data", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{case}: the run used a folder it did not make"),
+            };
+            assert!(
+                error.contains(
+                    "already existed on the server, so this run neither used nor removed it"
+                ),
+                "{case}: {error}"
+            );
+            let r = state.lock().unwrap();
+            assert!(
+                r.files
+                    .keys()
+                    .any(|f| f.starts_with(planted) && f.ends_with("/theirs.bin")),
+                "{case}: {:?}",
+                r.files.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !r.ops.iter().any(|op| op.starts_with("rmdir")
+                    || op.starts_with("delete")
+                    || op.starts_with("purge")
+                    || op.starts_with("upload")),
+                "{case}: {:?}",
+                r.ops
+            );
+        }
+    }
+
+    /// CodeRabbit on #1745: the run folder's mkdir in its base (under a
+    /// prefix, or in the shared base of an FTP-like server) commits and then
+    /// never answers. The stop, by the deadline or by Ctrl+C, names that
+    /// folder as one that may exist and never removes it.
+    #[tokio::test]
+    async fn an_unanswered_mkdir_of_the_run_folder_in_its_base_is_named() {
+        for (prefix, base, by_timeout) in [
+            (Some("/data/live-tests"), "/data/live-tests", true),
+            (Some("/data/live-tests"), "/data/live-tests", false),
+            (None, "/data/aeroftp-bench", true),
+            (None, "/data/aeroftp-bench", false),
+        ] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = false;
+                r.commit_then_hang_mkdir_in = Some(base.into());
+            }
+            let token = CancellationToken::new();
+            let mut opts = options(BenchmarkLevel::Quick, "1K", Some(token.clone()));
+            opts.test_root_prefix = prefix.map(str::to_string);
+            if by_timeout {
+                opts.profile_timeout_secs = 1;
+            } else {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    token.cancel();
+                });
+            }
+            let case = format!("{base}, timeout {by_timeout}");
+            let said = match tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                run(provider, "/data", opts, &Silent),
+            )
+            .await
+            .expect("the stop ends the run")
+            {
+                Err(error) => error,
+                Ok(outcome) => outcome.report.summary.errors.join("\n"),
+            };
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
+                .iter()
+                .find(|d| under(d, base))
+                .cloned()
+                .expect("run folder");
+            assert!(
+                said.contains(&format!("the request creating '{folder}' was cut off")),
+                "{case}: {said}"
+            );
+            assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+            assert!(
+                !r.ops.iter().any(|op| op.contains(&folder)
+                    && (op.starts_with("rmdir") || op.starts_with("purge"))),
+                "{case}: {:?}",
+                r.ops
+            );
+        }
+    }
+
+    /// The shared base's own mkdir commits and never answers. The removal
+    /// of the base handles it and says what it did, so the stop does not also
+    /// name it as a folder to check, which would contradict that.
+    #[tokio::test]
+    async fn an_unanswered_mkdir_of_the_shared_base_is_said_once() {
+        let base = "/data/aeroftp-bench";
+        for by_timeout in [true, false] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = false;
+                r.commit_then_hang_mkdir = Some(base.into());
+            }
+            let token = CancellationToken::new();
+            let mut opts = options(BenchmarkLevel::Quick, "1K", Some(token.clone()));
+            if by_timeout {
+                opts.profile_timeout_secs = 1;
+            } else {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    token.cancel();
+                });
+            }
+            let said = match tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                run(provider, "/data", opts, &Silent),
+            )
+            .await
+            .expect("the stop ends the run")
+            {
+                Err(error) => error,
+                Ok(outcome) => outcome.report.summary.errors.join("\n"),
+            };
+            assert!(
+                !said.contains(&format!("the request creating '{base}' was cut off")),
+                "timeout {by_timeout}: {said}"
+            );
+            let r = state.lock().unwrap();
+            assert!(
+                !r.dirs.contains(base) || said.contains(base),
+                "timeout {by_timeout}: the base stays unnamed: {said}"
+            );
+        }
+    }
+
     /// CodeRabbit on #1745: a run that reaches the benchmark's deadline while
     /// creating its folder in an existing start folder, on a backend whose
     /// removal lists first, names the folder that may have been left and
@@ -1794,6 +1997,61 @@ mod engine_runs {
             r.recursive_removals
         );
         assert_eq!(r.dirs, BTreeSet::from(["/data".to_string()]));
+    }
+
+    /// CodeRabbit on #1745: when a folder the run made cannot be removed,
+    /// the folders it made above it are not attempted, and they are named:
+    /// the base before the run began, and a start folder midway up the walk.
+    #[tokio::test]
+    async fn the_created_folders_above_one_that_stays_are_named() {
+        // The run folder is refused and the base cannot go: a file lands in
+        // it once it is listed. The start folder above it stays, named.
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.refuse_deep_mkdir = true;
+            r.arrive_after_list = Some("/Enc/aeroftp-bench/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let error = match run(provider, "/Enc", opts, &Silent).await {
+            Err(error) => error,
+            Ok(_) => panic!("the run folder was refused"),
+        };
+        assert!(
+            error.contains("this folder created by the run stays on the server: /Enc.")
+                && error.contains("/Enc/aeroftp-bench in it could not be removed"),
+            "{error}"
+        );
+        {
+            let r = state.lock().unwrap();
+            assert!(r.dirs.contains("/Enc"), "{:?}", r.dirs);
+            assert!(!r.rmdirs.contains(&"/Enc".to_string()), "{:?}", r.ops);
+        }
+
+        // Two start folders made, the deeper one cannot go after the run:
+        // the walk stops there and names the one above it.
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.arrive_after_list = Some("Enc/Sub/theirs.txt".into());
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc/Sub", opts, &Silent).await.unwrap();
+        let notes = outcome.report.notes.join("\n");
+        assert!(
+            notes.contains("this folder created by the run stays on the server: Enc.")
+                && notes.contains("Enc/Sub in it could not be removed"),
+            "{notes}"
+        );
+        let r = state.lock().unwrap();
+        assert!(
+            r.dirs.contains("Enc") && r.dirs.contains("Enc/Sub"),
+            "{:?}",
+            r.dirs
+        );
+        assert!(!r.rmdirs.contains(&"Enc".to_string()), "{:?}", r.ops);
     }
 
     /// CodeRabbit CLI on #1745: the server stops answering while the run
@@ -2156,68 +2414,96 @@ mod engine_runs {
 
     /// CodeRabbit on #1745: the stop ends a run whose identity read hangs
     /// after its folder was made; nothing is written or removed, and the
-    /// folder is named as one that may remain.
+    /// folder is named as one that may remain. The run ends as a stopped
+    /// run, so the CLI keeps its status: cancelled (130) for Ctrl+C, timed
+    /// out (8) for the profile timeout, never the failure status 4.
     #[tokio::test]
     async fn a_stop_during_the_setup_identity_read_ends_the_run_and_names_the_folder() {
-        let (state, provider) = remote();
-        {
-            let mut r = state.lock().unwrap();
-            r.has_trash = true;
-            r.with_ids = true;
-            r.hang_capture = true;
-        }
-        let token = CancellationToken::new();
-        let cancel = token.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            cancel.cancel();
-        });
-        let opts = options(BenchmarkLevel::Quick, "1K", Some(token));
-        let refused = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            run(provider, "/data", opts, &Silent),
-        )
-        .await
-        .expect("the stop ends the identity read")
-        .err()
-        .expect("stop");
-        let r = state.lock().unwrap();
-        let folder = r
-            .mkdirs
-            .iter()
-            .find(|d| d.starts_with("/data/aeroftp-bench-"))
-            .cloned()
-            .expect("run folder");
-        assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
-        assert_eq!(r.uploads, 0, "{:?}", r.ops);
-        assert!(
-            !r.ops
+        for by_timeout in [false, true] {
+            let (state, provider) = remote();
+            {
+                let mut r = state.lock().unwrap();
+                r.has_trash = true;
+                r.with_ids = true;
+                r.hang_capture = true;
+            }
+            let token = CancellationToken::new();
+            let mut opts = options(BenchmarkLevel::Quick, "1K", Some(token.clone()));
+            if by_timeout {
+                opts.profile_timeout_secs = 1;
+            } else {
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    token.cancel();
+                });
+            }
+            let outcome = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                run(provider, "/data", opts, &Silent),
+            )
+            .await
+            .expect("the stop ends the identity read")
+            .expect("a stopped run, not a failed one");
+            assert_eq!(
+                (outcome.cancelled, outcome.timed_out, outcome.failed),
+                (!by_timeout, by_timeout, false),
+                "timeout {by_timeout}"
+            );
+            let r = state.lock().unwrap();
+            let folder = r
+                .mkdirs
                 .iter()
-                .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
-            "{:?}",
-            r.ops
-        );
-        assert!(
-            refused.contains(&folder) && refused.contains("stopped while it read the identity"),
-            "{refused}"
-        );
+                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .cloned()
+                .expect("run folder");
+            assert!(r.dirs.contains(&folder), "{:?}", r.dirs);
+            assert_eq!(r.uploads, 0, "{:?}", r.ops);
+            assert!(
+                !r.ops
+                    .iter()
+                    .any(|op| op.starts_with("rmdir") || op.starts_with("purge")),
+                "{:?}",
+                r.ops
+            );
+            let errors = outcome.report.summary.errors.join("\n");
+            assert!(
+                errors.contains(&folder) && errors.contains("stopped while it read the identity"),
+                "{errors}"
+            );
+        }
     }
 
     /// CodeRabbit and Onda on #1745: after a stop the run folder is looked
     /// for again, and a folder found at the path is never removed with its
     /// contents. Where the run removed its own folder by its identity, it
     /// stays, named. Without identities an empty one (Koofr: an upload cut
-    /// short brings the run folder back) is removed with the empty-folder
-    /// removal, and one that holds a file stays with it, named.
+    /// short brings the run folder back) is removed only by a server that
+    /// itself refuses to remove a folder holding anything (FTP, SFTP); on
+    /// any other it stays, named, and no second removal is sent. One that
+    /// holds a file always stays with it, named.
     #[tokio::test]
     async fn a_folder_back_at_the_run_path_after_a_stop_never_loses_its_files() {
-        for (with_ids, empty) in [(true, false), (true, true), (false, false), (false, true)] {
+        for (with_ids, empty, has_trash) in [
+            (true, false, true),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            // A server with a trash runs in a folder of its own; an
+            // empty-only one in the shared base.
+            let runs_in = if has_trash {
+                "/data/aeroftp-bench-"
+            } else {
+                "/data/aeroftp-bench/"
+            };
             let (state, provider) = remote();
             {
                 let mut r = state.lock().unwrap();
-                r.has_trash = true;
+                r.has_trash = has_trash;
                 r.with_ids = with_ids;
-                r.reappear_after_removal = Some("/data/aeroftp-bench-".into());
+                r.reappear_after_removal = Some(runs_in.into());
                 r.reappear_empty = empty;
             }
             let token = CancellationToken::new();
@@ -2234,12 +2520,12 @@ mod engine_runs {
             .await
             .unwrap();
             assert!(outcome.cancelled);
-            let case = format!("ids {with_ids}, empty {empty}");
+            let case = format!("ids {with_ids}, empty {empty}, trash {has_trash}");
             let r = state.lock().unwrap();
             let folder = r
                 .mkdirs
                 .iter()
-                .find(|d| d.starts_with("/data/aeroftp-bench-"))
+                .find(|d| d.starts_with(runs_in))
                 .cloned()
                 .expect("run folder");
             let removals = r
@@ -2260,8 +2546,9 @@ mod engine_runs {
                     r.files.keys().collect::<Vec<_>>()
                 );
             }
-            if with_ids || !empty {
+            if with_ids || !empty || has_trash {
                 assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+                assert!(!r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
                 assert!(left_alone, "{case}: {errors:?}");
             } else {
                 assert!(!r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
@@ -2625,7 +2912,21 @@ mod engine_runs {
         );
         let r = state.lock().unwrap();
         assert!(r.dirs.contains("Enc"), "{:?}", r.dirs);
-        assert!(!r.dirs.contains("Enc/aeroftp-bench"), "{:?}", r.dirs);
+        // The run folder of its own, `Enc/aeroftp-bench-<id>`, is the one
+        // the cleanup removed.
+        let folder = r
+            .mkdirs
+            .iter()
+            .rev()
+            .find(|d| d.starts_with("Enc/aeroftp-bench-"))
+            .cloned()
+            .expect("run folder");
+        assert!(!r.dirs.contains(&folder), "{:?}", r.dirs);
+        assert!(
+            r.recursive_removals.contains(&folder),
+            "{:?}",
+            r.recursive_removals
+        );
         assert!(
             !r.recursive_removals.iter().any(|dir| dir == "Enc"),
             "{:?}",
@@ -3811,6 +4112,29 @@ fn a_private_path_is_replaced_only_where_it_stands_whole() {
     );
 }
 
+/// CodeRabbit on #1745: a configured folder named like a marker never turns
+/// the marker into a folder: an unrelated URL still reads `<redacted-url>`,
+/// and only a real reference to the folder reads `<bench-folder>`.
+#[test]
+fn a_folder_named_like_a_marker_never_rewrites_the_marker() {
+    let paths = vec![
+        ("redacted-url".to_string(), "<bench-folder>"),
+        ("bench-folder".to_string(), "<run-folder>"),
+    ];
+    let report = test_report(vec![
+        "request to https://host.example/x failed; cleanup of redacted-url and bench-folder done"
+            .into(),
+    ]);
+    let json = sanitized_report_json_scrubbing(&report, &paths).unwrap();
+    assert!(
+        json.contains(
+            "request to <redacted-url> failed; cleanup of <bench-folder> and <run-folder> done"
+        ),
+        "{json}"
+    );
+    assert!(!json.contains("<<"), "{json}");
+}
+
 #[test]
 fn compressed_ipv6_addresses_are_redacted_whole() {
     let report = test_report(vec![
@@ -3981,8 +4305,61 @@ fn benchmark_redact_text_masks_the_values_of_the_368_report() {
         // What failed and why stays readable.
         assert!(out.contains("failed"), "{out}");
     }
-    assert!(benchmark_redact_text(cases[0].0).contains("<redacted-url>"));
+    assert!(benchmark_redact_text(cases[0].0).ends_with("for url (<redacted-url>)"));
     assert!(benchmark_redact_text(cases[3].0).contains("app (ID: <redacted>)"));
+    // CodeRabbit on #1745: the bracket and the punctuation of the sentence
+    // around a URL stay; a bracket of the URL itself goes with it.
+    assert!(
+        benchmark_redact_text(cases[1].0).ends_with("for url (<redacted-url>): connection error"),
+        "{}",
+        benchmark_redact_text(cases[1].0)
+    );
+    for (text, expected) in [
+        ("see https://host.example/a(b)", "see <redacted-url>"),
+        ("see (https://host.example/a(b)).", "see (<redacted-url>)."),
+        ("visit https://host.example/x?k=v.", "visit <redacted-url>."),
+        (
+            "no opener https://host.example/x)",
+            "no opener <redacted-url>",
+        ),
+    ] {
+        assert_eq!(benchmark_redact_text(text), expected, "{text}");
+    }
+}
+
+/// CodeRabbit on #1745: the folders the operator configured stay as written
+/// in the printed notes and errors, an address or a user folder in them
+/// included; what the provider put in the text around them is redacted.
+#[test]
+fn printed_report_text_keeps_the_configured_folders_whole() {
+    let paths = vec![
+        (
+            "/mirror/192.0.2.7/aeroftp-bench-1".to_string(),
+            "<run-folder>",
+        ),
+        ("/mirror/192.0.2.7".to_string(), "<bench-folder>"),
+        ("/home/alice/aeroftp-bench".to_string(), "<bench-folder>"),
+    ];
+    for (text, expected) in [
+        (
+            "cleanup of /mirror/192.0.2.7/aeroftp-bench-1 failed: connect to 198.51.100.4 refused",
+            "cleanup of /mirror/192.0.2.7/aeroftp-bench-1 failed: connect to <redacted-ip> refused",
+        ),
+        (
+            "folder /home/alice/aeroftp-bench left; the server named /home/bob/x and https://host.example/home/alice/aeroftp-bench/x",
+            "folder /home/alice/aeroftp-bench left; the server named /home/<redacted>/x and <redacted-url>",
+        ),
+        (
+            "the server named /srv/home/alice/aeroftp-bench/y",
+            "the server named /srv/home/<redacted>/aeroftp-bench/y",
+        ),
+    ] {
+        assert_eq!(benchmark_redact_report_text(text, &paths), expected);
+    }
+    assert_eq!(
+        benchmark_redact_report_text("connect to 192.0.2.7 refused", &paths),
+        "connect to <redacted-ip> refused"
+    );
 }
 
 #[test]

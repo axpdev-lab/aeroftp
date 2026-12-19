@@ -906,6 +906,8 @@ fn trash_kept_note(path: &str, reason: &str) -> String {
 /// or backslash: the host, the path, the query and an IPv6 host in brackets.
 /// An apostrophe is part of it, as a path may hold one (`it's`); a URL
 /// quoted in single quotes keeps its closing quote, see [`redact_urls`].
+/// What a redacted URL reads as.
+const URL_MARKER: &str = "<redacted-url>";
 const BENCHMARK_URL_PATTERN: &str = r#"\b[A-Za-z][A-Za-z0-9+.-]{1,15}://[^\s"<>\\]+"#;
 
 /// Pattern table reused by both [`benchmark_sanitize`] (replacement pass) and
@@ -1053,9 +1055,45 @@ pub(crate) fn redact_ipv6(text: &str) -> String {
         .into_owned()
 }
 
+/// The end of the URL `found` of `text` once the punctuation of the sentence
+/// around it is given back: a closing bracket that pairs with one opened
+/// before the URL, and the sentence marks after it (`(https://host/x): error`
+/// keeps its `):`). Only such marks are given back, so the host, path and
+/// query stay inside the URL (CodeRabbit on #1745).
+fn url_end_in_sentence(text: &str, found: &regex::Match<'_>) -> usize {
+    let url = found.as_str();
+    let mut end = url.len();
+    loop {
+        let Some(last) = url[..end].chars().next_back() else {
+            break;
+        };
+        let opener = match last {
+            ')' => Some('('),
+            ']' => Some('['),
+            '}' => Some('{'),
+            _ => None,
+        };
+        let give_back = match opener {
+            Some(open) => {
+                let inside = &url[..end];
+                inside.matches(last).count() > inside.matches(open).count()
+                    && text[..found.start()].contains(open)
+            }
+            None => ".,;:!?".contains(last),
+        };
+        if !give_back || end <= 1 {
+            break;
+        }
+        end -= last.len_utf8();
+    }
+    found.start() + end
+}
+
 /// Every URL in `text` replaced by `<redacted-url>`, whole: host, path,
 /// query, an apostrophe in any of them included. A URL written in single
-/// quotes (`'https://host/x'`) keeps its closing quote and what follows it.
+/// quotes (`'https://host/x'`) keeps its closing quote and what follows it,
+/// and one in a sentence its closing bracket and punctuation
+/// ([`url_end_in_sentence`]).
 fn redact_urls(text: String) -> String {
     let Ok(re) = regex::Regex::new(BENCHMARK_URL_PATTERN) else {
         return text;
@@ -1075,10 +1113,10 @@ fn redact_urls(text: String) -> String {
             {
                 found.start() + quote
             }
-            _ => found.end(),
+            _ => url_end_in_sentence(&text, &found),
         };
         out.push_str(&text[last..found.start()]);
-        out.push_str("<redacted-url>");
+        out.push_str(URL_MARKER);
         last = end;
     }
     out.push_str(&text[last..]);
@@ -1204,6 +1242,33 @@ fn sanitize_text(text: String) -> String {
 /// user's own labels and name where a leftover folder is.
 pub fn benchmark_redact_text(text: &str) -> String {
     sanitize_text(text.to_string())
+}
+
+/// [`benchmark_redact_text`] for a line of the report of a run that used the
+/// remote `paths` ([`BenchmarkReport::private_paths`]): each of them, where
+/// it stands whole, stays as written, so a prefix such as
+/// `/mirror/192.0.2.7` or `/home/alice/aeroftp-bench` is still the folder
+/// the operator configured, while an address or a user folder the provider
+/// put in the text is redacted (CodeRabbit on #1745). A path inside a URL
+/// goes with the URL, and one inside a longer path goes with that path.
+pub fn benchmark_redact_report_text(text: &str, paths: &[(String, &'static str)]) -> String {
+    let mut kept: Vec<&str> = paths
+        .iter()
+        .map(|(path, _)| path.trim_end_matches('/'))
+        .filter(|path| path.trim_start_matches('/').chars().count() > 1)
+        .collect();
+    kept.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    kept.dedup();
+    let held = |at: usize| format!("\u{E000}{at}\u{E001}");
+    let mut out = text.to_string();
+    for (at, path) in kept.iter().enumerate() {
+        out = replace_whole_path(&out, path, &held(at), true);
+    }
+    let mut out = sanitize_text(out);
+    for (at, path) in kept.iter().enumerate() {
+        out = out.replace(&held(at), path);
+    }
+    out
 }
 
 /// Final assertion: after [`benchmark_sanitize`] has run, no PII pattern
@@ -1366,7 +1431,9 @@ fn continues_name(text: &str, at: usize) -> bool {
 }
 
 /// `text` with every whole occurrence of `path` replaced by `placeholder`.
-fn replace_whole_path(text: &str, path: &str, placeholder: &str) -> String {
+/// A `standalone` occurrence also starts a path of its own: `/home/alice`
+/// inside `/srv/home/alice` is not one.
+fn replace_whole_path(text: &str, path: &str, placeholder: &str, standalone: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = 0;
     let mut from = 0;
@@ -1374,8 +1441,12 @@ fn replace_whole_path(text: &str, path: &str, placeholder: &str) -> String {
         let begin = from + found;
         let end = begin + path.len();
         let before = text[..begin].chars().next_back();
-        let starts_whole = path.starts_with('/')
-            || before.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'));
+        let name_char = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
+        let starts_whole = if standalone {
+            before.is_none_or(|c| !(name_char(c) || c == '/'))
+        } else {
+            path.starts_with('/') || before.is_none_or(|c| !name_char(c))
+        };
         let ends_whole = path.ends_with('/') || !continues_name(text, end);
         if starts_whole && ends_whole {
             out.push_str(&text[rest..begin]);
@@ -1387,6 +1458,24 @@ fn replace_whole_path(text: &str, path: &str, placeholder: &str) -> String {
         }
     }
     out.push_str(&text[rest..]);
+    out
+}
+
+/// `text` with `f` applied to each piece between the `markers` it holds,
+/// the markers themselves kept as they are.
+fn outside_markers(text: &str, markers: &[&str], f: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((at, marker)) = markers
+        .iter()
+        .filter_map(|m| rest.find(m).map(|at| (at, *m)))
+        .min_by_key(|(at, m)| (*at, std::cmp::Reverse(m.len())))
+    {
+        out.push_str(&f(&rest[..at]));
+        out.push_str(marker);
+        rest = &rest[at + marker.len()..];
+    }
+    out.push_str(&f(rest));
     out
 }
 
@@ -1413,9 +1502,17 @@ pub fn scrub_private_paths(serialized: String, paths: &[(String, &'static str)])
     if ordered.is_empty() {
         return serialized;
     }
+    // The markers the URL pass and earlier paths put in the text are never
+    // read as a path: a prefix `redacted-url` would turn `<redacted-url>`
+    // into `<<bench-folder>>` (CodeRabbit on #1745).
+    let markers: Vec<&str> = std::iter::once(URL_MARKER)
+        .chain(ordered.iter().map(|(_, placeholder)| *placeholder))
+        .collect();
     let scrub = |text: String| {
         ordered.iter().fold(text, |acc, (path, placeholder)| {
-            replace_whole_path(&acc, path, placeholder)
+            outside_markers(&acc, &markers, |piece| {
+                replace_whole_path(piece, path, placeholder, false)
+            })
         })
     };
     if serde_json::from_str::<serde_json::Value>(&serialized).is_err() {

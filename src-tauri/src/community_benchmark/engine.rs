@@ -502,111 +502,124 @@ pub async fn run(
             });
         }
     } else {
-        let sent = !stop.is_cancelled();
-        match until_stopped(&stop, provider.mkdir(&bench_base)).await {
-            None => {
-                if flat && sent {
-                    unanswered_mkdir = Some(bench_base.clone());
-                }
-            }
-            Some(Ok(())) => work_created = flat,
-            Some(Err(ProviderError::AlreadyExists(_))) => work_collision = flat,
-            // The connection failed or the destination changed: nothing says
-            // where a write would land now, so the run writes nothing more.
-            Some(Err(first)) if benchmark_transport_error(&first) => {
-                setup_failure = Some((bench_base.clone(), first, true));
-            }
-            Some(Err(first)) => {
-                // The folder the base sits in may be missing: a start folder
-                // that does not exist on the server, which Koofr answers by
-                // opening at its root (#368). Only a parent the server says
-                // is absent is created: the mkdir answered "not found" or
-                // "parent missing", and the parent's own check says so too;
-                // never on a refusal or an answer that leaves it uncertain; each
-                // folder the run makes is recorded, so it is removed at the
-                // end once empty instead of staying on the user's drive.
-                let ladder = benchmark_mkdir_ladder(&bench_base);
-                let parents = &ladder[..ladder.len().saturating_sub(1)];
-                let parent_missing = match parents.last() {
-                    Some(parent) if benchmark_parent_missing_error(&first) => {
-                        match until_stopped(&stop, provider.exists(parent)).await {
-                            Some(Ok(false)) => true,
-                            Some(Err(e)) if benchmark_transport_error(&e) => {
-                                setup_failure = Some((parent.clone(), e, false));
-                                false
-                            }
-                            _ => false,
-                        }
+        // The run's own folder is refused when a folder is already at its
+        // unique path, also where the provider answers a mkdir of an
+        // existing folder with success (Azure Blob, S3, CodeRabbit on #1745).
+        // Only a confirmed presence refuses it; a check that fails leaves the
+        // answer to the mkdir, as before.
+        let already_there = flat
+            && until_stopped(&stop, folder_already_at(&mut provider, &bench_base))
+                .await
+                .unwrap_or(false);
+        if already_there {
+            work_collision = true;
+        } else {
+            let sent = !stop.is_cancelled();
+            match until_stopped(&stop, provider.mkdir(&bench_base)).await {
+                None => {
+                    if flat && sent {
+                        unanswered_mkdir = Some(bench_base.clone());
                     }
-                    _ => false,
-                };
-                if parent_missing {
-                    for dir in parents {
-                        match until_stopped(&stop, provider.exists(dir)).await {
-                            Some(Ok(true)) => continue,
-                            Some(Ok(false)) => {}
-                            Some(Err(e)) if benchmark_transport_error(&e) => {
-                                setup_failure = Some((dir.clone(), e, false));
-                                break;
-                            }
-                            _ => break,
-                        }
-                        let sent = !stop.is_cancelled();
-                        match until_stopped(&stop, provider.mkdir(dir)).await {
-                            Some(Ok(())) => created_by_run.push(dir.clone()),
-                            Some(Err(e)) if benchmark_transport_error(&e) => {
-                                setup_failure = Some((dir.clone(), e, true));
-                                break;
-                            }
-                            None => {
-                                if sent {
-                                    unanswered_mkdir = Some(dir.clone());
+                }
+                Some(Ok(())) => work_created = flat,
+                Some(Err(ProviderError::AlreadyExists(_))) => work_collision = flat,
+                // The connection failed or the destination changed: nothing says
+                // where a write would land now, so the run writes nothing more.
+                Some(Err(first)) if benchmark_transport_error(&first) => {
+                    setup_failure = Some((bench_base.clone(), first, true));
+                }
+                Some(Err(first)) => {
+                    // The folder the base sits in may be missing: a start folder
+                    // that does not exist on the server, which Koofr answers by
+                    // opening at its root (#368). Only a parent the server says
+                    // is absent is created: the mkdir answered "not found" or
+                    // "parent missing", and the parent's own check says so too;
+                    // never on a refusal or an answer that leaves it uncertain; each
+                    // folder the run makes is recorded, so it is removed at the
+                    // end once empty instead of staying on the user's drive.
+                    let ladder = benchmark_mkdir_ladder(&bench_base);
+                    let parents = &ladder[..ladder.len().saturating_sub(1)];
+                    let parent_missing = match parents.last() {
+                        Some(parent) if benchmark_parent_missing_error(&first) => {
+                            match until_stopped(&stop, provider.exists(parent)).await {
+                                Some(Ok(false)) => true,
+                                Some(Err(e)) if benchmark_transport_error(&e) => {
+                                    setup_failure = Some((parent.clone(), e, false));
+                                    false
                                 }
-                                break;
+                                _ => false,
                             }
-                            Some(Err(_)) => break,
+                        }
+                        _ => false,
+                    };
+                    if parent_missing {
+                        for dir in parents {
+                            match until_stopped(&stop, provider.exists(dir)).await {
+                                Some(Ok(true)) => continue,
+                                Some(Ok(false)) => {}
+                                Some(Err(e)) if benchmark_transport_error(&e) => {
+                                    setup_failure = Some((dir.clone(), e, false));
+                                    break;
+                                }
+                                _ => break,
+                            }
+                            let sent = !stop.is_cancelled();
+                            match until_stopped(&stop, provider.mkdir(dir)).await {
+                                Some(Ok(())) => created_by_run.push(dir.clone()),
+                                Some(Err(e)) if benchmark_transport_error(&e) => {
+                                    setup_failure = Some((dir.clone(), e, true));
+                                    break;
+                                }
+                                None => {
+                                    if sent {
+                                        unanswered_mkdir = Some(dir.clone());
+                                    }
+                                    break;
+                                }
+                                Some(Err(_)) => break,
+                            }
                         }
                     }
-                }
-                let retry = !created_by_run.is_empty() && setup_failure.is_none();
-                let retry_sent = retry && !stop.is_cancelled();
-                let retried = if retry {
-                    until_stopped(&stop, provider.mkdir(&bench_base)).await
-                } else {
-                    None
-                };
-                match &retried {
-                    Some(Ok(())) => work_created = flat,
-                    Some(Err(ProviderError::AlreadyExists(_))) => work_collision = flat,
-                    _ => {}
-                }
-                match retried {
-                    Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {
-                        start_folder_note = Some(format!(
+                    let retry = !created_by_run.is_empty() && setup_failure.is_none();
+                    let retry_sent = retry && !stop.is_cancelled();
+                    let retried = if retry {
+                        until_stopped(&stop, provider.mkdir(&bench_base)).await
+                    } else {
+                        None
+                    };
+                    match &retried {
+                        Some(Ok(())) => work_created = flat,
+                        Some(Err(ProviderError::AlreadyExists(_))) => work_collision = flat,
+                        _ => {}
+                    }
+                    match retried {
+                        Some(Ok(())) | Some(Err(ProviderError::AlreadyExists(_))) => {
+                            start_folder_note = Some(format!(
                             "the start folder {} did not exist on the server, so the run created it",
                             created_by_run[0]
                         ));
-                    }
-                    Some(Err(e)) if benchmark_transport_error(&e) => {
-                        setup_failure = Some((bench_base.clone(), e, true));
-                    }
-                    _ if setup_failure.is_some() => {}
-                    Some(Err(e)) if flat => work_refusal = Some(e),
-                    Some(Err(e)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
-                        path: &bench_base,
-                        error: &e.to_string(),
-                    }),
-                    None if flat => {
-                        if !stop.is_cancelled() {
-                            work_refusal = Some(first);
-                        } else if retry_sent {
-                            unanswered_mkdir = Some(bench_base.clone());
                         }
+                        Some(Err(e)) if benchmark_transport_error(&e) => {
+                            setup_failure = Some((bench_base.clone(), e, true));
+                        }
+                        _ if setup_failure.is_some() => {}
+                        Some(Err(e)) if flat => work_refusal = Some(e),
+                        Some(Err(e)) => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                            path: &bench_base,
+                            error: &e.to_string(),
+                        }),
+                        None if flat => {
+                            if !stop.is_cancelled() {
+                                work_refusal = Some(first);
+                            } else if retry_sent {
+                                unanswered_mkdir = Some(bench_base.clone());
+                            }
+                        }
+                        None => observer.event(BenchmarkEvent::BaseDirNotCreated {
+                            path: &bench_base,
+                            error: &first.to_string(),
+                        }),
                     }
-                    None => observer.event(BenchmarkEvent::BaseDirNotCreated {
-                        path: &bench_base,
-                        error: &first.to_string(),
-                    }),
                 }
             }
         }
@@ -647,7 +660,22 @@ pub async fn run(
             work_refusal.take().map(|e| Err((bench_base.clone(), e)))
         }
     } else {
-        until_stopped(&stop, mkdir_scratch(&mut provider, &bench_base, &test_root)).await
+        let mut pending = None;
+        let outcome = until_stopped(
+            &stop,
+            mkdir_scratch(
+                &mut provider,
+                &bench_base,
+                &test_root,
+                opts.test_root_prefix.is_none(),
+                &mut pending,
+            ),
+        )
+        .await;
+        if outcome.is_none() {
+            unanswered_mkdir = unanswered_mkdir.or(pending);
+        }
+        outcome
     };
     let scratch_created = match scratch_outcome {
         Some(Ok(())) => true,
@@ -695,9 +723,11 @@ pub async fn run(
                 "benchmark timed out after {}s creating its scratch folder; the server did not answer",
                 profile_timeout_secs
             );
+            // Without a prefix the base is handled, and said, by the removal
+            // below.
             if let Some(dir) = unanswered_mkdir
                 .as_ref()
-                .filter(|d| !(flat && **d == bench_base))
+                .filter(|d| !(opts.test_root_prefix.is_none() && **d == bench_base))
             {
                 message.push(' ');
                 message.push_str(&unanswered_mkdir_note(dir));
@@ -738,12 +768,17 @@ pub async fn run(
     // cannot read it, or is stopped while it reads it, writes nothing and
     // removes nothing by path: the folder at that path could be another
     // client's by the time a cleanup came, so it is named instead.
+    // A stop (Ctrl+C or the profile timeout) while the identity is read ends
+    // the run as a stopped run, with its exit status, writing and removing
+    // nothing (CodeRabbit on #1745); a capture that fails stops it as an
+    // error.
+    let mut identity_stop: Option<String> = None;
+    let mut scratch_created = scratch_created;
     let mut run_identity = if scratch_created && !provider.purges_live_path() {
         let read = until_stopped(&stop, setup_identity(&mut provider, &test_root)).await;
         match read {
             Some(Ok(identity)) => Some(Ok(identity)),
             unread => {
-                stopper.abort();
                 let mut may_remain = created_by_run.clone();
                 if opts.test_root_prefix.is_none() && !may_remain.contains(&bench_base) {
                     may_remain.push(bench_base.clone());
@@ -751,12 +786,22 @@ pub async fn run(
                 if !may_remain.contains(&test_root) {
                     may_remain.push(test_root.clone());
                 }
-                let _ = bounded(provider.disconnect()).await;
-                return Err(unread_identity_stop(
-                    &test_root,
-                    unread.and_then(Result::err).as_deref(),
-                    &may_remain,
-                ));
+                match unread {
+                    Some(Err(reason)) => {
+                        stopper.abort();
+                        let _ = bounded(provider.disconnect()).await;
+                        return Err(unread_identity_stop(
+                            &test_root,
+                            Some(reason.as_str()),
+                            &may_remain,
+                        ));
+                    }
+                    _ => {
+                        identity_stop = Some(unread_identity_stop(&test_root, None, &may_remain));
+                        scratch_created = false;
+                        None
+                    }
+                }
             }
         }
     } else {
@@ -770,7 +815,7 @@ pub async fn run(
     let mut results: Vec<BenchmarkResult> = Vec::new();
     let mut total_bytes_transferred: u64 = 0;
     let mut total_runs: u32 = 0;
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = identity_stop.iter().cloned().collect();
     // What cleanup leaves by design (a trash this login cannot empty): told
     // as a note, not as an error.
     let mut trash_notes: Vec<String> = Vec::new();
@@ -1239,15 +1284,29 @@ pub async fn run(
             // the run's: a recursive removal by path would take them (Onda
             // on #1745, `theirs.bin`). Where the run removed its own folder
             // by its identity, the new one is not known to be the run's at
-            // all and stays, named. Otherwise (Koofr: an upload cut short
-            // brings the run folder back, empty) only an empty folder is
-            // removed, with the run's empty-folder removal; one that holds
-            // anything stays, named.
+            // all and stays, named. Otherwise only an empty folder on a
+            // server that refuses to remove a folder holding anything (FTP,
+            // FTPS, SFTP) is removed, with the run's empty-folder removal;
+            // any other stays, named.
             Some(Ok(true)) if removed_by_identity => errors.push(format!(
                 "after the stop a folder was at {} again; the run removed its own folder by its identity, so this one is not known to be the run's and was left alone: remove it only if it holds nothing but the benchmark's files",
                 test_root
             )),
             Some(Ok(true)) => match bounded(provider.list(&test_root)).await {
+                // An empty listing does not say who made the folder, and a
+                // removal that lists before it deletes could take a file
+                // written after that listing (CodeRabbit on #1745): only a
+                // server that itself refuses to remove a folder holding
+                // anything gets the removal; elsewhere the folder stays,
+                // named.
+                Some(Ok(entries))
+                    if entries.is_empty() && !provider.rmdir_is_final_and_empty_only() =>
+                {
+                    errors.push(format!(
+                        "after the stop an empty folder was at {} again; the benchmark cannot tell it to be the run's or confirm that this provider removes a folder only while it is empty, so it was left alone: remove it if you do not need it",
+                        test_root
+                    ))
+                }
                 Some(Ok(entries)) if entries.is_empty() => {
                     if !remove_empty_folder(
                         &mut provider,
@@ -1291,7 +1350,11 @@ pub async fn run(
         }
     }
 
-    if flat {
+    if identity_stop.is_some() {
+        // Stopped while the run folder's identity was read: nothing is
+        // removed, and the folders that may remain are named in the stop
+        // message.
+    } else if flat {
         // The run's own folder was the only one it made besides missing
         // start folders, which go (or stay and are named) once it is gone.
         // While it stays, so do they, and they are named too (CodeRabbit on
@@ -1352,7 +1415,11 @@ pub async fn run(
         )
         .await;
     }
-    if let Some(dir) = &unanswered_mkdir {
+    // The shared base is handled, and said, by its removal above.
+    if let Some(dir) = unanswered_mkdir
+        .as_ref()
+        .filter(|d| flat || opts.test_root_prefix.is_some() || **d != bench_base)
+    {
         errors.push(format!("note: {}", unanswered_mkdir_note(dir)));
     }
     let mut notes: Vec<String> = provider
@@ -1821,6 +1888,8 @@ async fn remove_folders_before_run(
         Some(base) if provider.rmdir_is_final_and_empty_only() => {
             if remove_empty_folder(provider, base, true, &mut left, &mut kept, observer).await {
                 remove_created_folders(provider, created, &mut left, &mut kept, observer).await;
+            } else if !created.is_empty() {
+                kept.push(created_folders_held_note(created, base));
             }
         }
         Some(base) => {
@@ -1859,8 +1928,12 @@ async fn remove_created_folders(
         notes.push(start_folders_left_note(created));
         return;
     }
-    for dir in created.iter().rev() {
+    for (at, dir) in created.iter().enumerate().rev() {
         if !remove_empty_folder(provider, dir, false, errors, notes, observer).await {
+            // The folders above it hold it, so they stay too, named.
+            if at > 0 {
+                notes.push(created_folders_held_note(&created[..at], dir));
+            }
             break;
         }
     }
@@ -1911,6 +1984,20 @@ fn start_folders_held_note(created: &[String]) -> String {
     )
 }
 
+/// The note for the folders a run created above `held_by`, a folder it could
+/// not remove: they hold it, so the walk up stops there and they stay.
+fn created_folders_held_note(created: &[String], held_by: &str) -> String {
+    let (what, them) = if created.len() == 1 {
+        ("this folder created by the run stays", "it")
+    } else {
+        ("these folders created by the run stay", "them")
+    };
+    format!(
+        "{what} on the server: {}. {held_by} in {them} could not be removed, see the warnings; once it is gone, remove {them} if nothing else is in {them}",
+        created.join(", ")
+    )
+}
+
 fn start_folders_left_note(created: &[String]) -> String {
     let (what, them) = if created.len() == 1 {
         ("this folder created by the run stays", "it")
@@ -1923,27 +2010,67 @@ fn start_folders_left_note(created: &[String]) -> String {
     )
 }
 
+/// Whether a folder is already at `path`, the run's unique folder, before
+/// the run creates it. `exists` alone misses a folder of an object store,
+/// where it is a HEAD of the key without its trailing slash (Azure Blob,
+/// S3): the folder shows in its parent's listing instead, from its marker
+/// or from what it holds. Only a confirmed presence counts; a check that
+/// fails is no answer. A folder made between this check and the mkdir is
+/// not seen: the path holds the run's random report id, so only a client
+/// that knows that id could make it.
+async fn folder_already_at(provider: &mut Box<dyn StorageProvider>, path: &str) -> bool {
+    if matches!(provider.exists(path).await, Ok(true)) {
+        return true;
+    }
+    let (parent, name) = match path.rsplit_once('/') {
+        Some(("", name)) => ("/", name),
+        Some(split) => split,
+        None => (".", path),
+    };
+    matches!(provider.list(parent).await, Ok(entries) if entries.iter().any(|e| e.name == name))
+}
+
 /// Create the run's base folder, unless it is the root, then `test_root` in
 /// it. The base may exist from an earlier run; the answer is the one for
-/// `test_root`.
+/// `test_root`. A folder already at `test_root`, which the run's unique name
+/// makes another client's, is `AlreadyExists` also where the provider answers
+/// a mkdir of an existing folder with success (Azure Blob). `pending` holds
+/// the path of the mkdir sent and not yet answered, so a stop that cuts it
+/// off can name it (`base_owned`: the base is the run's own, not a prefix
+/// the user configured).
 async fn mkdir_scratch(
     provider: &mut Box<dyn StorageProvider>,
     bench_base: &str,
     test_root: &str,
+    base_owned: bool,
+    pending: &mut Option<String>,
 ) -> Result<(), (String, ProviderError)> {
     // A refused base is answered by the run folder's own mkdir; a transport
     // error is not, and stops here with the path it failed on.
     if bench_base != "/" {
-        if let Err(e) = provider.mkdir(bench_base).await {
+        if base_owned {
+            *pending = Some(bench_base.to_string());
+        }
+        let made = provider.mkdir(bench_base).await;
+        *pending = None;
+        if let Err(e) = made {
             if benchmark_transport_error(&e) {
                 return Err((bench_base.to_string(), e));
             }
         }
     }
-    provider
-        .mkdir(test_root)
-        .await
-        .map_err(|e| (test_root.to_string(), e))
+    // Only a confirmed presence refuses it; a check that fails leaves the
+    // answer to the mkdir.
+    if folder_already_at(provider, test_root).await {
+        return Err((
+            test_root.to_string(),
+            ProviderError::AlreadyExists(test_root.to_string()),
+        ));
+    }
+    *pending = Some(test_root.to_string());
+    let made = provider.mkdir(test_root).await;
+    *pending = None;
+    made.map_err(|e| (test_root.to_string(), e))
 }
 
 /// The error for a setup stopped by a connection failure, a provider timeout

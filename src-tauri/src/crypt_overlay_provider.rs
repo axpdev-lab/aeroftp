@@ -7403,6 +7403,7 @@ pub(crate) mod tests {
         mem.seed_raw_dir("/AeroCryptTest");
         mem.seed_raw_dir(&wire_dir);
         mem.seed_raw_file(&format!("{wire_dir}/dirIV"), b"sentinel");
+        mem.removes_empty_dirs = true;
         let mut provider = CryptOverlayProvider::new(Box::new(mem), keys, "/AeroCryptTest");
 
         let refused = provider
@@ -7417,6 +7418,10 @@ pub(crate) mod tests {
             listed.iter().any(|entry| entry.name == "dirIV"),
             "the sentinel stays with its folder: {listed:?}"
         );
+        assert!(
+            provider.inner.exists(&wire_dir).await.unwrap(),
+            "the folder stays after the refusal"
+        );
 
         provider
             .rmdir("/AeroCryptTest/sub")
@@ -7426,6 +7431,10 @@ pub(crate) mod tests {
         assert!(
             !listed.iter().any(|entry| entry.name == "dirIV"),
             "a plain removal takes the sentinel: {listed:?}"
+        );
+        assert!(
+            !provider.inner.exists(&wire_dir).await.unwrap(),
+            "a plain removal takes the folder"
         );
     }
 
@@ -7758,6 +7767,10 @@ pub(crate) mod tests {
         /// `cd` moves the session, then never answers, as a server whose
         /// reply is lost after it changed folder.
         cd_hangs_after_moving: bool,
+        /// `rmdir` removes an empty folder and refuses one that holds
+        /// anything, as a real server does; unset, it answers `Ok` and
+        /// changes nothing.
+        removes_empty_dirs: bool,
     }
 
     impl MemProvider {
@@ -7786,6 +7799,7 @@ pub(crate) mod tests {
                 reports_as: None,
                 pwd_failures: 0,
                 cd_hangs_after_moving: false,
+                removes_empty_dirs: false,
             }
         }
         fn hidden(&self, path: &str) -> bool {
@@ -8086,7 +8100,28 @@ pub(crate) mod tests {
             self.files.lock().unwrap().remove(p);
             Ok(())
         }
-        async fn rmdir(&mut self, _p: &str) -> Result<(), ProviderError> {
+        async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            if !self.removes_empty_dirs {
+                return Ok(());
+            }
+            let dir = self.resolve(p);
+            let below = format!("{}/", dir.trim_end_matches('/'));
+            let holds = self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|f| f.starts_with(&below))
+                || self
+                    .dirs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.starts_with(&below));
+            if holds {
+                return Err(ProviderError::DirectoryNotEmpty(dir));
+            }
+            self.dirs.lock().unwrap().retain(|d| *d != dir);
             Ok(())
         }
         async fn rmdir_recursive(&mut self, _p: &str) -> Result<(), ProviderError> {
