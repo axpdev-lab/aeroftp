@@ -3205,10 +3205,24 @@ mod tests {
     async fn a_copied_block_unlike_its_signed_sum_fails_the_file() {
         use crate::aerorsync::real_wire::DeltaOp;
         let strong_of = |b: &[u8]| xxhash_rust::xxh3::xxh3_128(b).to_le_bytes().to_vec();
+        // A block whose sum shares its first two bytes with the signed
+        // block's (what a two-byte s2length puts on the wire) and differs
+        // after them: only the full sum tells the two apart.
+        let signed_block = vec![7u8; 100];
+        let short = strong_of(&signed_block)[..2].to_vec();
+        let collision = (0u32..)
+            .map(|i| {
+                let mut b = signed_block.clone();
+                b[..4].copy_from_slice(&i.to_le_bytes());
+                b
+            })
+            .find(|b| *b != signed_block && strong_of(b)[..2] == short[..])
+            .expect("a two-byte collision exists");
         for (on_disk, signed_from, claimed, lands) in [
             (vec![7u8; 100], vec![7u8; 100], 100u64, true),
             (vec![8u8; 100], vec![7u8; 100], 100, false),
             (vec![7u8; 60], vec![7u8; 100], 100, false),
+            (collision, signed_block.clone(), 100, false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let basis_path = dir.path().join("basis");
