@@ -138,6 +138,7 @@ fn claim_temp_with(
         return Err(e);
     }
     Ok(ClaimedFile {
+        remove_on_drop: None,
         file: Some(tokio::fs::File::from_std(file)),
         locked,
     })
@@ -159,6 +160,16 @@ struct ClaimedFile {
     /// Always present: taken only by `Drop`.
     file: Option<tokio::fs::File>,
     locked: bool,
+    /// A temporary this writer created under a name of its own
+    /// ([`StreamingAtomicWriter::create_exclusive`]), removed when the file
+    /// is dropped unless `finalize` disarmed it. A dropped future (a
+    /// cancelled tree download) runs no cleanup code of its own, so without
+    /// this its in-flight temporary stayed behind. The name is unique to
+    /// this writer, so a second removal after `finalize` or a discard finds
+    /// nothing and cannot reach another writer's file. `None` for the
+    /// shared `<target>.aerotmp` name, which another writer may claim once
+    /// this one is done with it.
+    remove_on_drop: Option<PathBuf>,
 }
 
 impl std::ops::Deref for ClaimedFile {
@@ -177,12 +188,16 @@ impl std::ops::DerefMut for ClaimedFile {
 
 impl Drop for ClaimedFile {
     fn drop(&mut self) {
-        let Some(file) = self.file.take().filter(|_| self.locked) else {
-            return;
-        };
-        // `try_into_std` fails exactly while an operation holds the file.
-        if let Ok(file) = file.try_into_std() {
-            let _ = file.unlock();
+        let file = self.file.take();
+        if let Some(file) = file.filter(|_| self.locked) {
+            // `try_into_std` fails exactly while an operation holds the file.
+            if let Ok(file) = file.try_into_std() {
+                let _ = file.unlock();
+            }
+        }
+        // Closed first: Windows refuses to delete a file still open here.
+        if let Some(temp) = self.remove_on_drop.take() {
+            let _ = std::fs::remove_file(temp);
         }
     }
 }
@@ -873,6 +888,7 @@ impl StreamingAtomicWriter {
             file: ClaimedFile {
                 file: Some(tokio::fs::File::from_std(file)),
                 locked: false,
+                remove_on_drop: Some(temp.clone()),
             },
             bytes_written: 0,
             committed: false,
@@ -954,6 +970,8 @@ impl StreamingAtomicWriter {
             // target could take the temp in between and have it removed here.
             let _ = fs::remove_file(&temp).await;
         }
+        // Renamed over the target, or already removed above.
+        file.remove_on_drop = None;
         drop(file);
         result
     }
@@ -1235,6 +1253,7 @@ mod tests {
             .unwrap();
         file.try_lock().unwrap();
         let mut writer = ClaimedFile {
+            remove_on_drop: None,
             file: Some(tokio::fs::File::from_std(file)),
             locked: true,
         };
@@ -2127,5 +2146,60 @@ mod tests {
         let a = temp_path_for(target);
         let b = temp_path_for(target);
         assert_ne!(a, b, "concurrent writers must get distinct temp paths");
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// CodeRabbit on #1648 (review 6422015136, walkthrough, resilience):
+    /// a cancelled tree download drops its writer without running any
+    /// cleanup code, and the in-flight temporary stayed behind. A writer
+    /// of [`StreamingAtomicWriter::create_exclusive`] removes it when
+    /// dropped, and a finalized one leaves the target and nothing else.
+    /// The shared `<target>.aerotmp` of [`StreamingAtomicWriter::new`] is
+    /// left alone: once this writer is done another one may hold it.
+    #[tokio::test]
+    async fn an_exclusive_temporary_is_removed_when_its_writer_is_dropped() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.bin");
+
+        let mut writer = StreamingAtomicWriter::create_exclusive(&target)
+            .await
+            .unwrap();
+        writer.write_all(b"half a file").await.unwrap();
+        assert!(writer.temp_path().exists());
+        drop(writer);
+        assert!(
+            names_in(dir.path()).is_empty(),
+            "{:?}",
+            names_in(dir.path())
+        );
+
+        let mut writer = StreamingAtomicWriter::create_exclusive(&target)
+            .await
+            .unwrap();
+        writer.write_all(b"a whole file").await.unwrap();
+        writer
+            .finalize(None, None, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(names_in(dir.path()), ["a.bin"]);
+        assert_eq!(std::fs::read(&target).unwrap(), b"a whole file");
+
+        let shared = dir.path().join("b.bin");
+        let writer = StreamingAtomicWriter::new(&shared).await.unwrap();
+        let temp = writer.temp_path().to_path_buf();
+        drop(writer);
+        assert!(
+            temp.exists(),
+            "the shared temporary is not this writer's to remove"
+        );
     }
 }
