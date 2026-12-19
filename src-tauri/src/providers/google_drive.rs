@@ -314,6 +314,10 @@ pub struct GoogleDriveProvider {
     folder_cache: HashMap<String, (String, u64)>,
     /// Monotonic access counter for LRU eviction
     cache_access_counter: u64,
+    /// The id the create answered with for each folder this session made,
+    /// by absolute path: the identity of such a folder is that id or none,
+    /// never another folder found at the path later (Onda on #1745).
+    created_folder_ids: HashMap<String, String>,
     /// Authenticated user email
     account_email: Option<String>,
     /// Server profile identifier owning these OAuth tokens. Empty when the
@@ -376,6 +380,7 @@ impl GoogleDriveProvider {
             current_path: "/".to_string(),
             folder_cache: HashMap::new(),
             cache_access_counter: 0,
+            created_folder_ids: HashMap::new(),
             account_email: None,
             profile_id: String::new(),
             cross_account_copy: false,
@@ -1455,11 +1460,59 @@ impl GoogleDriveProvider {
     /// The folder id `rmdir` would take at `path`, `None` when there is no
     /// folder there.
     async fn live_folder_id(&mut self, path: &str) -> Result<Option<String>, ProviderError> {
+        let absolute = self.absolute_path(path);
+        if let Some(created) = self.created_folder_ids.get(&absolute).cloned() {
+            return self.created_folder_at(&absolute, &created).await;
+        }
         match self.verified_folder_id(path).await {
             Ok(id) => Ok(Some(id)),
             Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The folder this session made at the absolute `path`, whose create
+    /// answered `created`: `Some(created)` while it is, by its own fresh
+    /// metadata, a live folder of that name inside the folder its parent
+    /// path checks to, and `None` otherwise (an empty `created` included),
+    /// even when another folder is at the path now: the identity of a folder
+    /// the run made is never one it did not make.
+    async fn created_folder_at(
+        &mut self,
+        path: &str,
+        created: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        if created.is_empty() {
+            return Ok(None);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent_id = if parent.trim_matches('/').is_empty() {
+            self.root_folder_id().await?
+        } else {
+            match self.verified_folder_id(parent).await {
+                Ok(id) => id,
+                Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        };
+        if self.folder_is(created, name, &parent_id).await? {
+            // Later transfers and the removal resolve the path to this id.
+            self.cache_folder(path, created);
+            Ok(Some(created.to_string()))
+        } else {
+            self.forget_folder(path);
+            Ok(None)
+        }
+    }
+
+    /// Record `id` as the folder at the absolute `path` in the folder cache.
+    fn cache_folder(&mut self, path: &str, id: &str) {
+        self.trim_cache_if_needed();
+        self.cache_access_counter += 1;
+        self.folder_cache.insert(
+            path.to_string(),
+            (id.to_string(), self.cache_access_counter),
+        );
     }
 
     /// The purge of [`StorageProvider::delete_permanent`], of a folder only
@@ -2575,6 +2628,39 @@ impl StorageProvider for GoogleDriveProvider {
                 "mkdir failed: {}",
                 sanitize_api_error(&text)
             )));
+        }
+
+        // The folder made is the one the create names: keep its id, so the
+        // identity read next is checked against it instead of being looked
+        // up again by name, which takes requests another client could fill
+        // with a folder of its own. An answer without an id leaves nothing
+        // to check against: the folder made then has no identity.
+        let absolute = if path_is_absolute {
+            format!("/{path}")
+        } else {
+            self.absolute_path(path)
+        };
+        let created = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body.get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+            });
+        // The id is also the one later requests resolve the path to, so an
+        // upload into the folder or its removal goes to the folder made, not
+        // to another of the name another client adds (CodeRabbit on #1745).
+        self.forget_folder(&absolute);
+        match created {
+            Some(id) => {
+                self.cache_folder(&absolute, &id);
+                self.created_folder_ids.insert(absolute, id);
+            }
+            None => {
+                self.created_folder_ids.insert(absolute, String::new());
+            }
         }
 
         info!("Created folder: {}", path);
@@ -5502,6 +5588,80 @@ mod tests {
                     .any(|c| c.starts_with("OLD") || c.starts_with("file:K")),
             "{seen:?}"
         );
+    }
+
+    /// Onda on #1745: the identity of a folder this session made is the id
+    /// its create answered with, checked by its own metadata. Once that
+    /// folder is not at the path, the identity is none, also when another
+    /// folder of the name is there now; it is never looked up by name.
+    #[tokio::test]
+    async fn the_identity_of_a_created_folder_is_the_id_the_create_returned() {
+        let (mut p, changes) = provider_on_drive(&[("N", "new", "root")]).await;
+        p.folder_cache
+            .insert("/new".to_string(), ("N".to_string(), 0));
+        p.mkdir("/new/x").await.expect("mkdir");
+        assert_eq!(
+            p.created_folder_ids.get("/new/x").map(String::as_str),
+            Some("CREATED")
+        );
+        assert!(changes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.starts_with("POST")));
+
+        for tree in [
+            &[
+                ("N", "new", "root"),
+                ("R", "x", "N"),
+                ("C", "x", "ELSEWHERE"),
+            ][..],
+            &[("N", "new", "root"), ("R", "x", "N")][..],
+            &[("N", "new", "root"), ("C", "x", "trash:N")][..],
+        ] {
+            let (mut p, _changes) =
+                provider_on_drive(Box::leak(tree.to_vec().into_boxed_slice())).await;
+            p.folder_cache
+                .insert("/new".to_string(), ("N".to_string(), 0));
+            p.created_folder_ids
+                .insert("/new/x".to_string(), "C".to_string());
+            let captured = p
+                .capture_dir_trash_identities(&["/new/x".to_string()])
+                .await;
+            assert!(
+                matches!(captured.as_slice(), [Ok(None)]),
+                "{tree:?} {captured:?}"
+            );
+        }
+
+        // `R`, another folder of the name, is first in a name search: after
+        // the capture, a transfer resolves the path to `C` and the removal
+        // trashes `C` only (CodeRabbit on #1745).
+        let (mut p, changes) =
+            provider_on_drive(&[("N", "new", "root"), ("R", "x", "N"), ("C", "x", "N")]).await;
+        p.folder_cache
+            .insert("/new".to_string(), ("N".to_string(), 0));
+        p.created_folder_ids
+            .insert("/new/x".to_string(), "C".to_string());
+        let captured = p
+            .capture_dir_trash_identities(&["/new/x".to_string()])
+            .await;
+        assert!(
+            matches!(captured.as_slice(), [Ok(Some(id))] if id == "C"),
+            "{captured:?}"
+        );
+        assert_eq!(p.resolve_path("/new/x").await.expect("resolve"), "C");
+        assert_eq!(
+            p.parent_folder_id(true, "new/x")
+                .await
+                .expect("upload parent"),
+            "C"
+        );
+        p.rmdir_with_identity("/new/x", true, Some("C"))
+            .await
+            .expect("removal of the created folder");
+        let seen = changes.lock().unwrap().clone();
+        assert!(seen.len() == 1 && seen[0].starts_with("C "), "{seen:?}");
     }
 
     /// CodeRabbit on #1745: a removal tied to an identity captured before

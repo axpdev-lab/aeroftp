@@ -635,7 +635,7 @@ pub async fn run(
         );
         if !created_by_run.is_empty() {
             message.push(' ');
-            message.push_str(&start_folders_left_note(&created_by_run));
+            message.push_str(&collision_folders_note(&created_by_run));
         }
         let _ = bounded(provider.disconnect()).await;
         return Err(message);
@@ -650,7 +650,23 @@ pub async fn run(
         until_stopped(&stop, mkdir_scratch(&mut provider, &bench_base, &test_root)).await
     };
     let scratch_created = match scratch_outcome {
-        Some(Ok(())) | Some(Err((_, ProviderError::AlreadyExists(_)))) => true,
+        Some(Ok(())) => true,
+        // The run folder of the run's own unique name was already there, under
+        // a prefix or in the shared FTP/SFTP base: it is not this run's, so
+        // nothing is written to it, and nothing is removed or purged (Onda on
+        // #1745). The base and any folder this run made stay: they hold it.
+        Some(Err((_, ProviderError::AlreadyExists(_)))) => {
+            stopper.abort();
+            let mut message = format!(
+                "the benchmark folder {test_root} already existed on the server, so this run neither used nor removed it; run the benchmark again"
+            );
+            if !created_by_run.is_empty() {
+                message.push(' ');
+                message.push_str(&collision_folders_note(&created_by_run));
+            }
+            let _ = bounded(provider.disconnect()).await;
+            return Err(message);
+        }
         // A connection failure, a provider timeout or a changed destination,
         // unlike the benchmark's own timeout below: no removal is sent on
         // this session, the folders that may exist are named.
@@ -1219,29 +1235,50 @@ pub async fn run(
             // that records identities an upload cut short does not bring
             // the folder back (its parent went with it), so it stays
             // (CodeRabbit on #1745).
+            // A folder at the path again. Its contents are not known to be
+            // the run's: a recursive removal by path would take them (Onda
+            // on #1745, `theirs.bin`). Where the run removed its own folder
+            // by its identity, the new one is not known to be the run's at
+            // all and stays, named. Otherwise (Koofr: an upload cut short
+            // brings the run folder back, empty) only an empty folder is
+            // removed, with the run's empty-folder removal; one that holds
+            // anything stays, named.
             Some(Ok(true)) if removed_by_identity => errors.push(format!(
                 "after the stop a folder was at {} again; the run removed its own folder by its identity, so this one is not known to be the run's and was left alone: remove it only if it holds nothing but the benchmark's files",
                 test_root
             )),
-            Some(Ok(true)) => {
-                if !matches!(
-                    remove_and_purge(
+            Some(Ok(true)) => match bounded(provider.list(&test_root)).await {
+                Some(Ok(entries)) if entries.is_empty() => {
+                    if !remove_empty_folder(
                         &mut provider,
                         &test_root,
-                        None,
+                        false,
                         &mut errors,
                         &mut trash_notes,
-                        observer
+                        observer,
                     )
-                    .await,
-                    Some(Ok(()))
-                ) {
-                    errors.push(format!(
-                        "cleanup of {} after the stop: it came back and could not be removed again (manual review may be needed)",
-                        test_root
-                    ));
+                    .await
+                    {
+                        errors.push(format!(
+                            "cleanup of {} after the stop: it came back and could not be removed again (manual review may be needed)",
+                            test_root
+                        ));
+                    }
                 }
-            }
+                Some(Ok(_)) => errors.push(format!(
+                    "after the stop a folder was at {} again and it holds files the run cannot tell to be its own, so it was left alone: remove it only if it holds nothing but the benchmark's files",
+                    test_root
+                )),
+                Some(Err(e)) => errors.push(format!(
+                    "after the stop a folder was at {} again and listing it failed ({}), so it was left alone (manual review may be needed)",
+                    test_root, e
+                )),
+                None => errors.push(format!(
+                    "after the stop a folder was at {} again and listing it did not finish within {} s, so it was left alone (manual review may be needed)",
+                    test_root,
+                    CLEANUP_STEP_TIMEOUT.as_secs()
+                )),
+            },
             Some(Err(e)) => errors.push(format!(
                 "cleanup of {} after the stop could not be verified: looking for it again failed: {} (manual review may be needed)",
                 test_root, e
@@ -1257,6 +1294,8 @@ pub async fn run(
     if flat {
         // The run's own folder was the only one it made besides missing
         // start folders, which go (or stay and are named) once it is gone.
+        // While it stays, so do they, and they are named too (CodeRabbit on
+        // #1745).
         if rmdir_ok {
             remove_created_folders(
                 &mut provider,
@@ -1266,6 +1305,8 @@ pub async fn run(
                 observer,
             )
             .await;
+        } else if !created_by_run.is_empty() {
+            trash_notes.push(start_folders_held_note(&created_by_run));
         }
     } else if opts.test_root_prefix.is_none() {
         // Remove the shared `aeroftp-bench` base dir too (issue #368: the
@@ -1285,7 +1326,8 @@ pub async fn run(
             observer,
         )
         .await;
-        // The missing start folders this run created to hold the base.
+        // The missing start folders this run created to hold the base, named
+        // when the base stays and they stay with it.
         if base_gone {
             remove_created_folders(
                 &mut provider,
@@ -1295,6 +1337,8 @@ pub async fn run(
                 observer,
             )
             .await;
+        } else if !created_by_run.is_empty() {
+            trash_notes.push(start_folders_held_note(&created_by_run));
         }
     } else {
         // The prefix folders this run created: a folder the user already
@@ -1839,6 +1883,34 @@ fn kept_base_note(base: &str) -> String {
 }
 
 /// The note for start folders the run created and does not remove.
+/// The note for the folders a run created to hold a run folder that turned out
+/// to be there already: they hold that folder, so they stay.
+fn collision_folders_note(created: &[String]) -> String {
+    let (what, them) = if created.len() == 1 {
+        ("this folder created by the run stays", "it")
+    } else {
+        ("these folders created by the run stay", "them")
+    };
+    format!(
+        "{what} on the server, since the folder found already there is in {them}: {}",
+        created.join(", ")
+    )
+}
+
+/// The note for the start folders a run created when the folder it made in
+/// them stays (its removal failed or found it not empty): they stay with it.
+fn start_folders_held_note(created: &[String]) -> String {
+    let (what, them) = if created.len() == 1 {
+        ("this folder created by the run stays", "it")
+    } else {
+        ("these folders created by the run stay", "them")
+    };
+    format!(
+        "{what} on the server: {}. The benchmark folder in {them} could not be removed, see the warnings; once that folder is gone, remove {them} if nothing else is in {them}",
+        created.join(", ")
+    )
+}
+
 fn start_folders_left_note(created: &[String]) -> String {
     let (what, them) = if created.len() == 1 {
         ("this folder created by the run stays", "it")

@@ -145,8 +145,9 @@ spent in the provider calls only, not the time spent preparing each file.
 
 ## What Happens Remotely
 
-The benchmark creates temporary files under the profile's configured remote
-base path:
+Without `--test-root-prefix`, the benchmark creates temporary files under the
+profile's configured remote base path (with a prefix, under that prefix
+instead):
 
 ```text
 aeroftp-bench/<random-report-id>/
@@ -469,20 +470,27 @@ That gate prevents us from maintaining empty infrastructure.
 If the command says the report failed sanitization, do not bypass it. Open a bug
 report and include the error message. The sweep is intentionally strict.
 
-If cleanup fails, delete the leftover run folder the report names in its
-warnings before running another benchmark: `aeroftp-bench/<id>/` or
-`aeroftp-bench-<id>/` under the profile's base path, or the run folder under
-your `--test-root-prefix`. Remove the shared `aeroftp-bench/` folder itself
-only when it is empty: other run folders may still be in it. The report also
+If cleanup fails, the report names the leftover run folder in its warnings:
+`aeroftp-bench/<id>/` or `aeroftp-bench-<id>/` under the profile's base path,
+or the run folder under your `--test-root-prefix`. Check that the named path is
+the one you expect and holds only the benchmark's own files before you remove
+it: its `payload-*` files and, after a `--file-count` run, a `manyfiles/`
+folder of `f<number>-<id>` files. Leave anything else in it alone. Running the benchmark again
+does not need it gone: every run uses a new id, and so a new folder. Remove
+the shared `aeroftp-bench/` folder itself only when it is empty: other run
+folders may still be in it. The report also
 names, in its notes, the folders of your `--test-root-prefix` that the run
 created and left on a provider where it cannot confirm an empty-only removal:
 check that each one is a folder you did not have before the run and that it is
 empty, then remove it, deepest first.
 
 A run folder the benchmark could not identify (its identity could not be read,
-or another client put a folder at its path during the run) is left alone and
-named rather than removed by path. Look at what it holds before you remove it:
-remove it only if it holds nothing but the benchmark's `payload-*` files.
+or another client put a folder at its path during the run), a folder that was
+at the run folder's path again after a stop and held files, and a folder
+already at the run's own unique path before it started are left alone and
+named rather than removed by path; in the last case the run writes nothing. Look at what it holds before you remove it:
+remove it only if it holds nothing but the benchmark's own files (`payload-*`,
+and `manyfiles/` after a `--file-count` run).
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:

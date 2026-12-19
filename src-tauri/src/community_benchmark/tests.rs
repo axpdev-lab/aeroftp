@@ -731,9 +731,20 @@ mod engine_runs {
         moved_away_after_mkdir: Option<String>,
         /// Every identity capture waits forever.
         hang_capture: bool,
+        /// Every recursive removal is refused, as by a server that denies it.
+        refuse_recursive_removal: bool,
+        /// The first upload of each run waits at this barrier, so two runs
+        /// both have their folder before either goes on; the second run then
+        /// holds after its first upload until `upload_hold` gets a permit.
+        upload_gate: Option<Arc<tokio::sync::Barrier>>,
+        upload_hold: Option<Arc<tokio::sync::Semaphore>>,
+        /// The folders whose first upload went through the gate, in order.
+        gated: Vec<String>,
         /// The first removal of a folder whose name starts with this is
-        /// followed by another folder of the name holding `theirs.bin`.
+        /// followed by another folder of the name holding `theirs.bin`, or
+        /// empty with `reappear_empty`.
         reappear_after_removal: Option<String>,
+        reappear_empty: bool,
         /// Every path a purge was asked for, in order.
         purges: Vec<String>,
         /// Items of these paths were in the trash before the run, not put
@@ -884,10 +895,32 @@ mod engine_runs {
             if self.0.lock().unwrap().refuse_uploads {
                 return Err(ProviderError::Other("quota exceeded".into()));
             }
+            let folder = r.rsplit_once('/').map_or("", |(dir, _)| dir).to_string();
+            let gate = {
+                let mut remote = self.0.lock().unwrap();
+                match remote.upload_gate.clone() {
+                    Some(gate) if !remote.gated.contains(&folder) => {
+                        remote.gated.push(folder.clone());
+                        let hold = (remote.gated.len() == 2)
+                            .then(|| remote.upload_hold.clone())
+                            .flatten();
+                        Some((gate, hold))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((gate, _)) = &gate {
+                gate.wait().await;
+            }
             let bytes = std::fs::read(l).map_err(|e| ProviderError::Other(e.to_string()))?;
-            let mut remote = self.0.lock().unwrap();
-            remote.uploads += 1;
-            remote.files.insert(r.into(), bytes);
+            {
+                let mut remote = self.0.lock().unwrap();
+                remote.uploads += 1;
+                remote.files.insert(r.into(), bytes);
+            }
+            if let Some((_, Some(hold))) = gate {
+                let _ = hold.acquire().await.expect("hold").forget();
+            }
             Ok(())
         }
         async fn mkdir(&mut self, p: &str) -> Result<(), ProviderError> {
@@ -1028,6 +1061,9 @@ mod engine_runs {
         async fn rmdir_recursive(&mut self, p: &str) -> Result<(), ProviderError> {
             self.log("rmdir_recursive", p);
             let mut r = self.0.lock().unwrap();
+            if r.refuse_recursive_removal {
+                return Err(ProviderError::PermissionDenied("403 Forbidden".into()));
+            }
             r.recursive_removals.push(p.into());
             if r.has_trash {
                 r.trash.insert(p.into());
@@ -1040,8 +1076,10 @@ mod engine_runs {
             {
                 r.reappear_after_removal = None;
                 r.dirs.insert(p.into());
-                r.files
-                    .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+                if !r.reappear_empty {
+                    r.files
+                        .insert(format!("{p}/theirs.bin"), b"theirs".to_vec());
+                }
             }
             Ok(())
         }
@@ -1313,33 +1351,81 @@ mod engine_runs {
     }
 
     /// Two runs at once on a backend whose removal lists first: each works
-    /// in its own folder, and neither removes the other's.
+    /// in its own folder, and neither removes the other's. Both runs have
+    /// their folder before either goes on; the second then holds after its
+    /// first upload while the first runs to its end, and its folder and file
+    /// are checked still there before it is let go (CodeRabbit on #1745: the
+    /// overlap is pinned, not left to the scheduler).
     #[tokio::test]
     async fn two_concurrent_runs_never_remove_each_others_folder() {
         let (state, first) = remote();
-        state.lock().unwrap().rmdir_lists_first = true;
+        let hold = Arc::new(tokio::sync::Semaphore::new(0));
+        {
+            let mut r = state.lock().unwrap();
+            r.rmdir_lists_first = true;
+            r.upload_gate = Some(Arc::new(tokio::sync::Barrier::new(2)));
+            r.upload_hold = Some(hold.clone());
+        }
         let second: Box<dyn StorageProvider> = Box::new(MemRemote(state.clone()));
-        let (a, b) = tokio::join!(
-            run(
-                first,
-                "/data",
-                options(BenchmarkLevel::Quick, "1K", None),
-                &Silent
-            ),
-            run(
-                second,
-                "/data",
-                options(BenchmarkLevel::Quick, "1K", None),
-                &Silent
-            ),
+        let a = tokio::spawn(run(
+            first,
+            "/data",
+            options(BenchmarkLevel::Quick, "1K", None),
+            &Silent,
+        ));
+        let b = tokio::spawn(run(
+            second,
+            "/data",
+            options(BenchmarkLevel::Quick, "1K", None),
+            &Silent,
+        ));
+        // Whichever run went through the gate first finishes while the
+        // other is held.
+        // A short bound: a gate that never opens fails the test, it does
+        // not hang the suite.
+        let limit = std::time::Duration::from_secs(20);
+        let (mut a, mut b) = (a, b);
+        let (done, held) = tokio::time::timeout(limit, async {
+            tokio::select! {
+                outcome = &mut a => (outcome, b),
+                outcome = &mut b => (outcome, a),
+            }
+        })
+        .await
+        .expect("no run finished: the gate held both");
+        let done = done.expect("run").unwrap();
+        assert!(
+            done.report.summary.errors.is_empty(),
+            "{:?}",
+            done.report.summary.errors
         );
-        for outcome in [a.unwrap(), b.unwrap()] {
+        {
+            let r = state.lock().unwrap();
+            assert_eq!(r.gated.len(), 2, "{:?}", r.gated);
+            let other = &r.gated[1];
+            assert!(r.dirs.contains(other), "{other} {:?}", r.dirs);
             assert!(
-                outcome.report.summary.errors.is_empty(),
+                r.files.keys().any(|f| f.starts_with(&format!("{other}/"))),
+                "{other} {:?}",
+                r.files.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !r.recursive_removals.contains(other),
                 "{:?}",
-                outcome.report.summary.errors
+                r.recursive_removals
             );
         }
+        hold.add_permits(1);
+        let other = tokio::time::timeout(limit, held)
+            .await
+            .expect("the held run did not finish once let go")
+            .expect("run")
+            .unwrap();
+        assert!(
+            other.report.summary.errors.is_empty(),
+            "{:?}",
+            other.report.summary.errors
+        );
         let r = state.lock().unwrap();
         let made: BTreeSet<&String> = r.mkdirs.iter().collect();
         assert_eq!(made.len(), 2, "{made:?}");
@@ -1376,6 +1462,49 @@ mod engine_runs {
             "{:?}",
             r.ops
         );
+    }
+
+    /// Onda on #1745: a run folder already at the run's own unique path is
+    /// refused also under a prefix and in the shared FTP/SFTP base: no
+    /// upload, no removal, no purge, and the error names it.
+    #[tokio::test]
+    async fn a_run_folder_already_there_is_refused_under_a_prefix_and_in_the_shared_base() {
+        for (prefix, collide) in [
+            (None, "/data/aeroftp-bench/"),
+            (Some("/data/mine"), "/data/mine/"),
+            (Some("/data/new/mine"), "/data/new/mine/"),
+        ] {
+            let (state, provider) = remote();
+            state.lock().unwrap().collide_mkdir_prefix = Some(collide.into());
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = prefix.map(str::to_string);
+            let error = match run(provider, "/data", opts, &Silent).await {
+                Err(error) => error,
+                Ok(_) => panic!("{prefix:?}: the run used a folder it did not make"),
+            };
+            assert!(
+                error.starts_with(&format!("the benchmark folder {collide}"))
+                    && error.contains(
+                        "already existed on the server, so this run neither used nor removed it"
+                    ),
+                "{prefix:?}: {error}"
+            );
+            if prefix == Some("/data/new/mine") {
+                assert!(
+                    error.contains("these folders created by the run stay on the server, since the folder found already there is in them: /data/new, /data/new/mine"),
+                    "{error}"
+                );
+            }
+            let r = state.lock().unwrap();
+            assert!(
+                !r.ops.iter().any(|op| op.starts_with("rmdir")
+                    || op.starts_with("delete")
+                    || op.starts_with("purge")
+                    || op.starts_with("upload")),
+                "{prefix:?}: {:?}",
+                r.ops
+            );
+        }
     }
 
     /// CodeRabbit on #1745: a run that reaches the benchmark's deadline while
@@ -2074,20 +2203,22 @@ mod engine_runs {
         );
     }
 
-    /// CodeRabbit on #1745: after a stop the run folder is looked for again.
-    /// Where the run removed its own folder by its identity, a folder found
-    /// at the path then is not the run's and stays, named; on a backend that
-    /// records no identity, where an upload cut short brings the folder back
-    /// (Koofr), it is removed again as before.
+    /// CodeRabbit and Onda on #1745: after a stop the run folder is looked
+    /// for again, and a folder found at the path is never removed with its
+    /// contents. Where the run removed its own folder by its identity, it
+    /// stays, named. Without identities an empty one (Koofr: an upload cut
+    /// short brings the run folder back) is removed with the empty-folder
+    /// removal, and one that holds a file stays with it, named.
     #[tokio::test]
-    async fn a_folder_back_at_the_run_path_after_a_stop_is_removed_only_without_identities() {
-        for with_ids in [true, false] {
+    async fn a_folder_back_at_the_run_path_after_a_stop_never_loses_its_files() {
+        for (with_ids, empty) in [(true, false), (true, true), (false, false), (false, true)] {
             let (state, provider) = remote();
             {
                 let mut r = state.lock().unwrap();
                 r.has_trash = true;
                 r.with_ids = with_ids;
                 r.reappear_after_removal = Some("/data/aeroftp-bench-".into());
+                r.reappear_empty = empty;
             }
             let token = CancellationToken::new();
             let observer = CancelOn {
@@ -2103,6 +2234,7 @@ mod engine_runs {
             .await
             .unwrap();
             assert!(outcome.cancelled);
+            let case = format!("ids {with_ids}, empty {empty}");
             let r = state.lock().unwrap();
             let folder = r
                 .mkdirs
@@ -2115,24 +2247,26 @@ mod engine_runs {
                 .iter()
                 .filter(|d| **d == folder)
                 .count();
-            let left_alone = outcome
-                .report
-                .summary
-                .errors
+            let errors = &outcome.report.summary.errors;
+            let left_alone = errors
                 .iter()
                 .any(|e| e.contains(&folder) && e.contains("left alone"));
-            if with_ids {
-                assert_eq!(removals, 1, "{:?}", r.ops);
+            // Only the run's own folder ever goes recursively.
+            assert_eq!(removals, 1, "{case}: {:?}", r.ops);
+            if !empty {
                 assert!(
                     r.files.contains_key(&format!("{folder}/theirs.bin")),
-                    "{:?}",
+                    "{case}: {:?}",
                     r.files.keys().collect::<Vec<_>>()
                 );
-                assert!(left_alone, "{:?}", outcome.report.summary.errors);
+            }
+            if with_ids || !empty {
+                assert!(r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+                assert!(left_alone, "{case}: {errors:?}");
             } else {
-                assert_eq!(removals, 2, "{:?}", r.ops);
-                assert!(!r.dirs.contains(&folder), "{:?}", r.dirs);
-                assert!(!left_alone, "{:?}", outcome.report.summary.errors);
+                assert!(!r.dirs.contains(&folder), "{case}: {:?}", r.dirs);
+                assert!(r.rmdirs.contains(&folder), "{case}: {:?}", r.ops);
+                assert!(!left_alone, "{case}: {errors:?}");
             }
         }
     }
@@ -2504,6 +2638,44 @@ mod engine_runs {
             Some("Enc/theirs.txt"),
             "a removal of the start folder ran"
         );
+    }
+
+    /// CodeRabbit on #1745: a run that created a missing start folder and
+    /// could not remove its own folder still names the start folder it
+    /// leaves, beside the cleanup error, and removes nothing else.
+    #[tokio::test]
+    async fn a_created_start_folder_is_named_when_the_run_folder_cannot_be_removed() {
+        let (state, provider) = remote();
+        {
+            let mut r = state.lock().unwrap();
+            r.require_parent = true;
+            r.rmdir_lists_first = true;
+            r.refuse_recursive_removal = true;
+        }
+        let opts = options(BenchmarkLevel::Quick, "1K", None);
+        let outcome = run(provider, "Enc", opts, &Silent).await.unwrap();
+        assert!(
+            outcome
+                .report
+                .summary
+                .errors
+                .iter()
+                .any(|e| e.starts_with("cleanup of Enc/aeroftp-bench-") && e.contains("403")),
+            "{:?}",
+            outcome.report.summary.errors
+        );
+        assert!(
+            outcome
+                .report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("this folder created by the run stays on the server: Enc.")),
+            "{:?}",
+            outcome.report.notes
+        );
+        let r = state.lock().unwrap();
+        assert!(r.dirs.contains("Enc"), "{:?}", r.dirs);
+        assert!(r.rmdirs.is_empty(), "{:?}", r.rmdirs);
     }
 
     /// Onda R2 on #1745: through a real rclone-crypt overlay, a created
@@ -3453,6 +3625,73 @@ mod engine_runs {
         assert!(!json.contains("Private Stuff"), "{json}");
         assert!(json.contains("<bench-folder>"), "{json}");
     }
+
+    /// Onda on #1745: a remote path is replaced only in free text and only
+    /// whole. A prefix named like a figure, a word of the report or the start
+    /// of a token leaves the report's numbers, ids and fixed fields as they
+    /// were and does not hide a token from its pattern, in the JSON of one
+    /// run and in the comparison of several.
+    #[tokio::test]
+    async fn a_remote_path_named_like_a_figure_or_a_field_keeps_the_report_schema() {
+        let mut reports = Vec::new();
+        for prefix in ["1024", "id", "ghp", "quick", "upload"] {
+            let (_state, provider) = remote();
+            let mut opts = options(BenchmarkLevel::Quick, "1K", None);
+            opts.test_root_prefix = Some(prefix.into());
+            let mut report = run(provider, "/data", opts, &Silent).await.unwrap().report;
+            report.summary.errors.push(format!(
+                "delete of {prefix} failed, token ghp_{} refused",
+                "A".repeat(36)
+            ));
+            reports.push(report);
+        }
+        let single = sanitized_reports_json(&reports[0], &[&reports[0]]).unwrap();
+        let all: Vec<&BenchmarkReport> = reports.iter().collect();
+        let compare = sanitized_reports_json(&all, &all).unwrap();
+        let plain = |r: &BenchmarkReport| serde_json::to_value(r).unwrap();
+        let check = |got: &serde_json::Value, report: &BenchmarkReport| {
+            let want = plain(report);
+            for key in ["report_id", "level", "access", "service", "schema_version"] {
+                assert_eq!(got[key], want[key], "{key}");
+            }
+            assert_eq!(
+                got["summary"]["total_bytes_transferred"],
+                want["summary"]["total_bytes_transferred"]
+            );
+            assert_eq!(
+                got["results"].as_array().map(Vec::len),
+                want["results"].as_array().map(Vec::len)
+            );
+            for (g, w) in got["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(want["results"].as_array().unwrap())
+            {
+                for key in [
+                    "payload_size_bytes",
+                    "operation",
+                    "protocol",
+                    "runs",
+                    "file_count",
+                ] {
+                    assert_eq!(g[key], w[key], "{key}");
+                }
+            }
+            let errors = got["summary"]["errors"].to_string();
+            assert!(
+                errors.contains("delete of <bench-folder> failed"),
+                "{errors}"
+            );
+            assert!(errors.contains("ghp_<redacted>"), "{errors}");
+            assert!(!errors.contains("AAAA"), "{errors}");
+        };
+        check(&serde_json::from_str(&single).unwrap(), &reports[0]);
+        let compared: serde_json::Value = serde_json::from_str(&compare).unwrap();
+        for (got, report) in compared.as_array().unwrap().iter().zip(&reports) {
+            check(got, report);
+        }
+    }
 }
 
 #[test]
@@ -3554,6 +3793,22 @@ fn private_paths_are_replaced_longest_first_and_the_root_is_left_alone() {
         &paths,
     );
     assert_eq!(out, "cleanup of <run-folder> and <bench-folder> at /");
+}
+
+#[test]
+fn a_private_path_is_replaced_only_where_it_stands_whole() {
+    let paths = vec![
+        ("/data".to_string(), "<start-path>"),
+        ("bench".to_string(), "<bench-folder>"),
+    ];
+    let out = scrub_private_paths(
+        "kept /database, bench.txt and benches; removed /data/x, bench. and (bench)".to_string(),
+        &paths,
+    );
+    assert_eq!(
+        out,
+        "kept /database, bench.txt and benches; removed <start-path>/x, <bench-folder>. and (<bench-folder>)"
+    );
 }
 
 #[test]
@@ -3849,4 +4104,29 @@ fn the_url_pattern_never_takes_the_letter_of_an_escape() {
     );
     assert!(benchmark_sanitization_sweep(r#"{"e":"x\nab://host/p"}"#).is_err());
     assert!(benchmark_sanitization_sweep(r#"{"e":"x\nh://host"}"#).is_ok());
+}
+
+/// Every sanitization pattern reads decoded strings, never encoded ones
+/// (the class of the URL finding, seen reviewing it): after `\n` or `\t` an
+/// IPv4 address and a Dropbox app id were not redacted nor swept, an email
+/// lost the escape letter to the placeholder (invalid JSON), and a Windows
+/// user folder is matched in its decoded form.
+#[test]
+fn no_sanitization_pattern_takes_or_misses_text_after_an_escape() {
+    let text =
+        "a\n192.0.2.7 b\tuser@example.com c\napp (ID: 1234567) d\nC:\\Users\\Synth Person\\x";
+    let report = serde_json::json!({ "error": text, "notes": [text] });
+    let serialized = sanitized_report_json_scrubbing(&report, &[]).expect("report");
+    let parsed: serde_json::Value = serde_json::from_str(&serialized).expect("valid JSON");
+    let expected = "a\n<redacted-ip> b\t<redacted>@<redacted> c\napp (ID: <redacted>) d\nC:\\Users\\<redacted>\\x";
+    assert_eq!(parsed["error"], expected, "{serialized}");
+    assert_eq!(parsed["notes"][0], expected, "{serialized}");
+    assert_eq!(benchmark_redact_text(text), expected);
+    for leaked in [
+        r#"{"e":"a\n192.0.2.7"}"#,
+        r#"{"e":"c\napp (ID: 1234567)"}"#,
+        r#"{"e":"b\tuser@example.com"}"#,
+    ] {
+        assert!(benchmark_sanitization_sweep(leaked).is_err(), "{leaked}");
+    }
 }

@@ -949,8 +949,8 @@ fn benchmark_pii_patterns() -> &'static [(&'static str, &'static str, &'static s
         // with a space (`/home/John Smith/`) is redacted whole.
         (r#"/home/[^/"<]+/"#, "/home/<redacted>/", "Linux home path"),
         (
-            r#"[A-Za-z]:\\\\Users\\\\[^\\"<]+"#,
-            r"C:\\Users\\<redacted>",
+            r#"[A-Za-z]:\\Users\\[^\\"<]+"#,
+            r"C:\Users\<redacted>",
             "Windows user path",
         ),
         (
@@ -1085,9 +1085,9 @@ fn redact_urls(text: String) -> String {
     out
 }
 
-/// The pieces of the JSON text `serialized` a URL is looked for in: the
-/// decoded value of every string, and the text between strings as it is.
-/// Each piece is given with whether it was a string literal.
+/// The pieces of the JSON text `serialized` the sanitization reads: every
+/// string literal, still encoded, and the text between them. Each piece is
+/// given with whether it was a string literal.
 fn json_text_pieces(serialized: &str) -> Vec<(std::borrow::Cow<'_, str>, bool)> {
     let Ok(strings) = regex::Regex::new(r#""(?:[^"\\]|\\.)*""#) else {
         return vec![(serialized.into(), false)];
@@ -1103,24 +1103,26 @@ fn json_text_pieces(serialized: &str) -> Vec<(std::borrow::Cow<'_, str>, bool)> 
     pieces
 }
 
-/// [`redact_urls`] over the decoded value of every string in the JSON text
-/// `serialized`, each one encoded again in place, so the layout and the key
-/// order stay, and over the text between strings as it is, which holds the
-/// URLs of a text that is not JSON. Run over the encoded text, the URL
-/// pattern took the letter of an escape before a URL (`\nhttps://` matched
-/// from its `n`, `x\nh://host` as `nh://host`) and left a lone backslash
-/// before the placeholder: invalid JSON (CodeRabbit on #1745). The URL
-/// pattern is therefore never run over encoded strings, here or in the sweep.
-fn redact_urls_in_json(serialized: String) -> String {
+/// `f` over the decoded value of every string in the JSON text `serialized`,
+/// each one encoded again in place when `f` changed it, so the layout and
+/// the key order stay, and over the text between strings as it is, which
+/// holds the whole of a text that is not JSON. Every pattern of the report's
+/// sanitization runs here, never over encoded strings: there the letter of
+/// an escape joined the text after it, so the URL pattern took `x\nh://host`
+/// as `nh://host` and the email pattern took the `n` of `\nuser@host` (a lone
+/// backslash left, invalid JSON), and an IPv4 address or a Dropbox app id
+/// after `\n` was not seen at all, by the replacement or by the sweep
+/// (CodeRabbit on #1745, and the same class found reviewing that fix).
+fn map_json_text(serialized: &str, f: impl Fn(String) -> String) -> String {
     let mut out = String::with_capacity(serialized.len());
-    for (piece, literal) in json_text_pieces(&serialized) {
+    for (piece, literal) in json_text_pieces(serialized) {
         if !literal {
-            out.push_str(&redact_urls(piece.into_owned()));
+            out.push_str(&f(piece.into_owned()));
             continue;
         }
         match serde_json::from_str::<String>(&piece) {
             Ok(decoded) => {
-                let redacted = redact_urls(decoded.clone());
+                let redacted = f(decoded.clone());
                 if redacted == decoded {
                     out.push_str(&piece);
                 } else {
@@ -1129,25 +1131,34 @@ fn redact_urls_in_json(serialized: String) -> String {
                     );
                 }
             }
-            Err(_) => out.push_str(&piece),
+            Err(_) => out.push_str(&f(piece.into_owned())),
         }
     }
     out
 }
 
-/// Whether a URL is left in the JSON text `serialized`, looked for where
-/// [`redact_urls_in_json`] redacts: in decoded strings and between them.
-fn url_in_json(serialized: &str) -> bool {
-    let Ok(re) = regex::Regex::new(BENCHMARK_URL_PATTERN) else {
-        return true;
-    };
-    json_text_pieces(serialized)
-        .into_iter()
-        .any(|(piece, literal)| match literal {
-            true => serde_json::from_str::<String>(&piece)
-                .map_or_else(|_| re.is_match(&piece), |decoded| re.is_match(&decoded)),
-            false => re.is_match(&piece),
-        })
+/// The first label of what is left in the decoded text `text` that the
+/// sanitization must have removed, see [`benchmark_sanitization_sweep`].
+fn sweep_text(text: &str) -> Result<(), String> {
+    if first_ipv6_span(text).is_some() {
+        return Err("sanitization sweep matched IPv6 address".to_string());
+    }
+    // Any URL: a provider error quotes the request it failed on
+    // (`for url (https://host/path)`), which names the host of a
+    // self-hosted server and the remote path.
+    let url = regex::Regex::new(BENCHMARK_URL_PATTERN)
+        .map_err(|e| format!("internal: bad sweep regex {BENCHMARK_URL_PATTERN}: {e}"))?;
+    if url.is_match(text) {
+        return Err("sanitization sweep matched URL".to_string());
+    }
+    for (pat, _repl, label) in benchmark_pii_patterns() {
+        let re = regex::Regex::new(pat)
+            .map_err(|e| format!("internal: bad sweep regex {}: {}", pat, e))?;
+        if re.is_match(text) {
+            return Err(format!("sanitization sweep matched {}", label));
+        }
+    }
+    Ok(())
 }
 
 /// Replacement pass: substitutes any PII match with a fixed placeholder so
@@ -1157,10 +1168,15 @@ fn url_in_json(serialized: &str) -> bool {
 /// this pass, those reports were silently rejected by the sweep on otherwise
 /// good runs (FeliCloud, Filen S3 in the 2026-05-07 community sweep).
 pub fn benchmark_sanitize(serialized: String) -> String {
+    map_json_text(&serialized, sanitize_text)
+}
+
+/// The substitutions of [`benchmark_sanitize`] over one decoded text.
+fn sanitize_text(text: String) -> String {
     // Whole URLs first: a placeholder another pattern put inside a URL (an
     // IPv4 host, a token in the path) ends the URL match at its `<`, and the
     // rest of the URL (path, file id, signed query) stayed in clear (#368).
-    let mut out = redact_urls_in_json(serialized);
+    let mut out = redact_urls(text);
     // IPv6 next, so an address with an IPv4 tail (`::ffff:192.0.2.1`) goes
     // whole rather than losing only its tail to the IPv4 pattern.
     out = redact_ipv6(&out);
@@ -1184,14 +1200,10 @@ pub fn benchmark_sanitize(serialized: String) -> String {
 /// `text` with the same substitutions a published report gets, for the
 /// provider messages a benchmark prints as text (notes, errors, warnings):
 /// URLs, ids, addresses and OS user folders, so a shared console output does
-/// not carry them (#368). The text goes through its JSON-escaped form, the
-/// form the patterns are written for (a Windows path has doubled
-/// backslashes there). Paths the user configured stay: they are the user's
-/// own labels and name where a leftover folder is.
+/// not carry them (#368). Paths the user configured stay: they are the
+/// user's own labels and name where a leftover folder is.
 pub fn benchmark_redact_text(text: &str) -> String {
-    let escaped = serde_json::to_string(text).unwrap_or_default();
-    let redacted = benchmark_sanitize(escaped);
-    serde_json::from_str::<String>(&redacted).unwrap_or(redacted)
+    sanitize_text(text.to_string())
 }
 
 /// Final assertion: after [`benchmark_sanitize`] has run, no PII pattern
@@ -1199,23 +1211,15 @@ pub fn benchmark_redact_text(text: &str) -> String {
 /// case (e.g. a new pattern was added to the table without a placeholder)
 /// and we still refuse to write the report rather than risk leaking PII.
 pub fn benchmark_sanitization_sweep(serialized: &str) -> Result<(), String> {
-    if first_ipv6_span(serialized).is_some() {
-        return Err("sanitization sweep matched IPv6 address".to_string());
-    }
-    // Any URL: a provider error quotes the request it failed on
-    // (`for url (https://host/path)`), which names the host of a
-    // self-hosted server and the remote path.
-    if url_in_json(serialized) {
-        return Err("sanitization sweep matched URL".to_string());
-    }
-    for (pat, _repl, label) in benchmark_pii_patterns() {
-        let re = regex::Regex::new(pat)
-            .map_err(|e| format!("internal: bad sweep regex {}: {}", pat, e))?;
-        if re.is_match(serialized) {
-            return Err(format!("sanitization sweep matched {}", label));
-        }
-    }
-    Ok(())
+    json_text_pieces(serialized)
+        .into_iter()
+        .try_for_each(|(piece, literal)| match literal {
+            true => match serde_json::from_str::<String>(&piece) {
+                Ok(decoded) => sweep_text(&decoded),
+                Err(_) => sweep_text(&piece),
+            },
+            false => sweep_text(&piece),
+        })
 }
 
 /// `value` as the pretty JSON a report leaves the process in: serialized,
@@ -1239,14 +1243,165 @@ pub fn sanitized_reports_json<T: Serialize + ?Sized>(
     sanitized_report_json_scrubbing(value, &paths)
 }
 
-/// Replace each remote path in `serialized` by its placeholder, longest path
-/// first so a run folder is not half-replaced by the base folder that
-/// prefixes it. A path is matched in its JSON-escaped form, the form it has
-/// in `serialized`. The root and one-character paths are left alone: they
-/// would match everywhere and identify nothing. A path is trimmed here on
-/// purpose, unlike everywhere else: a folder named with spaces only would
-/// match the report's indentation, and the trimmed form still covers the
-/// spaced one.
+/// The report fields whose values the benchmark writes itself from a fixed
+/// vocabulary or a generated id: a remote path is never looked for in them,
+/// so a start folder named `quick` or `1024` cannot rewrite the level or the
+/// report id (Onda on #1745). Every other string value is free text (errors,
+/// notes, provider messages) and is scrubbed.
+const STRUCTURAL_REPORT_FIELDS: &[&str] = &[
+    "report_id",
+    "generated_at",
+    "version",
+    "build_target",
+    "rustc",
+    "level",
+    "access",
+    "service",
+    "mode",
+    "asn_bucket",
+    "country_bucket",
+    "tod_bucket",
+    "os_family",
+    "os_arch",
+    "cpu_class",
+    "protocol",
+    "provider_hint",
+    "provider_hash",
+    "operation",
+];
+
+/// `f` over the decoded value of every string value of the JSON text
+/// `serialized` that is not under one of `skip_keys`, encoded again in place
+/// when `f` changed it. Object keys, numbers and literals stay as they are,
+/// and so do the layout and the key order. A string in an array belongs to
+/// the key that holds the array.
+fn map_json_string_values(
+    serialized: &str,
+    skip_keys: &[&str],
+    f: impl Fn(String) -> String,
+) -> String {
+    // One frame per open object or array: the key it sits under, and for an
+    // object the key its next value belongs to.
+    struct Frame {
+        object: bool,
+        key: Option<String>,
+        pending: Option<String>,
+    }
+    let pieces = json_text_pieces(serialized);
+    let mut out = String::with_capacity(serialized.len());
+    let mut stack: Vec<Frame> = Vec::new();
+    for (index, (piece, literal)) in pieces.iter().enumerate() {
+        if !literal {
+            for c in piece.chars() {
+                match c {
+                    '{' | '[' => {
+                        let key = match stack.last_mut() {
+                            Some(frame) if frame.object => frame.pending.take(),
+                            Some(frame) => frame.key.clone(),
+                            None => None,
+                        };
+                        stack.push(Frame {
+                            object: c == '{',
+                            key,
+                            pending: None,
+                        });
+                    }
+                    '}' | ']' => {
+                        stack.pop();
+                    }
+                    _ => {}
+                }
+            }
+            out.push_str(piece);
+            continue;
+        }
+        let Ok(decoded) = serde_json::from_str::<String>(piece) else {
+            out.push_str(piece);
+            continue;
+        };
+        let is_key = matches!(stack.last(), Some(frame) if frame.object)
+            && pieces
+                .get(index + 1)
+                .is_some_and(|(next, lit)| !lit && next.trim_start().starts_with(':'));
+        if is_key {
+            if let Some(frame) = stack.last_mut() {
+                frame.pending = Some(decoded);
+            }
+            out.push_str(piece);
+            continue;
+        }
+        let owner = match stack.last_mut() {
+            Some(frame) if frame.object => frame.pending.take(),
+            Some(frame) => frame.key.clone(),
+            None => None,
+        };
+        if owner.as_deref().is_some_and(|k| skip_keys.contains(&k)) {
+            out.push_str(piece);
+            continue;
+        }
+        let changed = f(decoded.clone());
+        if changed == decoded {
+            out.push_str(piece);
+        } else {
+            out.push_str(&serde_json::to_string(&changed).unwrap_or_else(|_| piece.to_string()));
+        }
+    }
+    out
+}
+
+/// A character that can continue a path or file name: a path is replaced
+/// only where it stands whole, so `/data` is not taken out of `/database`
+/// and a folder named `ghp` does not cut a `ghp_` token in two (the token
+/// pattern would then miss it). A dot continues a name only before a name
+/// character (`bench.txt`), not at the end of a sentence (`bench.`).
+fn continues_name(text: &str, at: usize) -> bool {
+    let mut chars = text[at..].chars();
+    match chars.next() {
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => true,
+        Some('.') => chars
+            .next()
+            .is_some_and(|n| n.is_alphanumeric() || n == '_' || n == '-'),
+        _ => false,
+    }
+}
+
+/// `text` with every whole occurrence of `path` replaced by `placeholder`.
+fn replace_whole_path(text: &str, path: &str, placeholder: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    let mut from = 0;
+    while let Some(found) = text[from..].find(path) {
+        let begin = from + found;
+        let end = begin + path.len();
+        let before = text[..begin].chars().next_back();
+        let starts_whole = path.starts_with('/')
+            || before.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'));
+        let ends_whole = path.ends_with('/') || !continues_name(text, end);
+        if starts_whole && ends_whole {
+            out.push_str(&text[rest..begin]);
+            out.push_str(placeholder);
+            rest = end;
+            from = end;
+        } else {
+            from = begin + text[begin..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    out.push_str(&text[rest..]);
+    out
+}
+
+/// Replace each remote path in the free-text string values of the JSON text
+/// `serialized` by its placeholder, longest path first so a run folder is not
+/// half-replaced by the base folder that prefixes it. Paths are matched in
+/// the decoded text and only whole (see [`replace_whole_path`]); keys,
+/// numbers and the fields of [`STRUCTURAL_REPORT_FIELDS`] are never touched,
+/// so the report keeps its schema and types (Onda on #1745: a prefix `1024`
+/// or `id` rewrote figures and the report id, `ghp` hid a token from its
+/// pattern). Text that is not JSON is scrubbed whole. The root and
+/// one-character paths are left alone: they would match everywhere and
+/// identify nothing. A path is trimmed here on purpose, unlike everywhere
+/// else: a folder named with spaces only would match any spacing, and the
+/// trimmed form still covers the spaced one.
 pub fn scrub_private_paths(serialized: String, paths: &[(String, &'static str)]) -> String {
     let mut ordered: Vec<(String, &'static str)> = paths
         .iter()
@@ -1255,15 +1410,18 @@ pub fn scrub_private_paths(serialized: String, paths: &[(String, &'static str)])
         .collect();
     ordered.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
     ordered.dedup_by(|a, b| a.0 == b.0);
-    let mut out = serialized;
-    for (path, placeholder) in ordered {
-        let escaped = serde_json::to_string(&path).unwrap_or_default();
-        let escaped = escaped.trim_matches('"');
-        if !escaped.is_empty() {
-            out = out.replace(escaped, placeholder);
-        }
+    if ordered.is_empty() {
+        return serialized;
     }
-    out
+    let scrub = |text: String| {
+        ordered.iter().fold(text, |acc, (path, placeholder)| {
+            replace_whole_path(&acc, path, placeholder)
+        })
+    };
+    if serde_json::from_str::<serde_json::Value>(&serialized).is_err() {
+        return scrub(serialized);
+    }
+    map_json_string_values(&serialized, STRUCTURAL_REPORT_FIELDS, scrub)
 }
 
 fn sanitized_report_json_scrubbing<T: Serialize + ?Sized>(
@@ -1275,7 +1433,7 @@ fn sanitized_report_json_scrubbing<T: Serialize + ?Sized>(
     // URLs go whole before the run's paths: a path placeholder put inside a
     // URL (`<run-folder>`) ends the URL match at its `<`, and the rest of the
     // URL, a file name and a signed query, stayed in clear (#368).
-    let serialized = scrub_private_paths(redact_urls_in_json(serialized), private_paths);
+    let serialized = scrub_private_paths(map_json_text(&serialized, redact_urls), private_paths);
     // First pass: substitute any PII (emails, IPs, OS path prefixes, cloud
     // tokens) with placeholders. Provider error strings frequently embed the
     // account email or a server IP that has no place in a public benchmark
