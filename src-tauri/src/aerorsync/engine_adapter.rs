@@ -925,8 +925,9 @@ impl FileBaseline {
         })
     }
 
-    /// A source over an already open file of `len` bytes, such as a
-    /// private copy the caller made; `path` is diagnostic only.
+    /// A source over an already open file of `len` bytes, such as the
+    /// descriptor a tree basis was signed through; `path` is diagnostic
+    /// only.
     pub(crate) fn from_file(file: tokio::fs::File, len: u64, path: PathBuf) -> Self {
         Self { file, len, path }
     }

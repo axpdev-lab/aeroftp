@@ -448,8 +448,9 @@ jobs:
             aerorsync::delta_transport_impl::tests::delta_upload_symlink_xattr_not_inherited_live_lane_3 \
             aerorsync::delta_transport_impl::tests::delta_upload_acl_named_user_live_lane_3 \
             aerorsync::delta_transport_impl::tests::delta_download_acl_named_user_live_lane_3 \
+            aerorsync::tree_driver::tests::tree_download_live_lane_3_real_rsync_redoes_a_changed_basis \
             --nocapture | tee /tmp/aerorsync-lane3.log
-          ../scripts/assert-tests-ran.sh /tmp/aerorsync-lane3.log 15 \
+          ../scripts/assert-tests-ran.sh /tmp/aerorsync-lane3.log 16 \
             "lane 3 live tests"
       # The RSNP_TEST_REAL lane: eight #[ignore] tests that drive the
       # production AerorsyncDeltaTransport upload and download paths against

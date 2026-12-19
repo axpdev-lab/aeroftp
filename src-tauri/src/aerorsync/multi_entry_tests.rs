@@ -3444,6 +3444,12 @@ mod b3_2_reactive {
         /// request for ndx and before the next event: what another local
         /// process does while the receiver waits for the sender.
         Act(i32, LocalAct),
+        /// The sender's answer to the redo of ndx: released only after our
+        /// outbound carries the second request for it.
+        RedoAnswer(i32, Vec<u8>),
+        /// A change to the local tree run once our outbound carries the
+        /// second request for ndx (its redo).
+        RedoAct(i32, LocalAct),
     }
 
     /// The client's (generator's) app stream from `capture_in.bin`.
@@ -3533,6 +3539,8 @@ mod b3_2_reactive {
         ndx: i32,
         iflags: u16,
         sum_count: Option<i32>,
+        /// The sum_head's s2length (strong-sum bytes per block).
+        s2length: Option<i32>,
     }
 
     /// One event of our own outbound app stream.
@@ -3571,11 +3579,13 @@ mod b3_2_reactive {
                 }
             }
             let mut sum_count = None;
+            let mut s2length = None;
             if iflags & 0x8000 != 0 {
                 match decode_sum_head(&app[pos..]) {
                     Ok((head, c3)) => {
                         pos += c3 + (head.count as usize) * (4 + head.checksum_length as usize);
                         sum_count = Some(head.count);
+                        s2length = Some(head.checksum_length);
                     }
                     Err(_) => break,
                 }
@@ -3584,6 +3594,7 @@ mod b3_2_reactive {
                 ndx,
                 iflags,
                 sum_count,
+                s2length,
             }));
         }
         events
@@ -3624,7 +3635,29 @@ mod b3_2_reactive {
                 Err(_) => break, // truncated trailing frame: ignore it
             }
         }
-        parse_events_seq(&app)
+        // The filter list leads our app stream as it leads the capture's:
+        // the requests start after it.
+        parse_events_seq(skip_client_filter_list(&app))
+    }
+
+    /// The filter list that leads an app stream, its closing zero length
+    /// included: what [`skip_client_filter_list`] skips.
+    fn client_filter_list(app: &[u8]) -> &[u8] {
+        &app[..app.len() - skip_client_filter_list(app).len()]
+    }
+
+    /// Our outbound's app stream (the payload of its complete data frames).
+    fn outbound_app_stream(raw: &[u8]) -> Vec<u8> {
+        let Some(at) = app_stream_offset(raw) else {
+            return Vec::new();
+        };
+        let mut app = Vec::new();
+        for frame in MuxDemuxer::new(&raw[at..]).map_while(Result::ok) {
+            if frame.0.tag == MuxTag::Data {
+                app.extend_from_slice(frame.1);
+            }
+        }
+        app
     }
 
     /// Split the sender's app stream into replay events, guided by the
@@ -4085,7 +4118,34 @@ mod b3_2_reactive {
                     wait_for(&outbound, run, |req, _| req.contains(&n)).await;
                     (act.0)();
                 }
+                ReplayEvent::RedoAnswer(n, bytes) => {
+                    wait_for_requests(&outbound, n, 2).await;
+                    let _ = tx.send(mux_frame_pub(&bytes)).await;
+                }
+                ReplayEvent::RedoAct(n, act) => {
+                    wait_for_requests(&outbound, n, 2).await;
+                    (act.0)();
+                }
             }
+        }
+    }
+
+    /// Our outbound's requests for `ndx`, in order.
+    fn requests_for(outbound: &SharedOutbound, ndx: i32) -> Vec<GenRequest> {
+        let raw = outbound.lock().unwrap().clone();
+        parse_outbound_events(&raw)
+            .into_iter()
+            .filter_map(|e| match e {
+                OutEvent::Req(r) if r.ndx == ndx => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Wait until our outbound carries at least `k` requests for `ndx`.
+    async fn wait_for_requests(outbound: &SharedOutbound, ndx: i32, k: usize) {
+        while requests_for(outbound, ndx).len() < k {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -4397,6 +4457,8 @@ mod b3_2_reactive {
                 ReplayEvent::FinalDone(_) => "FinalDone".to_string(),
                 ReplayEvent::Oob(b) => format!("Oob({})", b.len()),
                 ReplayEvent::Act(n, _) => format!("Act({n})"),
+                ReplayEvent::RedoAnswer(n, b) => format!("RedoItem({n},{})", b.len()),
+                ReplayEvent::RedoAct(n, _) => format!("RedoAct({n})"),
             })
             .collect()
     }
@@ -4493,6 +4555,13 @@ mod b3_2_reactive {
         // NAS 3282: structural checks, NOT the byte offset (the real
         // generator's DONE position depends on receiver speed, Q8).
         let raw = outbound.lock().unwrap().clone();
+        // The filter list the real generator sent leads our stream too:
+        // without it a real sender never sends the file list (lane 3).
+        assert_eq!(
+            client_filter_list(&outbound_app_stream(&raw)),
+            client_filter_list(&gen_app_raw),
+            "{run}: our filter list must be the capture's"
+        );
         let events_out = parse_outbound_events(&raw);
         let our_reqs: Vec<GenRequest> = events_out
             .iter()
@@ -4723,10 +4792,21 @@ mod b3_2_reactive {
                 .to_vec();
             }
             let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
+            signed_head_with(
+                len,
+                crate::aerorsync::tree_driver::tree_s2length(len as u64, block as u64),
+            )
+        }
+
+        /// [`signed_head`] for a basis of `len > 0` bytes signed with
+        /// `s2length`-byte strong sums (a redo signs with full sums).
+        fn signed_head_with(len: usize, s2length: i32) -> Vec<u8> {
+            use crate::aerorsync::real_wire::{encode_sum_head, SumHead};
+            let block = crate::aerorsync::delta_engine::compute_block_size(len as u64);
             encode_sum_head(&SumHead {
                 count: len.div_ceil(block) as i32,
                 block_length: block as i32,
-                checksum_length: crate::aerorsync::native_driver::A2_2_DOWNLOAD_S2LENGTH,
+                checksum_length: s2length,
                 remainder_length: (len % block) as i32,
             })
             .to_vec()
@@ -4767,6 +4847,7 @@ mod b3_2_reactive {
             outcome: Result<TreeDownloadOutcome, AerorsyncError>,
             sink: CollectingSink,
             dest: tempfile::TempDir,
+            outbound: SharedOutbound,
         }
 
         async fn run_session(inc: bool, events: Vec<ReplayEvent>, echo_total: usize) -> Session {
@@ -4803,7 +4884,7 @@ mod b3_2_reactive {
             });
             let transport = ReactiveTransport {
                 rx: Arc::new(Mutex::new(Some(rx))),
-                outbound,
+                outbound: outbound.clone(),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
@@ -4824,6 +4905,7 @@ mod b3_2_reactive {
                 outcome: res,
                 sink,
                 dest,
+                outbound,
             }
         }
 
@@ -5327,123 +5409,277 @@ mod b3_2_reactive {
             }
         }
 
-        /// The session of the basis-change tests: `a.bin` is new, `b.bin`
-        /// is rebuilt from its local basis (a match of block 0 and a tail
-        /// literal), and `change` runs on `b.bin`'s path once the request
-        /// for it is out. Returns the session, both contents, and the path.
-        async fn session_with_basis_change(
-            change: impl FnOnce(&std::path::Path) + Send + 'static,
-        ) -> (Session, Vec<u8>, Vec<u8>, std::path::PathBuf) {
+        /// The local basis of `b.bin` in the basis tests, and the file the
+        /// sender holds: the basis plus a tail.
+        const BASIS_B: &[u8] = b"BASIS-CONTENT-0123456789";
+        const TAIL_B: &[u8] = b"+tail";
+
+        fn content_b() -> Vec<u8> {
+            [BASIS_B, TAIL_B].concat()
+        }
+
+        /// The sender's answer for `b.bin` (ndx 1) over a basis whose
+        /// sum_head is `head`: block 0 matched (token -1), the tail as a
+        /// literal, the end token, then `trailer` as the whole-file sum.
+        fn copy_answer(head: Vec<u8>, trailer: &[u8], ns: &mut NdxState) -> Vec<u8> {
+            let mut out = echo(1, TRANSFER_IFLAGS, ns);
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&(-1i32).to_le_bytes());
+            out.extend_from_slice(&(TAIL_B.len() as i32).to_le_bytes());
+            out.extend_from_slice(TAIL_B);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(trailer);
+            out
+        }
+
+        /// The sender's answer for `b.bin` (ndx 1) sending the whole file as
+        /// a literal over a basis whose sum_head is `head`.
+        fn literal_answer(head: Vec<u8>, ns: &mut NdxState) -> Vec<u8> {
+            let content = content_b();
+            let mut out = echo(1, TRANSFER_IFLAGS, ns);
+            out.extend_from_slice(&head);
+            out.extend_from_slice(&(content.len() as i32).to_le_bytes());
+            out.extend_from_slice(&content);
+            out.extend_from_slice(&0i32.to_le_bytes());
+            out.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content)));
+            out
+        }
+
+        fn good_trailer() -> Vec<u8> {
+            xxh128_wire_bytes(xxh3_128(&content_b())).to_vec()
+        }
+
+        fn bad_trailer() -> Vec<u8> {
+            xxh128_wire_bytes(xxh3_128(b"not the file")).to_vec()
+        }
+
+        /// A session where `a.bin` is new and `b.bin` is rebuilt over its
+        /// local basis [`BASIS_B`]; `events_b` gives the events for b (after
+        /// a's answer, before the closing). Returns the session and b's path.
+        async fn basis_session(
+            events_b: impl FnOnce(&std::path::Path, &mut NdxState) -> Vec<ReplayEvent>,
+        ) -> (Session, std::path::PathBuf) {
             let content_a = b"first file of the session".to_vec();
-            let basis = b"BASIS-CONTENT-0123456789".to_vec();
-            let tail = b"+tail".to_vec();
-            let mut content_b = basis.clone();
-            content_b.extend_from_slice(&tail);
             let dest = tempfile::tempdir().unwrap();
             let local_b = dest.path().join("b.bin");
-            std::fs::write(&local_b, &basis).unwrap();
+            std::fs::write(&local_b, BASIS_B).unwrap();
             let mut ns = NdxState::default();
             let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
                 file_entry("a.bin", &content_a),
-                file_entry("b.bin", &content_b),
+                file_entry("b.bin", &content_b()),
             ]))];
             events.push(ReplayEvent::ItemAnswer(
                 0,
                 file_answer(0, &content_a, &mut ns),
             ));
-            let changed = local_b.clone();
-            events.push(ReplayEvent::Act(
-                1,
-                LocalAct(Box::new(move || change(&changed))),
-            ));
-            // The answer for b: echo, the echo of the sum_head signed from
-            // the basis, then raw tokens: a match of block 0 (token -1), the
-            // tail as a literal, the end token, and the whole-file trailer.
-            let mut answer_b = echo(1, TRANSFER_IFLAGS, &mut ns);
-            answer_b.extend_from_slice(&signed_head(basis.len()));
-            answer_b.extend_from_slice(&(-1i32).to_le_bytes());
-            answer_b.extend_from_slice(&(tail.len() as i32).to_le_bytes());
-            answer_b.extend_from_slice(&tail);
-            answer_b.extend_from_slice(&0i32.to_le_bytes());
-            answer_b.extend_from_slice(&xxh128_wire_bytes(xxh3_128(&content_b)));
-            events.push(ReplayEvent::ItemAnswer(1, answer_b));
+            events.extend(events_b(&local_b, &mut ns));
             events.extend(closing_events(
-                (content_a.len() + content_b.len()) as i64,
+                (content_a.len() + content_b().len()) as i64,
                 false,
                 &mut ns,
             ));
             let s = run_session_in(false, events, 3, dest).await;
-            (s, content_a, content_b, local_b)
-        }
-
-        /// CodeRabbit CLI on #1648: the delta was applied to the local file
-        /// as it was when the sender answered, read again, at a block size
-        /// computed again. A file replaced while the request was out made
-        /// the sender's copy tokens point past it and the error closed the
-        /// whole session after other files were published. The delta now
-        /// applies to the basis the request was signed from, held open, and
-        /// both files land. Unix only: Windows may refuse to replace a file
-        /// that another handle holds open, which is the replacement failing,
-        /// not the download.
-        #[cfg(unix)]
-        #[tokio::test]
-        async fn a_basis_replaced_while_the_request_is_out_fails_nothing_else() {
-            let (s, content_a, content_b, local_b) = session_with_basis_change(|path| {
-                let other = path.with_file_name("replacement");
-                std::fs::write(&other, b"").unwrap();
-                std::fs::rename(&other, path).unwrap();
-            })
-            .await;
-            let outcome = s
-                .outcome
-                .expect("one replaced basis does not end the session");
-            assert_eq!(row(&outcome, 0), EntryResult::Committed);
-            assert_eq!(row(&outcome, 1), EntryResult::Committed);
             assert_eq!(
                 std::fs::read(s.dest.path().join("a.bin")).unwrap(),
-                content_a
+                content_a,
+                "the other file of the session lands"
             );
-            assert_eq!(std::fs::read(&local_b).unwrap(), content_b);
-            let mut names: Vec<_> = std::fs::read_dir(s.dest.path())
+            (s, local_b)
+        }
+
+        fn names_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+            let mut names: Vec<_> = std::fs::read_dir(dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name())
                 .collect();
             names.sort();
-            assert_eq!(names, ["a.bin", "b.bin"]);
+            names
+        }
+
+        fn s2lengths(s: &Session, ndx: i32) -> Vec<Option<i32>> {
+            requests_for(&s.outbound, ndx)
+                .iter()
+                .map(|r| r.s2length)
+                .collect()
+        }
+
+        /// CodeRabbit CLI on #1648: the delta was applied to the local file
+        /// as it was when the sender answered, read again, at a block size
+        /// computed again. A file replaced while the request was out (here
+        /// by an empty one) made the sender's copy tokens point past it and
+        /// the error closed the whole session after other files were
+        /// published. The delta now applies to the basis the request was
+        /// signed from, held open, and both files land without a redo. Unix
+        /// only: Windows may refuse to replace a file that another handle
+        /// holds open, which is the replacement failing, not the download.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_basis_replaced_while_the_request_is_out_fails_nothing_else() {
+            let (s, local_b) = basis_session(|path, ns| {
+                let path = path.to_path_buf();
+                vec![
+                    ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || {
+                            let other = path.with_file_name("replacement");
+                            std::fs::write(&other, b"").unwrap();
+                            std::fs::rename(&other, &path).unwrap();
+                        })),
+                    ),
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s
+                .outcome
+                .as_ref()
+                .expect("one replaced basis does not end the session");
+            assert_eq!(row(outcome, 0), EntryResult::Committed);
+            assert_eq!(row(outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1).len(), 1, "no redo");
         }
 
         /// Independent review of B3a: a basis changed in place while the
         /// request is out (emptied, or rewritten at the same length) gives
-        /// back blocks that were not signed. That entry alone fails
-        /// (`BasisChanged`), the local file stays as it was left, nothing
-        /// else is left beside it, and the other file lands.
+        /// back blocks that were not signed. The entry is requested again at
+        /// once, signed from the file as it now is with full-length sums, as
+        /// rsync's redo does, and lands; nothing else is left beside it.
         #[tokio::test]
-        async fn a_basis_changed_in_place_fails_only_its_entry() {
+        async fn a_basis_changed_in_place_is_redone() {
             for rewrite in [b"".to_vec(), b"basis-content-0123456789".to_vec()] {
-                let left = rewrite.clone();
-                let (s, content_a, _, local_b) =
-                    session_with_basis_change(move |path| std::fs::write(path, &rewrite).unwrap())
-                        .await;
+                let redo_head = if rewrite.is_empty() {
+                    signed_head(0)
+                } else {
+                    signed_head_with(rewrite.len(), 16)
+                };
+                let redo_s2 = if rewrite.is_empty() { 0 } else { 16 };
+                let (s, local_b) = basis_session(move |path, ns| {
+                    let path = path.to_path_buf();
+                    vec![
+                        ReplayEvent::Act(
+                            1,
+                            LocalAct(Box::new(move || std::fs::write(&path, &rewrite).unwrap())),
+                        ),
+                        ReplayEvent::ItemAnswer(
+                            1,
+                            copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                        ),
+                        ReplayEvent::RedoAnswer(1, literal_answer(redo_head, ns)),
+                    ]
+                })
+                .await;
                 let outcome = s
                     .outcome
+                    .as_ref()
                     .expect("one changed basis does not end the session");
-                assert_eq!(row(&outcome, 0), EntryResult::Committed);
-                assert_eq!(
-                    row(&outcome, 1),
-                    EntryResult::Failed(EntryFailure::BasisChanged)
-                );
-                assert_eq!(
-                    std::fs::read(s.dest.path().join("a.bin")).unwrap(),
-                    content_a
-                );
-                assert_eq!(std::fs::read(&local_b).unwrap(), left);
-                let mut names: Vec<_> = std::fs::read_dir(s.dest.path())
-                    .unwrap()
-                    .map(|e| e.unwrap().file_name())
-                    .collect();
-                names.sort();
-                assert_eq!(names, ["a.bin", "b.bin"]);
+                assert_eq!(row(outcome, 0), EntryResult::Committed);
+                assert_eq!(row(outcome, 1), EntryResult::Committed);
+                assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+                assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+                assert_eq!(s2lengths(&s, 1), [Some(2), Some(redo_s2)]);
             }
+        }
+
+        /// Independent review of B3a: a basis changed in place again while
+        /// its redo is out fails that entry alone (`BasisChanged`), once:
+        /// the local file stays as it was left and the walk goes on.
+        #[tokio::test]
+        async fn a_basis_changed_again_during_its_redo_fails_only_its_entry() {
+            let first = b"basis-content-0123456789".to_vec();
+            let second = b"BASIS-content-0123456789".to_vec();
+            let left = second.clone();
+            let (s, local_b) = basis_session(move |path, ns| {
+                let (p1, p2) = (path.to_path_buf(), path.to_path_buf());
+                vec![
+                    ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || std::fs::write(&p1, &first).unwrap())),
+                    ),
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &good_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAct(
+                        1,
+                        LocalAct(Box::new(move || std::fs::write(&p2, &second).unwrap())),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s
+                .outcome
+                .as_ref()
+                .expect("one changed basis does not end the session");
+            assert_eq!(row(outcome, 0), EntryResult::Committed);
+            assert_eq!(
+                row(outcome, 1),
+                EntryResult::Failed(EntryFailure::BasisChanged)
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), left);
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)], "one redo only");
+        }
+
+        /// Independent review of B3a: a file that fails its whole-file
+        /// checksum (a false block match on short sums, as rsync expects)
+        /// is redone with full-length sums over the same basis and lands.
+        #[tokio::test]
+        async fn a_checksum_failure_is_redone_with_full_sums() {
+            let (s, local_b) = basis_session(|_, ns| {
+                vec![
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &bad_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &good_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s.outcome.as_ref().expect("the session completes");
+            assert_eq!(row(outcome, 1), EntryResult::Committed);
+            assert_eq!(std::fs::read(&local_b).unwrap(), content_b());
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)]);
+        }
+
+        /// Independent review of B3a: a second checksum failure, on the
+        /// redo, is final: that entry fails, its basis stays, the walk goes
+        /// on.
+        #[tokio::test]
+        async fn a_checksum_failure_on_the_redo_is_final() {
+            let (s, local_b) = basis_session(|_, ns| {
+                vec![
+                    ReplayEvent::ItemAnswer(
+                        1,
+                        copy_answer(signed_head(BASIS_B.len()), &bad_trailer(), ns),
+                    ),
+                    ReplayEvent::RedoAnswer(
+                        1,
+                        copy_answer(signed_head_with(BASIS_B.len(), 16), &bad_trailer(), ns),
+                    ),
+                ]
+            })
+            .await;
+            let outcome = s.outcome.as_ref().expect("the session completes");
+            assert_eq!(
+                row(outcome, 1),
+                EntryResult::Failed(EntryFailure::WholeFileChecksumMismatch)
+            );
+            assert_eq!(std::fs::read(&local_b).unwrap(), BASIS_B);
+            assert_eq!(names_in(s.dest.path()), ["a.bin", "b.bin"]);
+            assert_eq!(s2lengths(&s, 1), [Some(2), Some(16)], "one redo only");
         }
 
         #[tokio::test]

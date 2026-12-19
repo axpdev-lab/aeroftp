@@ -3603,7 +3603,9 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Ok(())
     }
 
-    async fn send_download_receiver_phase_prefix(&mut self) -> Result<(), AerorsyncError> {
+    pub(super) async fn send_download_receiver_phase_prefix(
+        &mut self,
+    ) -> Result<(), AerorsyncError> {
         self.write_data_frame(&[0x00; A2_2_DOWNLOAD_SIGNATURE_PREFIX_ZEROS])
             .await
     }
