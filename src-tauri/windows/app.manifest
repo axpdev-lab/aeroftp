@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Application manifest for every Windows binary of this crate.
+
+  tauri-build compiles it into the crate's Windows resource, and that resource
+  is linked into every binary target, so AeroFTP.exe, aeroftp-cli.exe and the
+  dispatcher that becomes aftp.exe all carry this one manifest.
+
+  The Common-Controls 6.0 dependency is Tauri's default manifest, kept as is:
+  the dialog APIs need it.
+
+  The DPI declaration is what the Windows App Certification Kit checks
+  (DPIAwarenessValidation, a mandatory test): a binary must declare
+  PerMonitorV2 in its manifest or call the awareness API itself. AeroFTP.exe
+  passed through the API, which tao calls when it creates the first window;
+  the two CLI binaries never create a window, so they carried a manifest
+  without the declaration and the kit warned on both. Declaring it here gives
+  the application the same PerMonitorV2 awareness tao already asked for, from
+  process start instead of from the first window, and is inert for a console
+  program. `dpiAwareness` is read on Windows 10 1607 and later, with
+  PerMonitor as the fallback before 1703; `dpiAware` covers older systems.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+        language="*"
+      />
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
