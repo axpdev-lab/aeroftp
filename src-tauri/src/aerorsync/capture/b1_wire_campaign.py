@@ -200,6 +200,21 @@ def base_run(run):
     return run[:7]
 
 
+def keep_expected_exit(run, expected_rc: int, stop: SystemExit) -> Path:
+    """A run whose rsync exits with the scenario's expected code (23 for an
+    I/O error) is a capture, not a failure: keep it and mark its point. It
+    is still held to the protocol policy before it goes on to decoding, so
+    a capture run_one refused for its protocol is never kept this way.
+    Anything else re-raises the run's own stop."""
+    dest = base.OUT / run[0]
+    rc = (dest / "client.rc.txt").read_text().strip() if (dest / "client.rc.txt").exists() else "?"
+    if not (expected_rc and rc == str(expected_rc) and (dest / "capture_out.bin").exists()):
+        raise stop
+    base.check_protocol(dest, run[0])
+    (dest / "point.txt").write_text(f"{run[1]}\n")
+    return dest
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", nargs="*", default=[])
@@ -224,12 +239,7 @@ def main() -> int:
             try:
                 dest = base.run_one(base_run(run), key)
             except SystemExit as stop:
-                dest = base.OUT / run[0]
-                rc = (dest / "client.rc.txt").read_text().strip() if (dest / "client.rc.txt").exists() else "?"
-                if expected_rc and rc == str(expected_rc) and (dest / "capture_out.bin").exists():
-                    (dest / "point.txt").write_text(f"{run[1]}\n")
-                else:
-                    raise stop
+                dest = keep_expected_exit(run, expected_rc, stop)
             try:
                 base.decode(base_run(run), dest)
             except SystemExit as stop:

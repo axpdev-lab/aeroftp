@@ -34,6 +34,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 PROXY = Path(os.environ.get("PROXY_UNDER_TEST", HERE / "rsync_proxy.py"))
@@ -255,7 +256,59 @@ class DecoderTests(unittest.TestCase):
             text,
         )
         self.assertEqual(comp["lit_bytes"], len(literal))
+        self.assertIn(f"compressed token data: {len(payload)} bytes (zstd payloads), "
+                      f"{len(literal)} literal bytes", text)
         self.assertEqual(reader.left(), 0)
+
+    def test_an_inflate_failure_reports_no_literal_count(self):
+        # CodeRabbit on #1648 (review 6422015136): the zstd magic and a
+        # complete outer framing do not validate the payload. A payload that
+        # does not inflate used to be counted as zero literal bytes; the
+        # count is now unavailable, for that payload and for the stream.
+        sys.path.insert(0, str(HERE))
+        import decode_rsync_wire as d
+        if d._zstd is None:
+            self.skipTest("the zstandard module is not installed")
+        good = d._zstd.ZstdCompressor().compress(b"literal bytes of one file")
+        # A real frame header, then bytes no zstd block can hold: the
+        # framing stays valid, the inflate fails.
+        payload = good[:6] + b"\xff" * 24
+        stream = bytes([0x40, len(payload)]) + payload + b"\x00"
+        out, comp = d.Out(), {"is_zstd": None, "dctx": None, "comp_bytes": 0, "lit_bytes": 0,
+                              "inflate_failed": False}
+        reader = d.Reader(stream)
+        d.decode_compressed_file_data(out, reader, out, comp)
+        text = "\n".join(out.lines)
+        self.assertIn(f"DEFLATED_DATA len={len(payload)} (zstd, session CCtx, inflate failed)",
+                      text)
+        self.assertIn("literal count unavailable (zstd inflate failed)", text)
+        self.assertNotIn("literal bytes out", text)
+        self.assertNotRegex(text, r"(?m)\d+ literal bytes$")
+        self.assertTrue(comp["inflate_failed"])
+        self.assertIn("END_FLAG", text)
+        self.assertEqual(reader.left(), 0)
+
+    def test_a_decoder_bug_is_not_reported_as_an_inflate_failure(self):
+        # CodeRabbit on #1648 (review 6422015136, ruff BLE001): only what
+        # zstd raises for a payload means the payload does not inflate; any
+        # other exception is a bug of this decoder and must surface.
+        sys.path.insert(0, str(HERE))
+        import decode_rsync_wire as d
+        if d._zstd is None:
+            self.skipTest("the zstandard module is not installed")
+
+        class Broken:
+            def decompress(self, data):
+                raise TypeError("a decoder bug")
+
+        payload = d._zstd.ZstdCompressor().compress(b"literal bytes of one file")
+        stream = bytes([0x40, len(payload)]) + payload + b"\x00"
+        out = d.Out()
+        comp = {"is_zstd": True, "dctx": Broken(), "comp_bytes": 0, "lit_bytes": 0,
+                "inflate_failed": False}
+        with self.assertRaises(TypeError):
+            d.decode_compressed_file_data(out, d.Reader(stream), out, comp)
+        self.assertFalse(comp["inflate_failed"])
 
     def test_every_frozen_campaign_capture_decodes(self):
         runs = sorted(p for p in (FROZEN / "b0c0").iterdir() if p.is_dir())
@@ -415,6 +468,132 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(out[3], "--filter=- tmp/")
         self.assertFalse(any(str(c.CAPTURE) in a for a in out), out)
         self.assertEqual(out[4], '<capture>/src/"quoted"\\path')
+
+    # CodeRabbit on #1648 (review 6422015136): the protocol check read the
+    # client's advertisement alone, only two scenario families were pinned,
+    # B1's expected-exit path kept a refused capture, and freeze never
+    # checked the protocol. One policy now: the NEGOTIATED version, the
+    # lower of the two advertisements, must be the corpus protocol.
+
+    @staticmethod
+    def _session(dest, client, server):
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "capture_in.bin").write_bytes(client.to_bytes(4, "little") + b"\x00" * 8)
+        (dest / "capture_out.bin").write_bytes(server.to_bytes(4, "little") + b"\x00" * 8)
+
+    def test_the_policy_reads_the_negotiated_protocol(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        with tempfile.TemporaryDirectory() as t:
+            for client, server, ok in [(31, 32, True), (32, 31, True), (31, 31, True),
+                                       (32, 32, False)]:
+                dest = Path(t) / f"{client}-{server}"
+                self._session(dest, client, server)
+                with self.subTest(client=client, server=server):
+                    if ok:
+                        c.check_protocol(dest, "p1-dl")
+                    else:
+                        with self.assertRaises(SystemExit) as e:
+                            c.check_protocol(dest, "p1-dl")
+                        self.assertIn("negotiated protocol 32", str(e.exception))
+
+    def test_the_frozen_corpus_satisfies_the_policy(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        runs = [p for campaign in ("b0c0", "b1") for p in (FROZEN / campaign).iterdir()
+                if p.is_dir()]
+        self.assertEqual(len(runs), 56)
+        for run in runs:
+            with self.subTest(run=run.name):
+                c.check_protocol(run, run.name)
+
+    def test_every_scenario_is_pinned_to_the_corpus_protocol(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        import b1_wire_campaign as b1
+        runs = list(c.RUNS) + [b1.base_run(r) for r in b1.RUNS]
+        for run in runs:
+            with self.subTest(run=run[0]):
+                argv = c.build_argv(run, Path("/k"), Path("/d"))
+                self.assertIn(f"--protocol={c.CORPUS_PROTOCOL}", argv)
+
+    def _fake_session(self, c, real_capture, honours_pin):
+        # A stand-in for the rsync client and the proxy: a client whose build
+        # speaks 32, against a server that advertises 32 like the pinned one.
+        def run(argv, **kw):
+            pinned = honours_pin and f"--protocol={c.CORPUS_PROTOCOL}" in argv
+            sess = real_capture / "sess"
+            self._session(sess, 31 if pinned else 32, 32)
+            (sess / "end.txt").write_text("end\n")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        return run
+
+    def test_p1_dl_on_a_protocol_32_client_writes_its_point(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        run = next(r for r in c.RUNS if r[0] == "p1-dl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "rc").mkdir()
+            with mock.patch.multiple(c, OUT=root / "out", B0=root / "b0", REAL_CAPTURE=root / "rc"), \
+                    mock.patch.object(c.subprocess, "run", self._fake_session(c, root / "rc", True)):
+                dest = c.run_one(run, Path("/k"))
+            self.assertEqual((dest / "point.txt").read_text(), f"{run[1]}\n")
+
+    def test_a_session_negotiated_at_32_is_refused_before_its_point(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        run = next(r for r in c.RUNS if r[0] == "p1-dl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "rc").mkdir()
+            with mock.patch.multiple(c, OUT=root / "out", B0=root / "b0", REAL_CAPTURE=root / "rc"), \
+                    mock.patch.object(c.subprocess, "run", self._fake_session(c, root / "rc", False)):
+                with self.assertRaises(SystemExit) as e:
+                    c.run_one(run, Path("/k"))
+            self.assertIn("negotiated protocol 32", str(e.exception))
+            self.assertFalse((root / "out" / "p1-dl" / "point.txt").exists())
+
+    def test_b1_keeps_an_expected_exit_only_within_the_policy(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        import b1_wire_campaign as b1
+        run = next(r for r in b1.RUNS if "ioerr" in r[0])
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "out"
+            with mock.patch.object(c, "OUT", out):
+                dest = out / run[0]
+                for server, kept in [(32, False), (31, True)]:
+                    self._session(dest, 32, server)
+                    (dest / "client.rc.txt").write_text("23\n")
+                    (dest / "point.txt").unlink(missing_ok=True)
+                    stop = SystemExit("rsync exited 23")
+                    with self.subTest(server=server):
+                        if kept:
+                            self.assertEqual(b1.keep_expected_exit(run, 23, stop), dest)
+                            self.assertTrue((dest / "point.txt").exists())
+                        else:
+                            with self.assertRaises(SystemExit) as e:
+                                b1.keep_expected_exit(run, 23, stop)
+                            self.assertIn("negotiated protocol 32", str(e.exception))
+                            self.assertFalse((dest / "point.txt").exists())
+
+    def test_freeze_refuses_a_capture_outside_the_corpus_protocol(self):
+        sys.path.insert(0, str(HERE))
+        import b0c0_wire_campaign as c
+        run = next(r for r in c.RUNS if r[0] == "p1-dl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self._session(root / "out" / "p1-dl", 32, 32)
+
+            def no_decode(*a, **kw):
+                raise AssertionError("the protocol policy must refuse before decoding")
+            with mock.patch.multiple(c, OUT=root / "out", FROZEN=root / "frozen", RUNS=[run]), \
+                    mock.patch.object(c.subprocess, "run", no_decode):
+                with self.assertRaises(SystemExit) as e:
+                    c.freeze([])
+            self.assertIn("negotiated protocol 32", str(e.exception))
+            self.assertFalse((root / "frozen" / "p1-dl").exists())
 
     def test_no_frozen_file_carries_a_station_path(self):
         # The repository is public: a published capture must not name the

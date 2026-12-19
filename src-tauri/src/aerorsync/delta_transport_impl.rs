@@ -720,8 +720,10 @@ impl AerorsyncDeltaTransport {
 /// The delta [`StreamingAtomicWriter`] and the classic SFTP `AtomicFile`
 /// fallback both target the SAME deterministic `<target>.aerotmp`, and the
 /// classic path opens it with `create_new(true)`. The writer's `Drop`
-/// intentionally keeps the temp, so any abandon path that wants the classic
-/// fallback to succeed must remove it explicitly: otherwise a transient
+/// intentionally keeps that shared temp (a temporary of
+/// `create_exclusive`, unique to its writer, is removed by its own guard
+/// instead, see [`StreamingAtomicWriter::discard`]), so any abandon path
+/// that wants the classic fallback to succeed must remove it explicitly: otherwise a transient
 /// delta failure degrades into a hard `AlreadyExists` on the retry. The
 /// original target file is never touched here (no rename happened on these
 /// paths; if a rename had committed, `remove_file` is a harmless no-op).
@@ -730,8 +732,7 @@ impl AerorsyncDeltaTransport {
 /// writer is dropped after: released first, another download of the target
 /// could take the temp in between and have it removed here.
 pub(crate) async fn discard_streaming_temp(writer: StreamingAtomicWriter) {
-    let _ = fs::remove_file(writer.temp_path()).await;
-    drop(writer);
+    writer.discard().await;
 }
 
 /// Audit S1: is a peer-supplied symlink target safe to materialise on a

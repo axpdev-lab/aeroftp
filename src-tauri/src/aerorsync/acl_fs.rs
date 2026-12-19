@@ -225,6 +225,7 @@ pub fn wire_acl_to_filesystem(acls: &FileListAcls, mode: u32) -> Result<RsyncAcl
 mod linux {
     use super::*;
     use std::os::unix::io::RawFd;
+    use std::path::Path;
 
     use posix_acl::{ACLEntry, PosixACL, Qualifier, ACL_EXECUTE, ACL_READ, ACL_WRITE};
 
@@ -456,6 +457,125 @@ mod linux {
         AclApplyOutcome::Applied
     }
 
+    /// Whether a wire ACL is rsync's `NO_ENTRY` one: no object and no named
+    /// entry. For a directory's default ACL it means the source has none.
+    fn is_no_entry(acl: &RsyncAcl) -> bool {
+        acl.user_obj.is_none()
+            && acl.group_obj.is_none()
+            && acl.mask_obj.is_none()
+            && acl.other_obj.is_none()
+            && acl.names.is_empty()
+    }
+
+    /// The same ACL entry for entry, named entries in any order and their
+    /// names (a wire detail) aside. Without named entries a mask equal to
+    /// the group entry grants exactly what no mask grants, and libacl adds
+    /// one to every ACL it writes (`acl_calc_mask`, measured on
+    /// `u::rwx,g::r-x,o::---`), so the two read as the same.
+    fn same_entries(a: &RsyncAcl, b: &RsyncAcl) -> bool {
+        let key = |acl: &RsyncAcl| {
+            let mut names: Vec<_> = acl
+                .names
+                .iter()
+                .map(|n| (n.principal == AclPrincipal::User, n.id, n.access))
+                .collect();
+            names.sort_unstable();
+            let mask = acl
+                .mask_obj
+                .filter(|&mask| !(names.is_empty() && Some(mask) == acl.group_obj));
+            (acl.user_obj, acl.group_obj, mask, acl.other_obj, names)
+        };
+        key(a) == key(b)
+    }
+
+    fn io_is_enotsup(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(libc::ENOTSUP) || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+    }
+
+    /// Give the directory at `path` the default ACL the file list carries
+    /// for it, as rsync's `set_rsync_acl` does with `SMB_ACL_TYPE_DEFAULT`
+    /// (acls.c:935-1001). A `NO_ENTRY` default means the source directory
+    /// has none: rsync then deletes the local one (`sys_acl_delete_def_file`),
+    /// which this module does not bind, so a default ACL found there (one a
+    /// new directory inherits from its parent) is reported as not applied.
+    /// libacl recalculates the mask when it writes (`acl_calc_mask`), so the
+    /// ACL is read back, and one that differs from the list's is reported
+    /// too. A filesystem without ACLs is `Unsupported`, or `Failed` with
+    /// `fail_on_metadata_loss`, like [`apply_access_acl_fd`].
+    pub fn apply_default_acl_path(
+        path: &Path,
+        default: &RsyncAcl,
+        mode: u32,
+        fail_on_metadata_loss: bool,
+    ) -> AclApplyOutcome {
+        let loss = |message: String| {
+            if fail_on_metadata_loss {
+                AclApplyOutcome::Failed { message }
+            } else {
+                AclApplyOutcome::Unsupported { warning: message }
+            }
+        };
+        #[cfg(test)]
+        if forced_enotsup() {
+            return loss(
+                "acl_set_file ENOTSUP (test seam); destination does not support POSIX ACLs".into(),
+            );
+        }
+        if is_no_entry(default) {
+            return match PosixACL::read_default_acl(path) {
+                Ok(found) if found.entries().is_empty() => AclApplyOutcome::Applied,
+                Ok(_) => loss(format!(
+                    "{} keeps a default ACL its source directory does not have",
+                    path.display()
+                )),
+                // No ACLs on this filesystem: nothing to remove.
+                Err(err) if err.as_io_error().is_some_and(io_is_enotsup) => {
+                    AclApplyOutcome::Applied
+                }
+                Err(err) => AclApplyOutcome::Failed {
+                    message: format!("read default ACL of {}: {err}", path.display()),
+                },
+            };
+        }
+        let wanted = match reconstruct_from_wire(default, mode) {
+            Ok(acl) => acl,
+            Err(err) => {
+                return AclApplyOutcome::Failed {
+                    message: err.to_string(),
+                }
+            }
+        };
+        let mut posix = match full_from_reconstructed(wanted.clone())
+            .and_then(|full| posix_from_entries(&full))
+        {
+            Ok(posix) => posix,
+            Err(err) => {
+                return AclApplyOutcome::Failed {
+                    message: err.to_string(),
+                }
+            }
+        };
+        if let Err(err) = posix.write_default_acl(path) {
+            let message = format!("set default ACL of {}: {err}", path.display());
+            return if err.as_io_error().is_some_and(io_is_enotsup) {
+                loss(message)
+            } else {
+                AclApplyOutcome::Failed { message }
+            };
+        }
+        match PosixACL::read_default_acl(path)
+            .map_err(|err| err.to_string())
+            .and_then(|back| entries_to_rsync(&back.entries()).map_err(|err| err.to_string()))
+        {
+            Ok(back) if same_entries(&back, &wanted) => AclApplyOutcome::Applied,
+            Ok(_) => loss(format!(
+                "the default ACL of {} differs from its source after libacl recalculated the mask",
+                path.display()
+            )),
+            Err(message) => AclApplyOutcome::Failed { message },
+        }
+    }
+
     pub fn read_access_acl_model_fd(fd: RawFd) -> Result<RsyncAcl, AclFsError> {
         // SAFETY: `fd` is a live descriptor; libacl returns NULL on error.
         let raw = unsafe { acl_sys::acl_get_fd(fd) };
@@ -465,7 +585,9 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{apply_access_acl_fd, read_access_acl_fd, read_access_acl_model_fd};
+pub use linux::{
+    apply_access_acl_fd, apply_default_acl_path, read_access_acl_fd, read_access_acl_model_fd,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_access_acl_fd(_fd: i32, _mode: u32) -> Result<FileListAcls, AclFsError> {
@@ -488,6 +610,20 @@ pub fn apply_access_acl_fd(
     }
 }
 
+/// Default ACLs are a Linux (libacl) feature here; elsewhere the request
+/// fails closed, as [`apply_access_acl_fd`] does.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_default_acl_path(
+    _path: &std::path::Path,
+    _default: &RsyncAcl,
+    _mode: u32,
+    _fail_on_metadata_loss: bool,
+) -> AclApplyOutcome {
+    AclApplyOutcome::Failed {
+        message: AclFsError::Unsupported.to_string(),
+    }
+}
+
 // Test-only seam lives after production so the unsafe-surface pin, which
 // stops at the first column-0 `#[cfg(test)]`, still counts the libacl FFI.
 // Linux only, like the libacl `apply_access_acl_fd` that reads it.
@@ -500,8 +636,15 @@ thread_local! {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn forced_enotsup() -> bool {
+pub(crate) fn forced_enotsup() -> bool {
     FORCE_ENOTSUP.with(Cell::get)
+}
+
+/// Make this thread's ACL writes answer ENOTSUP, for a test elsewhere in
+/// the module (the tree download's directory and file metadata).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_forced_enotsup(on: bool) {
+    FORCE_ENOTSUP.with(|flag| flag.set(on));
 }
 
 #[cfg(test)]

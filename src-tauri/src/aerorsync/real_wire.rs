@@ -325,6 +325,12 @@ pub enum RealWireError {
     IdListRejected {
         reason: String,
     },
+    /// A received uid or gid list carries more records than the caller's
+    /// budget, refused before the record past it is read. See
+    /// [`IdListDecoder`].
+    IdListTooLong {
+        limit: usize,
+    },
 }
 
 impl fmt::Display for RealWireError {
@@ -533,6 +539,9 @@ impl fmt::Display for RealWireError {
             }
             RealWireError::IdListRejected { reason } => {
                 write!(f, "uid or gid list cannot be encoded: {reason}")
+            }
+            RealWireError::IdListTooLong { limit } => {
+                write!(f, "uid or gid list carries more than {limit} records")
             }
         }
     }
@@ -4408,6 +4417,118 @@ pub fn decode_id_list(buf: &[u8], id0_names: bool) -> Result<(IdNameList, usize)
         list.id0_name = Some(name);
     }
     Ok((list, cursor))
+}
+
+/// [`decode_id_list`] for a list that arrives in pieces: each
+/// [`IdListDecoder::feed`] consumes the complete records at the front of
+/// what it is given, once, and keeps the list decoded so far, so a list
+/// split over many frames costs one pass over its bytes, where decoding
+/// the whole buffer again at every frame cost one pass per frame. A
+/// record past `max_records` is refused before its name is read, repeated
+/// ids included: every wire record counts, so a list cannot grow the work
+/// or the pending list past the budget by naming one id over and over.
+#[derive(Debug)]
+pub struct IdListDecoder {
+    list: IdNameList,
+    id0_names: bool,
+    ids_done: bool,
+    max_records: usize,
+}
+
+impl IdListDecoder {
+    /// A decoder for one list; `id0_names` is the negotiated
+    /// `CF_ID0_NAMES` compat flag.
+    pub fn new(id0_names: bool, max_records: usize) -> Self {
+        Self {
+            list: IdNameList::default(),
+            id0_names,
+            ids_done: false,
+            max_records,
+        }
+    }
+
+    /// Consume the complete records at the front of `buf`. Returns the
+    /// bytes consumed and whether the list is complete (its terminator
+    /// and, with `CF_ID0_NAMES`, the name of id 0); a record cut by the
+    /// end of `buf` is left there for the next call.
+    pub fn feed(&mut self, buf: &[u8]) -> Result<(usize, bool), RealWireError> {
+        fn incomplete(e: &RealWireError) -> bool {
+            match e {
+                RealWireError::TruncatedBuffer { .. } => true,
+                RealWireError::InvalidNameLen {
+                    declared,
+                    available,
+                } => available < declared,
+                _ => false,
+            }
+        }
+        let mut cursor = 0usize;
+        while !self.ids_done {
+            let (id, id_len) = match decode_varint(&buf[cursor..]) {
+                Ok(v) => v,
+                Err(e) if incomplete(&e) => return Ok((cursor, false)),
+                Err(e) => return Err(e),
+            };
+            if id == 0 {
+                cursor += id_len;
+                self.ids_done = true;
+                break;
+            }
+            if self.list.names.len() >= self.max_records {
+                return Err(RealWireError::IdListTooLong {
+                    limit: self.max_records,
+                });
+            }
+            match read_byte_len_name(buf, cursor + id_len, "id_list_name_len") {
+                Ok((name, name_len)) => {
+                    note_id_record_decoded();
+                    self.list.names.push((wire_id(id), name));
+                    cursor += id_len + name_len;
+                }
+                Err(e) if incomplete(&e) => return Ok((cursor, false)),
+                Err(e) => return Err(e),
+            }
+        }
+        if self.id0_names && self.list.id0_name.is_none() {
+            match read_byte_len_name(buf, cursor, "id_list_id0_name_len") {
+                Ok((name, name_len)) => {
+                    cursor += name_len;
+                    self.list.id0_name = Some(name);
+                }
+                Err(e) if incomplete(&e) => return Ok((cursor, false)),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((cursor, true))
+    }
+
+    /// The decoded list, once [`Self::feed`] reported it complete.
+    pub fn into_list(self) -> IdNameList {
+        self.list
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Id-list records [`IdListDecoder`] decoded on this thread.
+    /// Test-only, per thread so parallel tests do not see each other's.
+    static ID_RECORDS_DECODED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_id_record_decoded() {
+    ID_RECORDS_DECODED.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn note_id_record_decoded() {}
+
+/// This thread's decoded id-list records since the last call, which
+/// resets the count.
+#[cfg(test)]
+pub(crate) fn take_id_records_decoded() -> u64 {
+    ID_RECORDS_DECODED.with(|c| c.replace(0))
 }
 
 /// Encode one uid or gid list, exact mirror of [`decode_id_list`].
