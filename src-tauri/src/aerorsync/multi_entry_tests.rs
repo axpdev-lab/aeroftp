@@ -3516,19 +3516,24 @@ mod b3_2_reactive {
 
     /// The client's filter list leads the generator's app stream (one int32
     /// length per rule, closed by a zero length); the request stream starts
-    /// right after it.
+    /// right after it. A stream that does not start with a well-formed list
+    /// has none: nothing is skipped, so a missing list shows as a filter
+    /// list that differs from the capture's, not as a panic here.
     fn skip_client_filter_list(app: &[u8]) -> &[u8] {
         let mut pos = 0usize;
         loop {
-            if pos + 4 > app.len() {
-                return &app[pos..];
-            }
-            let len = i32::from_le_bytes(app[pos..pos + 4].try_into().unwrap());
+            let Some(head) = app.get(pos..pos + 4) else {
+                return app;
+            };
+            let len = i32::from_le_bytes(head.try_into().unwrap());
             pos += 4;
             if len == 0 {
                 return &app[pos..];
             }
-            pos += len as usize;
+            match usize::try_from(len).ok().and_then(|n| pos.checked_add(n)) {
+                Some(next) if next <= app.len() => pos = next,
+                _ => return app,
+            }
         }
     }
 

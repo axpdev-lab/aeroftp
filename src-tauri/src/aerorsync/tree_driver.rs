@@ -2251,7 +2251,9 @@ impl TreeFileSink {
 /// computes the session's block strong sum): a block the basis no longer
 /// gives back as it was signed (the file changed or shrank in place)
 /// marks the basis changed and fails the file, its length still counted,
-/// and the stream goes on.
+/// and the stream goes on; the later copies of that file are counted
+/// without reading the basis. A read error other than a short read fails
+/// the file as a local I/O error, the basis not marked changed.
 async fn write_tree_engine_ops(
     receive: &mut DeltaReceiveDecoder,
     basis: &mut SignedBasis,
@@ -2273,6 +2275,12 @@ async fn write_tree_engine_ops(
                     return Err(AerorsyncError::invalid_frame(format!(
                         "tree file copy token {index} is outside the signed basis"
                     )));
+                }
+                if basis.changed {
+                    // The file already failed: its remaining copies are
+                    // only counted, never read or hashed.
+                    out.lose(nominal).await;
+                    continue;
                 }
                 let at = (index as usize).saturating_mul(basis.strong_len);
                 let signed = basis.strong.get(at..at.saturating_add(basis.strong_len));
@@ -3125,11 +3133,66 @@ mod tests {
     /// descriptor as it was.
     #[tokio::test]
     async fn the_basis_is_signed_like_the_whole_file() {
-        use crate::aerorsync::engine_adapter::{CurrentDeltaSyncBridge, DeltaEngineAdapter};
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        // More than one 1 MiB read buffer, at the production block size.
+        let s2 = check_basis_signing(&CurrentDeltaSyncBridge, 2 * 1024 * 1024 + 12_345).await;
+        assert_eq!(s2, 2);
+        // 4 MiB in 64-byte blocks: rsync's formula gives 3 bytes here
+        // (10 + 2 * 22 - 6 = 48, (48 + 1 - 32 + 7) / 8), so a request that
+        // sent a fixed 2 is caught.
+        let s2 = check_basis_signing(&FixedBlocks(64), 4 * 1024 * 1024).await;
+        assert_eq!(s2, 3);
+    }
+
+    /// The production adapter with a fixed block size.
+    struct FixedBlocks(usize);
+
+    impl crate::aerorsync::engine_adapter::DeltaEngineAdapter for FixedBlocks {
+        fn compute_block_size(&self, _file_size: u64) -> usize {
+            self.0
+        }
+        fn build_signatures(
+            &self,
+            destination_data: &[u8],
+            block_size: usize,
+        ) -> Vec<crate::aerorsync::engine_adapter::EngineSignatureBlock> {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge
+                .build_signatures(destination_data, block_size)
+        }
+        fn compute_delta(
+            &self,
+            source_data: &[u8],
+            destination_signatures: &[crate::aerorsync::engine_adapter::EngineSignatureBlock],
+            block_size: usize,
+        ) -> crate::aerorsync::engine_adapter::EngineDeltaPlan {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge.compute_delta(
+                source_data,
+                destination_signatures,
+                block_size,
+            )
+        }
+        fn apply_delta(
+            &self,
+            destination_data: &[u8],
+            ops: &[EngineDeltaOp],
+            block_size: usize,
+        ) -> Result<Vec<u8>, String> {
+            crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge.apply_delta(
+                destination_data,
+                ops,
+                block_size,
+            )
+        }
+    }
+
+    /// Sign a `len`-byte basis through `adapter` and compare every request
+    /// field with the whole-file construction; returns the s2length sent.
+    async fn check_basis_signing(
+        adapter: &dyn crate::aerorsync::engine_adapter::DeltaEngineAdapter,
+        len: usize,
+    ) -> i32 {
         let d = tree_driver(Vec::new(), 0x80 | CF_INC_RECURSE).await;
-        let adapter = CurrentDeltaSyncBridge;
         let dir = tempfile::tempdir().unwrap();
-        let len = 2 * 1024 * 1024 + 12_345;
         let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
         let local = dir.path().join("f");
         std::fs::write(&local, &data).unwrap();
@@ -3142,7 +3205,7 @@ mod tests {
             strong: full,
             strong_len,
         } = d
-            .sign_tree_basis(file, data.len() as u64, &local, &adapter, false)
+            .sign_tree_basis(file, data.len() as u64, &local, adapter, false)
             .await
             .unwrap()
             .expect("the basis is signed");
@@ -3176,6 +3239,7 @@ mod tests {
             );
         }
         assert_eq!(source.len(), data.len() as u64);
+        s2
     }
 
     /// Independent review of B3a: a cancel stops the signing of the basis,
@@ -3265,6 +3329,40 @@ mod tests {
                     .collect();
                 assert_eq!(names, ["basis"], "no temporary is left");
             }
+        }
+        // A read error that is not a short read (a directory under the
+        // descriptor answers EISDIR) fails the file without marking the
+        // basis changed: it is a local I/O error, not a change to redo.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let held = dir.path().join("held");
+            std::fs::create_dir(&held).unwrap();
+            let file = tokio::fs::File::open(&held).await.unwrap();
+            let mut basis = SignedBasis {
+                source: Some(FileBaseline::from_file(file, 100, held.clone())),
+                block_size: 100,
+                count: 1,
+                strong: strong_of(&[7u8; 100]),
+                strong_len: 16,
+                changed: false,
+            };
+            let local = dir.path().join("out");
+            let mut out = TreeFileSink::open(Some(&local), 100, None).await;
+            let mut receive = DeltaReceiveDecoder::with_zstd(LiteralCompression::None, None);
+            receive
+                .push(DeltaOp::CopyRun {
+                    start_token_index: 0,
+                    run_length: 1,
+                })
+                .unwrap();
+            write_tree_engine_ops(&mut receive, &mut basis, &mut out, &strong_of)
+                .await
+                .expect("the stream goes on");
+            assert_eq!(out.produced, 100);
+            assert!(!basis.changed, "a read error is not a changed basis");
+            assert!(out.finish().await.is_none(), "nothing is published");
+            assert!(!local.exists());
         }
     }
 
