@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Jambatan WebDAV tempatan ke MEGA melalui CLI rasmi MEGAcmd. Tanpa nama, berjalan pada 127.0.0.1.",
             "discoverOpenDriveWebdav": "Storan awan OpenDrive melalui WebDAV",
             "discoverS3Drive": "Awan serasi S3 yang dibina atas Storj (12 GB percuma). Kuota storan tidak didedahkan oleh API S3 standard.",
-            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)"
+            "discoverYandexDiskWebdav": "Storan awan Yandex Disk melalui WebDAV (5 GB percuma)",
+            "discoverDosya": "Dosya: storan serasi S3 pada satu titik akhir global, ruang kerja ialah bucket (5 GB percuma, tanpa kad)",
+            "discoverStrg": "STRG: storan serasi S3 di Amsterdam dan Virginia (10 GB percuma, kad diperlukan)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storan serasi S3 di 6 wilayah (10 GB percuma di wilayah US)",
+            "discoverEdgeStorage": "Edge Storage: storan serasi S3 pada satu titik akhir (5 GB percuma)",
+            "discoverAltareU3": "Altare U3: storan serasi S3 di US, EU dan Asia, egress percuma (10 GB percuma, tanpa kad)",
+            "discoverScaleway": "Scaleway Object Storage: storan serasi S3 di Paris, Amsterdam, Warsaw dan Milan (percubaan 90 hari)",
+            "discoverDosyaWebdav": "Dosya melalui WebDAV dengan kunci API (5 GB percuma, tanpa kad)",
+            "discoverGmxWebdav": "Storan awan GMX melalui WebDAV dengan kata laluan aplikasi (2 GB percuma)",
+            "discoverMailcomWebdav": "Storan awan mail.com melalui WebDAV dengan kata laluan aplikasi (2 GB percuma)"
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Daraja la WebDAV la ndani kwa MEGA kupitia MEGAcmd CLI rasmi. Bila jina, inaendeshwa kwenye 127.0.0.1.",
             "discoverOpenDriveWebdav": "Hifadhi ya wingu ya OpenDrive kupitia WebDAV",
             "discoverS3Drive": "Wingu linalooana na S3 lililojengwa juu ya Storj (12 GB bure). Kiwango cha hifadhi hakionyeshwi na S3 API ya kawaida.",
-            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)"
+            "discoverYandexDiskWebdav": "Hifadhi ya wingu ya Yandex Disk kupitia WebDAV (5 GB bure)",
+            "discoverDosya": "Dosya: hifadhi inayooana na S3 kwenye sehemu moja ya mwisho ya kimataifa, eneo la kazi ndilo bucket (5 GB bila malipo, kadi haihitajiki)",
+            "discoverStrg": "STRG: hifadhi inayooana na S3 huko Amsterdam na Virginia (10 GB bila malipo, kadi inahitajika)",
+            "discoverTelnyx": "Telnyx Cloud Storage: hifadhi inayooana na S3 katika maeneo 6 (10 GB bila malipo katika maeneo ya US)",
+            "discoverEdgeStorage": "Edge Storage: hifadhi inayooana na S3 kwenye sehemu moja ya mwisho (5 GB bila malipo)",
+            "discoverAltareU3": "Altare U3: hifadhi inayooana na S3 katika US, EU na Asia, data inayotoka nje bila malipo (10 GB bila malipo, kadi haihitajiki)",
+            "discoverScaleway": "Scaleway Object Storage: hifadhi inayooana na S3 huko Paris, Amsterdam, Warsaw na Milan (kipindi cha majaribio cha siku 90)",
+            "discoverDosyaWebdav": "Dosya kupitia WebDAV kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
+            "discoverGmxWebdav": "Hifadhi ya wingu ya GMX kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
+            "discoverMailcomWebdav": "Hifadhi ya wingu ya mail.com kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)"
         },
         "shortcuts": {
             "title": "Njia za Mkato",

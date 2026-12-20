@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Resmi MEGAcmd CLI aracılığıyla MEGA'ya yerel WebDAV köprüsü. Anonim, 127.0.0.1 adresinde çalışır.",
             "discoverOpenDriveWebdav": "WebDAV üzerinden OpenDrive bulut depolama",
             "discoverS3Drive": "Storj üzerine kurulu S3 uyumlu bulut (12 GB ücretsiz). Depolama kotası standart S3 API tarafından sunulmaz.",
-            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)"
+            "discoverYandexDiskWebdav": "WebDAV üzerinden Yandex Disk bulut depolama (5 GB ücretsiz)",
+            "discoverDosya": "Dosya: tek bir küresel uç noktada S3 uyumlu depolama, çalışma alanı bucket'tır (5 GB ücretsiz, kart gerekmez)",
+            "discoverStrg": "STRG: Amsterdam ve Virginia'da S3 uyumlu depolama (10 GB ücretsiz, kart gerekli)",
+            "discoverTelnyx": "Telnyx Cloud Storage: 6 bölgede S3 uyumlu depolama (US bölgelerinde 10 GB ücretsiz)",
+            "discoverEdgeStorage": "Edge Storage: tek bir uç noktada S3 uyumlu depolama (5 GB ücretsiz)",
+            "discoverAltareU3": "Altare U3: US, EU ve Asya'da S3 uyumlu depolama, ücretsiz çıkış trafiği (10 GB ücretsiz, kart gerekmez)",
+            "discoverScaleway": "Scaleway Object Storage: Paris, Amsterdam, Varşova ve Milano'da S3 uyumlu depolama (90 günlük deneme süresi)",
+            "discoverDosyaWebdav": "API anahtarıyla WebDAV üzerinden Dosya (5 GB ücretsiz, kart gerekmez)",
+            "discoverGmxWebdav": "Uygulama şifresiyle WebDAV üzerinden GMX bulut depolama (2 GB ücretsiz)",
+            "discoverMailcomWebdav": "Uygulama şifresiyle WebDAV üzerinden mail.com bulut depolama (2 GB ücretsiz)"
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

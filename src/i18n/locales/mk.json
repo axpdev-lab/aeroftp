@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Локален WebDAV мост кон MEGA преку официјалниот MEGAcmd CLI. Анонимен, работи на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Облак складиште OpenDrive преку WebDAV",
             "discoverS3Drive": "S3-компатибилен облак изграден на Storj (12 GB бесплатно). Квотата за складирање не е достапна преку стандардниот S3 API.",
-            "discoverYandexDiskWebdav": "Облак складиште Yandex Disk преку WebDAV (5 GB бесплатно)"
+            "discoverYandexDiskWebdav": "Облак складиште Yandex Disk преку WebDAV (5 GB бесплатно)",
+            "discoverDosya": "Dosya: складиште компатибилно со S3 на една глобална крајна точка, работниот простор е bucket (5 GB бесплатно, не е потребна картичка)",
+            "discoverStrg": "STRG: складиште компатибилно со S3 во Амстердам и Вирџинија (10 GB бесплатно, потребна е картичка)",
+            "discoverTelnyx": "Telnyx Cloud Storage: складиште компатибилно со S3 во 6 региони (10 GB бесплатно во US регионите)",
+            "discoverEdgeStorage": "Edge Storage: складиште компатибилно со S3 на една крајна точка (5 GB бесплатно)",
+            "discoverAltareU3": "Altare U3: складиште компатибилно со S3 во US, EU и Азија, бесплатен излезен сообраќај (10 GB бесплатно, не е потребна картичка)",
+            "discoverScaleway": "Scaleway Object Storage: складиште компатибилно со S3 во Париз, Амстердам, Варшава и Милано (90-дневен пробен период)",
+            "discoverDosyaWebdav": "Dosya преку WebDAV со API клуч (5 GB бесплатно, не е потребна картичка)",
+            "discoverGmxWebdav": "Облачно складиште GMX преку WebDAV со лозинка за апликација (2 GB бесплатно)",
+            "discoverMailcomWebdav": "Облачно складиште mail.com преку WebDAV со лозинка за апликација (2 GB бесплатно)"
         },
         "shortcuts": {
             "title": "Кратенки на тастатура",

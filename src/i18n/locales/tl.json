@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokal na WebDAV na tulay papunta sa MEGA sa pamamagitan ng opisyal na MEGAcmd CLI. Anonymous, tumatakbo sa 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive cloud storage sa pamamagitan ng WebDAV",
             "discoverS3Drive": "S3-compatible na cloud na binuo sa Storj (12 GB libre). Hindi inilalantad ng karaniwang S3 API ang storage quota.",
-            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)"
+            "discoverYandexDiskWebdav": "Yandex Disk cloud storage sa pamamagitan ng WebDAV (5 GB libre)",
+            "discoverDosya": "Dosya: storage na compatible sa S3 sa isang global na endpoint, ang workspace ang nagsisilbing bucket (5 GB libre, hindi kailangan ng card)",
+            "discoverStrg": "STRG: storage na compatible sa S3 sa Amsterdam at Virginia (10 GB libre, kailangan ng card)",
+            "discoverTelnyx": "Telnyx Cloud Storage: storage na compatible sa S3 sa 6 rehiyon (10 GB libre sa mga rehiyon ng US)",
+            "discoverEdgeStorage": "Edge Storage: storage na compatible sa S3 sa isang endpoint (5 GB libre)",
+            "discoverAltareU3": "Altare U3: storage na compatible sa S3 sa US, EU at Asia, libreng egress (10 GB libre, hindi kailangan ng card)",
+            "discoverScaleway": "Scaleway Object Storage: storage na compatible sa S3 sa Paris, Amsterdam, Warsaw at Milan (90 araw na trial)",
+            "discoverDosyaWebdav": "Dosya sa pamamagitan ng WebDAV na may API key (5 GB libre, hindi kailangan ng card)",
+            "discoverGmxWebdav": "GMX cloud storage sa pamamagitan ng WebDAV na may app password (2 GB libre)",
+            "discoverMailcomWebdav": "mail.com cloud storage sa pamamagitan ng WebDAV na may app password (2 GB libre)"
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

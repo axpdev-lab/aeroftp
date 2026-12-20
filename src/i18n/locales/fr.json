@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Passerelle WebDAV locale vers MEGA via la CLI officielle MEGAcmd. Anonyme, s'exécute sur 127.0.0.1.",
             "discoverOpenDriveWebdav": "Stockage cloud OpenDrive via WebDAV",
             "discoverS3Drive": "Cloud compatible S3 basé sur Storj (12 GB gratuits). Le quota de stockage n'est pas exposé par l'API S3 standard.",
-            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)"
+            "discoverYandexDiskWebdav": "Stockage cloud Yandex Disk via WebDAV (5 GB gratuits)",
+            "discoverDosya": "Dosya : stockage compatible S3 sur un point de terminaison global unique, l'espace de travail est le bucket (5 GB gratuits, sans carte)",
+            "discoverStrg": "STRG : stockage compatible S3 à Amsterdam et en Virginie (10 GB gratuits, carte requise)",
+            "discoverTelnyx": "Telnyx Cloud Storage : stockage compatible S3 dans 6 régions (10 GB gratuits dans les régions US)",
+            "discoverEdgeStorage": "Edge Storage : stockage compatible S3 sur un seul point de terminaison (5 GB gratuits)",
+            "discoverAltareU3": "Altare U3 : stockage compatible S3 aux États-Unis, dans l'UE et en Asie, sortie de données gratuite (10 GB gratuits, sans carte)",
+            "discoverScaleway": "Scaleway Object Storage : stockage compatible S3 à Paris, Amsterdam, Varsovie et Milan (essai de 90 jours)",
+            "discoverDosyaWebdav": "Dosya via WebDAV avec une clé API (5 GB gratuits, sans carte)",
+            "discoverGmxWebdav": "Stockage cloud GMX via WebDAV avec un mot de passe d'application (2 GB gratuits)",
+            "discoverMailcomWebdav": "Stockage cloud mail.com via WebDAV avec un mot de passe d'application (2 GB gratuits)"
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Cầu nối WebDAV cục bộ tới MEGA qua MEGAcmd CLI chính thức. Ẩn danh, chạy trên 127.0.0.1.",
             "discoverOpenDriveWebdav": "Lưu trữ đám mây OpenDrive qua WebDAV",
             "discoverS3Drive": "Đám mây tương thích S3 xây dựng trên Storj (12 GB miễn phí). API S3 tiêu chuẩn không cung cấp hạn mức lưu trữ.",
-            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)"
+            "discoverYandexDiskWebdav": "Lưu trữ đám mây Yandex Disk qua WebDAV (5 GB miễn phí)",
+            "discoverDosya": "Dosya: lưu trữ tương thích S3 trên một điểm cuối toàn cầu duy nhất, không gian làm việc là bucket (5 GB miễn phí, không cần thẻ)",
+            "discoverStrg": "STRG: lưu trữ tương thích S3 tại Amsterdam và Virginia (10 GB miễn phí, cần thẻ)",
+            "discoverTelnyx": "Telnyx Cloud Storage: lưu trữ tương thích S3 tại 6 khu vực (10 GB miễn phí tại các khu vực US)",
+            "discoverEdgeStorage": "Edge Storage: lưu trữ tương thích S3 trên một điểm cuối (5 GB miễn phí)",
+            "discoverAltareU3": "Altare U3: lưu trữ tương thích S3 tại US, EU và châu Á, miễn phí băng thông ra (10 GB miễn phí, không cần thẻ)",
+            "discoverScaleway": "Scaleway Object Storage: lưu trữ tương thích S3 tại Paris, Amsterdam, Warsaw và Milan (dùng thử 90 ngày)",
+            "discoverDosyaWebdav": "Dosya qua WebDAV với khóa API (5 GB miễn phí, không cần thẻ)",
+            "discoverGmxWebdav": "Lưu trữ đám mây GMX qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)",
+            "discoverMailcomWebdav": "Lưu trữ đám mây mail.com qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)"
         },
         "shortcuts": {
             "title": "Phím tắt",

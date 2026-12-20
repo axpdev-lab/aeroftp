@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "ស្ពាន WebDAV មូលដ្ឋានទៅកាន់ MEGA តាមរយៈ MEGAcmd CLI ផ្លូវការ។ អនាមិក ដំណើរការលើ 127.0.0.1។",
             "discoverOpenDriveWebdav": "ការផ្ទុកលើពពក OpenDrive តាមរយៈ WebDAV",
             "discoverS3Drive": "ពពកដែលត្រូវគ្នានឹង S3 បង្កើតលើ Storj (12 GB ឥតគិតថ្លៃ)។ កូតាផ្ទុកមិនត្រូវបានបង្ហាញដោយ S3 API ស្តង់ដារទេ។",
-            "discoverYandexDiskWebdav": "ការផ្ទុកលើពពក Yandex Disk តាមរយៈ WebDAV (5 GB ឥតគិតថ្លៃ)"
+            "discoverYandexDiskWebdav": "ការផ្ទុកលើពពក Yandex Disk តាមរយៈ WebDAV (5 GB ឥតគិតថ្លៃ)",
+            "discoverDosya": "Dosya: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅលើចំណុចបញ្ចប់សកលតែមួយ កន្លែងធ្វើការគឺជា bucket (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
+            "discoverStrg": "STRG: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅអាំស្ទែដាំ និងវើជីនៀ (10 GB ឥតគិតថ្លៃ, ត្រូវការកាត)",
+            "discoverTelnyx": "Telnyx Cloud Storage: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 ក្នុង 6 តំបន់ (10 GB ឥតគិតថ្លៃ ក្នុងតំបន់ US)",
+            "discoverEdgeStorage": "Edge Storage: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅលើចំណុចបញ្ចប់តែមួយ (5 GB ឥតគិតថ្លៃ)",
+            "discoverAltareU3": "Altare U3: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅ US, EU និងអាស៊ី ទិន្នន័យចេញឥតគិតថ្លៃ (10 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
+            "discoverScaleway": "Scaleway Object Storage: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅប៉ារីស អាំស្ទែដាំ វ៉ាសូវី និងមីឡាន (សាកល្បង 90 ថ្ងៃ)",
+            "discoverDosyaWebdav": "Dosya តាម WebDAV ជាមួយសោ API (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
+            "discoverGmxWebdav": "ការផ្ទុកលើពពក GMX តាម WebDAV ជាមួយពាក្យសម្ងាត់កម្មវិធី (2 GB ឥតគិតថ្លៃ)",
+            "discoverMailcomWebdav": "ការផ្ទុកលើពពក mail.com តាម WebDAV ជាមួយពាក្យសម្ងាត់កម្មវិធី (2 GB ឥតគិតថ្លៃ)"
         },
         "shortcuts": {
             "title": "ផ្លូវកាត់ក្តារចុច",

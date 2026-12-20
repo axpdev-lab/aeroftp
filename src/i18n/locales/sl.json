@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokalni WebDAV most do MEGA prek uradnega MEGAcmd CLI. Anonimen, deluje na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Shramba v oblaku OpenDrive prek WebDAV",
             "discoverS3Drive": "Oblak, združljiv s S3, zgrajen na Storj (12 GB brezplačno). Standardni S3 API ne razkrije kvote shrambe.",
-            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)"
+            "discoverYandexDiskWebdav": "Shramba v oblaku Yandex Disk prek WebDAV (5 GB brezplačno)",
+            "discoverDosya": "Dosya: shramba, združljiva z S3, na eni globalni končni točki, delovni prostor je bucket (5 GB brezplačno, brez kartice)",
+            "discoverStrg": "STRG: shramba, združljiva z S3, v Amsterdamu in Virginiji (10 GB brezplačno, potrebna kartica)",
+            "discoverTelnyx": "Telnyx Cloud Storage: shramba, združljiva z S3, v 6 regijah (10 GB brezplačno v regijah US)",
+            "discoverEdgeStorage": "Edge Storage: shramba, združljiva z S3, na eni končni točki (5 GB brezplačno)",
+            "discoverAltareU3": "Altare U3: shramba, združljiva z S3, v US, EU in Aziji, brezplačen izhodni prenos (10 GB brezplačno, brez kartice)",
+            "discoverScaleway": "Scaleway Object Storage: shramba, združljiva z S3, v Parizu, Amsterdamu, Varšavi in Milanu (90-dnevno preskusno obdobje)",
+            "discoverDosyaWebdav": "Dosya prek WebDAV s ključem API (5 GB brezplačno, brez kartice)",
+            "discoverGmxWebdav": "Shramba v oblaku GMX prek WebDAV z geslom aplikacije (2 GB brezplačno)",
+            "discoverMailcomWebdav": "Shramba v oblaku mail.com prek WebDAV z geslom aplikacije (2 GB brezplačno)"
         },
         "shortcuts": {
             "title": "Bližnjice na tipkovnici",

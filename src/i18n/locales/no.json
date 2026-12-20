@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokal WebDAV-bro til MEGA via den offisielle MEGAcmd CLI. Anonym, kjører på 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skylagring via WebDAV",
             "discoverS3Drive": "S3-kompatibel sky bygget på Storj (12 GB gratis). Lagringskvoten eksponeres ikke av standard S3 API.",
-            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skylagring via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-kompatibel lagring på ett globalt endepunkt, arbeidsområdet er bucketen (5 GB gratis, uten kort)",
+            "discoverStrg": "STRG: S3-kompatibel lagring i Amsterdam og Virginia (10 GB gratis, kort kreves)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibel lagring i 6 regioner (10 GB gratis i US-regionene)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibel lagring på ett endepunkt (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-kompatibel lagring i US, EU og Asia, gratis utgående trafikk (10 GB gratis, uten kort)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa og Milano (90 dagers prøveperiode)",
+            "discoverDosyaWebdav": "Dosya via WebDAV med en API-nøkkel (5 GB gratis, uten kort)",
+            "discoverGmxWebdav": "GMX-skylagring via WebDAV med et app-passord (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-skylagring via WebDAV med et app-passord (2 GB gratis)"
         },
         "shortcuts": {
             "title": "Tastatursnarveier",

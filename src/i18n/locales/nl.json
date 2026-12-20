@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-brug naar MEGA via de officiële MEGAcmd CLI. Anoniem, draait op 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive-cloudopslag via WebDAV",
             "discoverS3Drive": "S3-compatibele cloud gebouwd op Storj (12 GB gratis). Het opslagquotum wordt niet weergegeven door de standaard S3 API.",
-            "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Yandex Disk-cloudopslag via WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: S3-compatibele opslag op één globaal eindpunt, de werkruimte is de bucket (5 GB gratis, geen kaart vereist)",
+            "discoverStrg": "STRG: S3-compatibele opslag in Amsterdam en Virginia (10 GB gratis, kaart vereist)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-compatibele opslag in 6 regio's (10 GB gratis in de US-regio's)",
+            "discoverEdgeStorage": "Edge Storage: S3-compatibele opslag op één eindpunt (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: S3-compatibele opslag in de US, de EU en Azië, gratis uitgaand dataverkeer (10 GB gratis, geen kaart vereist)",
+            "discoverScaleway": "Scaleway Object Storage: S3-compatibele opslag in Parijs, Amsterdam, Warschau en Milaan (proefperiode van 90 dagen)",
+            "discoverDosyaWebdav": "Dosya via WebDAV met een API-sleutel (5 GB gratis, geen kaart vereist)",
+            "discoverGmxWebdav": "GMX-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)",
+            "discoverMailcomWebdav": "mail.com-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)"
         },
         "shortcuts": {
             "title": "Sneltoetsen",

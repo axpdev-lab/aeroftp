@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokale WebDAV-Brücke zu MEGA über die offizielle MEGAcmd CLI. Anonym, läuft auf 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive Cloud-Speicher über WebDAV",
             "discoverS3Drive": "S3-kompatible Cloud auf Basis von Storj (12 GB kostenlos). Das Speicherkontingent wird von der Standard-S3-API nicht bereitgestellt.",
-            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)"
+            "discoverYandexDiskWebdav": "Yandex Disk Cloud-Speicher über WebDAV (5 GB kostenlos)",
+            "discoverDosya": "Dosya: S3-kompatibler Speicher an einem globalen Endpunkt, der Workspace ist der Bucket (5 GB kostenlos, keine Karte erforderlich)",
+            "discoverStrg": "STRG: S3-kompatibler Speicher in Amsterdam und Virginia (10 GB kostenlos, Karte erforderlich)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-kompatibler Speicher in 6 Regionen (10 GB kostenlos in den US-Regionen)",
+            "discoverEdgeStorage": "Edge Storage: S3-kompatibler Speicher an einem Endpunkt (5 GB kostenlos)",
+            "discoverAltareU3": "Altare U3: S3-kompatibler Speicher in US, EU und Asien, kostenloser ausgehender Datenverkehr (10 GB kostenlos, keine Karte erforderlich)",
+            "discoverScaleway": "Scaleway Object Storage: S3-kompatibler Speicher in Paris, Amsterdam, Warschau und Mailand (90-tägige Testphase)",
+            "discoverDosyaWebdav": "Dosya über WebDAV mit einem API-Schlüssel (5 GB kostenlos, keine Karte erforderlich)",
+            "discoverGmxWebdav": "GMX-Cloudspeicher über WebDAV mit einem App-Passwort (2 GB kostenlos)",
+            "discoverMailcomWebdav": "mail.com-Cloudspeicher über WebDAV mit einem App-Passwort (2 GB kostenlos)"
         },
         "shortcuts": {
             "title": "Tastenkombinationen",

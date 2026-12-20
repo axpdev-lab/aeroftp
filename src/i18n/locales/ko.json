@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "공식 MEGAcmd CLI를 통한 MEGA 로컬 WebDAV 브리지입니다. 익명, 127.0.0.1에서 실행됩니다.",
             "discoverOpenDriveWebdav": "WebDAV를 통한 OpenDrive 클라우드 스토리지",
             "discoverS3Drive": "Storj 기반 S3 호환 클라우드 (12 GB 무료). 저장 용량 할당량은 표준 S3 API로 제공되지 않습니다.",
-            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)"
+            "discoverYandexDiskWebdav": "WebDAV를 통한 Yandex Disk 클라우드 스토리지 (5 GB 무료)",
+            "discoverDosya": "Dosya: 단일 글로벌 엔드포인트의 S3 호환 스토리지, 워크스페이스가 버킷 역할 (5 GB 무료, 카드 불필요)",
+            "discoverStrg": "STRG: 암스테르담과 버지니아의 S3 호환 스토리지 (10 GB 무료, 카드 필요)",
+            "discoverTelnyx": "Telnyx Cloud Storage: 6개 리전의 S3 호환 스토리지 (US 리전에서 10 GB 무료)",
+            "discoverEdgeStorage": "Edge Storage: 단일 엔드포인트의 S3 호환 스토리지 (5 GB 무료)",
+            "discoverAltareU3": "Altare U3: US, EU 및 아시아의 S3 호환 스토리지, 송신 데이터 무료 (10 GB 무료, 카드 불필요)",
+            "discoverScaleway": "Scaleway Object Storage: 파리, 암스테르담, 바르샤바, 밀라노의 S3 호환 스토리지 (90일 체험)",
+            "discoverDosyaWebdav": "API 키로 WebDAV를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)",
+            "discoverGmxWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 GMX 클라우드 스토리지 (2 GB 무료)",
+            "discoverMailcomWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 mail.com 클라우드 스토리지 (2 GB 무료)"
         },
         "shortcuts": {
             "title": "단축키",

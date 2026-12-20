@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Локальний WebDAV-міст до MEGA через офіційний MEGAcmd CLI. Анонімний, працює на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Хмарне сховище OpenDrive через WebDAV",
             "discoverS3Drive": "S3-сумісна хмара на основі Storj (12 GB безкоштовно). Квота сховища не надається стандартним S3 API.",
-            "discoverYandexDiskWebdav": "Хмарне сховище Yandex Disk через WebDAV (5 GB безкоштовно)"
+            "discoverYandexDiskWebdav": "Хмарне сховище Yandex Disk через WebDAV (5 GB безкоштовно)",
+            "discoverDosya": "Dosya: S3-сумісне сховище на одній глобальній кінцевій точці, робоча область слугує бакетом (5 GB безкоштовно, картка не потрібна)",
+            "discoverStrg": "STRG: S3-сумісне сховище в Амстердамі та Вірджинії (10 GB безкоштовно, потрібна картка)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-сумісне сховище у 6 регіонах (10 GB безкоштовно в регіонах US)",
+            "discoverEdgeStorage": "Edge Storage: S3-сумісне сховище на одній кінцевій точці (5 GB безкоштовно)",
+            "discoverAltareU3": "Altare U3: S3-сумісне сховище в US, EU та Азії, безкоштовний вихідний трафік (10 GB безкоштовно, картка не потрібна)",
+            "discoverScaleway": "Scaleway Object Storage: S3-сумісне сховище в Парижі, Амстердамі, Варшаві та Мілані (90-денний пробний період)",
+            "discoverDosyaWebdav": "Dosya через WebDAV з API-ключем (5 GB безкоштовно, картка не потрібна)",
+            "discoverGmxWebdav": "Хмарне сховище GMX через WebDAV з паролем застосунку (2 GB безкоштовно)",
+            "discoverMailcomWebdav": "Хмарне сховище mail.com через WebDAV з паролем застосунку (2 GB безкоштовно)"
         },
         "shortcuts": {
             "title": "Грячі клавіші",

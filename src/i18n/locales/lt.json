@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Vietinis WebDAV tiltas į MEGA per oficialų MEGAcmd CLI. Anoniminis, veikia 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive debesų saugykla per WebDAV",
             "discoverS3Drive": "Su S3 suderinamas debesis, sukurtas Storj pagrindu (12 GB nemokamai). Standartinė S3 API nepateikia saugyklos kvotos.",
-            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)"
+            "discoverYandexDiskWebdav": "Yandex Disk debesų saugykla per WebDAV (5 GB nemokamai)",
+            "discoverDosya": "Dosya: su S3 suderinama saugykla viename globaliame galiniame taške, darbo sritis yra bucket (5 GB nemokamai, kortelė nereikalinga)",
+            "discoverStrg": "STRG: su S3 suderinama saugykla Amsterdame ir Virdžinijoje (10 GB nemokamai, reikalinga kortelė)",
+            "discoverTelnyx": "Telnyx Cloud Storage: su S3 suderinama saugykla 6 regionuose (10 GB nemokamai JAV regionuose)",
+            "discoverEdgeStorage": "Edge Storage: su S3 suderinama saugykla viename galiniame taške (5 GB nemokamai)",
+            "discoverAltareU3": "Altare U3: su S3 suderinama saugykla JAV, ES ir Azijoje, nemokamas išeinantis srautas (10 GB nemokamai, kortelė nereikalinga)",
+            "discoverScaleway": "Scaleway Object Storage: su S3 suderinama saugykla Paryžiuje, Amsterdame, Varšuvoje ir Milane (90 dienų bandomasis laikotarpis)",
+            "discoverDosyaWebdav": "Dosya per WebDAV su API raktu (5 GB nemokamai, kortelė nereikalinga)",
+            "discoverGmxWebdav": "GMX debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)",
+            "discoverMailcomWebdav": "mail.com debesų saugykla per WebDAV su programos slaptažodžiu (2 GB nemokamai)"
         },
         "shortcuts": {
             "title": "Spartieji klavišai",

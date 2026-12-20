@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Místní WebDAV most k MEGA přes oficiální MEGAcmd CLI. Anonymní, běží na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Cloudové úložiště OpenDrive přes WebDAV",
             "discoverS3Drive": "Cloud kompatibilní s S3 postavený na Storj (12 GB zdarma). Kvóta úložiště není přes standardní S3 API dostupná.",
-            "discoverYandexDiskWebdav": "Cloudové úložiště Yandex Disk přes WebDAV (5 GB zdarma)"
+            "discoverYandexDiskWebdav": "Cloudové úložiště Yandex Disk přes WebDAV (5 GB zdarma)",
+            "discoverDosya": "Dosya: úložiště kompatibilní s S3 na jednom globálním endpointu, pracovní prostor je bucket (5 GB zdarma, bez karty)",
+            "discoverStrg": "STRG: úložiště kompatibilní s S3 v Amsterdamu a Virginii (10 GB zdarma, vyžaduje kartu)",
+            "discoverTelnyx": "Telnyx Cloud Storage: úložiště kompatibilní s S3 v 6 regionech (10 GB zdarma v regionech US)",
+            "discoverEdgeStorage": "Edge Storage: úložiště kompatibilní s S3 na jednom endpointu (5 GB zdarma)",
+            "discoverAltareU3": "Altare U3: úložiště kompatibilní s S3 v US, EU a Asii, odchozí data zdarma (10 GB zdarma, bez karty)",
+            "discoverScaleway": "Scaleway Object Storage: úložiště kompatibilní s S3 v Paříži, Amsterdamu, Varšavě a Miláně (90denní zkušební období)",
+            "discoverDosyaWebdav": "Dosya přes WebDAV s API klíčem (5 GB zdarma, bez karty)",
+            "discoverGmxWebdav": "Cloudové úložiště GMX přes WebDAV s heslem aplikace (2 GB zdarma)",
+            "discoverMailcomWebdav": "Cloudové úložiště mail.com přes WebDAV s heslem aplikace (2 GB zdarma)"
         },
         "shortcuts": {
             "title": "Klávesové zkratky",

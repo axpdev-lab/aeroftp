@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Τοπική γέφυρα WebDAV προς το MEGA μέσω του επίσημου MEGAcmd CLI. Ανώνυμη, εκτελείται στο 127.0.0.1.",
             "discoverOpenDriveWebdav": "Αποθήκευση cloud OpenDrive μέσω WebDAV",
             "discoverS3Drive": "Cloud συμβατό με S3 βασισμένο στο Storj (12 GB δωρεάν). Το όριο αποθήκευσης δεν εκτίθεται από το τυπικό S3 API.",
-            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)"
+            "discoverYandexDiskWebdav": "Αποθήκευση cloud Yandex Disk μέσω WebDAV (5 GB δωρεάν)",
+            "discoverDosya": "Dosya: αποθήκευση συμβατή με S3 σε ένα παγκόσμιο endpoint, ο χώρος εργασίας είναι το bucket (5 GB δωρεάν, χωρίς κάρτα)",
+            "discoverStrg": "STRG: αποθήκευση συμβατή με S3 στο Άμστερνταμ και τη Βιρτζίνια (10 GB δωρεάν, απαιτείται κάρτα)",
+            "discoverTelnyx": "Telnyx Cloud Storage: αποθήκευση συμβατή με S3 σε 6 περιοχές (10 GB δωρεάν στις περιοχές US)",
+            "discoverEdgeStorage": "Edge Storage: αποθήκευση συμβατή με S3 σε ένα endpoint (5 GB δωρεάν)",
+            "discoverAltareU3": "Altare U3: αποθήκευση συμβατή με S3 σε US, EU και Ασία, δωρεάν εξερχόμενη κίνηση (10 GB δωρεάν, χωρίς κάρτα)",
+            "discoverScaleway": "Scaleway Object Storage: αποθήκευση συμβατή με S3 στο Παρίσι, το Άμστερνταμ, τη Βαρσοβία και το Μιλάνο (δοκιμή 90 ημερών)",
+            "discoverDosyaWebdav": "Dosya μέσω WebDAV με κλειδί API (5 GB δωρεάν, χωρίς κάρτα)",
+            "discoverGmxWebdav": "Αποθήκευση cloud GMX μέσω WebDAV με κωδικό εφαρμογής (2 GB δωρεάν)",
+            "discoverMailcomWebdav": "Αποθήκευση cloud mail.com μέσω WebDAV με κωδικό εφαρμογής (2 GB δωρεάν)"
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",

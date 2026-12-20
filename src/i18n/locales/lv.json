@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokāls WebDAV tilts uz MEGA caur oficiālo MEGAcmd CLI. Anonīms, darbojas uz 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive mākoņkrātuve caur WebDAV",
             "discoverS3Drive": "Ar S3 saderīgs mākonis, veidots uz Storj (12 GB bez maksas). Standarta S3 API neatklāj krātuves kvotu.",
-            "discoverYandexDiskWebdav": "Yandex Disk mākoņkrātuve caur WebDAV (5 GB bez maksas)"
+            "discoverYandexDiskWebdav": "Yandex Disk mākoņkrātuve caur WebDAV (5 GB bez maksas)",
+            "discoverDosya": "Dosya: ar S3 saderīga krātuve vienā globālā galapunktā, darbvieta ir bucket (5 GB bez maksas, karte nav nepieciešama)",
+            "discoverStrg": "STRG: ar S3 saderīga krātuve Amsterdamā un Virdžīnijā (10 GB bez maksas, nepieciešama karte)",
+            "discoverTelnyx": "Telnyx Cloud Storage: ar S3 saderīga krātuve 6 reģionos (10 GB bez maksas US reģionos)",
+            "discoverEdgeStorage": "Edge Storage: ar S3 saderīga krātuve vienā galapunktā (5 GB bez maksas)",
+            "discoverAltareU3": "Altare U3: ar S3 saderīga krātuve US, EU un Āzijā, bezmaksas izejošā datplūsma (10 GB bez maksas, karte nav nepieciešama)",
+            "discoverScaleway": "Scaleway Object Storage: ar S3 saderīga krātuve Parīzē, Amsterdamā, Varšavā un Milānā (90 dienu izmēģinājums)",
+            "discoverDosyaWebdav": "Dosya, izmantojot WebDAV ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)",
+            "discoverGmxWebdav": "GMX mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)",
+            "discoverMailcomWebdav": "mail.com mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)"
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",

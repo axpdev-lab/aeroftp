@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Jembatan WebDAV lokal ke MEGA melalui CLI resmi MEGAcmd. Anonim, berjalan di 127.0.0.1.",
             "discoverOpenDriveWebdav": "Penyimpanan cloud OpenDrive melalui WebDAV",
             "discoverS3Drive": "Cloud kompatibel S3 yang dibangun di atas Storj (12 GB gratis). Kuota penyimpanan tidak tersedia melalui API S3 standar.",
-            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)"
+            "discoverYandexDiskWebdav": "Penyimpanan cloud Yandex Disk melalui WebDAV (5 GB gratis)",
+            "discoverDosya": "Dosya: penyimpanan kompatibel S3 pada satu endpoint global, ruang kerja adalah bucket (5 GB gratis, tanpa kartu)",
+            "discoverStrg": "STRG: penyimpanan kompatibel S3 di Amsterdam dan Virginia (10 GB gratis, perlu kartu)",
+            "discoverTelnyx": "Telnyx Cloud Storage: penyimpanan kompatibel S3 di 6 wilayah (10 GB gratis di wilayah US)",
+            "discoverEdgeStorage": "Edge Storage: penyimpanan kompatibel S3 pada satu endpoint (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: penyimpanan kompatibel S3 di US, EU, dan Asia, egress gratis (10 GB gratis, tanpa kartu)",
+            "discoverScaleway": "Scaleway Object Storage: penyimpanan kompatibel S3 di Paris, Amsterdam, Warsawa, dan Milan (uji coba 90 hari)",
+            "discoverDosyaWebdav": "Dosya melalui WebDAV dengan kunci API (5 GB gratis, tanpa kartu)",
+            "discoverGmxWebdav": "Penyimpanan cloud GMX melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)",
+            "discoverMailcomWebdav": "Penyimpanan cloud mail.com melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)"
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

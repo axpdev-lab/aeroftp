@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokalny most WebDAV do MEGA przez oficjalne CLI MEGAcmd. Anonimowy, działa na 127.0.0.1.",
             "discoverOpenDriveWebdav": "Pamięć w chmurze OpenDrive przez WebDAV",
             "discoverS3Drive": "Chmura zgodna z S3 zbudowana na Storj (12 GB za darmo). Limit miejsca nie jest udostępniany przez standardowe API S3.",
-            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)"
+            "discoverYandexDiskWebdav": "Pamięć w chmurze Yandex Disk przez WebDAV (5 GB za darmo)",
+            "discoverDosya": "Dosya: pamięć masowa zgodna z S3 na jednym globalnym punkcie końcowym, obszar roboczy to bucket (5 GB za darmo, bez karty)",
+            "discoverStrg": "STRG: pamięć masowa zgodna z S3 w Amsterdamie i Wirginii (10 GB za darmo, wymagana karta)",
+            "discoverTelnyx": "Telnyx Cloud Storage: pamięć masowa zgodna z S3 w 6 regionach (10 GB za darmo w regionach US)",
+            "discoverEdgeStorage": "Edge Storage: pamięć masowa zgodna z S3 na jednym punkcie końcowym (5 GB za darmo)",
+            "discoverAltareU3": "Altare U3: pamięć masowa zgodna z S3 w US, EU i Azji, darmowy transfer wychodzący (10 GB za darmo, bez karty)",
+            "discoverScaleway": "Scaleway Object Storage: pamięć masowa zgodna z S3 w Paryżu, Amsterdamie, Warszawie i Mediolanie (90-dniowy okres próbny)",
+            "discoverDosyaWebdav": "Dosya przez WebDAV z kluczem API (5 GB za darmo, bez karty)",
+            "discoverGmxWebdav": "Pamięć w chmurze GMX przez WebDAV z hasłem aplikacji (2 GB za darmo)",
+            "discoverMailcomWebdav": "Pamięć w chmurze mail.com przez WebDAV z hasłem aplikacji (2 GB za darmo)"
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

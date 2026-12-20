@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "ლოკალური WebDAV ხიდი MEGA-სთან ოფიციალური MEGAcmd CLI-ის მეშვეობით. ანონიმური, მუშაობს 127.0.0.1-ზე.",
             "discoverOpenDriveWebdav": "OpenDrive ღრუბლოვანი საცავი WebDAV-ით",
             "discoverS3Drive": "Storj-ზე აგებული S3-თავსებადი ღრუბელი (12 GB უფასოდ). საცავის კვოტა სტანდარტული S3 API-ით არ არის ხელმისაწვდომი.",
-            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)"
+            "discoverYandexDiskWebdav": "Yandex Disk ღრუბლოვანი საცავი WebDAV-ით (5 GB უფასოდ)",
+            "discoverDosya": "Dosya: S3-თან თავსებადი საცავი ერთ გლობალურ საბოლოო წერტილზე, სამუშაო სივრცე არის bucket (5 GB უფასო, ბარათი არ არის საჭირო)",
+            "discoverStrg": "STRG: S3-თან თავსებადი საცავი ამსტერდამსა და ვირჯინიაში (10 GB უფასო, საჭიროა ბარათი)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-თან თავსებადი საცავი 6 რეგიონში (10 GB უფასო US რეგიონებში)",
+            "discoverEdgeStorage": "Edge Storage: S3-თან თავსებადი საცავი ერთ საბოლოო წერტილზე (5 GB უფასო)",
+            "discoverAltareU3": "Altare U3: S3-თან თავსებადი საცავი US-ში, EU-ში და აზიაში, უფასო გამავალი ტრაფიკი (10 GB უფასო, ბარათი არ არის საჭირო)",
+            "discoverScaleway": "Scaleway Object Storage: S3-თან თავსებადი საცავი პარიზში, ამსტერდამში, ვარშავასა და მილანში (90-დღიანი საცდელი პერიოდი)",
+            "discoverDosyaWebdav": "Dosya WebDAV-ით API გასაღებით (5 GB უფასო, ბარათი არ არის საჭირო)",
+            "discoverGmxWebdav": "GMX ღრუბლოვანი საცავი WebDAV-ით აპლიკაციის პაროლით (2 GB უფასო)",
+            "discoverMailcomWebdav": "mail.com ღრუბლოვანი საცავი WebDAV-ით აპლიკაციის პაროლით (2 GB უფასო)"
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

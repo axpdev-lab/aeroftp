@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "公式 MEGAcmd CLI を介した MEGA へのローカル WebDAV ブリッジ。匿名、127.0.0.1 上で動作します。",
             "discoverOpenDriveWebdav": "WebDAV 経由の OpenDrive クラウドストレージ",
             "discoverS3Drive": "Storj 上に構築された S3 互換クラウド (12 GB 無料)。ストレージ容量は標準 S3 API では公開されません。",
-            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)"
+            "discoverYandexDiskWebdav": "WebDAV 経由の Yandex Disk クラウドストレージ (5 GB 無料)",
+            "discoverDosya": "Dosya: 単一のグローバルエンドポイントで利用できるS3互換ストレージ、ワークスペースがバケットとして機能 (5 GB無料、カード不要)",
+            "discoverStrg": "STRG: アムステルダムとバージニアで利用できるS3互換ストレージ (10 GB無料、カードが必要)",
+            "discoverTelnyx": "Telnyx Cloud Storage: 6リージョンで利用できるS3互換ストレージ (USリージョンで10 GB無料)",
+            "discoverEdgeStorage": "Edge Storage: 単一のエンドポイントで利用できるS3互換ストレージ (5 GB無料)",
+            "discoverAltareU3": "Altare U3: US、EU、アジアで利用できるS3互換ストレージ、エグレス無料 (10 GB無料、カード不要)",
+            "discoverScaleway": "Scaleway Object Storage: パリ、アムステルダム、ワルシャワ、ミラノで利用できるS3互換ストレージ (90日間のトライアル)",
+            "discoverDosyaWebdav": "APIキーを使ったWebDAV経由のDosya (5 GB無料、カード不要)",
+            "discoverGmxWebdav": "アプリパスワードを使ったWebDAV経由のGMXクラウドストレージ (2 GB無料)",
+            "discoverMailcomWebdav": "アプリパスワードを使ったWebDAV経由のmail.comクラウドストレージ (2 GB無料)"
         },
         "shortcuts": {
             "title": "キーボードショートカット",

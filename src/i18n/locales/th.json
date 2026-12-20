@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "บริดจ์ WebDAV ภายในไปยัง MEGA ผ่าน MEGAcmd CLI อย่างเป็นทางการ ไม่ระบุตัวตน ทำงานบน 127.0.0.1",
             "discoverOpenDriveWebdav": "พื้นที่จัดเก็บคลาวด์ OpenDrive ผ่าน WebDAV",
             "discoverS3Drive": "คลาวด์ที่เข้ากันได้กับ S3 สร้างบน Storj (ฟรี 12 GB) S3 API มาตรฐานไม่แสดงโควตาพื้นที่จัดเก็บ",
-            "discoverYandexDiskWebdav": "พื้นที่จัดเก็บคลาวด์ Yandex Disk ผ่าน WebDAV (ฟรี 5 GB)"
+            "discoverYandexDiskWebdav": "พื้นที่จัดเก็บคลาวด์ Yandex Disk ผ่าน WebDAV (ฟรี 5 GB)",
+            "discoverDosya": "Dosya: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 บน endpoint เดียวทั่วโลก โดยพื้นที่ทำงานทำหน้าที่เป็น bucket (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
+            "discoverStrg": "STRG: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ในอัมสเตอร์ดัมและเวอร์จิเนีย (ฟรี 10 GB, ต้องใช้บัตร)",
+            "discoverTelnyx": "Telnyx Cloud Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน 6 ภูมิภาค (ฟรี 10 GB ในภูมิภาค US)",
+            "discoverEdgeStorage": "Edge Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 บน endpoint เดียว (ฟรี 5 GB)",
+            "discoverAltareU3": "Altare U3: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ใน US, EU และเอเชีย ข้อมูลขาออกฟรี (ฟรี 10 GB, ไม่ต้องใช้บัตร)",
+            "discoverScaleway": "Scaleway Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ในปารีส อัมสเตอร์ดัม วอร์ซอ และมิลาน (ทดลองใช้ 90 วัน)",
+            "discoverDosyaWebdav": "Dosya ผ่าน WebDAV ด้วยคีย์ API (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
+            "discoverGmxWebdav": "พื้นที่จัดเก็บคลาวด์ GMX ผ่าน WebDAV ด้วยรหัสผ่านแอป (ฟรี 2 GB)",
+            "discoverMailcomWebdav": "พื้นที่จัดเก็บคลาวด์ mail.com ผ่าน WebDAV ด้วยรหัสผ่านแอป (ฟรี 2 GB)"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

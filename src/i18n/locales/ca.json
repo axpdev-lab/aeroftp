@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Pont WebDAV local cap a MEGA mitjançant la CLI oficial MEGAcmd. Anònim, s'executa a 127.0.0.1.",
             "discoverOpenDriveWebdav": "Emmagatzematge al núvol OpenDrive via WebDAV",
             "discoverS3Drive": "Núvol compatible amb S3 construït sobre Storj (12 GB gratuïts). L'API S3 estàndard no exposa la quota d'emmagatzematge.",
-            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)"
+            "discoverYandexDiskWebdav": "Emmagatzematge al núvol Yandex Disk via WebDAV (5 GB gratuïts)",
+            "discoverDosya": "Dosya: emmagatzematge compatible amb S3 en un únic endpoint global, l'espai de treball és el bucket (5 GB gratis, sense targeta)",
+            "discoverStrg": "STRG: emmagatzematge compatible amb S3 a Amsterdam i Virgínia (10 GB gratis, cal targeta)",
+            "discoverTelnyx": "Telnyx Cloud Storage: emmagatzematge compatible amb S3 en 6 regions (10 GB gratis a les regions US)",
+            "discoverEdgeStorage": "Edge Storage: emmagatzematge compatible amb S3 en un sol endpoint (5 GB gratis)",
+            "discoverAltareU3": "Altare U3: emmagatzematge compatible amb S3 a US, EU i Àsia, sortida de dades gratuïta (10 GB gratis, sense targeta)",
+            "discoverScaleway": "Scaleway Object Storage: emmagatzematge compatible amb S3 a París, Amsterdam, Varsòvia i Milà (prova de 90 dies)",
+            "discoverDosyaWebdav": "Dosya mitjançant WebDAV amb una clau API (5 GB gratis, sense targeta)",
+            "discoverGmxWebdav": "Emmagatzematge al núvol de GMX mitjançant WebDAV amb una contrasenya d'aplicació (2 GB gratis)",
+            "discoverMailcomWebdav": "Emmagatzematge al núvol de mail.com mitjançant WebDAV amb una contrasenya d'aplicació (2 GB gratis)"
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

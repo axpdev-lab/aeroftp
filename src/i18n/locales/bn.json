@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "অফিসিয়াল MEGAcmd CLI-এর মাধ্যমে MEGA-তে স্থানীয় WebDAV ব্রিজ। বেনামী, 127.0.0.1-এ চলে।",
             "discoverOpenDriveWebdav": "WebDAV-এর মাধ্যমে OpenDrive ক্লাউড স্টোরেজ",
             "discoverS3Drive": "Storj-এর উপর নির্মিত S3-সামঞ্জস্যপূর্ণ ক্লাউড (12 GB বিনামূল্যে)। স্টোরেজ কোটা স্ট্যান্ডার্ড S3 API দ্বারা প্রকাশ করা হয় না।",
-            "discoverYandexDiskWebdav": "WebDAV-এর মাধ্যমে Yandex Disk ক্লাউড স্টোরেজ (5 GB বিনামূল্যে)"
+            "discoverYandexDiskWebdav": "WebDAV-এর মাধ্যমে Yandex Disk ক্লাউড স্টোরেজ (5 GB বিনামূল্যে)",
+            "discoverDosya": "Dosya: একটি গ্লোবাল এন্ডপয়েন্টে S3-সামঞ্জস্যপূর্ণ স্টোরেজ, ওয়ার্কস্পেসই হল বাকেট (5 GB বিনামূল্যে, কার্ড লাগবে না)",
+            "discoverStrg": "STRG: আমস্টারডাম ও ভার্জিনিয়ায় S3-সামঞ্জস্যপূর্ণ স্টোরেজ (10 GB বিনামূল্যে, কার্ড প্রয়োজন)",
+            "discoverTelnyx": "Telnyx Cloud Storage: ৬টি অঞ্চলে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (US অঞ্চলগুলোতে 10 GB বিনামূল্যে)",
+            "discoverEdgeStorage": "Edge Storage: একটি এন্ডপয়েন্টে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (5 GB বিনামূল্যে)",
+            "discoverAltareU3": "Altare U3: US, EU ও এশিয়ায় S3-সামঞ্জস্যপূর্ণ স্টোরেজ, ডেটা বহির্গমন বিনামূল্যে (10 GB বিনামূল্যে, কার্ড লাগবে না)",
+            "discoverScaleway": "Scaleway Object Storage: প্যারিস, আমস্টারডাম, ওয়ারশ ও মিলানে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (90 দিনের ট্রায়াল)",
+            "discoverDosyaWebdav": "API কী সহ WebDAV-এর মাধ্যমে Dosya (5 GB বিনামূল্যে, কার্ড লাগবে না)",
+            "discoverGmxWebdav": "অ্যাপ পাসওয়ার্ড সহ WebDAV-এর মাধ্যমে GMX ক্লাউড স্টোরেজ (2 GB বিনামূল্যে)",
+            "discoverMailcomWebdav": "অ্যাপ পাসওয়ার্ড সহ WebDAV-এর মাধ্যমে mail.com ক্লাউড স্টোরেজ (2 GB বিনামূল্যে)"
         },
         "shortcuts": {
             "title": "কীবোর্ড শর্টকাট",

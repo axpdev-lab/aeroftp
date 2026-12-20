@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Staðbundin WebDAV brú að MEGA um opinbera MEGAcmd CLI. Nafnlaus, keyrir á 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive skýjageymsla um WebDAV",
             "discoverS3Drive": "S3-samhæft ský byggt á Storj (12 GB ókeypis). Staðlaða S3 API sýnir ekki geymslukvóta.",
-            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)"
+            "discoverYandexDiskWebdav": "Yandex Disk skýjageymsla um WebDAV (5 GB ókeypis)",
+            "discoverDosya": "Dosya: S3-samhæfð geymsla á einum hnattrænum endapunkti, vinnusvæðið er bucket-ið (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverStrg": "STRG: S3-samhæfð geymsla í Amsterdam og Virginíu (10 GB ókeypis, greiðslukort nauðsynlegt)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-samhæfð geymsla á 6 svæðum (10 GB ókeypis á US svæðunum)",
+            "discoverEdgeStorage": "Edge Storage: S3-samhæfð geymsla á einum endapunkti (5 GB ókeypis)",
+            "discoverAltareU3": "Altare U3: S3-samhæfð geymsla í US, EU og Asíu, ókeypis útgöngugögn (10 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverScaleway": "Scaleway Object Storage: S3-samhæfð geymsla í París, Amsterdam, Varsjá og Mílanó (90 daga prufutímabil)",
+            "discoverDosyaWebdav": "Dosya yfir WebDAV með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
+            "discoverGmxWebdav": "GMX skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
+            "discoverMailcomWebdav": "mail.com skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)"
         },
         "shortcuts": {
             "title": "Flýtilyklar",

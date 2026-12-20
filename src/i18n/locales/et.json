@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Kohalik WebDAV sild MEGA-sse ametliku MEGAcmd CLI kaudu. Anonüümne, töötab aadressil 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive pilvesalvestus WebDAV kaudu",
             "discoverS3Drive": "Storjile ehitatud S3-ühilduv pilv (12 GB tasuta). Standardne S3 API salvestuskvooti ei avalda.",
-            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)"
+            "discoverYandexDiskWebdav": "Yandex Disk pilvesalvestus WebDAV kaudu (5 GB tasuta)",
+            "discoverDosya": "Dosya: S3-ühilduv salvestusruum ühes globaalses lõpp-punktis, tööruum on bucket (5 GB tasuta, kaarti pole vaja)",
+            "discoverStrg": "STRG: S3-ühilduv salvestusruum Amsterdamis ja Virginias (10 GB tasuta, vajalik on kaart)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-ühilduv salvestusruum 6 piirkonnas (10 GB tasuta US piirkondades)",
+            "discoverEdgeStorage": "Edge Storage: S3-ühilduv salvestusruum ühes lõpp-punktis (5 GB tasuta)",
+            "discoverAltareU3": "Altare U3: S3-ühilduv salvestusruum US-s, EU-s ja Aasias, tasuta väljuv andmeliiklus (10 GB tasuta, kaarti pole vaja)",
+            "discoverScaleway": "Scaleway Object Storage: S3-ühilduv salvestusruum Pariisis, Amsterdamis, Varssavis ja Milanos (90-päevane prooviperiood)",
+            "discoverDosyaWebdav": "Dosya WebDAV-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
+            "discoverGmxWebdav": "GMX pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
+            "discoverMailcomWebdav": "mail.com pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)"
         },
         "shortcuts": {
             "title": "Kiirklahvid",

@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "MEGArako WebDAV zubi lokala MEGAcmd CLI ofizialaren bidez. Anonimoa, 127.0.0.1 helbidean exekutatzen da.",
             "discoverOpenDriveWebdav": "OpenDrive hodeiko biltegiratzea WebDAV bidez",
             "discoverS3Drive": "Storj-en gainean eraikitako S3rekin bateragarria den hodeia (12 GB doan). S3 API estandarrak ez du biltegiratze-kuota erakusten.",
-            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)"
+            "discoverYandexDiskWebdav": "Yandex Disk hodeiko biltegiratzea WebDAV bidez (5 GB doan)",
+            "discoverDosya": "Dosya: S3-rekin bateragarria den biltegiratzea amaierako puntu global bakarrean, lan-eremua bucket-a da (5 GB doan, txartelik gabe)",
+            "discoverStrg": "STRG: S3-rekin bateragarria den biltegiratzea Amsterdamen eta Virginian (10 GB doan, txartela behar da)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-rekin bateragarria den biltegiratzea 6 eskualdetan (10 GB doan US eskualdeetan)",
+            "discoverEdgeStorage": "Edge Storage: S3-rekin bateragarria den biltegiratzea amaierako puntu bakar batean (5 GB doan)",
+            "discoverAltareU3": "Altare U3: S3-rekin bateragarria den biltegiratzea US, EU eta Asian, datu-irteera doan (10 GB doan, txartelik gabe)",
+            "discoverScaleway": "Scaleway Object Storage: S3-rekin bateragarria den biltegiratzea Parisen, Amsterdamen, Varsovian eta Milanen (90 eguneko proba)",
+            "discoverDosyaWebdav": "Dosya WebDAV bidez API gako batekin (5 GB doan, txartelik gabe)",
+            "discoverGmxWebdav": "GMX hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)",
+            "discoverMailcomWebdav": "mail.com hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)"
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Lokalni WebDAV most prema MEGA putem službenog MEGAcmd CLI-ja. Anoniman, radi na 127.0.0.1.",
             "discoverOpenDriveWebdav": "OpenDrive pohrana u oblaku putem WebDAV-a",
             "discoverS3Drive": "Oblak kompatibilan s S3 izgrađen na Storju (12 GB besplatno). Standardni S3 API ne prikazuje kvotu pohrane.",
-            "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)"
+            "discoverYandexDiskWebdav": "Yandex Disk pohrana u oblaku putem WebDAV-a (5 GB besplatno)",
+            "discoverDosya": "Dosya: pohrana kompatibilna sa S3 na jednoj globalnoj krajnjoj točki, radni prostor je bucket (5 GB besplatno, bez kartice)",
+            "discoverStrg": "STRG: pohrana kompatibilna sa S3 u Amsterdamu i Virginiji (10 GB besplatno, potrebna kartica)",
+            "discoverTelnyx": "Telnyx Cloud Storage: pohrana kompatibilna sa S3 u 6 regija (10 GB besplatno u US regijama)",
+            "discoverEdgeStorage": "Edge Storage: pohrana kompatibilna sa S3 na jednoj krajnjoj točki (5 GB besplatno)",
+            "discoverAltareU3": "Altare U3: pohrana kompatibilna sa S3 u US, EU i Aziji, besplatan izlazni promet (10 GB besplatno, bez kartice)",
+            "discoverScaleway": "Scaleway Object Storage: pohrana kompatibilna sa S3 u Parizu, Amsterdamu, Varšavi i Milanu (90-dnevno probno razdoblje)",
+            "discoverDosyaWebdav": "Dosya putem WebDAV-a s API ključem (5 GB besplatno, bez kartice)",
+            "discoverGmxWebdav": "Pohrana u oblaku GMX putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
+            "discoverMailcomWebdav": "Pohrana u oblaku mail.com putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)"
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

@@ -2288,7 +2288,16 @@
             "discoverMegacmdWebdav": "Локальный WebDAV-мост к MEGA через официальный MEGAcmd CLI. Анонимный, работает на 127.0.0.1.",
             "discoverOpenDriveWebdav": "Облачное хранилище OpenDrive через WebDAV",
             "discoverS3Drive": "S3-совместимое облако на базе Storj (12 GB бесплатно). Квота хранилища не предоставляется стандартным S3 API.",
-            "discoverYandexDiskWebdav": "Облачное хранилище Yandex Disk через WebDAV (5 GB бесплатно)"
+            "discoverYandexDiskWebdav": "Облачное хранилище Yandex Disk через WebDAV (5 GB бесплатно)",
+            "discoverDosya": "Dosya: S3-совместимое хранилище на одной глобальной конечной точке, рабочая область выступает в роли бакета (5 GB бесплатно, карта не требуется)",
+            "discoverStrg": "STRG: S3-совместимое хранилище в Амстердаме и Вирджинии (10 GB бесплатно, требуется карта)",
+            "discoverTelnyx": "Telnyx Cloud Storage: S3-совместимое хранилище в 6 регионах (10 GB бесплатно в регионах US)",
+            "discoverEdgeStorage": "Edge Storage: S3-совместимое хранилище на одной конечной точке (5 GB бесплатно)",
+            "discoverAltareU3": "Altare U3: S3-совместимое хранилище в US, EU и Азии, бесплатный исходящий трафик (10 GB бесплатно, карта не требуется)",
+            "discoverScaleway": "Scaleway Object Storage: S3-совместимое хранилище в Париже, Амстердаме, Варшаве и Милане (90-дневный пробный период)",
+            "discoverDosyaWebdav": "Dosya через WebDAV с API-ключом (5 GB бесплатно, карта не требуется)",
+            "discoverGmxWebdav": "Облачное хранилище GMX через WebDAV с паролем приложения (2 GB бесплатно)",
+            "discoverMailcomWebdav": "Облачное хранилище mail.com через WebDAV с паролем приложения (2 GB бесплатно)"
         },
         "shortcuts": {
             "title": "Горячие клавиши",
