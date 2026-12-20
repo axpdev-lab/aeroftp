@@ -1842,7 +1842,8 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'webdav',
         icon: 'Cloud',
         color: '#1C449B',
-        stable: true,
+        // Not verified live: 1&1 refused every signup we tried (2026-12-21).
+        stable: false,
         fields: [
             { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@gmx.com' },
             {
@@ -1870,7 +1871,8 @@ export const PROVIDERS: ProviderConfig[] = [
         category: 'webdav',
         icon: 'Cloud',
         color: '#004788',
-        stable: true,
+        // Not verified live: 1&1 refused every signup we tried (2026-12-21).
+        stable: false,
         fields: [
             { ...COMMON_FIELDS.username, label: 'Email', placeholder: 'name@mail.com' },
             {
