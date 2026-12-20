@@ -40,8 +40,8 @@ use crate::aerorsync::engine_adapter::{BaselineSource, EngineDeltaOp, FileBaseli
 use crate::aerorsync::events::EventSink;
 use crate::aerorsync::native_driver::FileChecksumHasher;
 use crate::aerorsync::native_driver::{
-    map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase, DeltaReceiveDecoder,
-    LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
+    check_sum_head_echo, map_realwire_error, AerorsyncDriver, AerorsyncSessionPhase,
+    DeltaReceiveDecoder, LiteralCompression, TreeFrame, ITEM_REPORT_XATTR,
 };
 use crate::aerorsync::real_wire::{
     decode_ndx, decode_varint, encode_item_flags, encode_ndx, encode_xattr_request_section,
@@ -1383,7 +1383,7 @@ fn make_tree_dir_in(
                     // Moved aside, not removed, until the directory that
                     // replaces it exists: a failed mkdir puts the link back,
                     // so the entry fails without losing it.
-                    let aside = match park_link_in(dir, name, local, &md) {
+                    let aside = match park_link_in(dir, name, local, &md, warnings) {
                         Parking::Parked(aside) => aside,
                         Parking::Left => return Err(EntryFailure::LocalIo),
                         Parking::Exposed => {
@@ -1409,7 +1409,7 @@ fn make_tree_dir_in(
                     #[cfg(not(all(test, unix)))]
                     let forced = false;
                     if forced || dir.create_dir(name).is_err() {
-                        if !restore_link_in(dir, name, &aside) {
+                        if !restore_link_in(dir, name, &aside, local, warnings) {
                             warnings.push(format!(
                                 "{}: the directory could not replace the local link, and the link could not be put back without risking what may have taken its name; it is kept as {}",
                                 local.display(),
@@ -1597,6 +1597,7 @@ fn park_link_in(
     name: &std::ffi::OsStr,
     local: &Path,
     read: &cap_std::fs::Metadata,
+    warnings: &mut Vec<String>,
 ) -> Parking {
     let _ = (local, read);
     for n in 0..ASIDE_ATTEMPTS {
@@ -1616,11 +1617,11 @@ fn park_link_in(
         let held = match open_dir_nofollow_in(dir, &aside) {
             Ok(held) if only_its_owner_writes(&held) => held,
             Ok(_) => {
-                let _ = dir.remove_dir(&aside);
+                drop_parking_dir(dir, &aside, local, warnings);
                 return Parking::Exposed;
             }
             Err(_) => {
-                let _ = dir.remove_dir(&aside);
+                drop_parking_dir(dir, &aside, local, warnings);
                 return Parking::Left;
             }
         };
@@ -1640,7 +1641,7 @@ fn park_link_in(
                 if is_the_parked_link(&parked) {
                     return Parking::Parked(parked);
                 }
-                if restore_link_in(dir, name, &parked) {
+                if restore_link_in(dir, name, &parked, local, warnings) {
                     return Parking::Left;
                 }
                 return Parking::Kept(parked.name);
@@ -1649,7 +1650,7 @@ fn park_link_in(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => {
                 // Removed only if still empty: `rmdir` never takes content.
-                let _ = dir.remove_dir(&aside);
+                drop_parking_dir(dir, &aside, local, warnings);
                 return Parking::Left;
             }
         }
@@ -1721,11 +1722,19 @@ fn rename_no_replace(
 /// what took the name meanwhile: [`rename_no_replace`] from the held
 /// directory, which fails if the name is taken and moves any kind of
 /// object, a directory included. The directory made for it is then removed
-/// by name with `rmdir`, which takes only an empty directory. `false` when
-/// the move cannot be done, for any reason: what is parked then stays
-/// there, never put back by a check and a rename, which an object arriving
-/// between the two would lose.
-fn restore_link_in(dir: &cap_std::fs::Dir, name: &std::ffi::OsStr, aside: &ParkedLink) -> bool {
+/// by name with `rmdir`, which takes only an empty directory
+/// ([`drop_parking_dir`], which warns when it cannot). `false` when the
+/// move cannot be done, for any reason: what is parked then stays there,
+/// never put back by a check and a rename, which an object arriving
+/// between the two would lose. `local` is the entry's path, for the
+/// warning.
+fn restore_link_in(
+    dir: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    aside: &ParkedLink,
+    local: &Path,
+    warnings: &mut Vec<String>,
+) -> bool {
     #[cfg(all(test, unix))]
     if FAIL_LINK_RESTORE.with(|f| f.replace(false)) {
         return false;
@@ -1733,8 +1742,37 @@ fn restore_link_in(dir: &cap_std::fs::Dir, name: &std::ffi::OsStr, aside: &Parke
     if rename_no_replace(&aside.dir, std::ffi::OsStr::new("link"), dir, name).is_err() {
         return false;
     }
-    let _ = dir.remove_dir(&aside.name);
+    drop_parking_dir(dir, &aside.name, local, warnings);
     true
+}
+
+/// Remove `aside`, a directory made in `dir` to hold a link, by name:
+/// `rmdir` takes only an empty directory, so one filled meanwhile loses
+/// nothing. `false` when it is still there.
+fn remove_parking_dir(dir: &cap_std::fs::Dir, aside: &std::ffi::OsStr) -> bool {
+    #[cfg(all(test, unix))]
+    if FAIL_PARKED_DIR_REMOVE.with(|f| f.replace(false)) {
+        return false;
+    }
+    dir.remove_dir(aside).is_ok()
+}
+
+/// [`remove_parking_dir`] where nothing else is left to report: a
+/// directory that stays is one the user did not make, so a warning names
+/// it instead of passing over it. `local` is the entry's path.
+fn drop_parking_dir(
+    dir: &cap_std::fs::Dir,
+    aside: &std::ffi::OsStr,
+    local: &Path,
+    warnings: &mut Vec<String>,
+) {
+    if !remove_parking_dir(dir, aside) {
+        warnings.push(format!(
+            "{}: the directory made next to the local link to hold it could not be removed: {}",
+            local.display(),
+            local.with_file_name(aside).display()
+        ));
+    }
 }
 
 /// What [`drop_parked_link`] left behind, for the caller's warning.
@@ -1756,10 +1794,10 @@ enum ParkedDrop {
 /// then the directory made for it, by name in its parent: `rmdir` removes
 /// only an empty directory, so a directory put at that name meanwhile loses
 /// nothing. `Kept`, with nothing removed, when either check fails: what is
-/// parked is kept, and the caller says where; a removal that fails is
-/// reported the same way (`LinkLeft`, `DirLeft`), never taken for a clean
-/// one. The check and the removal
-/// are two steps, not one: what this process's user or root puts at
+/// parked is kept, and the caller says where. A removal that fails is
+/// never taken for a clean one: `LinkLeft` or `DirLeft` says what is left,
+/// and the caller warns about each. The check and the removal are two
+/// steps, not one: what this process's user or root puts at
 /// `link` between them is removed, which they could do themselves; no
 /// other user can put anything there through the mode (see
 /// [`only_its_owner_writes`] for the access control entries of Apple
@@ -1772,16 +1810,13 @@ fn drop_parked_link(dir: &cap_std::fs::Dir, aside: &ParkedLink, local: &Path) ->
     #[cfg(all(test, unix))]
     prepare_hook(local, PrepareStage::ParkedChecked);
     #[cfg(all(test, unix))]
-    let (fail_link, fail_dir) = (
-        FAIL_PARKED_LINK_REMOVE.with(|f| f.replace(false)),
-        FAIL_PARKED_DIR_REMOVE.with(|f| f.replace(false)),
-    );
+    let fail_link = FAIL_PARKED_LINK_REMOVE.with(|f| f.replace(false));
     #[cfg(not(all(test, unix)))]
-    let (fail_link, fail_dir) = (false, false);
+    let fail_link = false;
     if fail_link || aside.dir.remove_file("link").is_err() {
         return ParkedDrop::LinkLeft;
     }
-    if fail_dir || dir.remove_dir(&aside.name).is_err() {
+    if !remove_parking_dir(dir, &aside.name) {
         return ParkedDrop::DirLeft;
     }
     ParkedDrop::Removed
@@ -2085,7 +2120,7 @@ thread_local! {
     pub(crate) static FAIL_LINK_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test seam: the next removal of a checked parked link fails.
     pub(crate) static FAIL_PARKED_LINK_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Test seam: the next removal of the emptied parking directory fails.
+    /// Test seam: the next removal of a parking directory fails.
     pub(crate) static FAIL_PARKED_DIR_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test seam: the next read-back of a widened directory's mode fails.
     pub(crate) static FAIL_WIDEN_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -4616,7 +4651,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 match crate::aerorsync::real_wire::decode_sum_head(&state.buffered) {
                     Ok((head, consumed)) => {
                         state.buffered.drain(..consumed);
-                        check_sum_head_echo(basis.count, basis.block_length, &head)?;
+                        check_sum_head_echo("tree file", basis.count, basis.block_length, &head)?;
                         break;
                     }
                     Err(RealWireError::TruncatedBuffer { .. }) => {}
@@ -4771,13 +4806,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
 
 /// Which delta grammar the sender uses in this session. The choice comes
 /// from the negotiated compression alone, read through
-/// `AerorsyncDriver::literal_compression` (native_driver.rs:4123, over
-/// `negotiated_compression_algo` at native_driver.rs:4111), never from test
-/// argv: with a negotiated compressor the tokens follow the compressed
-/// grammar; without compression the tokens are raw int32 LE (`0` end,
+/// `AerorsyncDriver::literal_compression`, never from test argv: with a
+/// negotiated compressor the tokens follow the compressed grammar; without
+/// compression the tokens are raw int32 LE (`simple_send_token`: `0` end,
 /// `> 0` literal of that many bytes, `< 0` block match `-(tag + 1)`, as
-/// measured on the b0c0 no-`-z` captures). Both are read by the
-/// single-file incremental decoder, `DeltaStreamDecoder`.
+/// measured on the b0c0 no-`-z` captures). A compressor this client cannot
+/// decode (`zlib`, `lz4`) still makes the sender use the compressed grammar
+/// (`token.c` `send_token`), so it maps to `Compressed` and fails on its
+/// first literal with a named error. Both are read by the single-file
+/// incremental decoder, `DeltaStreamDecoder`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TreeDeltaGrammar {
     Compressed,
@@ -5006,30 +5043,7 @@ pub(crate) fn take_tree_basis_reads() -> u64 {
     TREE_BASIS_READS.with(|c| c.replace(0))
 }
 
-/// The sender echoes the sum_head of the request it answers (`sender.c`
-/// `write_sum_head`): an echo naming another block count or block length
-/// is a stream error, so the copy tokens are only ever checked against the
-/// table this client signed.
-fn check_sum_head_echo(
-    count: i32,
-    block_length: i32,
-    echo: &crate::aerorsync::real_wire::SumHead,
-) -> Result<(), AerorsyncError> {
-    if echo.count != count {
-        return Err(AerorsyncError::invalid_frame(format!(
-            "tree file sum_head echo has {} blocks, the request signed {count}",
-            echo.count
-        )));
-    }
-    if echo.block_length != block_length {
-        return Err(AerorsyncError::invalid_frame(format!(
-            "tree file sum_head echo has block length {}, the request signed {block_length}",
-            echo.block_length
-        )));
-    }
-    Ok(())
-}
-
+/// The [`TreeDeltaGrammar`] of a session that negotiated `compression`.
 pub(crate) fn tree_delta_grammar(compression: &LiteralCompression) -> TreeDeltaGrammar {
     match compression {
         LiteralCompression::None => TreeDeltaGrammar::Raw,
@@ -7824,27 +7838,5 @@ mod tests {
         assert_eq!(mode(&child), 0o500);
         assert_eq!(mtime(&child), 2_000_000);
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    /// The sum_head echo must name the request's block count and block
-    /// length (carried from the bounded delta receive work, where the tree
-    /// path checked both): either one differing stops the session.
-    #[test]
-    fn a_sum_head_echo_must_name_the_signed_count_and_block_length() {
-        use crate::aerorsync::real_wire::SumHead;
-        let echo = |count, block_length| SumHead {
-            count,
-            block_length,
-            checksum_length: 2,
-            remainder_length: 0,
-        };
-        assert!(check_sum_head_echo(3, 700, &echo(3, 700)).is_ok());
-        assert!(check_sum_head_echo(0, 0, &echo(0, 0)).is_ok());
-        let wider = check_sum_head_echo(3, 700, &echo(9, 700)).unwrap_err();
-        assert_eq!(wider.kind, AerorsyncErrorKind::InvalidFrame);
-        assert!(wider.to_string().contains("echo has 9 blocks"), "{wider}");
-        let other = check_sum_head_echo(3, 700, &echo(3, 1400)).unwrap_err();
-        assert_eq!(other.kind, AerorsyncErrorKind::InvalidFrame);
-        assert!(other.to_string().contains("block length 1400"), "{other}");
     }
 }

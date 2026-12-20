@@ -2582,8 +2582,30 @@ mod tests {
     /// there are no signatures, so the sender cannot emit a CopyBlock and
     /// the reconstruction is exactly `content`. That isolates the
     /// trailer check, which is what these tests are about.
-    fn download_session_inbound(content: &[u8], peer_algos: &str, trailer: Vec<u8>) -> Vec<u8> {
-        download_session_inbound_shaped(content, Some(peer_algos), trailer)
+    fn download_session_inbound(
+        content: &[u8],
+        peer_algos: &str,
+        trailer: Vec<u8>,
+        basis_len: u64,
+    ) -> Vec<u8> {
+        download_session_inbound_shaped(content, Some(peer_algos), trailer, basis_len)
+    }
+
+    /// The sum_head a stock sender echoes back on a download, with the
+    /// block count and block length the driver signed for a local basis of
+    /// `basis_len` bytes through the same engine (`CurrentDeltaSyncBridge`):
+    /// the engine's block length and one block per started block of the
+    /// basis (none, at the minimum block length, without a basis). The
+    /// other two fields are placeholders: the driver checks only these two,
+    /// and refuses an echo that differs in either.
+    fn sender_echo_head(basis_len: u64) -> crate::aerorsync::real_wire::SumHead {
+        let block_length = crate::aerorsync::delta_engine::compute_block_size(basis_len);
+        crate::aerorsync::real_wire::SumHead {
+            count: i32::try_from(basis_len.div_ceil(block_length as u64)).expect("fixture size"),
+            block_length: i32::try_from(block_length).expect("fixture block length"),
+            checksum_length: 2,
+            remainder_length: 0,
+        }
     }
 
     /// `peer_algos: None` scripts a server that negotiates nothing (rsync
@@ -2594,6 +2616,7 @@ mod tests {
         content: &[u8],
         peer_algos: Option<&str>,
         trailer: Vec<u8>,
+        basis_len: u64,
     ) -> Vec<u8> {
         use crate::aerorsync::real_wire::{
             compress_deflate_literal_stream, compress_zstd_literal_stream, encode_delta_stream,
@@ -2618,6 +2641,7 @@ mod tests {
             peer_algos,
             checksum_len,
             delta_bytes,
+            basis_len,
         )
     }
 
@@ -2629,12 +2653,13 @@ mod tests {
         peer_algos: Option<&str>,
         checksum_len: usize,
         delta_bytes: Vec<u8>,
+        basis_len: u64,
     ) -> Vec<u8> {
         use crate::aerorsync::real_wire::{
             encode_file_list_entry, encode_file_list_terminator, encode_item_flags, encode_ndx,
             encode_server_preamble, encode_sum_head, encode_summary_frame, FileListCodecState,
             FileListDecodeOptions, FileListEntry, MuxHeader, MuxTag, NdxState, ServerPreamble,
-            SumHead, SummaryFrame,
+            SummaryFrame,
         };
 
         fn mux(payload: &[u8]) -> Vec<u8> {
@@ -2695,17 +2720,12 @@ mod tests {
             require_utf8_names: false,
         };
 
-        // Sender's signature-phase echo: ndx + iflags + an empty sum_head
-        // (no baseline → no blocks), matching `download_sender_prefix()`.
+        // Sender's signature-phase echo: ndx + iflags + the sum_head the
+        // driver signed for the local basis (`sender_echo_head`).
         let mut ndx_state = NdxState::default();
         let mut prefix = encode_ndx(1, &mut ndx_state);
         prefix.extend_from_slice(&encode_item_flags(0x8002));
-        prefix.extend_from_slice(&encode_sum_head(&SumHead {
-            count: 0,
-            block_length: 512,
-            checksum_length: 2,
-            remainder_length: 0,
-        }));
+        prefix.extend_from_slice(&encode_sum_head(&sender_echo_head(basis_len)));
 
         // The real download tail: `PRE_SUMMARY_NDX_DONE_COUNT_DOWNLOAD`
         // (3) NDX_DONE markers ahead of the summary, which is what
@@ -2775,10 +2795,11 @@ mod tests {
         use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
 
         let local_path = dir.path().join("target.bin");
-        let transport = MockRemoteShellTransport::new(
-            MockTransportConfig::healthy_upload()
-                .with_raw_inbound(download_session_inbound(content, peer_algos, trailer)),
-        );
+        let basis_len = std::fs::metadata(&local_path).map_or(0, |md| md.len());
+        let transport =
+            MockRemoteShellTransport::new(MockTransportConfig::healthy_upload().with_raw_inbound(
+                download_session_inbound(content, peer_algos, trailer, basis_len),
+            ));
         let result = do_download(
             transport,
             CancelHandle::inert(),
@@ -2886,8 +2907,13 @@ mod tests {
             out
         };
         let delta_frame = frame(MuxTag::Data, &delta_bytes);
-        let mut inbound =
-            download_session_inbound_with_delta(content.len() as i64, Some("md5"), 16, delta_bytes);
+        let mut inbound = download_session_inbound_with_delta(
+            content.len() as i64,
+            Some("md5"),
+            16,
+            delta_bytes,
+            0,
+        );
         // Everything after the delta frame (the summary) is replaced by
         // the sentinel.
         let delta_end = inbound
@@ -2982,7 +3008,8 @@ mod tests {
             }],
             file_checksum: Md5::digest(&content).to_vec(),
         });
-        let inbound = download_session_inbound_with_delta(announced, Some("md5"), 16, delta_bytes);
+        let inbound =
+            download_session_inbound_with_delta(announced, Some("md5"), 16, delta_bytes, 0);
         let local_path = dir.path().join("target.bin");
         let transport = MockRemoteShellTransport::new(
             MockTransportConfig::healthy_upload().with_raw_inbound(inbound),
@@ -3046,22 +3073,22 @@ mod tests {
     async fn download_clean_eof_after_the_file_announce_keeps_the_old_target() {
         use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
         use crate::aerorsync::real_wire::{
-            encode_item_flags, encode_ndx, encode_sum_head, MuxHeader, MuxTag, NdxState, SumHead,
+            encode_item_flags, encode_ndx, encode_sum_head, MuxHeader, MuxTag, NdxState,
         };
 
         let old = b"OLD1OLD2".to_vec();
-        let full =
-            download_session_inbound_with_delta(old.len() as i64, Some("md5"), 16, Vec::new());
+        let full = download_session_inbound_with_delta(
+            old.len() as i64,
+            Some("md5"),
+            16,
+            Vec::new(),
+            old.len() as u64,
+        );
         // The sender's file header, framed exactly as the helper frames it.
         let mut ndx_state = NdxState::default();
         let mut prefix = encode_ndx(1, &mut ndx_state);
         prefix.extend_from_slice(&encode_item_flags(0x8002));
-        prefix.extend_from_slice(&encode_sum_head(&SumHead {
-            count: 0,
-            block_length: 512,
-            checksum_length: 2,
-            remainder_length: 0,
-        }));
+        prefix.extend_from_slice(&encode_sum_head(&sender_echo_head(old.len() as u64)));
         let mut prefix_frame = MuxHeader {
             tag: MuxTag::Data,
             length: prefix.len() as u32,
@@ -3355,7 +3382,7 @@ mod tests {
             let local_path = dir.path().join("target.bin");
             let transport = MockRemoteShellTransport::new(
                 MockTransportConfig::healthy_upload()
-                    .with_raw_inbound(download_session_inbound_shaped(&content, None, trailer)),
+                    .with_raw_inbound(download_session_inbound_shaped(&content, None, trailer, 0)),
             );
             let result = do_download(
                 transport,
@@ -5456,12 +5483,16 @@ PY"#
         use std::os::unix::ffi::OsStrExt;
         let p = CString::new(path.as_os_str().as_bytes()).expect("path has no NUL");
         let n = CString::new(name).expect("name has no NUL");
-        // SAFETY: both pointers are valid NUL-terminated strings for the call.
+        // SAFETY: `p` and `n` are CStrings, so both pointers are valid and
+        // NUL-terminated, and both outlive the call; removexattr only reads
+        // them and keeps neither.
         #[cfg(target_os = "linux")]
         let rc = unsafe { libc::removexattr(p.as_ptr(), n.as_ptr()) };
         // macOS takes an options word as well; 0 follows a final symlink,
         // as the Linux call does.
-        // SAFETY: as above.
+        // SAFETY: `p` and `n` are CStrings, so both pointers are valid and
+        // NUL-terminated, and both outlive the call; removexattr only reads
+        // them and keeps neither, and 0 is a valid options word.
         #[cfg(target_os = "macos")]
         let rc = unsafe { libc::removexattr(p.as_ptr(), n.as_ptr(), 0) };
         if rc == 0 {

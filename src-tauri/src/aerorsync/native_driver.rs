@@ -4264,7 +4264,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // file was requested with `ITEM_TRANSFER`, so it fails pre-commit
         // and the transport falls back to classic SFTP.
         let seed = match self.read_signature_header(bridge).await {
-            Ok(SignatureHeader::Transfer { .. }) => {
+            Ok(SignatureHeader::Transfer { head, .. }) => {
+                self.check_download_echo(&head)?;
                 std::mem::take(&mut self.sig_residual_after_header)
             }
             Ok(SignatureHeader::NoopDone) => {
@@ -4317,7 +4318,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // stream. See `receive_delta_phase_single_file` for the full
         // rationale; this is the streaming sink twin.
         let seed = match self.read_signature_header(bridge).await {
-            Ok(SignatureHeader::Transfer { .. }) => {
+            Ok(SignatureHeader::Transfer { head, .. }) => {
+                self.check_download_echo(&head)?;
                 std::mem::take(&mut self.sig_residual_after_header)
             }
             Ok(SignatureHeader::NoopDone) => {
@@ -4783,6 +4785,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             // entirely (pre-3.2 servers that answer with an empty list):
             // literals ride raw.
             _ => LiteralCompression::None,
+        }
+    }
+
+    /// [`check_sum_head_echo`] for the file this download asked for, against
+    /// the sum_head it sent. With no sum_head sent there is nothing to
+    /// match, and the delta read refuses the session itself (no block
+    /// size).
+    fn check_download_echo(&self, echo: &SumHead) -> Result<(), AerorsyncError> {
+        match &self.sent_sum_head {
+            Some(sent) => check_sum_head_echo("download", sent.count, sent.block_length, echo),
+            None => Ok(()),
         }
     }
 
@@ -5341,6 +5354,33 @@ fn unsupported_checksum_error(chosen: &str) -> AerorsyncError {
     )
 }
 
+/// The sender echoes the sum_head of the request it answers (`sender.c`
+/// `write_sum_head` after `read_sum_head`): an echo naming another block
+/// count or block length is a stream error, so the copy tokens are only
+/// ever checked against the table this client signed. Shared by the
+/// single-file download and the tree download; `context` names which one
+/// in the error.
+pub(crate) fn check_sum_head_echo(
+    context: &str,
+    count: i32,
+    block_length: i32,
+    echo: &SumHead,
+) -> Result<(), AerorsyncError> {
+    if echo.count != count {
+        return Err(AerorsyncError::invalid_frame(format!(
+            "{context} sum_head echo has {} blocks, the request signed {count}",
+            echo.count
+        )));
+    }
+    if echo.block_length != block_length {
+        return Err(AerorsyncError::invalid_frame(format!(
+            "{context} sum_head echo has block length {}, the request signed {block_length}",
+            echo.block_length
+        )));
+    }
+    Ok(())
+}
+
 /// The wire op for the engine's copy of block `idx`, checked against
 /// `block_count`, the blocks of the signature the receiver sent: a block
 /// past it, or one no int32 token can carry, is an engine fault reported
@@ -5512,16 +5552,17 @@ mod tests {
     /// The `write_ndx_and_attrs` + `write_sum_head` prefix every stock
     /// rsync sender emits before the token stream on a download
     /// (`sender.c::send_files`). The driver consumes it via
-    /// `read_signature_header`; the values are decode-only (the
-    /// reconstruction uses the locally-sent sum_head), so one canonical
-    /// valid header models the wire for every synthetic download test.
-    fn download_sender_prefix() -> Vec<u8> {
+    /// `read_signature_header`. The sender echoes the sum_head it read,
+    /// so the fixture names the block count and block length the test's
+    /// adapter signs: the driver refuses any other echo
+    /// ([`check_sum_head_echo`]).
+    fn download_sender_prefix(count: i32, block_length: i32) -> Vec<u8> {
         build_sig_phase_payload(
             A2_2_FIRST_FILE_NDX,
             A2_2_DOWNLOAD_IFLAGS,
             &SumHead {
-                count: 0,
-                block_length: 512,
+                count,
+                block_length,
                 checksum_length: 2,
                 remainder_length: 0,
             },
@@ -8373,7 +8414,7 @@ mod tests {
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
         // The sender announces the file (ndx + iflags + sum_head) before
         // its tokens; without it the stream is not a transfer at all.
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(0, 1024)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -9539,6 +9580,9 @@ mod tests {
             return;
         }
         let Some(ssh_config) = bench_ssh_config() else {
+            crate::aerorsync::lane3_skip(format_args!(
+                "lane 3 capture key not found: skipping #658 acceptance"
+            ));
             return;
         };
         const REMOTE_DIR: &str = "/workspace/issue-658-large-acceptance";
@@ -9731,7 +9775,7 @@ mod tests {
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
         // The sender announces the file (ndx + iflags + sum_head) before
         // its tokens; without it the stream is not a transfer at all.
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(4, 1024)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &empty_delta));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -11007,7 +11051,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(2, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -11151,7 +11195,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(2, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
 
         // 2 baseline blocks of 4 bytes each: BLK1 (index 0), BLK2 (index 1).
@@ -11607,7 +11651,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(1, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes[..half]));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes[half..]));
 
@@ -11713,7 +11757,7 @@ mod tests {
         let mut head = canonical_server_preamble_bytes();
         head.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         head.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        head.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        head.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(2, 4)));
         (head, delta_bytes, expected_recon, expected_md5)
     }
 
@@ -12098,7 +12142,7 @@ mod tests {
     #[tokio::test]
     async fn driver_download_clean_eof_before_the_file_falls_back() {
         let (head, _, _, _) = delta_split_fixture();
-        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix());
+        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix(2, 4));
         assert!(head.ends_with(&prefix_frame));
         let inbound = head[..head.len() - prefix_frame.len()].to_vec();
         let mut violations = Vec::new();
@@ -12144,7 +12188,7 @@ mod tests {
     #[tokio::test]
     async fn driver_download_clean_eof_inside_the_file_header_is_a_truncation() {
         let (head, _, _, _) = delta_split_fixture();
-        let prefix = download_sender_prefix();
+        let prefix = download_sender_prefix(2, 4);
         let prefix_frame = mux_frame(MuxTag::Data, &prefix);
         assert!(head.ends_with(&prefix_frame));
         let mut inbound = head[..head.len() - prefix_frame.len()].to_vec();
@@ -12172,7 +12216,7 @@ mod tests {
     #[tokio::test]
     async fn driver_download_clean_eof_inside_a_mux_frame_is_a_truncation() {
         let (head, _, _, _) = delta_split_fixture();
-        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix());
+        let prefix_frame = mux_frame(MuxTag::Data, &download_sender_prefix(2, 4));
         assert!(head.ends_with(&prefix_frame));
         let before_prefix = head.len() - prefix_frame.len();
         // 2 = inside the 4-byte mux header; 5 = header plus one byte of
@@ -12234,7 +12278,7 @@ mod tests {
         });
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(2, 4)));
 
         let literal = b"NEW-LITERAL-BYTES";
         let mut expected = b"BLK1".to_vec();
@@ -12810,7 +12854,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(1, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &ndx_done_leading));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &summary_bytes));
@@ -12987,7 +13031,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(1, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &combined));
 
@@ -13053,7 +13097,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(1, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &poisoned));
 
@@ -13161,7 +13205,7 @@ mod tests {
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
         // The sender announces the file (ndx + iflags + sum_head) before
         // its tokens; without it the stream is not a transfer at all.
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(1, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &delta_bytes));
 
         let transport = mock_transport_with_raw_inbound(inbound);
@@ -14347,7 +14391,7 @@ mod tests {
         let mut inbound = canonical_server_preamble_bytes();
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &entry_bytes));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, &term_bytes));
-        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix()));
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &download_sender_prefix(2, 4)));
         inbound.extend_from_slice(&mux_frame(MuxTag::Data, delta_bytes));
         inbound
     }
@@ -14437,6 +14481,72 @@ mod tests {
 
         let on_writer = captured.lock().expect("captured lock").clone();
         assert_eq!(on_writer, b"BLK1BLK2EXACT_TAIL");
+    }
+
+    /// Internal review of the merge with main: the tree download stopped
+    /// on a sum_head echo that named another block count or block length,
+    /// the single-file download read past it. Both now refuse it, bulk and
+    /// streaming, before a byte reaches the destination; the copy tokens
+    /// were already checked against the signed table, so this is a peer
+    /// error named as such, not a fallback.
+    #[tokio::test]
+    async fn driver_download_refuses_a_sum_head_echo_it_did_not_sign() {
+        use crate::aerorsync::engine_adapter::MemoryBaseline;
+        use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+
+        let signed = mux_frame(MuxTag::Data, &download_sender_prefix(2, 4));
+        for ((count, block_length), needle) in
+            [((3, 4), "echo has 3 blocks"), ((2, 8), "block length 8")]
+        {
+            let mut inbound = streaming_fixture_inbound_announcing(b"BLK1BLK2", b"TAIL", 12);
+            let other = mux_frame(MuxTag::Data, &download_sender_prefix(count, block_length));
+            assert_eq!(other.len(), signed.len(), "a fixed-width sum_head");
+            let at = inbound
+                .windows(signed.len())
+                .position(|w| w == signed.as_slice())
+                .expect("the echo frame in the fixture");
+            inbound[at..at + signed.len()].copy_from_slice(&other);
+
+            for streaming in [false, true] {
+                let adapter = streaming_fixture_adapter();
+                let mut d = make_driver(mock_transport_with_raw_inbound(inbound.clone()));
+                let mut sink = CollectingSink::default();
+                let (mut writer, captured) = MockAsyncWriter::new();
+                let err = if streaming {
+                    let mut baseline = MemoryBaseline::new(b"BLK1BLK2".to_vec());
+                    d.drive_download_through_delta_streaming(
+                        RemoteCommandSpec::capture_download("/remote/target.bin"),
+                        &mut baseline,
+                        &mut writer,
+                        &adapter,
+                        &mut sink,
+                    )
+                    .await
+                } else {
+                    d.drive_download_through_delta(
+                        RemoteCommandSpec::capture_download("/remote/target.bin"),
+                        b"BLK1BLK2",
+                        &adapter,
+                        &mut sink,
+                    )
+                    .await
+                }
+                .expect_err("an echo the driver did not sign must stop the download");
+                assert_eq!(err.kind, AerorsyncErrorKind::InvalidFrame, "{err:?}");
+                assert!(
+                    err.detail.contains("download sum_head echo") && err.detail.contains(needle),
+                    "streaming={streaming}: {err:?}"
+                );
+                assert!(!d.committed(), "streaming={streaming}");
+                assert!(d.reconstructed().is_none(), "streaming={streaming}");
+                assert!(captured.lock().expect("captured lock").is_empty());
+                assert_eq!(
+                    classify_fallback(&err, d.committed()),
+                    FallbackVerdict::HardError,
+                    "streaming={streaming}"
+                );
+            }
+        }
     }
 
     /// CodeRabbit CLI on #1648, owner decision on the single-file path: a
@@ -15409,5 +15519,28 @@ mod tests {
             t0.elapsed()
         );
         assert_eq!(done, 20);
+    }
+
+    /// The sum_head echo must name the request's block count and block
+    /// length, on the tree path and the single-file download alike
+    /// (internal review of the merge with main): either one differing
+    /// stops the session.
+    #[test]
+    fn a_sum_head_echo_must_name_the_signed_count_and_block_length() {
+        use crate::aerorsync::real_wire::SumHead;
+        let echo = |count, block_length| SumHead {
+            count,
+            block_length,
+            checksum_length: 2,
+            remainder_length: 0,
+        };
+        assert!(check_sum_head_echo("tree file", 3, 700, &echo(3, 700)).is_ok());
+        assert!(check_sum_head_echo("tree file", 0, 0, &echo(0, 0)).is_ok());
+        let wider = check_sum_head_echo("tree file", 3, 700, &echo(9, 700)).unwrap_err();
+        assert_eq!(wider.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(wider.to_string().contains("echo has 9 blocks"), "{wider}");
+        let other = check_sum_head_echo("tree file", 3, 700, &echo(3, 1400)).unwrap_err();
+        assert_eq!(other.kind, AerorsyncErrorKind::InvalidFrame);
+        assert!(other.to_string().contains("block length 1400"), "{other}");
     }
 }
