@@ -1318,8 +1318,11 @@ impl TreeParents {
             .enumerate()
             .filter(|&(_, &b)| b == b'/')
             .map(|(at, _)| &path[..at]);
-        root.chain(ancestors)
-            .find_map(|dir| self.dirs.get(dir).and_then(|outcome| outcome.err()))
+        root.chain(ancestors).find_map(|dir| {
+            self.dirs
+                .get(dir)
+                .and_then(|outcome| outcome.as_ref().err().copied())
+        })
     }
 
     /// [`Self::failed_above`] for an entry of the walk: a name Windows
