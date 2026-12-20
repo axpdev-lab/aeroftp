@@ -145,11 +145,22 @@ spent in the provider calls only, not the time spent preparing each file.
 
 ## What Happens Remotely
 
-The benchmark creates temporary files under the profile's configured remote
-base path:
+Without `--test-root-prefix`, the benchmark creates temporary files under the
+profile's configured remote base path (with a prefix, under that prefix
+instead):
 
 ```text
 aeroftp-bench/<random-report-id>/
+```
+
+That layout is used on FTP, FTPS and SFTP, where the server itself refuses to
+remove a folder that is not empty. On every other provider (WebDAV, the cloud
+APIs, MEGA, the encrypted and compressed overlays) the run works in one folder
+of its own instead, directly under the base path, and never touches a shared
+`aeroftp-bench` folder:
+
+```text
+aeroftp-bench-<random-report-id>/
 ```
 
 It uploads test payloads, downloads them back, measures metadata operations when
@@ -162,9 +173,16 @@ limits are controlled by the provider.
 After a run, the scratch base directory is removed when it is empty. With
 `--test-root-prefix`, the folders of the prefix that the run itself created
 (they did not exist before it) are removed too, deepest first and only when
-empty; a folder that was already there is never touched. The scratch tree is
-created with parent directories in one step, which fixes pCloud WebDAV refusing
-a nested collection whose parent did not yet exist.
+empty, on FTP, FTPS and SFTP, whose servers remove a folder only while it is
+empty; a folder that was already there is never touched. On the other
+providers, and behind an encrypted overlay, the benchmark cannot confirm that a
+removal takes only an empty folder (many keep a trash or list a folder before
+they delete it), so those prefix folders stay even after a clean run, and the
+report names each of them in a note. The benchmark creates the parent folders
+it needs first, one request each, and then asks for the run folder, which fixes
+pCloud WebDAV refusing a nested collection whose parent did not yet exist. If a
+later request fails, the folders made before it may remain, and the report
+names them.
 
 Cleanup also runs when the run stops early. Ctrl+C stops the benchmark after
 its current step, removes the scratch folder and exits with 130 (a second
@@ -176,7 +194,10 @@ has its own two-minute bound) and exits with 8.
 On providers whose delete is a soft delete, the run folder is also purged from
 the trash where the provider allows it. pCloud does not allow it through an
 OAuth login, OneDrive Personal does not expose its recycle bin through
-Microsoft Graph, and Koofr is not supported yet; in those cases the report
+Microsoft Graph, Koofr is not supported yet, and on Google Drive the run
+folder stays in the trash because Drive's delete takes no precondition, so a
+folder another client restored in the meantime would be deleted with
+everything in it; in those cases the report
 carries a note (not an error) saying that the folder was deleted and stays in
 the provider's trash, and where to empty it. Dropbox purges only with the
 `files.permanent_delete` permission granted at authorization; without it the
@@ -454,9 +475,31 @@ That gate prevents us from maintaining empty infrastructure.
 If the command says the report failed sanitization, do not bypass it. Open a bug
 report and include the error message. The sweep is intentionally strict.
 
-If cleanup fails, delete the leftover folder manually before running another
-benchmark: `aeroftp-bench/` under the profile's base path, or the run folder
-under your `--test-root-prefix`. The report names it in its warnings.
+If cleanup fails, the report names the leftover run folder in its warnings:
+`aeroftp-bench/<id>/` or `aeroftp-bench-<id>/` under the profile's base path,
+or the run folder under your `--test-root-prefix`. Check that the named path is
+the one you expect and holds only the benchmark's own files before you remove
+it: its `payload-*` files and, after a `--file-count` run, a `manyfiles/`
+folder of `f<number>-<id>` files. Leave anything else in it alone. Running the benchmark again
+does not need it gone: every run uses a new id, and so a new folder. Remove
+the shared `aeroftp-bench/` folder itself only when it is empty: other run
+folders may still be in it. The report also
+names, in its notes, the folders of your `--test-root-prefix` that the run
+created and left on a provider where it cannot confirm an empty-only removal:
+check that each one is a folder you did not have before the run and that it is
+empty, then remove it, deepest first.
+
+A folder already at the run's own unique path before the run started was not
+made by it: the run writes nothing there and removes nothing, and you should
+leave it alone. A run folder the benchmark could not identify (its identity
+could not be read, or another client put a folder at its path during the run)
+and a folder that was at the run folder's path again after a stop are also left
+alone and named rather than removed by path, also when it is empty. File names such as `payload-*` or
+`manyfiles/` do not prove who made a folder or what is in it: remove such a
+folder only if you can confirm by other means (the provider's activity log, or
+knowing that nothing else writes there) that this run created it and
+everything it holds. Otherwise leave it in place and run the benchmark again,
+which uses a new folder.
 
 If a provider returns rate-limit or quota errors, retry later with `quick` or a
 smaller custom run:

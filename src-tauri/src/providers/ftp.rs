@@ -2032,6 +2032,12 @@ const GOODBYE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[async_trait]
 impl StorageProvider for FtpProvider {
+    /// `RMD` is refused by the server for a directory that is not empty, and
+    /// FTP keeps no trash.
+    fn rmdir_is_final_and_empty_only(&self) -> bool {
+        true
+    }
+
     fn sync_owner_identity(&self) -> Result<Option<zeroize::Zeroizing<String>>, ProviderError> {
         use secrecy::ExposeSecret;
         serde_json::to_string(&(

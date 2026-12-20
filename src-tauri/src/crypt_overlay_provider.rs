@@ -752,6 +752,38 @@ impl CryptOverlayProvider {
         UndecryptedEntries::from_counts(rows, decrypted_rows)
     }
 
+    /// The trash identities of `paths`, each mapped to its on-wire name as a
+    /// directory when `as_dir`, as a file otherwise.
+    async fn capture_identities_as(
+        &mut self,
+        paths: &[String],
+        as_dir: bool,
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        if let Err(error) = self.settle_scope_alias().await {
+            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
+            if !paths.is_empty() {
+                out.insert(0, Err(error));
+            }
+            return out;
+        }
+        let mapped = paths
+            .iter()
+            .map(|path| self.map(path, as_dir, AccessKind::Write))
+            .collect::<Result<Vec<_>, _>>();
+        match mapped {
+            Ok(paths) if as_dir => self.inner.capture_dir_trash_identities(&paths).await,
+            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
+            Err(error) => paths
+                .iter()
+                .map(|_| {
+                    Err(ProviderError::Other(format!(
+                        "cannot map trash identity path: {error}"
+                    )))
+                })
+                .collect(),
+        }
+    }
+
     /// Wrap `inner` with the unlocked `keys` bound to the plaintext `scope`
     /// (`""`/`"/"` = the whole remote). The scope is normalized internally.
     pub fn new(inner: Box<dyn StorageProvider>, keys: OverlayKeys, scope: &str) -> Self {
@@ -1853,8 +1885,39 @@ impl StorageProvider for CryptOverlayProvider {
     }
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, false, None).await
+    }
+
+    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+        self.rmdir_with_identity(path, true, None).await
+    }
+
+    /// The identity is the inner backend's, of the folder's on-wire name,
+    /// so it goes to the inner removal with that name: on a backend that
+    /// removes by id (Google Drive) the check and the removal take one id.
+    /// Without the content, it is checked once more before the folder is
+    /// judged. An rclone sentinel is deleted by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity
+    /// leaves a folder that holds one in place instead (CodeRabbit on
+    /// #1745); the overlays AeroFTP writes carry none.
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
         self.settle_scope_alias().await?;
         let enc = self.map(path, true, AccessKind::Write)?;
+        if recursive {
+            return self.inner.rmdir_with_identity(&enc, true, identity).await;
+        }
+        if let Some(identity) = identity {
+            let now = self
+                .inner
+                .capture_dir_trash_identities(std::slice::from_ref(&enc))
+                .await;
+            crate::providers::still_the_captured_folder(now, path, identity)?;
+        }
         // Round 2 of the 4.2.1 review: the folder is judged through the
         // overlay first, so a file it holds refuses the removal. On the wire
         // it can still hold what the overlay hides: an rclone dirIV sentinel
@@ -1874,17 +1937,17 @@ impl StorageProvider for CryptOverlayProvider {
                     other.name
                 )));
             }
+            if let (Some(sentinel), Some(_)) = (raw.first(), identity) {
+                return Err(ProviderError::DirectoryNotEmpty(format!(
+                    "{path} holds the rclone sentinel {} on the remote, which a removal bound to the folder's identity cannot delete by that identity",
+                    sentinel.name
+                )));
+            }
             for entry in raw {
                 self.inner.delete(&entry.path).await?;
             }
         }
-        self.inner.rmdir(&enc).await
-    }
-
-    async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
-        self.settle_scope_alias().await?;
-        let enc = self.map(path, true, AccessKind::Write)?;
-        self.inner.rmdir_recursive(&enc).await
+        self.inner.rmdir_with_identity(&enc, false, identity).await
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -1951,32 +2014,22 @@ impl StorageProvider for CryptOverlayProvider {
         self.inner.purges_live_path()
     }
 
+    fn records_dir_identities(&self) -> bool {
+        self.inner.records_dir_identities()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],
     ) -> Vec<Result<Option<String>, ProviderError>> {
-        if let Err(error) = self.settle_scope_alias().await {
-            let mut out: Vec<_> = (1..paths.len()).map(|_| Err(same_kind(&error))).collect();
-            if !paths.is_empty() {
-                out.insert(0, Err(error));
-            }
-            return out;
-        }
-        let mapped = paths
-            .iter()
-            .map(|path| self.map(path, false, AccessKind::Write))
-            .collect::<Result<Vec<_>, _>>();
-        match mapped {
-            Ok(paths) => self.inner.capture_trash_identities(&paths).await,
-            Err(error) => paths
-                .iter()
-                .map(|_| {
-                    Err(ProviderError::Other(format!(
-                        "cannot map trash identity path: {error}"
-                    )))
-                })
-                .collect(),
-        }
+        self.capture_identities_as(paths, false).await
+    }
+
+    async fn capture_dir_trash_identities(
+        &mut self,
+        paths: &[String],
+    ) -> Vec<Result<Option<String>, ProviderError>> {
+        self.capture_identities_as(paths, true).await
     }
 
     async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
@@ -2077,6 +2130,21 @@ impl StorageProvider for CryptOverlayProvider {
             return Ok(false);
         }
         self.inner.delete_permanent(&enc_dir).await
+    }
+
+    async fn delete_permanent_dir_with_identity(
+        &mut self,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Result<bool, ProviderError> {
+        // The caller knows it is a directory: its on-wire form only, so a
+        // trashed file of the same name (`name.bin` under rclone `off` with a
+        // suffix) is never the one purged.
+        self.settle_scope_alias().await?;
+        let enc_dir = self.map(path, true, AccessKind::Write)?;
+        self.inner
+            .delete_permanent_dir_with_identity(&enc_dir, identity)
+            .await
     }
 
     async fn delete_permanent(&mut self, path: &str) -> Result<bool, ProviderError> {
@@ -7322,6 +7390,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// CodeRabbit on #1745: a sentinel goes by its path, which no identity
+    /// binds to the folder checked, so a removal bound to an identity leaves
+    /// a folder holding one in place, sentinel included; a plain removal
+    /// still takes the sentinel and the folder.
+    #[tokio::test]
+    async fn an_identity_bound_removal_never_deletes_a_sentinel_by_path() {
+        let keys = rclone_keys(FilenameEncryption::Standard, true, ".bin");
+        let enc_dir = keys.encode_name("sub", true).unwrap();
+        let wire_dir = format!("/AeroCryptTest/{enc_dir}");
+        let mut mem = MemProvider::new();
+        mem.seed_raw_dir("/AeroCryptTest");
+        mem.seed_raw_dir(&wire_dir);
+        mem.seed_raw_file(&format!("{wire_dir}/dirIV"), b"sentinel");
+        mem.removes_empty_dirs = true;
+        let mut provider = CryptOverlayProvider::new(Box::new(mem), keys, "/AeroCryptTest");
+
+        let refused = provider
+            .rmdir_with_identity("/AeroCryptTest/sub", false, Some("UID"))
+            .await;
+        assert!(
+            matches!(&refused, Err(ProviderError::DirectoryNotEmpty(m)) if m.contains("dirIV")),
+            "{refused:?}"
+        );
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            listed.iter().any(|entry| entry.name == "dirIV"),
+            "the sentinel stays with its folder: {listed:?}"
+        );
+        assert!(
+            provider.inner.exists(&wire_dir).await.unwrap(),
+            "the folder stays after the refusal"
+        );
+
+        provider
+            .rmdir("/AeroCryptTest/sub")
+            .await
+            .expect("plain removal");
+        let listed = provider.inner.list(&wire_dir).await.unwrap();
+        assert!(
+            !listed.iter().any(|entry| entry.name == "dirIV"),
+            "a plain removal takes the sentinel: {listed:?}"
+        );
+        assert!(
+            !provider.inner.exists(&wire_dir).await.unwrap(),
+            "a plain removal takes the folder"
+        );
+    }
+
     /// Strictly-below entries are decrypted; sentinels are hidden; plaintext at
     /// anchor level would pass but we test inside decrypt path.
     /// #979 review: an rclone folder holding its dirIV and a name the overlay
@@ -7651,6 +7767,10 @@ pub(crate) mod tests {
         /// `cd` moves the session, then never answers, as a server whose
         /// reply is lost after it changed folder.
         cd_hangs_after_moving: bool,
+        /// `rmdir` removes an empty folder and refuses one that holds
+        /// anything, as a real server does; unset, it answers `Ok` and
+        /// changes nothing.
+        removes_empty_dirs: bool,
     }
 
     impl MemProvider {
@@ -7679,6 +7799,7 @@ pub(crate) mod tests {
                 reports_as: None,
                 pwd_failures: 0,
                 cd_hangs_after_moving: false,
+                removes_empty_dirs: false,
             }
         }
         fn hidden(&self, path: &str) -> bool {
@@ -7979,7 +8100,28 @@ pub(crate) mod tests {
             self.files.lock().unwrap().remove(p);
             Ok(())
         }
-        async fn rmdir(&mut self, _p: &str) -> Result<(), ProviderError> {
+        async fn rmdir(&mut self, p: &str) -> Result<(), ProviderError> {
+            if !self.removes_empty_dirs {
+                return Ok(());
+            }
+            let dir = self.resolve(p);
+            let below = format!("{}/", dir.trim_end_matches('/'));
+            let holds = self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|f| f.starts_with(&below))
+                || self
+                    .dirs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.starts_with(&below));
+            if holds {
+                return Err(ProviderError::DirectoryNotEmpty(dir));
+            }
+            self.dirs.lock().unwrap().retain(|d| *d != dir);
             Ok(())
         }
         async fn rmdir_recursive(&mut self, _p: &str) -> Result<(), ProviderError> {

@@ -120,6 +120,121 @@ mod cli_aerovz;
 #[path = "../cli_tui/mod.rs"]
 mod cli_tui;
 
+// ── Live benchmark line (#368) ─────────────────────────────────────
+
+/// The live line a running benchmark keeps under its output: registered by
+/// [`start_benchmark_live`] for the run and gone when its guard drops.
+static LIVE_LINE: Mutex<Option<Arc<BenchmarkLiveLine>>> = Mutex::new(None);
+
+thread_local! {
+    /// Set while a write runs inside [`with_live_suspended`], so a write made
+    /// while formatting another one does not suspend the line a second time.
+    static IN_LIVE_SUSPEND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `write` with the live line taken off the terminal, then draw it again
+/// under what was written. Every line this binary prints goes through it
+/// (the `println!` and `eprintln!` below), so a benchmark's live line never
+/// lands between two lines of output nor erases one when it redraws.
+fn with_live_suspended<R>(write: impl FnOnce() -> R) -> R {
+    if IN_LIVE_SUSPEND.with(|inside| inside.get()) {
+        return write();
+    }
+    let live = LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match live {
+        Some(live) => live.multi.suspend(|| {
+            IN_LIVE_SUSPEND.with(|inside| inside.set(true));
+            let out = write();
+            IN_LIVE_SUSPEND.with(|inside| inside.set(false));
+            out
+        }),
+        None => write(),
+    }
+}
+
+// Every `println!` and `eprintln!` of this file below this point (not of the
+// modules declared above) goes around the live benchmark line.
+macro_rules! println {
+    ($($arg:tt)*) => {
+        crate::with_live_suspended(|| ::std::println!($($arg)*))
+    };
+}
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        crate::with_live_suspended(|| ::std::eprintln!($($arg)*))
+    };
+}
+
+/// A benchmark's live stopwatch: one line at the bottom of the terminal,
+/// from 0s when the first profile starts, ticking every second whether or not
+/// anything else happens (#368, Ehud). Progress bars of the run are drawn
+/// above it, in the same [`MultiProgress`].
+struct BenchmarkLiveLine {
+    multi: MultiProgress,
+    ticker: ProgressBar,
+}
+
+/// The text of the live line after `elapsed`.
+fn benchmark_live_text(elapsed: Duration) -> String {
+    let elapsed = Duration::from_secs(elapsed.as_secs());
+    let text = if elapsed.as_secs() < 10 {
+        format!("{}s", elapsed.as_secs())
+    } else {
+        format_benchmark_duration(elapsed)
+    };
+    format!("Elapsed {text}")
+}
+
+/// Ends the live line of a run when dropped: on success, on an error return
+/// and on Ctrl+C alike.
+struct BenchmarkLiveGuard(Option<Arc<BenchmarkLiveLine>>);
+
+impl Drop for BenchmarkLiveGuard {
+    fn drop(&mut self) {
+        if let Some(live) = self.0.take() {
+            *LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            live.ticker.finish_and_clear();
+        }
+    }
+}
+
+/// Show the live line from `started` when `enabled` (text output, not
+/// `--quiet`) and stderr is a terminal; nothing otherwise, so JSON, quiet
+/// and redirected runs never animate.
+fn start_benchmark_live(enabled: bool, started: Instant) -> BenchmarkLiveGuard {
+    if !enabled || !io::stderr().is_terminal() {
+        return BenchmarkLiveGuard(None);
+    }
+    let multi = MultiProgress::new();
+    let ticker = multi.add(ProgressBar::new_spinner());
+    let style = ProgressStyle::with_template("{stamp}")
+        .unwrap_or_else(|_| ProgressStyle::default_spinner())
+        .with_key(
+            "stamp",
+            move |_: &indicatif::ProgressState, w: &mut dyn std::fmt::Write| {
+                let _ = w.write_str(&benchmark_live_text(started.elapsed()));
+            },
+        );
+    ticker.set_style(style);
+    ticker.tick();
+    ticker.enable_steady_tick(Duration::from_secs(1));
+    let live = Arc::new(BenchmarkLiveLine { multi, ticker });
+    *LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()) = Some(live.clone());
+    BenchmarkLiveGuard(Some(live))
+}
+
+/// `bar` drawn above the live line when a benchmark shows one, as is
+/// otherwise. Call it on a new bar before its style or message is set: both
+/// draw, and a bar drawn on its own before it joins the live line's
+/// [`MultiProgress`] leaves lines that the live line then never clears.
+fn attach_to_benchmark_live(bar: ProgressBar) -> ProgressBar {
+    let live = LIVE_LINE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match live {
+        Some(live) if !bar.is_hidden() => live.multi.insert_before(&live.ticker, bar),
+        _ => bar,
+    }
+}
+
 // ── CLI Argument Parsing ───────────────────────────────────────────
 
 /// The URL schemes help and error texts list: the launch table the desktop
@@ -2567,7 +2682,8 @@ enum Commands {
         #[arg(long, value_name = "SECS")]
         profile_timeout: Option<u64>,
         /// Custom remote prefix for the scratch tree (default: provider initial
-        /// path joined with `aeroftp-bench`). Use this to redirect the bench
+        /// path joined with `aeroftp-bench` on FTP, FTPS and SFTP, and with a
+        /// run folder of its own, `aeroftp-bench-<id>`, elsewhere). Use this to redirect the bench
         /// payloads under a writable sub-path on providers that refuse
         /// operations on `/` (kDrive, SeaFile WebDAV).
         #[arg(long, value_name = "PATH")]
@@ -7747,11 +7863,27 @@ fn warning_line(format: OutputFormat, warning: &str) -> String {
 /// Show on stderr the warnings the library reported since the last call.
 /// A closed stderr is no reason to panic: the line is dropped.
 fn render_pending_warnings(format: OutputFormat) {
-    use std::io::Write;
-    let mut stderr = std::io::stderr();
-    for warning in ftp_client_gui_lib::providers::take_warnings() {
-        let _ = writeln!(stderr, "{}", warning_line(format, &warning));
+    let warnings = ftp_client_gui_lib::providers::take_warnings();
+    if !warnings.is_empty() {
+        write_warning_lines(format, warnings, &mut std::io::stderr());
     }
+}
+
+/// Write `warnings` to `out`, one line each, with a benchmark's live line
+/// taken off the terminal meanwhile: a write that went around it, as this
+/// one did before, could land on the live line and be erased by its next
+/// redraw (#368).
+fn write_warning_lines(format: OutputFormat, warnings: Vec<String>, out: &mut dyn IoWrite) {
+    with_live_suspended(|| {
+        for warning in warnings {
+            let warning = if redacting_errors() {
+                community_benchmark::benchmark_redact_text(&warning)
+            } else {
+                warning
+            };
+            let _ = writeln!(out, "{}", warning_line(format, &warning));
+        }
+    });
 }
 
 /// The exact JSON error payload `print_error` writes to stderr in --json mode.
@@ -7765,7 +7897,42 @@ fn cli_error_json(msg: &str, code: i32) -> String {
     .unwrap()
 }
 
+/// Set by the benchmark commands: their errors, the connect failure printed
+/// before any report included, go out with provider URLs and ids redacted,
+/// like the report itself (#368). Other commands print errors whole, so a
+/// user debugging a server still sees the URL that failed.
+static REDACT_ERRORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Turns [`REDACT_ERRORS`] on for as long as it lives: a benchmark command
+/// holds one, so the redaction ends with the command and is never left on
+/// for whatever the process does next.
+struct RedactErrorsGuard;
+
+impl RedactErrorsGuard {
+    fn new() -> Self {
+        REDACT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        RedactErrorsGuard
+    }
+}
+
+impl Drop for RedactErrorsGuard {
+    fn drop(&mut self) {
+        REDACT_ERRORS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn redacting_errors() -> bool {
+    REDACT_ERRORS.load(Ordering::Relaxed) > 0
+}
+
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
+    let redacted;
+    let msg = if redacting_errors() {
+        redacted = community_benchmark::benchmark_redact_text(msg);
+        redacted.as_str()
+    } else {
+        msg
+    };
     match format {
         OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
         OutputFormat::Json => {
@@ -9767,10 +9934,10 @@ fn many_files_progress_bar(label: &str, total: u64, show: bool) -> ProgressBar {
     if !show || !use_color() {
         return ProgressBar::hidden();
     }
-    let pb = ProgressBar::new(total);
+    let pb = attach_to_benchmark_live(ProgressBar::new(total));
     pb.set_style(
         ProgressStyle::default_bar()
-            .template("{msg}  [{bar:40.cyan/blue}] {pos}/{len}  {percent}%  ETA {eta}")
+            .template("{msg}  [{wide_bar:.cyan/blue}] {pos}/{len}  {percent}%  ETA {eta}")
             .unwrap()
             .progress_chars("━╸─"),
     );
@@ -9787,16 +9954,18 @@ const BENCHMARK_PROGRESS_MIN_BYTES: u64 = 10 * 1024 * 1024;
 /// #277): shows transferred/total bytes, percent and throughput, driven by the
 /// real per-byte progress callback the transfer engine already exposes. Hidden
 /// (a no-op) when progress should not be shown, matching
-/// [`many_files_progress_bar`].
+/// [`many_files_progress_bar`]. Both bars take the width the terminal has
+/// left (`wide_bar`): a fixed 40-column bar made the line longer than a
+/// narrow terminal, which wrapped it (#368).
 fn benchmark_bytes_progress_bar(label: &str, total_bytes: u64, show: bool) -> ProgressBar {
     if !show || !use_color() {
         return ProgressBar::hidden();
     }
-    let pb = ProgressBar::new(total_bytes);
+    let pb = attach_to_benchmark_live(ProgressBar::new(total_bytes));
     pb.set_style(
         ProgressStyle::default_bar()
             .template(
-                "{msg}  [{bar:40.cyan/blue}] {bytes}/{total_bytes}  {percent}%  {bytes_per_sec}",
+                "{msg}  [{wide_bar:.cyan/blue}] {bytes}/{total_bytes}  {percent}%  {bytes_per_sec}",
             )
             .unwrap()
             .progress_chars("━╸─"),
@@ -13536,9 +13705,12 @@ fn warn_url_secret() {
 /// The secret typed at the terminal, or none when there is no terminal.
 fn prompt_secret() -> Result<String, String> {
     if std::io::stdin().is_terminal() {
-        eprint!("Password: ");
-        let _ = io::stderr().flush();
-        return rpassword::read_password().map_err(|e| format!("Failed to read password: {}", e));
+        // A benchmark's live line stays off the terminal while it waits.
+        return with_live_suspended(|| {
+            eprint!("Password: ");
+            let _ = io::stderr().flush();
+            rpassword::read_password().map_err(|e| format!("Failed to read password: {}", e))
+        });
     }
     Ok(String::new())
 }
@@ -33113,8 +33285,9 @@ fn profile_config_resolution(
     // MEGAcmd connects can stall on the first call after the daemon was
     // stopped: the connect-time mega-df warm-up restarts the MEGAcmd Server
     // in the background, which takes several seconds. Surface that so a slow
-    // first list does not look like a hang (#275), mirroring MEGAcmd's own
-    // "Initiating in the background..." notice.
+    // first list does not look like a hang (#275). The CLI does not know
+    // whether the server is already running, so the line says only what is
+    // true either way: it read as if the server had to be started (#368).
     let is_megacmd = matches!(
         profile.get("providerId").and_then(|v| v.as_str()),
         Some("megacmd") | Some("megacmd-webdav")
@@ -33127,7 +33300,7 @@ fn profile_config_resolution(
         && !MEGACMD_WARMUP_NOTICE_PRINTED.swap(true, Ordering::Relaxed)
     {
         eprintln!(
-            "MEGAcmd: starting the local server in the background if needed (first connect can take a few seconds)..."
+            "MEGAcmd: connecting through the local MEGAcmd server (the first connect can take a few seconds)..."
         );
     }
 
@@ -54087,13 +54260,6 @@ fn format_benchmark_duration(duration: std::time::Duration) -> String {
     }
 }
 
-/// When this benchmark command started: the first call fixes it, so a
-/// comparison and each profile it runs share one clock.
-fn benchmark_clock() -> std::time::Instant {
-    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *STARTED.get_or_init(std::time::Instant::now)
-}
-
 /// The stopwatch at the head of each progress line (#368, Ehud): the time
 /// since the benchmark command started, in whole seconds.
 fn benchmark_elapsed_stamp(started: std::time::Instant) -> String {
@@ -54116,10 +54282,10 @@ struct CliBenchmarkObserver {
 }
 
 impl CliBenchmarkObserver {
-    fn new(show: bool) -> Self {
+    fn new(show: bool, started: std::time::Instant) -> Self {
         Self {
             show,
-            started: benchmark_clock(),
+            started,
             bytes_bar: std::sync::Mutex::new(None),
             batch_bar: std::sync::Mutex::new(None),
         }
@@ -54135,7 +54301,7 @@ impl BenchmarkObserver for CliBenchmarkObserver {
                         "{} warning: could not create the benchmark base folder '{}': {}",
                         benchmark_elapsed_stamp(self.started),
                         path,
-                        error
+                        community_benchmark::benchmark_redact_text(error)
                     );
                 }
             }
@@ -54215,15 +54381,11 @@ impl BenchmarkObserver for CliBenchmarkObserver {
                     pb.finish_and_clear();
                 }
             }
-            BenchmarkEvent::TrashPurged { path } => {
-                if self.show {
-                    eprintln!(
-                        "{} trash purge: {} hard-deleted",
-                        benchmark_elapsed_stamp(self.started),
-                        path
-                    );
-                }
-            }
+            // A purge that worked is the expected end of a run and says
+            // nothing (#368, Ehud asked for no trash lines); a trash the
+            // client cannot purge, or a purge that failed, still reaches the
+            // report as a note or an error.
+            BenchmarkEvent::TrashPurged { .. } => {}
             BenchmarkEvent::WaitedForReadable { waited } => {
                 if self.show && waited >= std::time::Duration::from_millis(100) {
                     eprintln!(
@@ -54291,6 +54453,9 @@ async fn cmd_benchmark(
     // file write and text printing are skipped, leaving the caller to render a
     // combined comparison. None for an ordinary single-profile run.
     compare_label: Option<&str>,
+    // The instant a comparison's first profile started, which its stamps and
+    // its live line count from; `None` for a single run, which starts its own.
+    sweep_started: Option<std::time::Instant>,
     out: Option<&std::cell::RefCell<Vec<(String, BenchmarkReport)>>>,
     // `--all-protocols` fan-out (issue #277 B4): the profile to connect is
     // synthesized in memory for the sibling modes of a multi-protocol account,
@@ -54306,7 +54471,7 @@ async fn cmd_benchmark(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let started = benchmark_clock();
+    let _redact = RedactErrorsGuard::new();
     // Warnings a previous profile left unclaimed (it stopped before its
     // report) are shown now, next to it, so they never land in this
     // profile's report.
@@ -54359,6 +54524,21 @@ async fn cmd_benchmark(
     };
 
     let show = !cli.quiet && matches!(format, OutputFormat::Text);
+    // The clock starts when the run does (#368: the first stamp read
+    // `[5m 33s]`): a comparison passes the instant its first profile started;
+    // a single run starts it here, once its options are valid and the vault
+    // is open, so the master password prompt is not timed.
+    let (started, _live) = match sweep_started {
+        Some(started) => (started, BenchmarkLiveGuard(None)),
+        None => {
+            if let Err(e) = open_vault(cli) {
+                print_error(format, &format!("cannot open vault: {}", e), 5);
+                return 5;
+            }
+            let started = std::time::Instant::now();
+            (started, start_benchmark_live(show, started))
+        }
+    };
     if matches!(level, BenchmarkLevel::Deep) && !cfg.sizes_bytes.is_empty() && show {
         let total_bytes: u64 =
             cfg.sizes_bytes.iter().sum::<u64>() * (cfg.runs_per_size + cfg.warmup_runs) as u64;
@@ -54460,7 +54640,7 @@ async fn cmd_benchmark(
         local_endpoint,
         cancel: Some(cancel_token.clone()),
     };
-    let observer = CliBenchmarkObserver::new(show);
+    let observer = CliBenchmarkObserver::new(show, started);
     let outcome =
         community_benchmark::run(provider, initial_path.own_path(), options, &observer).await;
     ctrl_c_watcher.abort();
@@ -54652,7 +54832,10 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         ))
     );
     for note in &report.notes {
-        println!("Note: {}", note);
+        println!(
+            "Note: {}",
+            community_benchmark::benchmark_redact_report_text(note, &report.private_paths)
+        );
     }
     if let Some(signal) = &report.signal {
         println!("{}", benchmark_signal_line(signal));
@@ -54750,7 +54933,10 @@ fn print_benchmark_text_report(report: &BenchmarkReport) {
         println!();
         println!("Errors / warnings ({}):", report.summary.errors.len());
         for e in &report.summary.errors {
-            println!("  - {}", e);
+            println!(
+                "  - {}",
+                community_benchmark::benchmark_redact_report_text(e, &report.private_paths)
+            );
         }
     }
 }
@@ -54802,6 +54988,99 @@ fn benchmark_signal_line(signal: &BenchmarkSignal) -> String {
     }
 }
 
+/// Columns `s` takes on a terminal: a CJK or emoji character takes two.
+fn display_width(s: &str) -> usize {
+    ratatui::text::Span::raw(s).width()
+}
+
+/// `text` cut into pieces of at most `width` terminal columns, at the last
+/// space that fits when there is one, else between two characters (never
+/// inside one, so a CJK character is not split, and never before a mark of
+/// no width of its own, so a variation selector or a combining accent stays
+/// with the character it belongs to). A zero width is taken as one.
+/// A single character wider than `width` is the one exception: it is kept
+/// whole as a piece of its own, wider than `width`, and the caller makes room
+/// for it ([`indent_within`]).
+fn split_to_width(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut pieces = Vec::new();
+    let mut rest = text.trim_end();
+    while display_width(rest) > width {
+        let mut cut = 0;
+        let mut last_space = None;
+        // The width of the text so far, measured whole: a character's width
+        // alone can differ from what it takes next to the one before (an
+        // emoji presentation selector makes U+2764 two columns), and a sum of
+        // single widths would let a piece run past `width`.
+        let mut chars = rest.char_indices().peekable();
+        while let Some((at, ch)) = chars.next() {
+            let end = at + ch.len_utf8();
+            if display_width(&rest[..end]) > width {
+                break;
+            }
+            if ch == ' ' {
+                last_space = Some(at);
+            }
+            if chars.peek().is_some_and(|&(_, next)| zero_width(next)) {
+                continue;
+            }
+            cut = end;
+        }
+        // The first character with its marks, when not even that fits.
+        let first = rest
+            .char_indices()
+            .skip(1)
+            .find(|&(_, ch)| !zero_width(ch))
+            .map_or(rest.len(), |(at, _)| at);
+        let cut = match last_space {
+            Some(space) if space > 0 => space,
+            _ => cut.max(first),
+        };
+        pieces.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    pieces.push(rest.to_string());
+    pieces
+}
+
+/// A character that takes no column of its own: it belongs to the one
+/// before it.
+fn zero_width(ch: char) -> bool {
+    display_width(ch.encode_utf8(&mut [0; 4])) == 0
+}
+
+/// `piece` after `indent` spaces, or fewer when the piece needs that room:
+/// a piece keeps every character, and a two-column one cut alone into a
+/// narrow terminal makes the line no wider than `limit` because of its
+/// indentation.
+fn indent_within(indent: usize, piece: &str, limit: usize) -> String {
+    let pad = indent.min(limit.saturating_sub(display_width(piece)));
+    format!("{}{piece}", " ".repeat(pad))
+}
+
+/// `cell` padded with spaces to `width` terminal columns, on the right when
+/// `left` aligned, else on the left.
+fn pad_to_width(cell: &str, width: usize, left: bool) -> String {
+    let fill = " ".repeat(width.saturating_sub(display_width(cell)));
+    if left {
+        format!("{cell}{fill}")
+    } else {
+        format!("{fill}{cell}")
+    }
+}
+
+/// The columns a benchmark table may take: the terminal's width when stdout
+/// is a terminal, none when it is a file or a pipe (they get the full table).
+fn benchmark_table_width_limit() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    crossterm::terminal::size()
+        .ok()
+        .map(|(cols, _)| cols as usize)
+        .filter(|cols| *cols > 0)
+}
+
 /// Render one benchmark section as an aligned table in the CLI house style:
 /// a bold title, a dim header row plus a `─` rule, then plain data rows.
 /// `left[i]` picks left vs right alignment for column `i`.
@@ -54812,28 +55091,33 @@ fn print_benchmark_table(
     rows: &[Vec<String>],
     color_on: bool,
 ) {
-    let ncol = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
+    for line in render_benchmark_table(
+        title,
+        headers,
+        left,
+        rows,
+        color_on,
+        benchmark_table_width_limit(),
+    ) {
+        println!("{line}");
     }
-    let gap = "  ";
-    let total: usize = widths.iter().sum::<usize>() + gap.len() * ncol.saturating_sub(1);
-    let fmt_row = |cells: &[String]| -> String {
-        (0..ncol)
-            .map(|i| {
-                let w = widths[i];
-                if left[i] {
-                    format!("{:<w$}", cells[i], w = w)
-                } else {
-                    format!("{:>w$}", cells[i], w = w)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(gap)
-    };
+}
+
+/// The lines of [`print_benchmark_table`]. When the table is wider than
+/// `limit` columns, each row becomes a block instead: its first cell, then
+/// `Header: value` pairs wrapped to the limit. A table wider than the
+/// terminal wraps its last columns under the first ones and stays broken in
+/// the scrollback when the window is widened (#368: the download figures
+/// showed under the profile names).
+fn render_benchmark_table(
+    title: &str,
+    headers: &[&str],
+    left: &[bool],
+    rows: &[Vec<String>],
+    color_on: bool,
+    limit: Option<usize>,
+) -> Vec<String> {
+    let ncol = headers.len();
     // Capitalize the first letter of every header cell (issue #277): "profile"
     // -> "Profile", "files/s" -> "Files/s". Done centrally so all benchmark
     // tables share one casing rule and call sites keep their lowercase match keys.
@@ -54847,12 +55131,69 @@ fn print_benchmark_table(
             }
         })
         .collect();
-    println!("{}", paint_bold(title, color_on));
-    println!("  {}", paint_dim(&fmt_row(&header_cells), color_on));
-    println!("  {}", paint_dim(&"\u{2500}".repeat(total), color_on));
+    let mut widths: Vec<usize> = header_cells.iter().map(|h| display_width(h)).collect();
     for row in rows {
-        println!("  {}", fmt_row(row));
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(display_width(cell));
+        }
     }
+    let gap = "  ";
+    let indent = "  ";
+    let total: usize = widths.iter().sum::<usize>() + gap.len() * ncol.saturating_sub(1);
+    let mut lines = vec![paint_bold(title, color_on)];
+    if limit.is_some_and(|limit| indent.len() + total > limit) && ncol > 1 {
+        let limit = limit.unwrap_or(usize::MAX);
+        let inner = "    ";
+        for row in rows {
+            for piece in split_to_width(&row[0], limit.saturating_sub(indent.len())) {
+                lines.push(indent_within(indent.len(), &piece, limit));
+            }
+            let room = limit.saturating_sub(inner.len());
+            let mut line = String::new();
+            for (header, cell) in header_cells.iter().zip(row).skip(1) {
+                let pair = format!("{header}: {cell}");
+                if !line.is_empty() && display_width(&line) + 3 + display_width(&pair) > room {
+                    lines.push(indent_within(inner.len(), &line, limit));
+                    line.clear();
+                }
+                if !line.is_empty() {
+                    line.push_str("   ");
+                }
+                line.push_str(&pair);
+                // A pair longer than the room by itself is cut by width, so no
+                // line spills past the terminal.
+                if display_width(&line) > room {
+                    let mut pieces = split_to_width(&line, room);
+                    line = pieces.pop().unwrap_or_default();
+                    for piece in pieces {
+                        lines.push(indent_within(inner.len(), &piece, limit));
+                    }
+                }
+            }
+            if !line.is_empty() {
+                lines.push(indent_within(inner.len(), &line, limit));
+            }
+        }
+        return lines;
+    }
+    let fmt_row = |cells: &[String]| -> String {
+        (0..ncol)
+            .map(|i| pad_to_width(&cells[i], widths[i], left[i]))
+            .collect::<Vec<_>>()
+            .join(gap)
+    };
+    lines.push(format!(
+        "{indent}{}",
+        paint_dim(&fmt_row(&header_cells), color_on)
+    ));
+    lines.push(format!(
+        "{indent}{}",
+        paint_dim(&"\u{2500}".repeat(total), color_on)
+    ));
+    for row in rows {
+        lines.push(format!("{indent}{}", fmt_row(row)));
+    }
+    lines
 }
 
 /// One planned benchmark run of the `--all-protocols` fan-out (issue #277 B4).
@@ -55122,7 +55463,7 @@ async fn cmd_benchmark_compare(
     cli: &Cli,
     format: OutputFormat,
 ) -> i32 {
-    let sweep_started = benchmark_clock();
+    let _redact = RedactErrorsGuard::new();
     let store = match open_vault(cli) {
         Ok(s) => s,
         Err(e) => {
@@ -55331,6 +55672,14 @@ async fn cmd_benchmark_compare(
         .collect();
     let total_profiles = resolved.iter().filter(|result| result.is_ok()).count();
     let mut run_number = 0;
+    // The clock and the live line start with the first profile, after the
+    // vault unlock, the picker, the first public IP check and the mode
+    // resolution (#368: the first stamp read `[5m 33s]`).
+    let sweep_started = std::time::Instant::now();
+    let live = start_benchmark_live(
+        !cli.quiet && matches!(format, OutputFormat::Text),
+        sweep_started,
+    );
     for (entry, resolved_profile) in plan.iter().zip(resolved) {
         // Ctrl+C stops the sweep too, not only the profile it lands on.
         if cancelled.load(Ordering::Relaxed) {
@@ -55404,6 +55753,7 @@ async fn cmd_benchmark_compare(
             file_count,
             file_size,
             Some(name.as_str()),
+            Some(sweep_started),
             Some(&sink),
             // The saved profile is connected by name as before; only a
             // synthesized sibling mode overrides the lookup.
@@ -55451,6 +55801,10 @@ async fn cmd_benchmark_compare(
             }
         }
     }
+
+    // The live line ends with the last profile: the reports below print
+    // after it, and `Total time` gives the final figure.
+    drop(live);
 
     // Close the sweep-wide IP fairness check (issue #368 #1 + #277 #16): flag if
     // the end IP differs OR any per-profile snapshot drifted from the start.
@@ -84789,6 +85143,7 @@ async fn main() {
                     None,
                     None,
                     None,
+                    None,
                     &cancelled,
                     &cli,
                     format,
@@ -88058,6 +88413,211 @@ mod tests {
 
     use super::*;
     use ftp_client_gui_lib::profile_loader::insert_profile_option;
+
+    /// The comparison rows of Ehud's #368 run, at the widths a terminal has.
+    fn comparison_table_368(limit: Option<usize>) -> Vec<String> {
+        let row = |cells: [&str; 6]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        render_benchmark_table(
+            "Comparison: latency and single-file throughput at 10.0 MB (Mbps p50, higher is better)",
+            &["profile", "server", "protocol", "latency", "upload Mbps", "download Mbps"],
+            &[true, true, true, true, false, false],
+            &[
+                row(["OneDrive", "OneDrive", "OAuth 2.0", "\u{2582}\u{2584}\u{2586}\u{b7} 189 ms", "27.22", "111.13"]),
+                row(["Filen (webdav)", "Filen", "WebDAV", "local 1 ms", "471.88", "1175.39"]),
+                row(["OpenDrive (webdav)", "OpenDrive", "WebDAV", "-", "failed", "-"]),
+                row(["\u{7f51}\u{76d8} profile with a long name", "Zoho WorkDrive", "OAuth 2.0", "\u{2582}\u{2584}\u{2586}\u{b7} 198 ms", "26.04", "18.46"]),
+            ],
+            false,
+            limit,
+        )
+    }
+
+    #[test]
+    fn benchmark_table_cuts_a_cell_longer_than_the_terminal_368() {
+        let long_name = "N".repeat(70);
+        let long_cjk = "\u{7f51}".repeat(40);
+        let rows = vec![
+            vec![long_name.clone(), "S".repeat(80), "1.00".to_string()],
+            vec![long_cjk.clone(), "Koofr".to_string(), "2.00".to_string()],
+        ];
+        for limit in [20, 40, 60] {
+            let lines = render_benchmark_table(
+                "t",
+                &["profile", "server", "upload Mbps"],
+                &[true, true, false],
+                &rows,
+                true,
+                Some(limit),
+            );
+            for line in &lines[1..] {
+                assert!(display_width(line) <= limit, "{limit}: {line:?}");
+            }
+            // Nothing is lost: the pieces add up to the cells.
+            let joined: String = lines.iter().map(|l| l.trim()).collect();
+            assert!(joined.contains(&"N".repeat(10)) && joined.matches('N').count() == 70);
+            assert_eq!(joined.matches('\u{7f51}').count(), 40);
+            assert!(
+                lines.iter().any(|l| l.contains("Upload Mbps")),
+                "{lines:#?}"
+            );
+            assert!(joined.contains("1.00"), "{lines:#?}");
+        }
+        assert_eq!(split_to_width("ab cd", 0), vec!["a", "b", "c", "d"]);
+        // A selector that widens the character before it counts with it: no
+        // piece runs past the width, and none is cut from its character.
+        let hearts = "\u{2764}\u{FE0F}\u{2764}\u{FE0F}";
+        assert_eq!(display_width(hearts), 4);
+        assert_eq!(
+            split_to_width(hearts, 3),
+            vec!["\u{2764}\u{FE0F}", "\u{2764}\u{FE0F}"]
+        );
+        // A combining accent stays with its letter.
+        assert_eq!(
+            split_to_width("e\u{301}e\u{301}", 1),
+            vec!["e\u{301}", "e\u{301}"]
+        );
+        assert_eq!(split_to_width("ab cd", 3), vec!["ab", "cd"]);
+        // A character wider than the width is kept whole, never dropped.
+        assert_eq!(split_to_width("\u{7f51}a", 1), vec!["\u{7f51}", "a"]);
+    }
+
+    /// CodeRabbit on #1745: at five columns the pairs are indented by four
+    /// and cut to one column, and a two-column character cannot be cut, so
+    /// the line took six columns and wrapped. The indentation gives way
+    /// instead: every character is kept and no line passes the limit.
+    #[test]
+    fn benchmark_table_keeps_a_wide_character_within_a_narrow_limit() {
+        let rows = vec![vec!["\u{7f51}".to_string(), "\u{7f51}".to_string()]];
+        let lines = render_benchmark_table(
+            "t",
+            &["profile", "server"],
+            &[true, true],
+            &rows,
+            false,
+            Some(5),
+        );
+        for line in &lines[1..] {
+            assert!(display_width(line) <= 5, "{line:?} in {lines:#?}");
+        }
+        let joined: String = lines[1..].iter().map(|l| l.trim()).collect();
+        assert_eq!(joined.matches('\u{7f51}').count(), 2, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.trim() == "\u{7f51}"), "{lines:#?}");
+    }
+
+    #[test]
+    fn benchmark_table_fits_the_terminal_width_368() {
+        for limit in [60, 80] {
+            let lines = comparison_table_368(Some(limit));
+            // The title is prose and may wrap; every row line fits.
+            for line in &lines[1..] {
+                assert!(display_width(line) <= limit, "{limit}: {line:?}");
+            }
+            // Each figure stays next to its label, never alone under a name.
+            assert!(
+                lines.iter().any(|l| l.contains("Download Mbps: 111.13")),
+                "{lines:#?}"
+            );
+            assert!(lines.iter().any(|l| l.trim() == "OneDrive"), "{lines:#?}");
+        }
+        // Wide enough, or not a terminal: the aligned table, unchanged.
+        for limit in [Some(120), None] {
+            let lines = comparison_table_368(limit);
+            assert!(lines[1].trim_start().starts_with("Profile"), "{lines:#?}");
+            assert!(lines
+                .iter()
+                .any(|l| l.contains("OneDrive") && l.contains("111.13")));
+            let widths: Vec<usize> = lines[2..].iter().map(|l| display_width(l)).collect();
+            assert!(
+                widths.windows(2).all(|w| w[0] == w[1]),
+                "aligned: {widths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn benchmark_live_line_counts_from_zero_and_never_animates_off_a_terminal_368() {
+        let _live = LIVE_LINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        // The first frame reads zero, then the format of the stamps.
+        assert_eq!(benchmark_live_text(Duration::ZERO), "Elapsed 0s");
+        assert_eq!(
+            benchmark_live_text(Duration::from_millis(9_900)),
+            "Elapsed 9s"
+        );
+        assert_eq!(
+            benchmark_live_text(Duration::from_secs(333)),
+            "Elapsed 5m 33s"
+        );
+        // Quiet or JSON output registers no line, and a bar stays as it was.
+        let guard = start_benchmark_live(false, Instant::now());
+        assert!(guard.0.is_none());
+        assert!(LIVE_LINE.lock().unwrap().is_none());
+        assert!(attach_to_benchmark_live(ProgressBar::hidden()).is_hidden());
+        // The stamps of a run count from the instant it was given, not from
+        // when the command started: a long setup before it is not timed.
+        let observer = CliBenchmarkObserver::new(true, Instant::now());
+        assert_eq!(benchmark_elapsed_stamp(observer.started), "[0s]");
+    }
+
+    /// Serializes the tests that set or read the process-wide live line.
+    static LIVE_LINE_TEST: Mutex<()> = Mutex::new(());
+
+    /// Onda R2 on #1745: a comparison flushes the library warnings left by
+    /// the previous profile while the live line runs. They are written with
+    /// the line taken off the terminal, as every other line is, so its next
+    /// redraw cannot erase one; each lands once.
+    #[test]
+    fn benchmark_warnings_are_written_with_the_live_line_suspended_368() {
+        struct Recorder {
+            bytes: Vec<u8>,
+            suspended: Vec<bool>,
+        }
+        impl IoWrite for Recorder {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.suspended
+                    .push(IN_LIVE_SUSPEND.with(|inside| inside.get()));
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let _live = LIVE_LINE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let multi = MultiProgress::with_draw_target(indicatif::ProgressDrawTarget::hidden());
+        let ticker = multi.add(ProgressBar::new_spinner());
+        *LIVE_LINE.lock().unwrap() = Some(Arc::new(BenchmarkLiveLine { multi, ticker }));
+        let mut out = Recorder {
+            bytes: Vec::new(),
+            suspended: Vec::new(),
+        };
+        write_warning_lines(
+            OutputFormat::Text,
+            vec!["parallel download fell back to one stream".into()],
+            &mut out,
+        );
+        *LIVE_LINE.lock().unwrap() = None;
+        assert!(!out.suspended.is_empty() && out.suspended.iter().all(|s| *s));
+        assert_eq!(
+            String::from_utf8(out.bytes).unwrap(),
+            "warning: parallel download fell back to one stream\n"
+        );
+    }
+
+    #[test]
+    fn benchmark_error_redaction_ends_with_the_command_368() {
+        assert!(!redacting_errors());
+        {
+            let _outer = RedactErrorsGuard::new();
+            {
+                // A comparison runs each profile through `cmd_benchmark`,
+                // which holds its own guard inside the comparison's.
+                let _inner = RedactErrorsGuard::new();
+                assert!(redacting_errors());
+            }
+            assert!(redacting_errors());
+        }
+        assert!(!redacting_errors());
+    }
 
     #[test]
     fn s3_sync_boundaries_refuse_both_kinds_of_entry_cap() {

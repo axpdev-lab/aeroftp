@@ -1156,6 +1156,13 @@ pub struct WebDavProvider {
     /// The account MEGAcmd was logged in to when this session connected
     /// (`mega-whoami`): versions are read only while it still is.
     megacmd_account: Option<String>,
+    /// The Nextcloud file id each folder this session made was given, from
+    /// the `OC-FileId` header of its MKCOL answer, by path: the identity
+    /// read for that path later must be this one, so a folder another
+    /// client put there after the MKCOL is never taken for it (CodeRabbit
+    /// on #1745). Empty where the answer named no id: such a folder has no
+    /// identity, since a path lookup cannot tell it from another.
+    created_dir_ids: std::collections::HashMap<String, String>,
 }
 
 /// How long a `Depth: infinity` that sent no headers keeps the next scans on
@@ -1266,6 +1273,22 @@ const WEBDAV_LIST_MAX_SESSIONS: u16 = 8;
 /// provider lock while it waits, so a `Retry-After` of minutes would freeze
 /// the file browser; past this budget the refusal is returned at once.
 const LIST_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Why a folder of known identity is not removed over WebDAV.
+const WEBDAV_FOLDER_DELETE_UNCONDITIONAL: &str = "a WebDAV server takes no precondition on a folder's DELETE, so AeroFTP cannot remove it only while it is still the folder the benchmark made; remove it yourself once you have checked that it holds only the benchmark's files";
+
+/// The `oc:fileid` an `OC-FileId` header names: Nextcloud sends the id padded
+/// to eight digits and followed by the instance id (`00000123oc1a2b3c`), and
+/// `oc:fileid` is the number alone (`123`).
+fn nextcloud_file_id_from_header(value: &str) -> Option<String> {
+    let digits: String = value
+        .trim()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let id: u64 = digits.parse().ok()?;
+    (id > 0).then(|| id.to_string())
+}
 
 /// Live `oc:fileid` lookup. The trashbin PROPFIND asks for the same property
 /// after the delete; this one runs before it, on the file's parent.
@@ -1970,6 +1993,7 @@ impl WebDavProvider {
             profile_url,
             megacmd_serves_account_root: false,
             megacmd_account: None,
+            created_dir_ids: std::collections::HashMap::new(),
         })
     }
 
@@ -4955,6 +4979,13 @@ impl WebDavProvider {
         Ok(found)
     }
 
+    /// The key a folder made by this session is recorded under: the URL of
+    /// its collection, so a relative and an absolute spelling of one folder
+    /// agree.
+    fn created_dir_key(&self, path: &str) -> String {
+        self.build_url(&Self::collection_path(path))
+    }
+
     /// Group the paths by parent and read each parent's file ids once.
     /// A failed listing fails every path in that group. Two rows with the
     /// same name are refused, so the later purge cannot pick one of them.
@@ -6996,6 +7027,11 @@ impl StorageProvider for WebDavProvider {
         self.purge_nextcloud_trash(path, identity).await
     }
 
+    /// A Nextcloud folder has its file id; another WebDAV server's has none.
+    fn records_dir_identities(&self) -> bool {
+        self.is_nextcloud()
+    }
+
     async fn capture_trash_identities(
         &mut self,
         paths: &[String],
@@ -7003,7 +7039,22 @@ impl StorageProvider for WebDavProvider {
         if !self.is_nextcloud() {
             return paths.iter().map(|_| Ok(None)).collect();
         }
-        self.capture_nextcloud_file_ids(paths).await
+        let mut captured = self.capture_nextcloud_file_ids(paths).await;
+        // A folder this session made is the one its MKCOL named: another id
+        // at its path is another folder, and the path holds none of ours.
+        // Where the answer carried no id, a path lookup cannot tell the two
+        // apart, so that folder has no identity either.
+        for (path, identity) in paths.iter().zip(captured.iter_mut()) {
+            if let (Some(made), Ok(Some(found))) = (
+                self.created_dir_ids.get(&self.created_dir_key(path)),
+                &*identity,
+            ) {
+                if made != found {
+                    *identity = Ok(None);
+                }
+            }
+        }
+        captured
     }
 
     async fn cd_up(&mut self) -> Result<(), ProviderError> {
@@ -7381,6 +7432,22 @@ impl StorageProvider for WebDavProvider {
             .send_replaying_digest(|| self.request(webdav_methods::mkcol(), &col))
             .await?;
 
+        let key = self.created_dir_key(path);
+        self.created_dir_ids.remove(&key);
+        // Every answer taken as success below: a folder made without an id
+        // in the answer has none, whatever the success status.
+        let made = matches!(
+            response.status(),
+            StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT
+        );
+        if made && self.is_nextcloud() {
+            let id = response
+                .headers()
+                .get("OC-FileId")
+                .and_then(|value| value.to_str().ok())
+                .and_then(nextcloud_file_id_from_header);
+            self.created_dir_ids.insert(key, id.unwrap_or_default());
+        }
         match response.status() {
             // RFC 4918 §9.3.1: 201 Created on success, 405 Method Not Allowed
             // when the collection already exists. Some servers (notably
@@ -7440,6 +7507,31 @@ impl StorageProvider for WebDavProvider {
         // WebDAV DELETE automatically deletes recursively. Trailing-slash
         // form for the same reason as `rmdir`.
         self.delete(&Self::collection_path(path)).await
+    }
+
+    /// Refused with an identity: a WebDAV DELETE of a collection takes no
+    /// precondition that names it (Sabre, under Nextcloud, compares
+    /// `If-Match` only with a file's ETag, `lib/DAV/Server.php`), so a
+    /// folder another client put at the path after the identity was read
+    /// would be deleted with everything in it (CodeRabbit and Onda on
+    /// #1745). The folder stays and the caller says so. Without an
+    /// identity, the plain removal.
+    async fn rmdir_with_identity(
+        &mut self,
+        path: &str,
+        recursive: bool,
+        identity: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        if identity.is_some() {
+            return Err(ProviderError::NotSupported(
+                WEBDAV_FOLDER_DELETE_UNCONDITIONAL.to_string(),
+            ));
+        }
+        if recursive {
+            self.rmdir_recursive(path).await
+        } else {
+            self.rmdir(path).await
+        }
     }
 
     async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -12468,6 +12560,190 @@ exit 1
             Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(first)),
             Ok(bytes::Bytes::copy_from_slice(rest)),
         ]))
+    }
+
+    /// CodeRabbit on #1745: the benchmark trusts a missing folder identity
+    /// only where the backend records one; the real provider says so for
+    /// Nextcloud however it was recognized, and never for plain WebDAV.
+    #[test]
+    fn nextcloud_alone_records_folder_identities() {
+        use crate::providers::StorageProvider;
+        let base = "https://cloud.example.com";
+        let mut by_preset = test_config(base);
+        by_preset.provider_id = Some("nextcloud".to_string());
+        let mut by_url = test_config(base);
+        by_url.url = format!("{base}/remote.php/dav/files/alice/");
+        let by_root = {
+            let mut p = WebDavProvider::new(test_config(base)).expect("provider");
+            p.server_root = Some("/remote.php/dav/files/alice/".to_string());
+            p
+        };
+        let providers: Vec<(&str, Box<dyn StorageProvider>, bool)> = vec![
+            (
+                "preset",
+                Box::new(WebDavProvider::new(by_preset).expect("provider")),
+                true,
+            ),
+            (
+                "url",
+                Box::new(WebDavProvider::new(by_url).expect("provider")),
+                true,
+            ),
+            ("root", Box::new(by_root), true),
+            (
+                "plain",
+                Box::new(WebDavProvider::new(test_config(base)).expect("provider")),
+                false,
+            ),
+        ];
+        for (case, provider, expected) in providers {
+            assert_eq!(provider.records_dir_identities(), expected, "{case}");
+        }
+    }
+
+    /// CodeRabbit on #1745: a folder this session made is identified by the
+    /// file id its MKCOL answer named. A folder another client put at the
+    /// path after the MKCOL has another id, and the capture finds none of
+    /// ours there; the run's own is found by its id. A MKCOL answer without
+    /// an id (201, 200 or 204) leaves the folder with none.
+    #[tokio::test]
+    async fn a_created_folder_is_identified_by_the_file_id_its_mkcol_returned() {
+        use crate::providers::StorageProvider;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        let listed = Arc::new(AtomicU64::new(77));
+        let at = Arc::clone(&listed);
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let at = Arc::clone(&at);
+                async move {
+                    match req.method().as_str() {
+                        "MKCOL" if req.uri().path().contains("bare") => {
+                            let path = req.uri().path();
+                            if path.contains("bare200") {
+                                axum::http::StatusCode::OK.into_response()
+                            } else if path.contains("bare204") {
+                                axum::http::StatusCode::NO_CONTENT.into_response()
+                            } else {
+                                axum::http::StatusCode::CREATED.into_response()
+                            }
+                        }
+                        "MKCOL" => (
+                            axum::http::StatusCode::CREATED,
+                            [("OC-FileId", "00000077ocsynth1")],
+                        )
+                            .into_response(),
+                        "PROPFIND" => {
+                            let mut parent = req.uri().path().to_string();
+                            if !parent.ends_with('/') {
+                                parent.push('/');
+                            }
+                            let id = at.load(Ordering::SeqCst);
+                            let row = |href: &str, id: u64| {
+                                format!(
+                                    r#"<d:response><d:href>{href}</d:href><d:propstat><d:prop><oc:fileid>{id}</oc:fileid><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#
+                                )
+                            };
+                            let body = format!(
+                                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">{}{}{}{}{}</d:multistatus>"#,
+                                row(&parent, 10),
+                                row(&format!("{parent}run/"), id),
+                                row(&format!("{parent}bare/"), 90),
+                                row(&format!("{parent}bare200/"), 91),
+                                row(&format!("{parent}bare204/"), 92)
+                            );
+                            (axum::http::StatusCode::MULTI_STATUS, body).into_response()
+                        }
+                        _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = nextcloud_provider(&base).await;
+        provider.mkdir("/bench/run").await.expect("mkdir");
+        let paths = ["/bench/run".to_string()];
+        let ours = provider.capture_dir_trash_identities(&paths).await;
+        assert!(
+            matches!(&ours[..], [Ok(Some(id))] if id == "77"),
+            "{ours:?}"
+        );
+        listed.store(78, Ordering::SeqCst);
+        let replaced = provider.capture_dir_trash_identities(&paths).await;
+        assert!(matches!(&replaced[..], [Ok(None)]), "{replaced:?}");
+        // An answer that named no id leaves the folder without one, with any
+        // success status: the id listed at its path could be another
+        // folder's.
+        for folder in ["/bench/bare", "/bench/bare200", "/bench/bare204"] {
+            provider.mkdir(folder).await.expect("mkdir");
+            let bare = provider
+                .capture_dir_trash_identities(&[folder.to_string()])
+                .await;
+            assert!(matches!(&bare[..], [Ok(None)]), "{folder}: {bare:?}");
+        }
+        server.abort();
+    }
+
+    /// Onda on #1745: a WebDAV folder DELETE takes no precondition, so a
+    /// removal bound to an identity is refused before any request; without
+    /// an identity the plain DELETE goes out.
+    #[tokio::test]
+    async fn a_folder_removal_bound_to_an_identity_sends_no_delete() {
+        use crate::providers::StorageProvider;
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&deletes);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    if req.method().as_str() == "DELETE" {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        return axum::http::StatusCode::NO_CONTENT.into_response();
+                    }
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let mut provider = nextcloud_provider(&base).await;
+        for recursive in [true, false] {
+            let refused = provider
+                .rmdir_with_identity("/bench/run", recursive, Some("77"))
+                .await;
+            assert!(
+                matches!(refused, Err(ProviderError::NotSupported(_))),
+                "{recursive}: {refused:?}"
+            );
+        }
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        provider
+            .rmdir_with_identity("/bench/run", true, None)
+            .await
+            .expect("plain removal");
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn an_oc_file_id_header_names_the_numeric_file_id() {
+        assert_eq!(
+            nextcloud_file_id_from_header("00000123oc1a2b3c").as_deref(),
+            Some("123")
+        );
+        assert_eq!(nextcloud_file_id_from_header(" 42 ").as_deref(), Some("42"));
+        assert_eq!(nextcloud_file_id_from_header("oc1a2b"), None);
+        assert_eq!(nextcloud_file_id_from_header("00000000oc"), None);
     }
 
     async fn nextcloud_provider(base: &str) -> WebDavProvider {
