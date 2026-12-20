@@ -326,7 +326,12 @@ impl ScanScope {
         Ok(Self {
             aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder),
             // An invalid configured exclude fails the cycle, as it fails the scan.
-            excludes: crate::sync::compile_excludes(&config.exclude_patterns)?,
+            excludes: crate::sync::compile_excludes(
+                &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                    &config.exclude_patterns,
+                    crate::windows_packaging::is_packaged(),
+                ),
+            )?,
             excluded_folders: config
                 .excluded_folders
                 .iter()
@@ -2810,7 +2815,10 @@ impl CloudService {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
             compare_checksum: has_checksums,
-            exclude_patterns: config.exclude_patterns.clone(),
+            exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                crate::windows_packaging::is_packaged(),
+            ),
             direction: config.sync_direction,
             // The scans read `.aeroignore`; the compare reads the same rule.
             aeroignore: crate::sync_ignore::AeroIgnore::load(&config.local_folder)
@@ -3499,7 +3507,12 @@ impl CloudService {
         // Load .aeroignore from sync root (if present)
         let aeroignore = crate::sync_ignore::AeroIgnore::load(base_path);
         // An invalid configured exclude fails the cycle instead of being dropped.
-        let excludes = crate::sync::compile_excludes(&config.exclude_patterns)?;
+        let excludes = crate::sync::compile_excludes(
+            &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                crate::windows_packaging::is_packaged(),
+            ),
+        )?;
 
         // Recursive scan with a completeness flag: unstattable entries used to
         // be `Err(_) => continue`, which made a baselined file that became
@@ -3679,7 +3692,12 @@ impl CloudService {
         let base_path = &config.remote_folder;
         // Load .aeroignore from local sync root (applies to remote paths too)
         let aeroignore = crate::sync_ignore::AeroIgnore::load(&config.local_folder);
-        let excludes = crate::sync::compile_excludes(&config.exclude_patterns)?;
+        let excludes = crate::sync::compile_excludes(
+            &crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                crate::windows_packaging::is_packaged(),
+            ),
+        )?;
 
         // Stack-based recursive scan with depth tracking
         // (base_path, relative_prefix, depth)

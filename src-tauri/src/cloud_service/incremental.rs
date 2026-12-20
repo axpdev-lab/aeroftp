@@ -1126,7 +1126,10 @@ impl CloudService {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
             compare_checksum: remotes.values().any(|f| f.checksum.is_some()),
-            exclude_patterns: config.exclude_patterns.clone(),
+            exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
+                &config.exclude_patterns,
+                crate::windows_packaging::is_packaged(),
+            ),
             direction: config.sync_direction,
             aeroignore: AeroIgnore::load(&config.local_folder).map(std::sync::Arc::new),
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(

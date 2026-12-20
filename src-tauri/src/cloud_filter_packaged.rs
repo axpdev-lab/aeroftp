@@ -1,0 +1,1867 @@
+//! Packaged Windows Cloud Filter provider support.
+//!
+//! This module registers MSIX sync roots through `StorageProviderSyncRootManager`,
+//! connects them to the Cloud Filter API, and keeps Explorer placeholder state in
+//! sync with the application badge state. Ownership and exact-root checks guard
+//! every unregister and restore operation.
+//!
+//! Data safety is deliberate: user files are only converted to always-full,
+//! pinned placeholders, dehydration is always refused, and the only file removal
+//! is an AeroFTP-owned root `desktop.ini` after its contents are verified.
+
+#![cfg(windows)]
+
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use tracing::{info, warn};
+use windows::core::{Interface, GUID, HRESULT, HSTRING, PCWSTR, PWSTR};
+use windows::Storage::Provider::{
+    StorageProviderHardlinkPolicy, StorageProviderHydrationPolicy,
+    StorageProviderHydrationPolicyModifier, StorageProviderInSyncPolicy,
+    StorageProviderPopulationPolicy, StorageProviderProtectionMode, StorageProviderSyncRootInfo,
+    StorageProviderSyncRootManager,
+};
+use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
+use windows::Storage::{IStorageFolder, StorageFolder};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL, NTSTATUS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+use windows::Win32::Storage::CloudFilters::{
+    CfConnectSyncRoot, CfConvertToPlaceholder, CfDisconnectSyncRoot, CfExecute,
+    CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus, CfRevertPlaceholder, CfSetInSyncState,
+    CfSetPinState, CfUnregisterSyncRoot, CfUpdateSyncProviderStatus, CF_CALLBACK_INFO,
+    CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_NONE,
+    CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY, CF_CONNECT_FLAG_NONE,
+    CF_CONVERT_FLAG_ALWAYS_FULL, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_IN_SYNC_STATE,
+    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAGS,
+    CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0,
+    CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_PIN_STATE,
+    CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED, CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAGS,
+    CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD,
+    CF_SYNC_ROOT_STANDARD_INFO,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FileAttributeTagInfo, GetFileAttributesW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
+
+use crate::cloud_filter_packaged_policy::{
+    build_desktop_ini, classify_packaged_root, convert_hr_disposition, dehydrate_refusal_ntstatus,
+    is_our_desktop_ini, packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
+    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
+    revert_hr_disposition, root_icon_resource, should_skip_tree_entry, startup_recovery_action,
+    ConvertDisposition, PackagedRootOwnership, RevertDisposition, StartupRecoveryAction,
+    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
+    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+};
+use crate::cloud_filter_policy::{
+    classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
+    PROVIDER_ID_U128,
+};
+use crate::sync_badge::SyncBadgeState;
+
+const MAX_SYNC_ROOT_IDENTITY: u32 = 64 * 1024;
+const CLOUD_REPARSE_TAG_FAMILY_MASK: u32 = 0xFFFF_0000;
+
+/// Serializes every query/guard/mutation sequence in this module.
+static PACKAGED_OPS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Connections owned by this process. Registration itself survives disconnects.
+static ACTIVE_CONNECTIONS: LazyLock<Mutex<Vec<ActivePackagedConnection>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+#[derive(Clone)]
+struct ActivePackagedConnection {
+    root_path: PathBuf,
+    sync_root_id: String,
+    connection_key: CF_CONNECTION_KEY,
+    root_identity: Option<DirIdentity>,
+}
+
+#[derive(Clone)]
+struct RegisteredPackagedRoot {
+    id: String,
+    path: PathBuf,
+    context: Vec<u8>,
+}
+
+struct SyncRootStandardInfo {
+    root_file_id: i64,
+    provider_name: String,
+    provider_version: String,
+    identity: Vec<u8>,
+    provider_status: u32,
+}
+
+struct TreeEntry {
+    path: PathBuf,
+    is_dir: bool,
+    is_placeholder: bool,
+}
+
+enum ExistingDesktopIni {
+    Absent,
+    Ours(String),
+    Foreign,
+}
+
+enum DesktopIniDisposition {
+    Written,
+    AlreadyOurs,
+    Foreign,
+}
+
+/// Owns a CreateFileW handle and closes it on every return path.
+struct SafeHandle(HANDLE);
+
+impl Drop for SafeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: this handle came from CreateFileW, passed the validity check,
+            // and is closed exactly once here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Owns the process token handle used for SID discovery.
+struct TokenHandle(HANDLE);
+
+impl Drop for TokenHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: this handle came from OpenProcessToken, passed the validity
+            // check, and is closed exactly once here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Owns the LocalAlloc string returned by ConvertSidToStringSidW.
+struct LocalSidString(PWSTR);
+
+impl Drop for LocalSidString {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: the pointer came from ConvertSidToStringSidW and is freed
+            // exactly once with LocalFree after the UTF-16 copy has been made.
+            unsafe {
+                let _ = LocalFree(HLOCAL(self.0 .0 as *mut core::ffi::c_void));
+            }
+        }
+    }
+}
+
+/// Balances COM initialization only when this guard performed it.
+struct ComApartmentGuard {
+    uninitialize: bool,
+}
+
+impl ComApartmentGuard {
+    fn new() -> Result<Self, String> {
+        // SAFETY: None is a valid null outer unknown and COINIT_MULTITHREADED is
+        // a valid apartment model. The returned HRESULT is checked below.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self { uninitialize: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            // The thread already has an STA. WinRT remains usable and this guard
+            // must not balance an initialization it did not perform.
+            Ok(Self {
+                uninitialize: false,
+            })
+        } else {
+            Err(format!("CoInitializeEx failed: {hr}"))
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: this guard recorded S_OK or S_FALSE from its own
+            // CoInitializeEx call, so exactly one CoUninitialize is balanced here.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn path_hstring(path: &Path) -> Result<HSTRING, String> {
+    let value = path
+        .to_str()
+        .ok_or_else(|| format!("path is not valid UTF-8: {path:?}"))?;
+    if value.contains('\0') {
+        return Err(format!("path contains a null character: {path:?}"));
+    }
+    Ok(HSTRING::from(value))
+}
+
+fn open_existing_handle(
+    path: &Path,
+    desired_access: u32,
+    extra_flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> Result<SafeHandle, String> {
+    let h_path = path_hstring(path)?;
+    // SAFETY: h_path remains alive for the call, all share modes are explicit,
+    // OPEN_EXISTING cannot create or truncate a file, and the returned handle is
+    // immediately moved into SafeHandle. BACKUP_SEMANTICS permits directories.
+    let handle = unsafe {
+        CreateFileW(
+            &h_path,
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | extra_flags,
+            None,
+        )
+        .map_err(|e| format!("CreateFileW failed for {path:?}: {e}"))?
+    };
+    Ok(SafeHandle(handle))
+}
+
+fn path_dir_identity(path: &Path) -> Result<DirIdentity, String> {
+    let handle = open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle.0 is a live no-follow handle and info is a writable,
+    // properly aligned BY_HANDLE_FILE_INFORMATION out-parameter.
+    unsafe {
+        GetFileInformationByHandle(handle.0, &mut info)
+            .map_err(|e| format!("GetFileInformationByHandle failed for {path:?}: {e}"))?;
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        ((info.nFileIndexHigh as i64) << 32) | info.nFileIndexLow as i64,
+    ))
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (path_dir_identity(left), path_dir_identity(right)) {
+        (Ok(left_id), Ok(right_id)) => left_id == right_id,
+        _ => false,
+    }
+}
+
+fn file_attributes(path: &Path) -> Result<u32, String> {
+    let h_path = path_hstring(path)?;
+    // SAFETY: h_path is a live NUL-terminated path for the duration of the call.
+    let attributes = unsafe { GetFileAttributesW(&h_path) };
+    if attributes == INVALID_FILE_ATTRIBUTES {
+        return Err(format!(
+            "GetFileAttributesW failed for {path:?}: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(attributes)
+}
+
+fn set_file_attributes(path: &Path, attributes: u32) -> Result<(), String> {
+    let h_path = path_hstring(path)?;
+    // SAFETY: h_path remains alive for the call and attributes is a plain flags
+    // value derived from the existing attributes with only the requested bits changed.
+    unsafe {
+        SetFileAttributesW(&h_path, FILE_FLAGS_AND_ATTRIBUTES(attributes))
+            .map_err(|e| format!("SetFileAttributesW failed for {path:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn current_user_sid() -> Result<String, String> {
+    // SAFETY: raw is a live out-parameter and GetCurrentProcess returns the
+    // current process pseudo-handle, which is valid for OpenProcessToken.
+    let token = unsafe {
+        let mut raw = HANDLE(core::ptr::null_mut());
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw)
+            .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+        TokenHandle(raw)
+    };
+
+    let mut needed: u32 = 0;
+    // SAFETY: the first GetTokenInformation call only sizes the buffer. None and
+    // zero are the documented sizing inputs, and needed is a live out-parameter.
+    unsafe {
+        let _ = GetTokenInformation(token.0, TokenUser, None, 0, &mut needed);
+    }
+    if (needed as usize) < core::mem::size_of::<TOKEN_USER>() {
+        return Err(format!(
+            "GetTokenInformation reported an implausible TOKEN_USER size ({needed})"
+        ));
+    }
+
+    let words = (needed as usize).div_ceil(core::mem::size_of::<u64>());
+    let mut buffer = vec![0u64; words];
+    // SAFETY: buffer is 8-byte aligned, writable for needed bytes, and large
+    // enough for TOKEN_USER plus its SID. needed remains a live out-parameter.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut core::ffi::c_void),
+            needed,
+            &mut needed,
+        )
+        .map_err(|e| format!("GetTokenInformation(TokenUser) failed: {e}"))?;
+    }
+
+    // SAFETY: buffer has alignment at least that of TOKEN_USER and was filled by
+    // GetTokenInformation(TokenUser). The SID pointer remains owned by buffer.
+    let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+    if user.User.Sid.is_invalid() {
+        return Err("GetTokenInformation returned a null user SID".to_string());
+    }
+
+    let mut wide = PWSTR::null();
+    // SAFETY: user.User.Sid is a valid SID owned by buffer and wide is a live
+    // out-parameter. The returned string is immediately wrapped for LocalFree.
+    unsafe {
+        ConvertSidToStringSidW(user.User.Sid, &mut wide)
+            .map_err(|e| format!("ConvertSidToStringSidW failed: {e}"))?;
+    }
+    let wide = LocalSidString(wide);
+    if wide.0.is_null() {
+        return Err("ConvertSidToStringSidW returned a null string".to_string());
+    }
+    // SAFETY: wide.0 is a NUL-terminated UTF-16 string allocated by
+    // ConvertSidToStringSidW and remains alive until after this copy completes.
+    unsafe { wide.0.to_string() }.map_err(|e| format!("invalid UTF-16 user SID: {e}"))
+}
+
+fn buffer_from_bytes(bytes: &[u8]) -> Result<IBuffer, String> {
+    let writer = DataWriter::new().map_err(|e| format!("DataWriter::new failed: {e}"))?;
+    writer
+        .WriteBytes(bytes)
+        .map_err(|e| format!("DataWriter::WriteBytes failed: {e}"))?;
+    writer
+        .DetachBuffer()
+        .map_err(|e| format!("DataWriter::DetachBuffer failed: {e}"))
+}
+
+fn bytes_from_buffer(buffer: &IBuffer) -> Result<Vec<u8>, String> {
+    let len = buffer
+        .Length()
+        .map_err(|e| format!("IBuffer::Length failed: {e}"))? as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let reader = DataReader::FromBuffer(buffer)
+        .map_err(|e| format!("DataReader::FromBuffer failed: {e}"))?;
+    let mut bytes = vec![0u8; len];
+    reader
+        .ReadBytes(&mut bytes)
+        .map_err(|e| format!("DataReader::ReadBytes failed: {e}"))?;
+    Ok(bytes)
+}
+
+/// Enumerates WinRT registrations. The caller must hold a ComApartmentGuard.
+fn registered_packaged_roots() -> Result<Vec<RegisteredPackagedRoot>, String> {
+    let roots = StorageProviderSyncRootManager::GetCurrentSyncRoots()
+        .map_err(|e| format!("GetCurrentSyncRoots failed: {e}"))?;
+    let count = roots
+        .Size()
+        .map_err(|e| format!("GetCurrentSyncRoots Size failed: {e}"))?;
+    let mut result = Vec::new();
+    for index in 0..count {
+        let root = roots
+            .GetAt(index)
+            .map_err(|e| format!("GetCurrentSyncRoots GetAt({index}) failed: {e}"))?;
+        let id = match root.Id() {
+            Ok(id) => id.to_string(),
+            Err(e) => {
+                warn!("Skipping sync root with unreadable id at index {index}: {e}");
+                continue;
+            }
+        };
+        let path = match root.Path().and_then(|folder| folder.Path()) {
+            Ok(path) => PathBuf::from(path.to_string()),
+            Err(e) => {
+                warn!("Skipping sync root {id:?} with unreadable path: {e}");
+                continue;
+            }
+        };
+        // A foreign provider is allowed to have no context. Empty context must
+        // never abort iteration or become evidence of ownership.
+        let context = match root.Context() {
+            Ok(buffer) => match bytes_from_buffer(&buffer) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    warn!("Treating unreadable context for sync root {id:?} as empty: {e}");
+                    Vec::new()
+                }
+            },
+            Err(_) => Vec::new(),
+        };
+        result.push(RegisteredPackagedRoot { id, path, context });
+    }
+    Ok(result)
+}
+
+fn wide_to_string(wide: &[u16]) -> String {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..len])
+}
+
+/// Queries the root containing path, which can be an ancestor root.
+fn query_sync_root_by_path(path: &Path) -> Result<Option<SyncRootStandardInfo>, String> {
+    let h_path = path_hstring(path)?;
+    let header = core::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>();
+    let capacity = header + MAX_SYNC_ROOT_IDENTITY as usize;
+    // u64 storage supplies the alignment required by CF_SYNC_ROOT_STANDARD_INFO.
+    let mut buffer = vec![0u64; capacity.div_ceil(core::mem::size_of::<u64>())];
+    let mut returned: u32 = 0;
+
+    // SAFETY: buffer is writable for capacity bytes and aligned for the standard
+    // info header. returned is a live out-parameter and h_path outlives the call.
+    let query = unsafe {
+        CfGetSyncRootInfoByPath(
+            &h_path,
+            CF_SYNC_ROOT_INFO_STANDARD,
+            buffer.as_mut_ptr() as *mut core::ffi::c_void,
+            capacity as u32,
+            Some(&mut returned),
+        )
+    };
+    if let Err(e) = query {
+        if e.code() == HRESULT::from_win32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT.0) {
+            return Ok(None);
+        }
+        return Err(format!("CfGetSyncRootInfoByPath failed for {path:?}: {e}"));
+    }
+
+    // SAFETY: buffer contains capacity initialized bytes. Only the prefix reported
+    // by the API is parsed, and parse_sync_root_identity validates all bounds.
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            buffer.as_ptr() as *const u8,
+            buffer.len() * core::mem::size_of::<u64>(),
+        )
+    };
+    let len_offset = core::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentityLength);
+    let identity_offset = core::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+    let identity = parse_sync_root_identity(
+        bytes,
+        returned,
+        len_offset,
+        identity_offset,
+        MAX_SYNC_ROOT_IDENTITY,
+    )?;
+
+    // SAFETY: buffer is u64-aligned and large enough for the complete header.
+    // parse_sync_root_identity accepted the returned header and identity bounds.
+    let standard = unsafe { &*(buffer.as_ptr() as *const CF_SYNC_ROOT_STANDARD_INFO) };
+    Ok(Some(SyncRootStandardInfo {
+        root_file_id: standard.SyncRootFileId,
+        provider_name: wide_to_string(&standard.ProviderName),
+        provider_version: wide_to_string(&standard.ProviderVersion),
+        identity,
+        provider_status: standard.ProviderStatus.0,
+    }))
+}
+
+fn exact_root(path: &Path, info: &SyncRootStandardInfo) -> Result<bool, String> {
+    let own_identity = path_dir_identity(path)?;
+    Ok(path_is_the_root_itself(info.root_file_id, own_identity.1))
+}
+
+/// Verifies both WinRT ownership and the standard-info identity at the exact root.
+fn verify_registered_root(root: &RegisteredPackagedRoot, user_sid: &str) -> Result<bool, String> {
+    if !matches!(
+        classify_packaged_root(Some(&root.id), &root.context, Some(user_sid)),
+        PackagedRootOwnership::Ours
+    ) {
+        return Ok(false);
+    }
+    let Some(info) = query_sync_root_by_path(&root.path)? else {
+        return Ok(false);
+    };
+    if !exact_root(&root.path, &info)? {
+        return Ok(false);
+    }
+    if info.identity != root.context {
+        return Ok(false);
+    }
+    Ok(matches!(
+        classify_packaged_root(Some(&root.id), &info.identity, Some(user_sid)),
+        PackagedRootOwnership::Ours
+    ))
+}
+
+/// Refuses every dehydration request. This static table never frees callback
+/// state while a connection is active.
+unsafe extern "system" fn on_notify_dehydrate(
+    callback_info: *const CF_CALLBACK_INFO,
+    _callback_parameters: *const CF_CALLBACK_PARAMETERS,
+) {
+    if callback_info.is_null() {
+        return;
+    }
+    // SAFETY: callback_info is supplied by cldapi for the duration of this callback.
+    let info = unsafe { &*callback_info };
+    let op_info = CF_OPERATION_INFO {
+        StructSize: core::mem::size_of::<CF_OPERATION_INFO>() as u32,
+        Type: CF_OPERATION_TYPE_ACK_DEHYDRATE,
+        ConnectionKey: info.ConnectionKey,
+        TransferKey: info.TransferKey,
+        CorrelationVector: info.CorrelationVector,
+        SyncStatus: core::ptr::null(),
+        RequestKey: info.RequestKey,
+    };
+    let mut op_params = CF_OPERATION_PARAMETERS {
+        ParamSize: core::mem::size_of::<CF_OPERATION_PARAMETERS>() as u32,
+        Anonymous: CF_OPERATION_PARAMETERS_0 {
+            AckDehydrate: CF_OPERATION_PARAMETERS_0_1 {
+                Flags: CF_OPERATION_ACK_DEHYDRATE_FLAGS(0),
+                CompletionStatus: NTSTATUS(dehydrate_refusal_ntstatus()),
+                FileIdentity: info.FileIdentity,
+                FileIdentityLength: info.FileIdentityLength,
+            },
+        },
+    };
+    // SAFETY: op_info and op_params are initialized stack values for
+    // CF_OPERATION_TYPE_ACK_DEHYDRATE. Identity pointers remain owned by cldapi
+    // for this callback and are used only for the duration of CfExecute.
+    let _ = unsafe { CfExecute(&op_info, &mut op_params) };
+}
+
+static CALLBACK_TABLE: [CF_CALLBACK_REGISTRATION; 2] = [
+    CF_CALLBACK_REGISTRATION {
+        Type: CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE,
+        Callback: Some(on_notify_dehydrate),
+    },
+    CF_CALLBACK_REGISTRATION {
+        Type: CF_CALLBACK_TYPE_NONE,
+        Callback: None,
+    },
+];
+
+fn connect_root(path: &Path) -> Result<CF_CONNECTION_KEY, String> {
+    let h_path = path_hstring(path)?;
+    // SAFETY: h_path and the static callback table outlive the call. The table's
+    // terminator is valid and no callback context pointer is supplied.
+    unsafe {
+        CfConnectSyncRoot(&h_path, CALLBACK_TABLE.as_ptr(), None, CF_CONNECT_FLAG_NONE)
+            .map_err(|e| format!("CfConnectSyncRoot failed for {path:?}: {e}"))
+    }
+}
+
+fn disconnect_key(key: CF_CONNECTION_KEY, path: &Path) -> Result<(), String> {
+    // SAFETY: key is a connection key returned by CfConnectSyncRoot and is
+    // disconnected at most once by the serialized connection-state transitions.
+    unsafe {
+        CfDisconnectSyncRoot(key)
+            .map_err(|e| format!("CfDisconnectSyncRoot failed for {path:?}: {e}"))
+    }
+}
+
+fn query_provider_status(key: CF_CONNECTION_KEY) -> Result<u32, String> {
+    // SAFETY: key is a live connection key owned by ACTIVE_CONNECTIONS or a
+    // temporary clear-status connection in this module.
+    unsafe {
+        CfQuerySyncProviderStatus(key)
+            .map(|status| status.0)
+            .map_err(|e| format!("CfQuerySyncProviderStatus failed: {e}"))
+    }
+}
+
+fn update_provider_status(key: CF_CONNECTION_KEY, status: u32) -> Result<(), String> {
+    // SAFETY: key is live and status is a plain CF_SYNC_PROVIDER_STATUS value.
+    unsafe {
+        CfUpdateSyncProviderStatus(key, CF_SYNC_PROVIDER_STATUS(status))
+            .map_err(|e| format!("CfUpdateSyncProviderStatus failed: {e}"))
+    }
+}
+
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    tag & CLOUD_REPARSE_TAG_FAMILY_MASK == IO_REPARSE_TAG_CLOUD & CLOUD_REPARSE_TAG_FAMILY_MASK
+}
+
+fn reparse_tag(path: &Path) -> Result<u32, String> {
+    let handle = open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: handle.0 is open with FILE_FLAG_OPEN_REPARSE_POINT, so this query
+    // cannot follow a link. info is writable and its exact size is supplied.
+    unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileAttributeTagInfo,
+            &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut core::ffi::c_void,
+            core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+        .map_err(|e| format!("GetFileInformationByHandleEx failed for {path:?}: {e}"))?;
+    }
+    Ok(info.ReparseTag)
+}
+
+/// Classifies one entry without following it. Cloud placeholders are accepted
+/// only when their containing root file id is the root being processed.
+fn classify_tree_entry(path: &Path, root_file_id: i64) -> Result<Option<TreeEntry>, String> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("symlink_metadata failed for {path:?}: {e}"))?;
+    let file_name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let attributes = file_attributes(path)?;
+    let is_reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+    let mut is_symlink_or_foreign = metadata.file_type().is_symlink();
+    let mut is_placeholder = false;
+
+    if is_reparse {
+        let tag = reparse_tag(path)?;
+        if is_cloud_reparse_tag(tag) {
+            match query_sync_root_by_path(path)? {
+                Some(info) if path_is_the_root_itself(info.root_file_id, root_file_id) => {
+                    is_placeholder = true;
+                }
+                _ => is_symlink_or_foreign = true,
+            }
+        } else {
+            is_symlink_or_foreign = true;
+        }
+    }
+
+    if should_skip_tree_entry(&file_name, is_symlink_or_foreign) {
+        return Ok(None);
+    }
+
+    Ok(Some(TreeEntry {
+        path: path.to_path_buf(),
+        is_dir: metadata.is_dir(),
+        is_placeholder,
+    }))
+}
+
+/// Collects descendants before any conversion so a scan failure cannot leave a
+/// partially planned walk. Reparse classification never follows its target.
+fn collect_tree_entries(root: &Path, root_file_id: i64) -> Result<Vec<TreeEntry>, String> {
+    let mut entries = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let read_dir = std::fs::read_dir(&directory)
+            .map_err(|e| format!("read_dir failed for {directory:?}: {e}"))?;
+        for item in read_dir {
+            let item = item.map_err(|e| format!("read_dir entry failed for {directory:?}: {e}"))?;
+            let path = item.path();
+            if let Some(entry) = classify_tree_entry(&path, root_file_id)? {
+                if entry.is_dir {
+                    pending.push(entry.path.clone());
+                }
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
+}
+
+fn relative_identity_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn convert_to_placeholder(
+    root: &Path,
+    path: &Path,
+    is_dir: bool,
+) -> Result<ConvertDisposition, String> {
+    let identity = placeholder_identity_bytes(&relative_identity_path(root, path));
+    let identity_len = u32::try_from(identity.len())
+        .map_err(|_| format!("placeholder identity is too long for {path:?}"))?;
+    let handle = open_existing_handle(
+        path,
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let flags = if is_dir {
+        CF_CONVERT_FLAG_MARK_IN_SYNC
+    } else {
+        CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAG_ALWAYS_FULL
+    };
+    let mut usn: i64 = 0;
+    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle with read/write
+    // access. identity is live for the call, usn is writable, and no overlapped
+    // operation or delete-on-close behavior is requested.
+    let result = unsafe {
+        CfConvertToPlaceholder(
+            handle.0,
+            Some(identity.as_ptr() as *const core::ffi::c_void),
+            identity_len,
+            flags,
+            Some(&mut usn),
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(ConvertDisposition::Converted),
+        Err(e) => match convert_hr_disposition(e.code().0) {
+            ConvertDisposition::AlreadyPlaceholder => Ok(ConvertDisposition::AlreadyPlaceholder),
+            ConvertDisposition::Converted => Ok(ConvertDisposition::Converted),
+            ConvertDisposition::Failed => {
+                Err(format!("CfConvertToPlaceholder failed for {path:?}: {e}"))
+            }
+        },
+    }
+}
+
+fn set_in_sync_state(path: &Path, state: CF_IN_SYNC_STATE) -> Result<(), String> {
+    let handle = open_existing_handle(path, FILE_WRITE_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT)?;
+    // SAFETY: handle.0 is a live no-follow handle opened for FILE_WRITE_ATTRIBUTES.
+    // The flags and optional USN pointer follow the synchronous CfSetInSyncState contract.
+    unsafe {
+        CfSetInSyncState(handle.0, state, CF_SET_IN_SYNC_FLAGS(0), None)
+            .map_err(|e| format!("CfSetInSyncState failed for {path:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn set_pin_state(path: &Path, state: CF_PIN_STATE, flags: CF_SET_PIN_FLAGS) -> Result<(), String> {
+    let handle = open_existing_handle(
+        path,
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    // SAFETY: handle.0 is a live no-follow handle with read/write access. The
+    // synchronous call receives no overlapped pointer and the handle closes on drop.
+    unsafe {
+        CfSetPinState(handle.0, state, flags, None)
+            .map_err(|e| format!("CfSetPinState failed for {path:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn revert_placeholder(path: &Path) -> Result<RevertDisposition, String> {
+    let handle = open_existing_handle(
+        path,
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle with read/write
+    // access. CfRevertPlaceholder does not receive a delete or truncate disposition.
+    let result = unsafe { CfRevertPlaceholder(handle.0, CF_REVERT_FLAG_NONE, None) };
+    match result {
+        Ok(()) => Ok(RevertDisposition::Reverted),
+        Err(e) => match revert_hr_disposition(e.code().0) {
+            RevertDisposition::AlreadyPlain => Ok(RevertDisposition::AlreadyPlain),
+            RevertDisposition::Reverted => Ok(RevertDisposition::Reverted),
+            RevertDisposition::Failed => {
+                Err(format!("CfRevertPlaceholder failed for {path:?}: {e}"))
+            }
+        },
+    }
+}
+
+fn convert_and_mark_tree(root: &Path, entries: &mut [TreeEntry]) -> Result<(), String> {
+    entries.sort_by_key(|entry| entry.path.components().count());
+    let mut errors = Vec::new();
+    for entry in entries {
+        if let Err(e) = convert_to_placeholder(root, &entry.path, entry.is_dir) {
+            errors.push(e);
+            continue;
+        }
+        if let Err(e) = set_in_sync_state(&entry.path, CF_IN_SYNC_STATE_IN_SYNC) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn classify_existing_desktop_ini(path: &Path) -> Result<ExistingDesktopIni, String> {
+    use std::os::windows::io::AsRawHandle;
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingDesktopIni::Absent)
+        }
+        Err(e) => return Err(format!("failed to open {path:?}: {e}")),
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file.as_raw_handle() is a live no-follow handle owned by `file`
+    // and `info` is a writable out-parameter.
+    unsafe {
+        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)
+            .map_err(|e| format!("GetFileInformationByHandle failed for {path:?}: {e}"))?;
+    }
+    let attrs = info.dwFileAttributes;
+    if attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Ok(ExistingDesktopIni::Foreign);
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
+    if is_our_desktop_ini(&content) {
+        Ok(ExistingDesktopIni::Ours(content))
+    } else {
+        Ok(ExistingDesktopIni::Foreign)
+    }
+}
+
+/// Rewrites only a file whose contents are verified through the same open handle.
+/// OPEN_REPARSE_POINT prevents a link swap from redirecting the write.
+fn rewrite_our_desktop_ini(path: &Path, desired: &str) -> Result<DesktopIniDisposition, String> {
+    // Clear HIDDEN | SYSTEM | READONLY only after confirming the existing file
+    // is our desktop.ini, because Windows refuses write opens on HIDDEN+SYSTEM
+    // or READONLY files without matching attributes.
+    if matches!(
+        classify_existing_desktop_ini(path)?,
+        ExistingDesktopIni::Foreign
+    ) {
+        return Ok(DesktopIniDisposition::Foreign);
+    }
+    if let Ok(attrs) = file_attributes(path) {
+        let writable = attrs
+            & !(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_READONLY.0);
+        if writable != attrs {
+            set_file_attributes(path, writable)?;
+        }
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let mut file = options
+        .open(path)
+        .map_err(|e| format!("failed to open {path:?}: {e}"))?;
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
+    if !is_our_desktop_ini(&content) {
+        return Ok(DesktopIniDisposition::Foreign);
+    }
+    if content == desired {
+        return Ok(DesktopIniDisposition::AlreadyOurs);
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to seek {path:?}: {e}"))?;
+    // SAFETY: this truncates only the already verified AeroFTP desktop.ini through
+    // the same handle used for verification, never an unverified user file.
+    file.set_len(0)
+        .map_err(|e| format!("failed to resize our desktop.ini {path:?}: {e}"))?;
+    file.write_all(desired.as_bytes())
+        .map_err(|e| format!("failed to write our desktop.ini {path:?}: {e}"))?;
+    Ok(DesktopIniDisposition::Written)
+}
+
+fn ensure_desktop_ini(root: &Path, icon_resource: &str) -> Result<DesktopIniDisposition, String> {
+    let path = root.join("desktop.ini");
+    let desired = build_desktop_ini(icon_resource)?;
+    match classify_existing_desktop_ini(&path)? {
+        ExistingDesktopIni::Absent => {
+            let mut options = OpenOptions::new();
+            options
+                .write(true)
+                .create_new(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+            match options.open(&path) {
+                Ok(mut file) => {
+                    file.write_all(desired.as_bytes())
+                        .map_err(|e| format!("failed to write {path:?}: {e}"))?;
+                    Ok(DesktopIniDisposition::Written)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A creator won the race. Reopen without create/truncate and
+                    // verify the contents through that handle before any write.
+                    rewrite_our_desktop_ini(&path, &desired)
+                }
+                Err(e) => Err(format!("failed to create {path:?}: {e}")),
+            }
+        }
+        ExistingDesktopIni::Ours(_) => rewrite_our_desktop_ini(&path, &desired),
+        ExistingDesktopIni::Foreign => Ok(DesktopIniDisposition::Foreign),
+    }
+}
+
+fn ensure_root_attributes(root: &Path, icon_resource: &str) -> Result<(), String> {
+    let desktop_ini = root.join("desktop.ini");
+    let disposition = ensure_desktop_ini(root, icon_resource)?;
+    if !matches!(disposition, DesktopIniDisposition::Foreign) {
+        let attributes = file_attributes(&desktop_ini)?;
+        set_file_attributes(
+            &desktop_ini,
+            attributes | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
+        )?;
+        let root_attrs = file_attributes(root)?;
+        set_file_attributes(root, root_attrs | FILE_ATTRIBUTE_READONLY.0)?;
+    } else {
+        warn!(
+            "Leaving foreign desktop.ini and root folder attributes untouched at {desktop_ini:?}"
+        );
+    }
+    Ok(())
+}
+
+enum DesktopIniRemoval {
+    RemovedOurs,
+    Absent,
+    LeftForeign,
+}
+
+/// Removes only root\desktop.ini whose contents have just been verified as ours.
+fn remove_our_desktop_ini(root: &Path) -> Result<DesktopIniRemoval, String> {
+    let path = root.join("desktop.ini");
+    match classify_existing_desktop_ini(&path)? {
+        ExistingDesktopIni::Absent => Ok(DesktopIniRemoval::Absent),
+        ExistingDesktopIni::Foreign => Ok(DesktopIniRemoval::LeftForeign),
+        ExistingDesktopIni::Ours(content) => {
+            if is_our_desktop_ini(&content) {
+                // Clear HIDDEN | SYSTEM | READONLY so remove_file succeeds on Windows.
+                if let Ok(attrs) = file_attributes(&path) {
+                    let cleared = attrs
+                        & !(FILE_ATTRIBUTE_HIDDEN.0
+                            | FILE_ATTRIBUTE_SYSTEM.0
+                            | FILE_ATTRIBUTE_READONLY.0);
+                    if cleared != attrs {
+                        set_file_attributes(&path, cleared)?;
+                    }
+                }
+                // This is the only remove_file call in the module. The path is exactly
+                // <root>\desktop.ini and the content check above is mandatory.
+                std::fs::remove_file(&path)
+                    .map_err(|e| format!("failed to remove our desktop.ini {path:?}: {e}"))?;
+                Ok(DesktopIniRemoval::RemovedOurs)
+            } else {
+                Ok(DesktopIniRemoval::LeftForeign)
+            }
+        }
+    }
+}
+
+fn clear_root_readonly(root: &Path) -> Result<(), String> {
+    let attributes = file_attributes(root)?;
+    set_file_attributes(root, attributes & !FILE_ATTRIBUTE_READONLY.0)
+}
+
+fn notify_explorer(path: &Path) {
+    let Ok(h_path) = path_hstring(path) else {
+        return;
+    };
+    let pointer = PCWSTR(h_path.as_wide().as_ptr());
+    // SAFETY: pointer references h_path's live NUL-terminated UTF-16 buffer and
+    // remains valid for SHChangeNotify. SHCNF_PATHW declares the pointer type.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(pointer.0 as *const core::ffi::c_void),
+            None,
+        );
+    }
+}
+
+fn notify_explorer_item_and_parents(path: &Path, root: &Path) {
+    let mut current = Some(path);
+    while let Some(item) = current {
+        notify_explorer(item);
+        if item == root || !item.starts_with(root) {
+            break;
+        }
+        let parent = item.parent();
+        if parent == Some(item) {
+            break;
+        }
+        current = parent;
+    }
+}
+
+fn notify_root_and_children(root: &Path) {
+    notify_explorer(root);
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            notify_explorer(&entry.path());
+        }
+    }
+}
+
+fn active_connection_for_root(path: &Path, sync_root_id: &str) -> Option<ActivePackagedConnection> {
+    let connections = ACTIVE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    connections
+        .iter()
+        .find(|connection| connection.root_path == path || connection.sync_root_id == sync_root_id)
+        .cloned()
+}
+
+fn active_connection_for_path(path: &Path) -> Option<ActivePackagedConnection> {
+    let connections = {
+        let guard = ACTIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.clone()
+    };
+    if connections.is_empty() {
+        return None;
+    }
+    // Fast path: exact prefix match (no filesystem calls).
+    if let Some(matched) = connections
+        .iter()
+        .filter(|connection| {
+            connection.root_path == path || path.starts_with(&connection.root_path)
+        })
+        .max_by_key(|connection| connection.root_path.components().count())
+    {
+        return Some(matched.clone());
+    }
+    // Fallback for case-insensitive Windows paths (e.g. c:\aerocloud vs C:\AeroCloud):
+    // match any ancestor's resolved directory identity against tracked root identities.
+    let ancestor_ids: Vec<DirIdentity> = path
+        .ancestors()
+        .filter_map(|ancestor| path_dir_identity(ancestor).ok())
+        .collect();
+    connections
+        .into_iter()
+        .filter(|connection| {
+            connection
+                .root_identity
+                .is_some_and(|root_id| ancestor_ids.contains(&root_id))
+        })
+        .max_by_key(|connection| connection.root_path.components().count())
+}
+
+fn disconnect_tracked_root(path: &Path, sync_root_id: Option<&str>) -> Result<(), String> {
+    let removed = {
+        let mut connections = ACTIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < connections.len() {
+            let matches = connections[index].root_path == path
+                || sync_root_id == Some(connections[index].sync_root_id.as_str());
+            if matches {
+                removed.push(connections.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        removed
+    };
+    let mut errors = Vec::new();
+    for connection in removed {
+        if let Err(e) = disconnect_key(connection.connection_key, &connection.root_path) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn replace_connection(
+    connection: ActivePackagedConnection,
+) -> Result<ActivePackagedConnection, String> {
+    if let Err(e) = disconnect_key(connection.connection_key, &connection.root_path) {
+        warn!("Failed to disconnect stale packaged connection: {e}");
+    }
+    let key = connect_root(&connection.root_path)?;
+    let replacement = ActivePackagedConnection {
+        root_path: connection.root_path.clone(),
+        sync_root_id: connection.sync_root_id.clone(),
+        connection_key: key,
+        root_identity: connection.root_identity,
+    };
+    let mut connections = ACTIVE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    connections.retain(|candidate| {
+        candidate.root_path != replacement.root_path
+            && candidate.sync_root_id != replacement.sync_root_id
+    });
+    connections.push(replacement.clone());
+    Ok(replacement)
+}
+
+fn ensure_connection_healthy(
+    connection: ActivePackagedConnection,
+) -> Result<ActivePackagedConnection, String> {
+    match query_provider_status(connection.connection_key) {
+        Ok(status)
+            if status != PROVIDER_STATUS_DISCONNECTED && status != PROVIDER_STATUS_TERMINATED =>
+        {
+            Ok(connection)
+        }
+        Ok(status) => {
+            warn!(
+                "Packaged provider at {:?} is not healthy (status 0x{status:08X}); reconnecting",
+                connection.root_path
+            );
+            replace_connection(connection)
+        }
+        Err(e) => {
+            warn!(
+                "Packaged provider status query failed at {:?} ({e}); reconnecting",
+                connection.root_path
+            );
+            replace_connection(connection)
+        }
+    }
+}
+
+fn connect_and_track(
+    path: &Path,
+    sync_root_id: &str,
+    root_identity: DirIdentity,
+) -> Result<(), String> {
+    if let Some(existing) = active_connection_for_root(path, sync_root_id) {
+        match query_provider_status(existing.connection_key) {
+            Ok(status)
+                if status != PROVIDER_STATUS_DISCONNECTED
+                    && status != PROVIDER_STATUS_TERMINATED =>
+            {
+                return Ok(());
+            }
+            Ok(status) => {
+                warn!("Reconnecting packaged provider at {path:?} after status 0x{status:08X}");
+                replace_connection(existing)?;
+                return Ok(());
+            }
+            Err(e) => {
+                warn!("Reconnecting packaged provider at {path:?} after status query error ({e})");
+                replace_connection(existing)?;
+                return Ok(());
+            }
+        }
+    }
+
+    // A different tracked id at this exact path must not retain a stale key.
+    disconnect_tracked_root(path, None)?;
+    let key = connect_root(path)?;
+    ACTIVE_CONNECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(ActivePackagedConnection {
+            root_path: path.to_path_buf(),
+            sync_root_id: sync_root_id.to_string(),
+            connection_key: key,
+            root_identity: Some(root_identity),
+        });
+    Ok(())
+}
+
+fn unregister_legacy_root(path: &Path) -> Result<(), String> {
+    disconnect_tracked_root(path, None)?;
+    let h_path = path_hstring(path)?;
+    // SAFETY: h_path is live and this is called only after legacy ownership and
+    // exact-root verification. No file contents are removed by this API call.
+    unsafe {
+        CfUnregisterSyncRoot(&h_path)
+            .map_err(|e| format!("CfUnregisterSyncRoot failed for {path:?}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Handles existing registrations before a new WinRT Register call.
+/// The caller holds PACKAGED_OPS_LOCK and a ComApartmentGuard.
+fn prepare_registration(
+    path: &Path,
+    sync_root_id: &str,
+    user_sid: &str,
+    root_identity: DirIdentity,
+) -> Result<(), String> {
+    let existing = query_sync_root_by_path(path)?;
+    let registrations = registered_packaged_roots()?;
+    let target_registrations: Vec<RegisteredPackagedRoot> = registrations
+        .iter()
+        .filter(|root| paths_match(&root.path, path))
+        .cloned()
+        .collect();
+
+    if let Some(info) = &existing {
+        if !path_is_the_root_itself(info.root_file_id, root_identity.1) {
+            return Err(format!(
+                "path lookup for {path:?} returned an ancestor root: not registering"
+            ));
+        }
+
+        let mut owned = matches!(
+            classify_packaged_root(None, &info.identity, Some(user_sid)),
+            PackagedRootOwnership::Ours
+        ) || matches!(
+            classify_root(
+                Some(&info.provider_name),
+                Some(&info.provider_version),
+                &info.identity,
+            ),
+            RootOwnership::Ours
+        );
+        if !owned {
+            for root in &target_registrations {
+                if verify_registered_root(root, user_sid)? {
+                    owned = true;
+                    break;
+                }
+            }
+        }
+        if !owned {
+            return Err(format!(
+                "sync root at {path:?} is foreign or ambiguous: not registering over it"
+            ));
+        }
+        if provider_status_indicates_crash(info.provider_status) {
+            warn!(
+                "Recovering packaged root {path:?} from prior provider status 0x{:08X}",
+                info.provider_status
+            );
+        }
+
+        if info.identity == PACKAGED_SYNC_ROOT_CONTEXT {
+            if target_registrations.is_empty() {
+                return Err(format!(
+                    "packaged root at {path:?} has no verifiable WinRT registration"
+                ));
+            }
+            for root in &target_registrations {
+                if !verify_registered_root(root, user_sid)? {
+                    return Err(format!(
+                        "packaged registration {:?} at {path:?} failed ownership or exact-root verification",
+                        root.id
+                    ));
+                }
+                if root.id != sync_root_id {
+                    restore_and_unregister_packaged_root_inner(&root.path, &root.id)?;
+                }
+            }
+        } else {
+            if !target_registrations.is_empty() {
+                return Err(format!(
+                    "registration context at {path:?} is inconsistent: not replacing it"
+                ));
+            }
+            // This is an old unpackaged AeroFTP root. It is removed through the
+            // Win32 API only after the ownership and exact-root checks above.
+            unregister_legacy_root(path)?;
+        }
+    } else if !target_registrations.is_empty() {
+        return Err(format!(
+            "WinRT registration at {path:?} could not be verified as the exact root"
+        ));
+    }
+
+    let mut handled: HashSet<String> = target_registrations
+        .iter()
+        .map(|root| root.id.clone())
+        .collect();
+    for root in &registrations {
+        if handled.contains(&root.id) {
+            continue;
+        }
+        if root.id == sync_root_id && !paths_match(&root.path, path) {
+            if !verify_registered_root(root, user_sid)? {
+                return Err(format!(
+                    "stale packaged registration {:?} at {:?} failed ownership or exact-root verification",
+                    root.id, root.path
+                ));
+            }
+            info!(
+                "Restoring stale packaged registration {:?} at {:?} before registering {path:?}",
+                root.id, root.path
+            );
+            restore_and_unregister_packaged_root_inner(&root.path, &root.id)?;
+            handled.insert(root.id.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Restores and unregisters one root. Every caller must first verify packaged
+/// ownership and that path is the exact root, never an ancestor or foreign root.
+/// The caller holds PACKAGED_OPS_LOCK and a ComApartmentGuard.
+fn restore_and_unregister_packaged_root_inner(
+    path: &Path,
+    sync_root_id: &str,
+) -> Result<(), String> {
+    // Capture the reversible set while the containing root can still be queried.
+    // If classification is uncertain, leave all placeholders alone rather than
+    // risking a foreign reparse point during the post-unregister revert pass.
+    let revert_entries =
+        match path_dir_identity(path).and_then(|identity| collect_tree_entries(path, identity.1)) {
+            Ok(entries) => entries,
+            Err(e) => {
+                warn!("Packaged restore walk for {path:?} was inconclusive: {e}");
+                Vec::new()
+            }
+        };
+
+    if let Err(e) = disconnect_tracked_root(path, Some(sync_root_id)) {
+        warn!("Failed to disconnect packaged root {path:?} during restore: {e}");
+    }
+
+    if let Err(e) = set_pin_state(path, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_RECURSE) {
+        // An already plain root must not prevent an otherwise verified unregister.
+        warn!("Failed to clear recursive pin state on {path:?}: {e}");
+    }
+
+    match remove_our_desktop_ini(path) {
+        Ok(DesktopIniRemoval::RemovedOurs) => {
+            info!("Removed AeroFTP desktop.ini from {path:?}");
+            if let Err(e) = clear_root_readonly(path) {
+                warn!("Failed to clear read-only attribute on {path:?}: {e}");
+            }
+        }
+        Ok(DesktopIniRemoval::Absent) => {
+            if let Err(e) = clear_root_readonly(path) {
+                warn!("Failed to clear read-only attribute on {path:?}: {e}");
+            }
+        }
+        Ok(DesktopIniRemoval::LeftForeign) => {
+            warn!("Leaving foreign desktop.ini and root +R attribute untouched on {path:?}");
+        }
+        Err(e) => warn!("Failed to remove AeroFTP desktop.ini under {path:?}: {e}"),
+    }
+
+    StorageProviderSyncRootManager::Unregister(&HSTRING::from(sync_root_id)).map_err(|e| {
+        format!("StorageProviderSyncRootManager::Unregister({sync_root_id}) failed: {e}")
+    })?;
+
+    let mut revert_paths: Vec<PathBuf> = revert_entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    revert_paths.sort_by_key(|path| core::cmp::Reverse(path.components().count()));
+    revert_paths.push(path.to_path_buf());
+    for revert_path in revert_paths {
+        match revert_placeholder(&revert_path) {
+            Ok(RevertDisposition::Reverted | RevertDisposition::AlreadyPlain) => {}
+            Ok(RevertDisposition::Failed) => {
+                warn!("CfRevertPlaceholder reported failure for {revert_path:?}");
+            }
+            Err(e) => warn!("Failed to revert packaged placeholder {revert_path:?}: {e}"),
+        }
+    }
+
+    notify_explorer(path);
+    if let Some(parent) = path.parent() {
+        notify_explorer(parent);
+    }
+    Ok(())
+}
+
+fn unregister_packaged_if_owned_inner(path: &Path) -> Result<bool, String> {
+    let user_sid = current_user_sid()?;
+    for root in registered_packaged_roots()? {
+        if !paths_match(&root.path, path) {
+            continue;
+        }
+        if !matches!(
+            classify_packaged_root(Some(&root.id), &root.context, Some(&user_sid)),
+            PackagedRootOwnership::Ours
+        ) {
+            continue;
+        }
+        if !verify_registered_root(&root, &user_sid)? {
+            warn!(
+                "Packaged root {:?} at {:?} failed exact-root verification: left untouched",
+                root.id, root.path
+            );
+            continue;
+        }
+        restore_and_unregister_packaged_root_inner(&root.path, &root.id)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Registers or updates the packaged root, connects it, and marks its full tree
+/// as local, pinned, and in sync.
+pub fn register_and_connect_root(
+    path: &Path,
+    profile_id: Option<&str>,
+    profile_name: &str,
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _com = ComApartmentGuard::new()?;
+
+    if !StorageProviderSyncRootManager::IsSupported()
+        .map_err(|e| format!("StorageProviderSyncRootManager::IsSupported failed: {e}"))?
+    {
+        return Err("packaged Cloud Filter sync roots are not supported".to_string());
+    }
+    if !path.is_dir() {
+        return Err(format!("packaged sync root is not a directory: {path:?}"));
+    }
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("path is not valid UTF-8: {path:?}"))?;
+    if path_str.contains('\0') {
+        return Err("packaged sync root path contains a null character".to_string());
+    }
+
+    let user_sid = current_user_sid()?;
+    let profile_hash = packaged_profile_hash(profile_id, profile_name, path_str);
+    let sync_root_id = packaged_sync_root_id(&user_sid, &profile_hash)?;
+    let root_identity = path_dir_identity(path)?;
+    prepare_registration(path, &sync_root_id, &user_sid, root_identity)?;
+
+    let exe_path = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_str = exe_path
+        .to_str()
+        .ok_or_else(|| format!("executable path is not valid UTF-8: {exe_path:?}"))?;
+    let icon_resource = root_icon_resource(exe_str)?;
+    let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(path_str))
+        .map_err(|e| format!("GetFolderFromPathAsync failed for {path:?}: {e}"))?
+        .get()
+        .map_err(|e| format!("GetFolderFromPathAsync get failed for {path:?}: {e}"))?;
+    let info = StorageProviderSyncRootInfo::new()
+        .map_err(|e| format!("StorageProviderSyncRootInfo::new failed: {e}"))?;
+    let spec = packaged_sync_root_policies();
+    let context = buffer_from_bytes(PACKAGED_SYNC_ROOT_CONTEXT)?;
+
+    let folder_iface: IStorageFolder = folder
+        .cast()
+        .map_err(|e| format!("StorageFolder cast to IStorageFolder failed: {e}"))?;
+    info.SetId(&HSTRING::from(sync_root_id.as_str()))
+        .map_err(|e| format!("SetId failed: {e}"))?;
+    info.SetPath(&folder_iface)
+        .map_err(|e| format!("SetPath failed: {e}"))?;
+    info.SetDisplayNameResource(&HSTRING::from(PACKAGED_DISPLAY_NAME))
+        .map_err(|e| format!("SetDisplayNameResource failed: {e}"))?;
+    info.SetIconResource(&HSTRING::from(icon_resource.as_str()))
+        .map_err(|e| format!("SetIconResource failed: {e}"))?;
+    info.SetVersion(&HSTRING::from(PACKAGED_PROVIDER_VERSION))
+        .map_err(|e| format!("SetVersion failed: {e}"))?;
+    info.SetHydrationPolicy(StorageProviderHydrationPolicy(spec.hydration_policy))
+        .map_err(|e| format!("SetHydrationPolicy failed: {e}"))?;
+    info.SetHydrationPolicyModifier(StorageProviderHydrationPolicyModifier(
+        spec.hydration_policy_modifier,
+    ))
+    .map_err(|e| format!("SetHydrationPolicyModifier failed: {e}"))?;
+    info.SetPopulationPolicy(StorageProviderPopulationPolicy(spec.population_policy))
+        .map_err(|e| format!("SetPopulationPolicy failed: {e}"))?;
+    info.SetInSyncPolicy(StorageProviderInSyncPolicy(spec.in_sync_policy))
+        .map_err(|e| format!("SetInSyncPolicy failed: {e}"))?;
+    info.SetHardlinkPolicy(StorageProviderHardlinkPolicy(spec.hardlink_policy))
+        .map_err(|e| format!("SetHardlinkPolicy failed: {e}"))?;
+    info.SetShowSiblingsAsGroup(spec.show_siblings_as_group)
+        .map_err(|e| format!("SetShowSiblingsAsGroup failed: {e}"))?;
+    info.SetProtectionMode(StorageProviderProtectionMode(spec.protection_mode))
+        .map_err(|e| format!("SetProtectionMode failed: {e}"))?;
+    info.SetAllowPinning(spec.allow_pinning)
+        .map_err(|e| format!("SetAllowPinning failed: {e}"))?;
+    info.SetProviderId(GUID::from_u128(PROVIDER_ID_U128))
+        .map_err(|e| format!("SetProviderId failed: {e}"))?;
+    info.SetContext(&context)
+        .map_err(|e| format!("SetContext failed: {e}"))?;
+    StorageProviderSyncRootManager::Register(&info)
+        .map_err(|e| format!("StorageProviderSyncRootManager::Register failed: {e}"))?;
+
+    ensure_root_attributes(path, &icon_resource)?;
+    connect_and_track(path, &sync_root_id, root_identity)?;
+
+    let mut entries = collect_tree_entries(path, root_identity.1)?;
+    if let Err(e) = convert_and_mark_tree(path, &mut entries) {
+        if let Some(connection) = active_connection_for_root(path, &sync_root_id) {
+            let _ = update_provider_status(
+                connection.connection_key,
+                provider_status_for_badge_state(SyncBadgeState::Error),
+            );
+        }
+        return Err(format!("packaged placeholder conversion incomplete: {e}"));
+    }
+
+    set_in_sync_state(path, CF_IN_SYNC_STATE_IN_SYNC)?;
+    set_pin_state(path, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
+    let connection = active_connection_for_root(path, &sync_root_id)
+        .ok_or_else(|| "packaged connection disappeared after connect".to_string())?;
+    update_provider_status(connection.connection_key, PROVIDER_STATUS_IDLE)?;
+    notify_explorer(path);
+    if let Some(parent) = path.parent() {
+        notify_explorer(parent);
+    }
+    info!("Registered and connected packaged Cloud Filter root {path:?}");
+    Ok(())
+}
+
+/// Updates provider and placeholder state for a directory in a tracked root.
+pub fn update_packaged_directory_state(
+    dir: &Path,
+    state: crate::sync_badge::SyncBadgeState,
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(tracked) = active_connection_for_path(dir) else {
+        return Ok(());
+    };
+    let connection = ensure_connection_healthy(tracked)?;
+    update_provider_status(
+        connection.connection_key,
+        provider_status_for_badge_state(state),
+    )?;
+    let root = connection.root_path.clone();
+    let root_identity = match connection.root_identity {
+        Some(identity) => identity,
+        None => path_dir_identity(&root)?,
+    };
+
+    match state {
+        SyncBadgeState::Synced => {
+            let result = (|| -> Result<(), String> {
+                let mut entries = collect_tree_entries(dir, root_identity.1)?;
+                convert_and_mark_tree(&root, &mut entries)?;
+                set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
+                set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
+                if root != dir {
+                    set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                let _ = update_provider_status(
+                    connection.connection_key,
+                    provider_status_for_badge_state(SyncBadgeState::Error),
+                );
+                notify_explorer_item_and_parents(dir, &root);
+                return Err(e);
+            }
+            notify_explorer_item_and_parents(dir, &root);
+            if root != dir {
+                notify_explorer(&root);
+            }
+            if let Ok(children) = std::fs::read_dir(dir) {
+                for child in children.flatten() {
+                    notify_explorer(&child.path());
+                }
+            }
+        }
+        SyncBadgeState::Syncing
+        | SyncBadgeState::Error
+        | SyncBadgeState::Conflict
+        | SyncBadgeState::New => {
+            set_in_sync_state(dir, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+            if root != dir {
+                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+            }
+            notify_explorer_item_and_parents(dir, &root);
+        }
+        SyncBadgeState::Ignored => {
+            notify_explorer_item_and_parents(dir, &root);
+        }
+    }
+    Ok(())
+}
+
+/// Updates one file or directory and refreshes its Explorer parent chain.
+pub fn set_packaged_file_state(
+    path: &Path,
+    state: crate::sync_badge::SyncBadgeState,
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(tracked) = active_connection_for_path(path) else {
+        return Ok(());
+    };
+    let connection = ensure_connection_healthy(tracked)?;
+    update_provider_status(
+        connection.connection_key,
+        provider_status_for_badge_state(state),
+    )?;
+    let root = connection.root_path.clone();
+    let root_identity = match connection.root_identity {
+        Some(identity) => identity,
+        None => path_dir_identity(&root)?,
+    };
+    let Some(entry) = classify_tree_entry(path, root_identity.1)? else {
+        return Ok(());
+    };
+
+    if state == SyncBadgeState::Synced && !entry.is_placeholder {
+        convert_to_placeholder(&root, path, entry.is_dir)?;
+    }
+    let in_sync = if state == SyncBadgeState::Synced {
+        CF_IN_SYNC_STATE_IN_SYNC
+    } else {
+        CF_IN_SYNC_STATE_NOT_IN_SYNC
+    };
+    set_in_sync_state(path, in_sync)?;
+    notify_explorer_item_and_parents(path, &root);
+    Ok(())
+}
+
+/// Disconnects every tracked root without unregistering it or removing files.
+pub fn disconnect_all_packaged_roots() -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let connections = {
+        let mut active = ACTIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *active)
+    };
+    let mut errors = Vec::new();
+    for connection in connections {
+        if let Err(e) = disconnect_key(connection.connection_key, &connection.root_path) {
+            errors.push(e);
+        }
+        notify_explorer(&connection.root_path);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Unregisters path only when both packaged ownership and exact root are verified.
+pub fn unregister_packaged_if_owned(path: &Path) -> Result<bool, String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _com = ComApartmentGuard::new()?;
+    if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
+        return Ok(false);
+    }
+    unregister_packaged_if_owned_inner(path)
+}
+
+/// Disables and restores a packaged root when it is verifiably ours.
+pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _com = ComApartmentGuard::new()?;
+    if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
+        return Ok(());
+    }
+    unregister_packaged_if_owned_inner(path).map(|_| ())
+}
+
+/// Restores and unregisters every packaged root owned by the current user.
+pub fn unregister_all_packaged_roots() -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _com = ComApartmentGuard::new()?;
+    if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
+        return Ok(());
+    }
+    let user_sid = current_user_sid()?;
+    let mut errors = Vec::new();
+    for root in registered_packaged_roots()? {
+        if !matches!(
+            classify_packaged_root(Some(&root.id), &root.context, Some(&user_sid)),
+            PackagedRootOwnership::Ours
+        ) {
+            continue;
+        }
+        match verify_registered_root(&root, &user_sid) {
+            Ok(true) => {
+                if let Err(e) = restore_and_unregister_packaged_root_inner(&root.path, &root.id) {
+                    errors.push(e);
+                }
+            }
+            Ok(false) => {
+                warn!(
+                    "Packaged root {:?} at {:?} failed exact-root verification: left untouched",
+                    root.id, root.path
+                );
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Briefly connects a terminated root so its stale provider status and Explorer
+/// checkmarks are cleared, then disconnects without changing registration.
+fn clear_terminated_provider_status(root: &Path) -> Result<(), String> {
+    if let Err(e) = disconnect_tracked_root(root, None) {
+        warn!("Failed to clear an old tracked connection at {root:?}: {e}");
+    }
+    let key = connect_root(root)?;
+    let update_result = update_provider_status(key, PROVIDER_STATUS_DISCONNECTED);
+    if let Err(ref e) = update_result {
+        warn!("Failed to clear terminated provider status at {root:?}: {e}");
+    }
+    let disconnect_result = disconnect_key(key, root);
+    notify_root_and_children(root);
+    match (update_result, disconnect_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(u), Ok(())) => Err(u),
+        (Ok(()), Err(d)) => Err(d),
+        (Err(u), Err(d)) => Err(format!("{u}; {d}")),
+    }
+}
+
+/// Applies the policy startup action to each packaged root owned by this user.
+pub fn heal_and_check_crash_on_startup(
+    config: &crate::cloud_config::CloudConfig,
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _com = ComApartmentGuard::new()?;
+    if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
+        return Ok(());
+    }
+
+    let user_sid = current_user_sid()?;
+    let mut errors = Vec::new();
+    for root in registered_packaged_roots()? {
+        if !matches!(
+            classify_packaged_root(Some(&root.id), &root.context, Some(&user_sid)),
+            PackagedRootOwnership::Ours
+        ) {
+            continue;
+        }
+        let configured_root = paths_match(&root.path, &config.local_folder);
+        let info = match query_sync_root_by_path(&root.path) {
+            Ok(info) => info,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        let provider_status = info.as_ref().map(|info| info.provider_status);
+        let action = startup_recovery_action(
+            config.enabled && configured_root,
+            config.paused,
+            config.sync_on_startup,
+            provider_status,
+        );
+        if matches!(&action, StartupRecoveryAction::None) {
+            continue;
+        }
+
+        let verified = match info.as_ref() {
+            Some(info) => match exact_root(&root.path, info) {
+                Ok(exact) => {
+                    exact
+                        && info.identity == root.context
+                        && matches!(
+                            classify_packaged_root(Some(&root.id), &info.identity, Some(&user_sid),),
+                            PackagedRootOwnership::Ours
+                        )
+                }
+                Err(e) => {
+                    errors.push(e);
+                    false
+                }
+            },
+            None => false,
+        };
+        if !verified {
+            // If the folder is confirmed absent on disk (with an accessible parent)
+            // and the WinRT registration is already verified as ours for this user,
+            // unregister only the dead WinRT entry on UnregisterOrphan so a deleted
+            // folder does not leave a permanent ghost entry in Explorer's nav pane.
+            let confirmed_absent = matches!(action, StartupRecoveryAction::UnregisterOrphan)
+                && matches!(
+                    std::fs::symlink_metadata(&root.path),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+                && root
+                    .path
+                    .parent()
+                    .and_then(|p| std::fs::symlink_metadata(p).ok())
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+            if confirmed_absent {
+                info!(
+                    "Unregistering dead WinRT sync root {:?} for absent folder {:?}",
+                    root.id, root.path
+                );
+                if let Err(e) = disconnect_tracked_root(&root.path, Some(&root.id)) {
+                    warn!(
+                        "Failed to disconnect absent packaged root {:?}: {e}",
+                        root.path
+                    );
+                }
+                if let Err(e) =
+                    StorageProviderSyncRootManager::Unregister(&HSTRING::from(root.id.as_str()))
+                {
+                    errors.push(format!(
+                        "StorageProviderSyncRootManager::Unregister({}) failed: {e}",
+                        root.id
+                    ));
+                }
+                continue;
+            }
+            warn!(
+                "Startup action for packaged root {:?} at {:?} was not applied because exact-root ownership was not verified",
+                root.id, root.path
+            );
+            continue;
+        }
+
+        match action {
+            StartupRecoveryAction::UnregisterOrphan => {
+                if let Err(e) = restore_and_unregister_packaged_root_inner(&root.path, &root.id) {
+                    errors.push(e);
+                }
+            }
+            StartupRecoveryAction::ClearStaleTerminatedStatus => {
+                warn!(
+                    "Clearing stale terminated status 0xC0000001 for packaged root {:?}",
+                    root.path
+                );
+                if let Err(e) = clear_terminated_provider_status(&root.path) {
+                    errors.push(e);
+                }
+            }
+            StartupRecoveryAction::ReconnectAndRescan => {
+                info!(
+                    "Prior packaged provider crash detected at {:?}; background sync will reconnect and rescan",
+                    root.path
+                );
+                if provider_status
+                    .map(provider_status_indicates_crash)
+                    .unwrap_or(false)
+                {
+                    if let Err(e) = clear_terminated_provider_status(&root.path) {
+                        errors.push(e);
+                    }
+                }
+            }
+            StartupRecoveryAction::None => {}
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}

@@ -1,0 +1,1025 @@
+//! Pure policy for the MSIX-packaged AeroCloud native Cloud Files sync root
+//! (lane 1D). Cross-platform and free of `windows`-crate types so the unit
+//! tests run on every CI runner; the Windows-only call sites cast these plain
+//! values to the WinRT `StorageProvider` and Cloud Filter API types.
+//!
+//! Unlike the unpackaged badge-only roots of `cloud_filter_policy.rs`, the
+//! Store package declares a real sync root through the manifest
+//! (`desktop3:CloudFiles`) and registers it with the WinRT
+//! `StorageProvider` API. Everything here is a pure decision: the sync root
+//! identity format, ownership classification, provider status mapping,
+//! startup recovery, placeholder conversion dispositions, the root
+//! `desktop.ini` icon marker and the packaged exclude patterns.
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
+
+use sha2::{Digest, Sha256};
+
+/// First segment of every sync root id this package registers:
+/// `AeroFTP!<user-sid>!<profile-hash>`.
+pub const PACKAGED_SYNC_ROOT_ID_PREFIX: &str = "AeroFTP";
+/// Display name of the packaged sync root in Explorer.
+pub const PACKAGED_DISPLAY_NAME: &str = "AeroCloud";
+/// Provider version written into the WinRT registration.
+pub const PACKAGED_PROVIDER_VERSION: &str = "2.0";
+/// Identity blob stored in the registration context and read back to
+/// recognize our own roots. Distinct from the unpackaged legacy blob so the
+/// two registrations never classify each other.
+pub const PACKAGED_SYNC_ROOT_CONTEXT: &[u8] = b"aeroftp-msix-aerocloud-v1\0";
+/// Marker line written into the root `desktop.ini` so the folder icon file
+/// is recognizable as ours and is never confused with a user file.
+pub const PACKAGED_DESKTOP_INI_MARKER: &str = "; AeroFTP-AeroCloud-Root-Icon";
+/// Exclude pattern that keeps the root `desktop.ini` out of the sync tree.
+pub const PACKAGED_ROOT_DESKTOP_INI_EXCLUDE: &str = "/desktop.ini";
+
+// WinRT enum numeric values (windows = "0.58", Windows.Storage.Provider).
+/// `StorageProviderHydrationPolicy::AlwaysFull`: every placeholder is fully
+/// hydrated, the packaged root never dehydrates file contents.
+pub const HYDRATION_POLICY_ALWAYS_FULL: i32 = 3;
+/// `StorageProviderHydrationPolicyModifier::None`: crucially NO
+/// `AutoDehydrationAllowed`, so the platform cannot dehydrate our files.
+pub const HYDRATION_POLICY_MODIFIER_NONE: u32 = 0;
+/// `StorageProviderPopulationPolicy::AlwaysFull`: the root is fully populated.
+pub const POPULATION_POLICY_ALWAYS_FULL: i32 = 2;
+/// `StorageProviderInSyncPolicy::Default`.
+pub const IN_SYNC_POLICY_DEFAULT: u32 = 0;
+/// `StorageProviderHardlinkPolicy::None`.
+pub const HARDLINK_POLICY_NONE: u32 = 0;
+/// `StorageProviderProtectionMode::Unknown`.
+pub const PROTECTION_MODE_UNKNOWN: i32 = 0;
+/// Pinning is not offered on the packaged root.
+pub const ALLOW_PINNING: bool = false;
+
+// Cloud Filter provider status values (windows = "0.58").
+pub const PROVIDER_STATUS_DISCONNECTED: u32 = 0x0000_0000;
+pub const PROVIDER_STATUS_IDLE: u32 = 0x0000_0001;
+pub const PROVIDER_STATUS_SYNC_INCREMENTAL: u32 = 0x0000_0010;
+pub const PROVIDER_STATUS_SYNC_FULL: u32 = 0x0000_0020;
+pub const PROVIDER_STATUS_TERMINATED: u32 = 0xC000_0001;
+pub const PROVIDER_STATUS_ERROR: u32 = 0xC000_0002;
+
+// HRESULT / NTSTATUS values as i32 bit patterns (windows = "0.58", spike v2).
+/// `HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE)`.
+pub const HRESULT_NOT_A_CLOUD_FILE: i32 = 0x8007_0178_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_INVALID_REQUEST)`.
+pub const HRESULT_CLOUD_FILE_INVALID_REQUEST: i32 = 0x8007_017C_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT)`.
+pub const HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT: i32 = 0x8007_0186_u32 as i32;
+/// `HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_ACCESS_DENIED)`.
+pub const HRESULT_CLOUD_FILE_ACCESS_DENIED: i32 = 0x8007_018B_u32 as i32;
+/// `STATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED`, returned when a dehydration
+/// is refused because the policy forbids it.
+pub const NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED: i32 = 0xC000_CF20_u32 as i32;
+
+/// The strict always-hydrated policy spec registered for the packaged root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackagedSyncRootPolicySpec {
+    pub hydration_policy: i32,
+    pub hydration_policy_modifier: u32,
+    pub population_policy: i32,
+    pub in_sync_policy: u32,
+    pub hardlink_policy: u32,
+    pub protection_mode: i32,
+    pub allow_pinning: bool,
+    pub show_siblings_as_group: bool,
+}
+
+/// The strict always-hydrated spec: full hydration with no auto-dehydration
+/// modifier, full population, no pinning and no sibling grouping.
+pub fn packaged_sync_root_policies() -> PackagedSyncRootPolicySpec {
+    PackagedSyncRootPolicySpec {
+        hydration_policy: HYDRATION_POLICY_ALWAYS_FULL,
+        hydration_policy_modifier: HYDRATION_POLICY_MODIFIER_NONE,
+        population_policy: POPULATION_POLICY_ALWAYS_FULL,
+        in_sync_policy: IN_SYNC_POLICY_DEFAULT,
+        hardlink_policy: HARDLINK_POLICY_NONE,
+        protection_mode: PROTECTION_MODE_UNKNOWN,
+        allow_pinning: ALLOW_PINNING,
+        show_siblings_as_group: false,
+    }
+}
+
+/// Ownership classification of an existing sync root found on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagedRootOwnership {
+    /// The root is ours and may be updated, rescanned or unregistered.
+    Ours,
+    /// The root belongs to someone else: never touch it.
+    Foreign,
+    /// The evidence is inconclusive: never assume ownership.
+    Ambiguous,
+}
+
+/// What startup does about a previously registered packaged root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupRecoveryAction {
+    /// Nothing to do.
+    None,
+    /// The provider crashed while registered; clear the stale terminated
+    /// status without rescanning.
+    ClearStaleTerminatedStatus,
+    /// The provider crashed; reconnect and rescan the tree.
+    ReconnectAndRescan,
+    /// AeroCloud is disabled; unregister the orphaned root.
+    UnregisterOrphan,
+}
+
+/// Outcome of converting a plain file into a cloud file placeholder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertDisposition {
+    Converted,
+    AlreadyPlaceholder,
+    Failed,
+}
+
+/// Outcome of reverting a placeholder back into a plain file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevertDisposition {
+    Reverted,
+    AlreadyPlain,
+    Failed,
+}
+
+/// True when the SID string has the shape of a valid Windows SID:
+/// `S-<rev>-<authority>(-<subauthority>)*`, at most 128 bytes, with at least
+/// two non-empty ASCII-digit segments after `S-`. Shared by generation and
+/// classification so an id we generate always classifies as ours.
+fn is_valid_user_sid(sid: &str) -> bool {
+    if sid.len() > 128 {
+        return false;
+    }
+    let Some(rest) = sid.strip_prefix("S-") else {
+        return false;
+    };
+    let mut segment_count = 0usize;
+    for segment in rest.split('-') {
+        if segment.is_empty() || !segment.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        segment_count += 1;
+    }
+    segment_count >= 2
+}
+
+/// True when the hash string is exactly 16 lowercase ASCII hex characters.
+fn is_valid_profile_hash(hash: &str) -> bool {
+    hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Deterministic 64-bit profile identifier: the first 16 lowercase hex chars
+/// of the SHA-256 of the best available identifier. Prefers a trimmed
+/// non-empty `profile_id` (`id:` prefix), then a trimmed non-empty
+/// `profile_name` (`name:` prefix), then the trimmed `local_folder`
+/// lowercased (ASCII), with `/` normalized to `\` and trailing `\` stripped
+/// (`path:` prefix).
+pub fn packaged_profile_hash(
+    profile_id: Option<&str>,
+    profile_name: &str,
+    local_folder: &str,
+) -> String {
+    let identifier = match profile_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => format!("id:{id}"),
+        None => {
+            let name = profile_name.trim();
+            if !name.is_empty() {
+                format!("name:{name}")
+            } else {
+                let folder = local_folder.trim().to_ascii_lowercase().replace('/', "\\");
+                let folder = folder.trim_end_matches('\\');
+                format!("path:{folder}")
+            }
+        }
+    };
+    let digest = Sha256::digest(identifier.as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// Builds the sync root id `AeroFTP!<user-sid>!<profile-hash>` after
+/// validating both segments.
+pub fn packaged_sync_root_id(user_sid: &str, profile_hash: &str) -> Result<String, String> {
+    if !is_valid_user_sid(user_sid) || user_sid.len() > 128 {
+        return Err(format!(
+            "invalid user SID for packaged sync root: {user_sid:?}"
+        ));
+    }
+    if !is_valid_profile_hash(profile_hash) {
+        return Err(format!(
+            "invalid profile hash for packaged sync root: {profile_hash:?}"
+        ));
+    }
+    Ok(format!(
+        "{PACKAGED_SYNC_ROOT_ID_PREFIX}!{user_sid}!{profile_hash}"
+    ))
+}
+
+/// True when `id` is a well-formed sync root id with our prefix, a valid SID
+/// segment and a 16-char lowercase hex hash, optionally bound to
+/// `expected_user_sid`.
+pub fn is_packaged_sync_root_id_ours(id: &str, expected_user_sid: Option<&str>) -> bool {
+    let parts: Vec<&str> = id.split('!').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let (prefix, sid, hash) = (parts[0], parts[1], parts[2]);
+    if prefix != PACKAGED_SYNC_ROOT_ID_PREFIX {
+        return false;
+    }
+    if !is_valid_user_sid(sid) {
+        return false;
+    }
+    if let Some(expected) = expected_user_sid {
+        if sid != expected {
+            return false;
+        }
+    }
+    is_valid_profile_hash(hash)
+}
+
+/// True when the context blob is exactly our packaged identity blob.
+pub fn packaged_context_matches(context: &[u8]) -> bool {
+    context == PACKAGED_SYNC_ROOT_CONTEXT
+}
+
+/// Classifies an existing sync root from its id and context blob. Ownership
+/// is only ever assumed on a matching context blob, or on a matching blob
+/// with no id returned (`CfGetSyncRootInfoByPath` style queries); an id
+/// prefix alone with an empty context stays ambiguous, and anything foreign
+/// is never touched.
+pub fn classify_packaged_root(
+    id: Option<&str>,
+    context: &[u8],
+    expected_user_sid: Option<&str>,
+) -> PackagedRootOwnership {
+    if context.is_empty() && id.is_none() {
+        return PackagedRootOwnership::Ambiguous;
+    }
+    if packaged_context_matches(context) {
+        return match id {
+            Some(id_str) => {
+                if is_packaged_sync_root_id_ours(id_str, expected_user_sid) {
+                    PackagedRootOwnership::Ours
+                } else {
+                    // Context matched but the id belongs to another SID or
+                    // prefix, or is malformed: never touch.
+                    PackagedRootOwnership::Foreign
+                }
+            }
+            None => PackagedRootOwnership::Ours,
+        };
+    }
+    match id {
+        Some(id_str) => {
+            if is_packaged_sync_root_id_ours(id_str, expected_user_sid) {
+                if context.is_empty() {
+                    // Never assume ownership on the id prefix alone without
+                    // the matching context blob.
+                    PackagedRootOwnership::Ambiguous
+                } else {
+                    PackagedRootOwnership::Foreign
+                }
+            } else {
+                PackagedRootOwnership::Foreign
+            }
+        }
+        None => {
+            if !context.is_empty() {
+                PackagedRootOwnership::Foreign
+            } else {
+                PackagedRootOwnership::Ambiguous
+            }
+        }
+    }
+}
+
+/// True when the string is empty or contains characters that must never
+/// appear in a generated file or resource string.
+fn is_empty_or_has_control_chars(value: &str) -> bool {
+    value.is_empty() || value.contains(['\r', '\n', '\0'])
+}
+
+/// The icon resource string for the root folder: `<exe path>,0`.
+pub fn root_icon_resource(exe_path: &str) -> Result<String, String> {
+    if is_empty_or_has_control_chars(exe_path) {
+        return Err("invalid exe path for the root icon resource".to_string());
+    }
+    Ok(format!("{exe_path},0"))
+}
+
+/// Builds the root `desktop.ini` content that pins the folder icon and
+/// carries our marker line.
+pub fn build_desktop_ini(icon_resource: &str) -> Result<String, String> {
+    if is_empty_or_has_control_chars(icon_resource) {
+        return Err("invalid icon resource for the root desktop.ini".to_string());
+    }
+    Ok(format!(
+        "[.ShellClassInfo]\r\nIconResource={icon_resource}\r\n{PACKAGED_DESKTOP_INI_MARKER}\r\n"
+    ))
+}
+
+/// True ONLY when the content has our marker line, a `[.ShellClassInfo]`
+/// section line (case-insensitive, trimmed) and an `IconResource=` line
+/// (case-insensitive). Arbitrary user `desktop.ini` files never match.
+pub fn is_our_desktop_ini(content: &str) -> bool {
+    let mut has_marker = false;
+    let mut has_section = false;
+    let mut has_icon_resource = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line == PACKAGED_DESKTOP_INI_MARKER {
+            has_marker = true;
+        }
+        if line.trim().eq_ignore_ascii_case("[.ShellClassInfo]") {
+            has_section = true;
+        }
+        let bytes = line.as_bytes();
+        let prefix = b"IconResource=";
+        if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            has_icon_resource = true;
+        }
+    }
+    has_marker && has_section && has_icon_resource
+}
+
+/// True when the provider status means the sync provider process crashed.
+pub fn provider_status_indicates_crash(status: u32) -> bool {
+    status == PROVIDER_STATUS_TERMINATED
+}
+
+/// Maps an in-app badge state to the Cloud Filter provider status published
+/// for the packaged root.
+#[cfg(any(windows, test))]
+pub(crate) fn provider_status_for_badge_state(state: crate::sync_badge::SyncBadgeState) -> u32 {
+    use crate::sync_badge::SyncBadgeState;
+    match state {
+        SyncBadgeState::Synced | SyncBadgeState::Ignored => PROVIDER_STATUS_IDLE,
+        SyncBadgeState::Syncing | SyncBadgeState::New => PROVIDER_STATUS_SYNC_INCREMENTAL,
+        SyncBadgeState::Error | SyncBadgeState::Conflict => PROVIDER_STATUS_ERROR,
+    }
+}
+
+/// Decides what startup does about a previously registered packaged root.
+pub fn startup_recovery_action(
+    enabled: bool,
+    paused: bool,
+    sync_on_startup: bool,
+    root_provider_status: Option<u32>,
+) -> StartupRecoveryAction {
+    if !enabled {
+        return StartupRecoveryAction::UnregisterOrphan;
+    }
+    if root_provider_status.is_some_and(provider_status_indicates_crash) {
+        if paused || !sync_on_startup {
+            return StartupRecoveryAction::ClearStaleTerminatedStatus;
+        }
+        return StartupRecoveryAction::ReconnectAndRescan;
+    }
+    StartupRecoveryAction::None
+}
+
+/// Disposition of a placeholder conversion from its HRESULT.
+pub fn convert_hr_disposition(hr: i32) -> ConvertDisposition {
+    match hr {
+        0 => ConvertDisposition::Converted,
+        HRESULT_CLOUD_FILE_INVALID_REQUEST => ConvertDisposition::AlreadyPlaceholder,
+        _ => ConvertDisposition::Failed,
+    }
+}
+
+/// Disposition of a placeholder reversion from its HRESULT.
+pub fn revert_hr_disposition(hr: i32) -> RevertDisposition {
+    match hr {
+        0 => RevertDisposition::Reverted,
+        HRESULT_NOT_A_CLOUD_FILE | HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT => {
+            RevertDisposition::AlreadyPlain
+        }
+        _ => RevertDisposition::Failed,
+    }
+}
+
+/// The NTSTATUS returned when a dehydration is refused by policy.
+pub fn dehydrate_refusal_ntstatus() -> i32 {
+    NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED
+}
+
+/// True when a tree entry must be skipped: symlinks and foreign reparse
+/// points, plus any `desktop.ini` (the root icon file is written locally and
+/// never synced).
+pub fn should_skip_tree_entry(file_name: &str, is_symlink_or_foreign_reparse: bool) -> bool {
+    is_symlink_or_foreign_reparse || file_name.eq_ignore_ascii_case("desktop.ini")
+}
+
+/// Identity bytes stored on a placeholder: the normalized relative path as
+/// UTF-8 bytes when non-empty and at most 4096 bytes, otherwise
+/// `"sha256:"` plus the full 64-char hex SHA-256 of the path (always short
+/// and non-empty).
+pub fn placeholder_identity_bytes(relative_path: &str) -> Vec<u8> {
+    let bytes = relative_path.as_bytes();
+    if !bytes.is_empty() && bytes.len() <= 4096 {
+        return bytes.to_vec();
+    }
+    let digest = Sha256::digest(bytes);
+    format!("sha256:{}", hex::encode(digest)).into_bytes()
+}
+
+/// The exclude patterns actually applied to a scan: the base list unchanged
+/// when not packaged, or the base list plus the root `desktop.ini` exclude
+/// (appended once, compared case-insensitively on the trimmed entry) when
+/// packaged.
+pub fn effective_exclude_patterns(base: &[String], packaged: bool) -> Vec<String> {
+    let mut patterns = base.to_vec();
+    if packaged {
+        let already_present = patterns.iter().any(|p| {
+            p.trim()
+                .eq_ignore_ascii_case(PACKAGED_ROOT_DESKTOP_INI_EXCLUDE)
+        });
+        if !already_present {
+            patterns.push(PACKAGED_ROOT_DESKTOP_INI_EXCLUDE.to_string());
+        }
+    }
+    patterns
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync_badge::SyncBadgeState;
+    use sha2::{Digest, Sha256};
+
+    const SID: &str = "S-1-5-21-2103407226-3924154894-272949371-1001";
+    const HASH: &str = "0123456789abcdef";
+
+    #[test]
+    fn constants_match_the_windows_contract() {
+        assert_eq!(PACKAGED_SYNC_ROOT_ID_PREFIX, "AeroFTP");
+        assert_eq!(PACKAGED_DISPLAY_NAME, "AeroCloud");
+        assert_eq!(PACKAGED_PROVIDER_VERSION, "2.0");
+        assert_eq!(
+            PACKAGED_SYNC_ROOT_CONTEXT,
+            &b"aeroftp-msix-aerocloud-v1\0"[..]
+        );
+        assert_eq!(PACKAGED_DESKTOP_INI_MARKER, "; AeroFTP-AeroCloud-Root-Icon");
+        assert_eq!(PACKAGED_ROOT_DESKTOP_INI_EXCLUDE, "/desktop.ini");
+        // WinRT enum numeric values (windows = "0.58").
+        assert_eq!(HYDRATION_POLICY_ALWAYS_FULL, 3);
+        assert_eq!(HYDRATION_POLICY_MODIFIER_NONE, 0);
+        assert_eq!(POPULATION_POLICY_ALWAYS_FULL, 2);
+        assert_eq!(IN_SYNC_POLICY_DEFAULT, 0);
+        assert_eq!(HARDLINK_POLICY_NONE, 0);
+        assert_eq!(PROTECTION_MODE_UNKNOWN, 0);
+        assert!(!ALLOW_PINNING);
+        // Cloud Filter provider status values.
+        assert_eq!(PROVIDER_STATUS_DISCONNECTED, 0x0000_0000);
+        assert_eq!(PROVIDER_STATUS_IDLE, 0x0000_0001);
+        assert_eq!(PROVIDER_STATUS_SYNC_INCREMENTAL, 0x0000_0010);
+        assert_eq!(PROVIDER_STATUS_SYNC_FULL, 0x0000_0020);
+        assert_eq!(PROVIDER_STATUS_TERMINATED, 0xC000_0001);
+        assert_eq!(PROVIDER_STATUS_ERROR, 0xC000_0002);
+        // HRESULT / NTSTATUS bit patterns.
+        assert_eq!(HRESULT_NOT_A_CLOUD_FILE, 0x8007_0178_u32 as i32);
+        assert_eq!(HRESULT_CLOUD_FILE_INVALID_REQUEST, 0x8007_017C_u32 as i32);
+        assert_eq!(
+            HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+            0x8007_0186_u32 as i32
+        );
+        assert_eq!(HRESULT_CLOUD_FILE_ACCESS_DENIED, 0x8007_018B_u32 as i32);
+        assert_eq!(
+            NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED,
+            0xC000_CF20_u32 as i32
+        );
+    }
+
+    #[test]
+    fn packaged_policies_are_strict_always_full() {
+        let spec = packaged_sync_root_policies();
+        assert_eq!(
+            spec,
+            PackagedSyncRootPolicySpec {
+                hydration_policy: HYDRATION_POLICY_ALWAYS_FULL,
+                hydration_policy_modifier: HYDRATION_POLICY_MODIFIER_NONE,
+                population_policy: POPULATION_POLICY_ALWAYS_FULL,
+                in_sync_policy: IN_SYNC_POLICY_DEFAULT,
+                hardlink_policy: HARDLINK_POLICY_NONE,
+                protection_mode: PROTECTION_MODE_UNKNOWN,
+                allow_pinning: false,
+                show_siblings_as_group: false,
+            }
+        );
+        // Crucially no auto-dehydration and no pinning.
+        assert_eq!(spec.hydration_policy_modifier, 0);
+        assert!(!spec.allow_pinning);
+        assert!(!spec.show_siblings_as_group);
+    }
+
+    #[test]
+    fn profile_hash_prefers_id_then_name_then_path() {
+        let by_id = packaged_profile_hash(Some("srv_123"), "My Server", "C:\\sync");
+        let by_name = packaged_profile_hash(None, "My Server", "C:\\sync");
+        let by_path = packaged_profile_hash(None, "", "C:\\sync");
+        assert_ne!(by_id, by_name);
+        assert_ne!(by_name, by_path);
+        assert_ne!(by_id, by_path);
+
+        // The id wins even when a name and a folder are present.
+        assert_eq!(
+            by_id,
+            packaged_profile_hash(Some("srv_123"), "Other Name", "D:\\other")
+        );
+        // Blank or whitespace-only ids fall through to the name.
+        assert_eq!(
+            by_name,
+            packaged_profile_hash(Some("   "), "My Server", "D:\\other")
+        );
+        assert_eq!(
+            by_name,
+            packaged_profile_hash(Some(""), "My Server", "D:\\other")
+        );
+        // A blank name falls through to the folder.
+        assert_eq!(by_path, packaged_profile_hash(None, "   ", "C:\\sync"));
+    }
+
+    #[test]
+    fn profile_hash_is_16_lowercase_hex_of_the_prefixed_identifier() {
+        let expected_id = hex::encode(Sha256::digest(b"id:srv_123"));
+        assert_eq!(
+            packaged_profile_hash(Some("srv_123"), "", ""),
+            &expected_id[..16]
+        );
+        let expected_name = hex::encode(Sha256::digest(b"name:My Server"));
+        assert_eq!(
+            packaged_profile_hash(None, "My Server", ""),
+            &expected_name[..16]
+        );
+
+        // Id and name are trimmed before hashing.
+        assert_eq!(
+            packaged_profile_hash(Some("  srv_123  "), "", ""),
+            packaged_profile_hash(Some("srv_123"), "", "")
+        );
+        assert_eq!(
+            packaged_profile_hash(None, "  My Server  ", ""),
+            packaged_profile_hash(None, "My Server", "")
+        );
+
+        // The output is 16 lowercase hex chars and deterministic.
+        let hash = packaged_profile_hash(Some("srv_123"), "", "");
+        assert_eq!(hash.len(), 16);
+        assert!(hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(hash, packaged_profile_hash(Some("srv_123"), "", ""));
+    }
+
+    #[test]
+    fn profile_hash_normalizes_the_folder_fallback() {
+        // ASCII lowercase, forward slashes become backslashes, trailing
+        // backslash stripped, all under the "path:" prefix.
+        let expected = hex::encode(Sha256::digest(b"path:c:\\users\\demo\\aerocloud"));
+        assert_eq!(
+            packaged_profile_hash(None, "", "C:/Users/Demo/AeroCloud/"),
+            &expected[..16]
+        );
+        assert_eq!(
+            packaged_profile_hash(None, "", "c:\\users\\demo\\aerocloud"),
+            &expected[..16]
+        );
+        assert_eq!(
+            packaged_profile_hash(None, "", "  C:\\Users\\Demo\\AeroCloud\\  "),
+            &expected[..16]
+        );
+    }
+
+    #[test]
+    fn sync_root_id_roundtrips_valid_input() {
+        let id = packaged_sync_root_id(SID, HASH).unwrap();
+        assert_eq!(id, format!("AeroFTP!{SID}!{HASH}"));
+        assert!(is_packaged_sync_root_id_ours(&id, None));
+        assert!(is_packaged_sync_root_id_ours(&id, Some(SID)));
+    }
+
+    #[test]
+    fn sync_root_id_rejects_invalid_sids() {
+        assert!(packaged_sync_root_id("", HASH).is_err());
+        assert!(packaged_sync_root_id("1-5-21", HASH).is_err());
+        assert!(packaged_sync_root_id("s-1-5-21", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1-5-AB", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1-5-21 ", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1-5-21\t", HASH).is_err());
+        let too_long = format!("S-1-{}", "1".repeat(125));
+        assert_eq!(too_long.len(), 129);
+        assert!(packaged_sync_root_id(&too_long, HASH).is_err());
+        // Exactly 128 chars with valid S-<rev>-<authority> shape is accepted.
+        let max_len = format!("S-1-{}", "1".repeat(124));
+        assert_eq!(max_len.len(), 128);
+        assert!(packaged_sync_root_id(&max_len, HASH).is_ok());
+        // Malformed SIDs are rejected.
+        assert!(packaged_sync_root_id("S-", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1-S-5", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1--5", HASH).is_err());
+        assert!(packaged_sync_root_id("S-1-5-", HASH).is_err());
+    }
+
+    #[test]
+    fn sync_root_id_rejects_invalid_hashes() {
+        assert!(packaged_sync_root_id(SID, "").is_err());
+        assert!(packaged_sync_root_id(SID, "0123456789abcde").is_err());
+        assert!(packaged_sync_root_id(SID, "0123456789abcdef0").is_err());
+        assert!(packaged_sync_root_id(SID, "0123456789ABCDEF").is_err());
+        assert!(packaged_sync_root_id(SID, "0123456789abcdeg").is_err());
+        assert!(packaged_sync_root_id(SID, "0123456789abcde ").is_err());
+    }
+
+    #[test]
+    fn ownership_check_validates_every_segment() {
+        let id = format!("AeroFTP!{SID}!{HASH}");
+        assert!(is_packaged_sync_root_id_ours(&id, None));
+        assert!(is_packaged_sync_root_id_ours(&id, Some(SID)));
+        // A different expected SID means the root belongs to another user.
+        assert!(!is_packaged_sync_root_id_ours(&id, Some("S-1-5-18")));
+
+        // Wrong prefix.
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("Other!{SID}!{HASH}"),
+            None
+        ));
+        // Not exactly three segments.
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!{SID}"),
+            None
+        ));
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!{SID}!{HASH}!extra"),
+            None
+        ));
+        assert!(!is_packaged_sync_root_id_ours("", None));
+        // Invalid SID segment.
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!not-a-sid!{HASH}"),
+            None
+        ));
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!S-1-5-21x!{HASH}"),
+            None
+        ));
+        // Invalid hash segment: wrong length, uppercase, non-hex.
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!{SID}!short"),
+            None
+        ));
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!{SID}!0123456789ABCDEF"),
+            None
+        ));
+        assert!(!is_packaged_sync_root_id_ours(
+            &format!("AeroFTP!{SID}!0123456789abcdeg"),
+            None
+        ));
+    }
+
+    #[test]
+    fn context_match_requires_the_exact_blob() {
+        assert!(packaged_context_matches(PACKAGED_SYNC_ROOT_CONTEXT));
+        assert!(packaged_context_matches(b"aeroftp-msix-aerocloud-v1\0"));
+        assert!(!packaged_context_matches(b""));
+        assert!(!packaged_context_matches(b"aeroftp-msix-aerocloud-v1"));
+        assert!(!packaged_context_matches(b"aeroftp-msix-aerocloud-v2\0"));
+        // The unpackaged legacy blob must never match.
+        assert!(!packaged_context_matches(
+            b"aeroftp-aerocloud-sync-root-v1\0"
+        ));
+    }
+
+    #[test]
+    fn classification_never_touches_foreign_or_ambiguous_roots() {
+        let id = format!("AeroFTP!{SID}!{HASH}");
+        let foreign_id = format!("AeroFTP!S-1-5-18!{HASH}");
+        let ctx = PACKAGED_SYNC_ROOT_CONTEXT;
+
+        // Matching context blob with our id.
+        assert_eq!(
+            classify_packaged_root(Some(&id), ctx, Some(SID)),
+            PackagedRootOwnership::Ours
+        );
+        assert_eq!(
+            classify_packaged_root(Some(&id), ctx, None),
+            PackagedRootOwnership::Ours
+        );
+        // Context matches but the id belongs to another SID: never touch.
+        assert_eq!(
+            classify_packaged_root(Some(&foreign_id), ctx, Some(SID)),
+            PackagedRootOwnership::Foreign
+        );
+        assert_eq!(
+            classify_packaged_root(Some("garbage"), ctx, None),
+            PackagedRootOwnership::Foreign
+        );
+        // Context matches and no id was returned (queried by path): the
+        // context blob alone identifies our root.
+        assert_eq!(
+            classify_packaged_root(None, ctx, Some(SID)),
+            PackagedRootOwnership::Ours
+        );
+
+        // No matching context blob.
+        // Our id with an empty context stays ambiguous: never assume
+        // ownership on the id prefix alone.
+        assert_eq!(
+            classify_packaged_root(Some(&id), b"", Some(SID)),
+            PackagedRootOwnership::Ambiguous
+        );
+        // Our id with a foreign context blob is foreign.
+        assert_eq!(
+            classify_packaged_root(Some(&id), b"other-context\0", Some(SID)),
+            PackagedRootOwnership::Foreign
+        );
+        // A foreign id is foreign regardless of the context.
+        assert_eq!(
+            classify_packaged_root(Some(&foreign_id), b"", Some(SID)),
+            PackagedRootOwnership::Foreign
+        );
+        assert_eq!(
+            classify_packaged_root(Some(&foreign_id), b"other-context\0", Some(SID)),
+            PackagedRootOwnership::Foreign
+        );
+        // No id at all: a non-empty foreign context is foreign, an empty
+        // context with no id is ambiguous.
+        assert_eq!(
+            classify_packaged_root(None, b"other-context\0", Some(SID)),
+            PackagedRootOwnership::Foreign
+        );
+        assert_eq!(
+            classify_packaged_root(None, b"", Some(SID)),
+            PackagedRootOwnership::Ambiguous
+        );
+    }
+
+    #[test]
+    fn icon_resource_rejects_empty_and_control_chars() {
+        assert_eq!(
+            root_icon_resource("C:\\Program Files\\AeroFTP\\AeroFTP.exe").unwrap(),
+            "C:\\Program Files\\AeroFTP\\AeroFTP.exe,0"
+        );
+        assert!(root_icon_resource("").is_err());
+        assert!(root_icon_resource("C:\\a\rb").is_err());
+        assert!(root_icon_resource("C:\\a\nb").is_err());
+        assert!(root_icon_resource("C:\\a\0b").is_err());
+    }
+
+    #[test]
+    fn desktop_ini_roundtrips_through_our_marker() {
+        let icon = root_icon_resource("C:\\AeroFTP\\AeroFTP.exe").unwrap();
+        let content = build_desktop_ini(&icon).unwrap();
+        assert_eq!(
+            content,
+            "[.ShellClassInfo]\r\nIconResource=C:\\AeroFTP\\AeroFTP.exe,0\r\n; AeroFTP-AeroCloud-Root-Icon\r\n"
+        );
+        assert!(is_our_desktop_ini(&content));
+
+        assert!(build_desktop_ini("").is_err());
+        assert!(build_desktop_ini("a\rb").is_err());
+        assert!(build_desktop_ini("a\nb").is_err());
+        assert!(build_desktop_ini("a\0b").is_err());
+    }
+
+    #[test]
+    fn desktop_ini_detection_requires_all_three_markers() {
+        let ours =
+            build_desktop_ini(&root_icon_resource("C:\\AeroFTP\\AeroFTP.exe").unwrap()).unwrap();
+        assert!(is_our_desktop_ini(&ours));
+
+        // Case variations of the section and the key are still ours.
+        let mixed = "[.shellclassinfo]\r\niconresource=C:\\AeroFTP\\AeroFTP.exe,0\r\n; AeroFTP-AeroCloud-Root-Icon\r\n";
+        assert!(is_our_desktop_ini(mixed));
+        // LF-only line endings are recognized too.
+        let lf = "[.ShellClassInfo]\nIconResource=C:\\AeroFTP\\AeroFTP.exe,0\n; AeroFTP-AeroCloud-Root-Icon\n";
+        assert!(is_our_desktop_ini(lf));
+
+        // Missing the marker line: not ours, never touch.
+        let no_marker = "[.ShellClassInfo]\r\nIconResource=C:\\Other\\app.exe,0\r\n";
+        assert!(!is_our_desktop_ini(no_marker));
+        // Missing the section header.
+        let no_section =
+            "IconResource=C:\\AeroFTP\\AeroFTP.exe,0\r\n; AeroFTP-AeroCloud-Root-Icon\r\n";
+        assert!(!is_our_desktop_ini(no_section));
+        // Missing the IconResource line.
+        let no_icon = "[.ShellClassInfo]\r\n; AeroFTP-AeroCloud-Root-Icon\r\n";
+        assert!(!is_our_desktop_ini(no_icon));
+        // An arbitrary user desktop.ini is never ours.
+        let user = "[.ShellClassInfo]\r\nIconResource=C:\\Windows\\system32\\shell32.dll,3\r\n";
+        assert!(!is_our_desktop_ini(user));
+        assert!(!is_our_desktop_ini(""));
+        // The marker must be its own line, not a substring of another line.
+        let embedded = "[.ShellClassInfo]\r\nIconResource=x,0 ; AeroFTP-AeroCloud-Root-Icon\r\n";
+        assert!(!is_our_desktop_ini(embedded));
+    }
+
+    #[test]
+    fn provider_status_crash_detection_is_terminated_only() {
+        assert!(provider_status_indicates_crash(PROVIDER_STATUS_TERMINATED));
+        assert!(!provider_status_indicates_crash(PROVIDER_STATUS_IDLE));
+        assert!(!provider_status_indicates_crash(PROVIDER_STATUS_ERROR));
+        assert!(!provider_status_indicates_crash(
+            PROVIDER_STATUS_DISCONNECTED
+        ));
+        assert!(!provider_status_indicates_crash(PROVIDER_STATUS_SYNC_FULL));
+        assert!(!provider_status_indicates_crash(
+            PROVIDER_STATUS_SYNC_INCREMENTAL
+        ));
+        assert!(!provider_status_indicates_crash(0xC000_0001 | 0x0000_0010));
+    }
+
+    #[test]
+    fn badge_states_map_to_provider_statuses() {
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::Synced),
+            PROVIDER_STATUS_IDLE
+        );
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::Ignored),
+            PROVIDER_STATUS_IDLE
+        );
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::Syncing),
+            PROVIDER_STATUS_SYNC_INCREMENTAL
+        );
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::New),
+            PROVIDER_STATUS_SYNC_INCREMENTAL
+        );
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::Error),
+            PROVIDER_STATUS_ERROR
+        );
+        assert_eq!(
+            provider_status_for_badge_state(SyncBadgeState::Conflict),
+            PROVIDER_STATUS_ERROR
+        );
+    }
+
+    #[test]
+    fn startup_recovery_actions_follow_the_policy_table() {
+        use StartupRecoveryAction as Recovery;
+        // Disabled: the root is an orphan and must be unregistered, whatever
+        // the provider status says.
+        assert_eq!(
+            startup_recovery_action(false, false, true, None),
+            Recovery::UnregisterOrphan
+        );
+        assert_eq!(
+            startup_recovery_action(false, false, true, Some(PROVIDER_STATUS_TERMINATED)),
+            Recovery::UnregisterOrphan
+        );
+        assert_eq!(
+            startup_recovery_action(false, true, false, Some(PROVIDER_STATUS_IDLE)),
+            Recovery::UnregisterOrphan
+        );
+        // Enabled with a stale terminated status: paused or not syncing on
+        // startup only clears the status, otherwise reconnect and rescan.
+        assert_eq!(
+            startup_recovery_action(true, true, true, Some(PROVIDER_STATUS_TERMINATED)),
+            Recovery::ClearStaleTerminatedStatus
+        );
+        assert_eq!(
+            startup_recovery_action(true, false, false, Some(PROVIDER_STATUS_TERMINATED)),
+            Recovery::ClearStaleTerminatedStatus
+        );
+        assert_eq!(
+            startup_recovery_action(true, true, false, Some(PROVIDER_STATUS_TERMINATED)),
+            Recovery::ClearStaleTerminatedStatus
+        );
+        assert_eq!(
+            startup_recovery_action(true, false, true, Some(PROVIDER_STATUS_TERMINATED)),
+            Recovery::ReconnectAndRescan
+        );
+        // Enabled without a crash status: nothing to recover.
+        assert_eq!(
+            startup_recovery_action(true, false, true, None),
+            Recovery::None
+        );
+        assert_eq!(
+            startup_recovery_action(true, false, true, Some(PROVIDER_STATUS_IDLE)),
+            Recovery::None
+        );
+        assert_eq!(
+            startup_recovery_action(true, false, true, Some(PROVIDER_STATUS_ERROR)),
+            Recovery::None
+        );
+        assert_eq!(
+            startup_recovery_action(true, true, false, None),
+            Recovery::None
+        );
+    }
+
+    #[test]
+    fn convert_and_revert_dispositions_map_hr_results() {
+        assert_eq!(convert_hr_disposition(0), ConvertDisposition::Converted);
+        assert_eq!(
+            convert_hr_disposition(HRESULT_CLOUD_FILE_INVALID_REQUEST),
+            ConvertDisposition::AlreadyPlaceholder
+        );
+        assert_eq!(
+            convert_hr_disposition(HRESULT_NOT_A_CLOUD_FILE),
+            ConvertDisposition::Failed
+        );
+        assert_eq!(
+            convert_hr_disposition(HRESULT_CLOUD_FILE_ACCESS_DENIED),
+            ConvertDisposition::Failed
+        );
+        assert_eq!(convert_hr_disposition(-1), ConvertDisposition::Failed);
+
+        assert_eq!(revert_hr_disposition(0), RevertDisposition::Reverted);
+        assert_eq!(
+            revert_hr_disposition(HRESULT_NOT_A_CLOUD_FILE),
+            RevertDisposition::AlreadyPlain
+        );
+        assert_eq!(
+            revert_hr_disposition(HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT),
+            RevertDisposition::AlreadyPlain
+        );
+        assert_eq!(
+            revert_hr_disposition(HRESULT_CLOUD_FILE_INVALID_REQUEST),
+            RevertDisposition::Failed
+        );
+        assert_eq!(revert_hr_disposition(-1), RevertDisposition::Failed);
+    }
+
+    #[test]
+    fn dehydrate_refusal_returns_the_ntstatus() {
+        assert_eq!(
+            dehydrate_refusal_ntstatus(),
+            NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED
+        );
+        assert_eq!(dehydrate_refusal_ntstatus(), 0xC000_CF20_u32 as i32);
+    }
+
+    #[test]
+    fn tree_entries_skip_symlinks_and_desktop_ini() {
+        assert!(should_skip_tree_entry("file.txt", true));
+        assert!(should_skip_tree_entry("desktop.ini", false));
+        assert!(should_skip_tree_entry("Desktop.INI", false));
+        assert!(should_skip_tree_entry("DESKTOP.INI", false));
+        assert!(!should_skip_tree_entry("file.txt", false));
+        assert!(!should_skip_tree_entry("desktop.ini.bak", false));
+        assert!(!should_skip_tree_entry("my-desktop.ini", false));
+    }
+
+    #[test]
+    fn placeholder_identity_uses_raw_bytes_when_short() {
+        assert_eq!(
+            placeholder_identity_bytes("docs/report.pdf"),
+            b"docs/report.pdf".to_vec()
+        );
+        assert_eq!(placeholder_identity_bytes("a"), b"a".to_vec());
+        // Exactly 4096 bytes still fits raw.
+        let path_4096 = "x".repeat(4096);
+        assert_eq!(placeholder_identity_bytes(&path_4096), path_4096.as_bytes());
+    }
+
+    #[test]
+    fn placeholder_identity_hashes_empty_and_long_paths() {
+        // Empty path: SHA-256 of the empty string, a well-known vector.
+        assert_eq!(
+            placeholder_identity_bytes(""),
+            b"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_vec()
+        );
+        // Over 4096 bytes: hashed form, always short and non-empty.
+        let long = "y".repeat(4097);
+        let identity = placeholder_identity_bytes(&long);
+        assert!(!identity.is_empty());
+        assert!(identity.len() <= 4096);
+        let text = std::str::from_utf8(&identity).unwrap();
+        assert!(text.starts_with("sha256:"));
+        assert_eq!(text.len(), "sha256:".len() + 64);
+        assert!(text["sha256:".len()..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        // The hash is the SHA-256 of the path bytes.
+        let expected = format!("sha256:{}", hex::encode(Sha256::digest(long.as_bytes())));
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn exclude_patterns_gain_the_desktop_ini_entry_only_when_packaged() {
+        let base = vec!["*.tmp".to_string(), "/thumbs.db".to_string()];
+        // Not packaged: the base list passes through untouched.
+        assert_eq!(effective_exclude_patterns(&base, false), base);
+        assert!(effective_exclude_patterns(&[], false).is_empty());
+
+        // Packaged: the root desktop.ini exclude is appended once.
+        let packaged = effective_exclude_patterns(&base, true);
+        assert_eq!(packaged.len(), 3);
+        assert_eq!(&packaged[..2], &base[..]);
+        assert_eq!(packaged[2], PACKAGED_ROOT_DESKTOP_INI_EXCLUDE);
+
+        // Already present (any case, surrounding whitespace): not duplicated.
+        let with_entry = vec!["/Desktop.ini".to_string()];
+        assert_eq!(effective_exclude_patterns(&with_entry, true), with_entry);
+        let with_spaces = vec!["  /desktop.ini  ".to_string()];
+        assert_eq!(effective_exclude_patterns(&with_spaces, true), with_spaces);
+
+        // An empty base still gains the entry when packaged.
+        assert_eq!(
+            effective_exclude_patterns(&[], true),
+            vec![PACKAGED_ROOT_DESKTOP_INI_EXCLUDE.to_string()]
+        );
+    }
+}

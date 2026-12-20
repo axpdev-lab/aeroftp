@@ -637,6 +637,43 @@ pub async fn stop_badge_server() {
 pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
     let dir_buf = dir.to_path_buf();
 
+    #[cfg(windows)]
+    if crate::windows_packaging::is_packaged() {
+        {
+            let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+
+            let paths_to_update: Vec<PathBuf> = tracker
+                .states
+                .keys()
+                .filter(|p| p.starts_with(&dir_buf))
+                .cloned()
+                .collect();
+
+            for path in paths_to_update {
+                tracker.set_state(path, state);
+            }
+            // Track the root directory itself so its badge state is known.
+            tracker.set_state(dir_buf.clone(), state);
+        }
+
+        let dir_clone = dir_buf.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::cloud_filter_packaged::update_packaged_directory_state(&dir_clone, state)
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!(
+                    "Packaged Cloud Filter directory state failed for {:?}: {}",
+                    dir, e
+                )
+            }
+            Err(e) => warn!("Packaged Cloud Filter directory state task failed: {}", e),
+        }
+        return;
+    }
+
     {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
 
@@ -663,12 +700,59 @@ pub async fn register_sync_root(path: PathBuf) {
     }
 
     // On Windows, also register with Cloud Filter API for native Explorer badges.
-    // The Store (MSIX) package never registers a root (tracker #237): a package
-    // has no uninstall hook, so a registered root could outlive the app. Sync,
-    // the in-memory tracker and the tray badge keep working in every build.
     #[cfg(windows)]
     {
-        if !crate::windows_packaging::is_packaged() {
+        if crate::windows_packaging::is_packaged() {
+            let config = crate::cloud_config::load_cloud_config();
+            let path_clone = path.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::register_and_connect_root(
+                    &path_clone,
+                    config.server_profile_id.as_deref(),
+                    &config.server_profile,
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    // Reconcile if the background worker already transitioned
+                    // this root to Syncing/Error while registration was running.
+                    let pending_state = {
+                        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+                        tracker.get_state(&path)
+                    };
+                    if let Some(state) = pending_state {
+                        if state != SyncBadgeState::Synced {
+                            let dir_clone = path.clone();
+                            match tokio::task::spawn_blocking(move || {
+                                crate::cloud_filter_packaged::update_packaged_directory_state(
+                                    &dir_clone, state,
+                                )
+                            })
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(e)) => warn!(
+                                    "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
+                                    path, e
+                                ),
+                                Err(e) => warn!(
+                                    "Packaged Cloud Filter post-register reconcile task failed: {}",
+                                    e
+                                ),
+                            }
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        "Packaged Cloud Filter registration failed for {:?}: {}",
+                        path, e
+                    )
+                }
+                Err(e) => warn!("Packaged Cloud Filter registration task failed: {}", e),
+            }
+        } else {
             // The candidate is persisted inside the registration call, in the
             // same serialized boundary as the API mutation: if the sidecar
             // write fails, the root is not registered.
@@ -711,6 +795,18 @@ pub async fn heal_cloud_roots_on_startup() {
             Ok(_failed) => {}
             Err(e) => warn!("Cloud Filter heal on startup: {}", e),
         }
+        if packaged {
+            let cfg_clone = config.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::heal_and_check_crash_on_startup(&cfg_clone)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Packaged Cloud Filter startup check failed: {}", e),
+                Err(e) => warn!("Packaged Cloud Filter startup task failed: {}", e),
+            }
+        }
     }
 }
 
@@ -718,6 +814,25 @@ pub async fn heal_cloud_roots_on_startup() {
 pub async fn clear_all_states() {
     let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
     tracker.clear_all();
+}
+
+/// Disconnect all packaged (MSIX) Cloud Filter sync roots without
+/// unregistering them, clearing Explorer badge state on stop.
+pub async fn disconnect_packaged_sync_roots() {
+    #[cfg(windows)]
+    {
+        if crate::windows_packaging::is_packaged() {
+            match tokio::task::spawn_blocking(
+                crate::cloud_filter_packaged::disconnect_all_packaged_roots,
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Packaged Cloud Filter disconnect failed: {}", e),
+                Err(e) => warn!("Packaged Cloud Filter disconnect task failed: {}", e),
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -760,10 +875,28 @@ async fn notify_update(path: &Path) {
 
 #[cfg(windows)]
 async fn notify_update(path: &Path) {
-    // Update Windows Cloud Filter sync state for Explorer badges. The Store
-    // (MSIX) package registers no root, so there is nothing to update there
-    // (tracker #237); the in-memory tracker above still feeds the tray badge.
+    // Update Windows Cloud Filter sync state for Explorer badges.
     if crate::windows_packaging::is_packaged() {
+        let path_buf = path.to_path_buf();
+        if let Some(state) = {
+            let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+            tracker.get_state(path)
+        } {
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::set_packaged_file_state(&path_buf, state)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(
+                        "Packaged Cloud Filter badge update failed for {:?}: {}",
+                        path, e
+                    )
+                }
+                Err(e) => warn!("Packaged Cloud Filter badge update task failed: {}", e),
+            }
+        }
         return;
     }
     if let Some(state) = {
@@ -888,7 +1021,11 @@ pub fn uninstall_shell_extension() -> Result<String, String> {
 
 #[cfg(windows)]
 pub fn uninstall_shell_extension() -> Result<String, String> {
-    crate::cloud_filter_badge::cleanup_all_roots()?;
+    if crate::windows_packaging::is_packaged() {
+        crate::cloud_filter_packaged::unregister_all_packaged_roots()?;
+    } else {
+        crate::cloud_filter_badge::cleanup_all_roots()?;
+    }
     Ok("Cloud Filter sync roots deregistered. Explorer badges removed.".to_string())
 }
 

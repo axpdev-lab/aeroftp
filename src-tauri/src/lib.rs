@@ -1050,6 +1050,9 @@ mod speech {
 }
 #[cfg(windows)]
 mod cloud_filter_badge;
+#[cfg(windows)]
+mod cloud_filter_packaged;
+pub mod cloud_filter_packaged_policy;
 pub mod cloud_filter_policy;
 mod image_edit;
 pub mod server_health;
@@ -2450,7 +2453,11 @@ async fn run_exit_teardown() -> Result<bool, String> {
 fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
     #[cfg(windows)]
     {
-        if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
+        if crate::windows_packaging::is_packaged() {
+            if let Err(e) = crate::cloud_filter_packaged::disconnect_all_packaged_roots() {
+                warn!("Cloud Filter packaged disconnect on exit: {}", e);
+            }
+        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
@@ -23228,7 +23235,17 @@ async fn save_cloud_config_cmd(
     // one is registered by the next start_background_sync.
     if saved.enabled && saved.local_folder != old_local_folder {
         #[cfg(windows)]
-        let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+        {
+            if crate::windows_packaging::is_packaged() {
+                let old = old_local_folder.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    cloud_filter_packaged::unregister_packaged_if_owned(&old)
+                })
+                .await;
+            } else {
+                let _ = cloud_filter_badge::unregister_if_owned(&old_local_folder);
+            }
+        }
         #[cfg(not(windows))]
         let _ = &old_local_folder;
     }
@@ -24180,7 +24197,8 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
         let heal = cloud_filter_badge::heal_orphan_roots(&extra, &[], &[]);
         // On heal error the sidecar may not have been written: resetting the
         // config now could lose the last persisted reference to a root whose
-        // deregistration failed, making a retry impossible. Refuse to disable.
+        // deregistration failed, making a retry impossible. Refuse to disable
+        // before unregistering the packaged root so no partial disable occurs.
         if !cloud_filter_policy::disable_may_reset_after_heal(&heal) {
             let e = heal.unwrap_err();
             warn!("Cloud Filter heal on Disable failed: {}", e);
@@ -24188,6 +24206,30 @@ async fn disable_aerocloud(app: AppHandle) -> Result<(), String> {
                 "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
                 e
             ));
+        }
+        if crate::windows_packaging::is_packaged() {
+            let prev_folder = previous.local_folder.clone();
+            match tokio::task::spawn_blocking(move || {
+                cloud_filter_packaged::disable_and_unregister_packaged_root(&prev_folder)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!("Packaged Cloud Filter disable failed: {}", e);
+                    return Err(format!(
+                        "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                        e
+                    ));
+                }
+                Err(e) => {
+                    warn!("Packaged Cloud Filter disable task failed: {}", e);
+                    return Err(format!(
+                        "Cloud Filter cleanup failed, AeroCloud not disabled: {}",
+                        e
+                    ));
+                }
+            }
         }
     }
 
@@ -25866,12 +25908,14 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     // the handle tracked so the quit guard still refuses exit until it drains.
     let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
+        sync_badge::disconnect_packaged_sync_roots().await;
         return Ok("Background sync not running".to_string());
     }
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
+    sync_badge::disconnect_packaged_sync_roots().await;
 
     if worker_state == StopWorkerState::StillDraining {
         return Err("Background sync worker is still finishing an active transfer".to_string());
@@ -34082,7 +34126,13 @@ pub fn run() {
                     // P1-5: Cleanup Cloud Filter root registrations on app exit
                     #[cfg(windows)]
                     {
-                        if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
+                        if crate::windows_packaging::is_packaged() {
+                            if let Err(e) =
+                                crate::cloud_filter_packaged::disconnect_all_packaged_roots()
+                            {
+                                warn!("Cloud Filter packaged disconnect on exit: {}", e);
+                            }
+                        } else if let Err(e) = crate::cloud_filter_badge::cleanup_all_roots() {
                             warn!("Cloud Filter cleanup on exit: {}", e);
                         }
                     }
