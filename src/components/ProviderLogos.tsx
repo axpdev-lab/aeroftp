@@ -846,6 +846,7 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     'neon-s3': NeonLogo,
     'coritan': CoritanLogo,
     'dosya': DosyaLogo,
+    'dosya-s3': DosyaLogo,
     'dosya-webdav': DosyaLogo,
     'strg': StrgLogo,
     'telnyx': TelnyxLogo,

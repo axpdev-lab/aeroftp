@@ -169,7 +169,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'fastly': 'protocol.discoverFastly',
     'neon-s3': 'protocol.discoverNeon',
     'coritan': 'protocol.discoverCoritan',
-    'dosya': 'protocol.discoverDosya',
+    'dosya-s3': 'protocol.discoverDosya',
     'strg': 'protocol.discoverStrg',
     'telnyx': 'protocol.discoverTelnyx',
     'edge-storage': 'protocol.discoverEdgeStorage',
@@ -321,7 +321,7 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
                 'digitalocean-spaces': 10, 'filelu-s3': 11, 'wasabi': 12,
                 'oracle-cloud': 13, 's3drive': 14, 'filen-desktop-s3': 15,
                 'filebase': 16, 'tigris': 17, 'fastly': 18, 'coritan': 19,
-                'dosya': 20, 'strg': 21, 'telnyx': 22, 'edge-storage': 23, 'altare-u3': 24,
+                'dosya-s3': 20, 'strg': 21, 'telnyx': 22, 'edge-storage': 23, 'altare-u3': 24,
                 // Asian providers
                 'alibaba-oss': 25, 'tencent-cos': 26, 'yandex-storage': 27,
                 // Trial-only / restricted signup: kept at the end

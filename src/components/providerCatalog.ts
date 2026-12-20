@@ -293,7 +293,7 @@ export const PROVIDER_CATALOG: CatalogCompany[] = [
       healthCheckUrl: 'https://api.dosya.dev',
       searchAliases: ['dosya', 'dosya.dev'],
       protocols: [
-          { label: 'S3', protocol: 's3', providerId: 'dosya', category: 'object-storage' },
+          { label: 'S3', protocol: 's3', providerId: 'dosya-s3', category: 'object-storage' },
           { label: 'WebDAV', protocol: 'webdav', providerId: 'dosya-webdav', category: 'webdav' },
       ] },
     // Plan card from the vendor page (checked 2026-12-20): 10 GB free, a verified card is required.
