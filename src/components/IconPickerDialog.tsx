@@ -26,7 +26,7 @@ import { useDraggableModal } from '../hooks/useDraggableModal';
  */
 const POPULARITY_PRIORITY: Record<string, number> = {
     // Protocols
-    'ftp-generic': 0, 'sftp-generic': 1, 'azure-generic': 2, 'hetzner-storage-box': 3,
+    'ftp-generic': 0, 'sftp-generic': 1, 'azure-generic': 2, 'hetzner-storage-box': 3, 'dosya-sftp': 4,
     // Object storage
     'custom-s3': 0, 'amazon-s3': 1, 'google-cloud-storage': 2, 'cloudflare-r2': 3,
     'minio': 4, 'storj': 5, 'backblaze': 6, 'wasabi': 7, 'idrive-e2': 8,

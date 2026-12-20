@@ -2520,6 +2520,24 @@ impl SftpProvider {
         entry
     }
 
+    /// Refuse a local file over the server's upload ceiling
+    /// ([`sftp_upload_ceiling`]) before a connection is dialled or a byte is
+    /// sent. Only a capped host pays for the stat; a file that cannot be read
+    /// is left to the upload's own open, which reports it.
+    async fn check_upload_ceiling(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<(), ProviderError> {
+        if sftp_upload_ceiling(&self.config.host).is_none() {
+            return Ok(());
+        }
+        match tokio::fs::metadata(local_path).await {
+            Ok(meta) => refuse_over_upload_ceiling(&self.config.host, remote_path, meta.len()),
+            Err(_) => Ok(()),
+        }
+    }
+
     async fn verify_remote_upload_size(
         &self,
         sftp: &SftpChannel,
@@ -2655,6 +2673,38 @@ pub fn scp_fallback_allowed(config: &ProviderConfig) -> bool {
         .extra
         .get("allow_scp_fallback")
         .is_none_or(|v| v != "false")
+}
+
+/// The most bytes one Dosya SFTP upload can carry (352 MiB).
+const DOSYA_SFTP_UPLOAD_CEILING: u64 = 352 * 1024 * 1024;
+
+/// The largest file one upload can carry on an SFTP gateway that caps it.
+///
+/// Dosya's gateway (`sftp.dosya.dev`, port 2222) buffers an upload until its
+/// CLOSE and refuses a write past 352 MiB ("write past the 352 MB per-file
+/// limit") after every byte before it was sent, and it resumes no upload.
+/// Its published host key, for the trust prompt: ED25519
+/// `SHA256:on10rX3hp/rGeg5i9oZ6OUb5+mPgMKmvT/oH1U1k5Mw`. The host is matched
+/// whole, in any case and without its root dot: a lookalike names no cap.
+fn sftp_upload_ceiling(host: &str) -> Option<u64> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (host == "sftp.dosya.dev").then_some(DOSYA_SFTP_UPLOAD_CEILING)
+}
+
+/// `FileTooLarge` when `size` is over the host's upload ceiling
+/// ([`sftp_upload_ceiling`]), naming the size and the cap.
+fn refuse_over_upload_ceiling(
+    host: &str,
+    remote_path: &str,
+    size: u64,
+) -> Result<(), ProviderError> {
+    match sftp_upload_ceiling(host) {
+        Some(max) if size > max => Err(ProviderError::FileTooLarge(format!(
+            "{remote_path} has {size} bytes, and this SFTP server takes at most {} MiB ({max} bytes) in one upload",
+            max / (1024 * 1024)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Dial `config.host`, verify its host key, and log in.
@@ -4110,6 +4160,9 @@ impl StorageProvider for SftpProvider {
         remote_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        // Before the SCP hand-off too: the cap is the server's, whichever
+        // channel would carry the bytes.
+        self.check_upload_ceiling(local_path, remote_path).await?;
         in_scp_mode!(self.upload(local_path, remote_path, on_progress).await);
         self.ensure_connected().await?;
         let sftp = self.get_sftp()?;
@@ -4273,7 +4326,9 @@ impl StorageProvider for SftpProvider {
     /// (the GUI "Resume" action), so the remote partial is not re-sent.
     fn supports_resume_upload_append(&self) -> bool {
         in_scp_mode!(self.supports_resume_upload_append());
-        true
+        // Dosya buffers an SFTP upload until close and refuses an append,
+        // so an interrupted upload starts over instead of resuming.
+        sftp_upload_ceiling(&self.config.host).is_none()
     }
 
     /// Resume an interrupted upload: append the local file's tail onto the
@@ -4288,6 +4343,8 @@ impl StorageProvider for SftpProvider {
         offset: u64,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
+        // The whole file counts: an append would cross the same cap.
+        self.check_upload_ceiling(local_path, remote_path).await?;
         in_scp_mode!(
             self.resume_upload(local_path, remote_path, offset, on_progress)
                 .await
@@ -7662,6 +7719,106 @@ mod tests {
         assert!(sftp_strict_short_read_check(0, 4096, 4096, 0).is_ok());
         // Zero read past the length (defensive) is likewise not an error.
         assert!(sftp_strict_short_read_check(0, 5000, 4096, 0).is_ok());
+    }
+
+    #[test]
+    fn dosya_sftp_caps_one_upload_at_352_mib() {
+        let max = 352 * 1024 * 1024;
+        assert_eq!(super::DOSYA_SFTP_UPLOAD_CEILING, max);
+        for host in [
+            "sftp.dosya.dev",
+            "SFTP.Dosya.DEV",
+            "sftp.dosya.dev.",
+            " sftp.dosya.dev ",
+        ] {
+            assert_eq!(super::sftp_upload_ceiling(host), Some(max), "{host}");
+        }
+        for host in [
+            "sftp.dosya.dev.example",
+            "notsftp.dosya.dev",
+            "x.sftp.dosya.dev",
+            "api.dosya.dev",
+            "example.com",
+            "",
+        ] {
+            assert_eq!(super::sftp_upload_ceiling(host), None, "{host}");
+        }
+        assert!(super::refuse_over_upload_ceiling("sftp.dosya.dev", "/ws/a", max).is_ok());
+        assert!(super::refuse_over_upload_ceiling("example.com", "/a", max + 1).is_ok());
+        match super::refuse_over_upload_ceiling("sftp.dosya.dev", "/ws/a.bin", max + 1) {
+            Err(ProviderError::FileTooLarge(message)) => {
+                assert!(message.contains(&(max + 1).to_string()), "{message}");
+                assert!(message.contains("352 MiB"), "{message}");
+                assert!(message.contains("/ws/a.bin"), "{message}");
+            }
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_dosya_host_does_not_offer_upload_append() {
+        let make = |host: &str| {
+            SftpProvider::new(SftpConfig {
+                host: host.to_string(),
+                port: 2222,
+                username: "alice@example.com".to_string(),
+                password: Some(secrecy::SecretString::from("dos_test".to_string())),
+                private_key_path: None,
+                key_passphrase: None,
+                initial_path: None,
+                timeout_secs: 30,
+                trust_unknown_hosts: false,
+            })
+        };
+        assert!(!make("sftp.dosya.dev").supports_resume_upload_append());
+        assert!(make("sftp.example.com").supports_resume_upload_append());
+    }
+
+    /// The refusal comes before any dial: a provider that was never
+    /// connected answers `FileTooLarge`, not `NotConnected`, for a file over
+    /// the cap, on a plain upload and on a resume.
+    #[tokio::test]
+    async fn a_dosya_upload_over_the_cap_is_refused_before_any_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        // Sparse: no 352 MiB written to the test disk.
+        file.set_len(super::DOSYA_SFTP_UPLOAD_CEILING + 1).unwrap();
+        drop(file);
+        let small = dir.path().join("small.bin");
+        std::fs::write(&small, b"x").unwrap();
+        let config = |host: &str| SftpConfig {
+            host: host.to_string(),
+            port: 2222,
+            username: "alice@example.com".to_string(),
+            password: Some(secrecy::SecretString::from("dos_test".to_string())),
+            private_key_path: None,
+            key_passphrase: None,
+            initial_path: None,
+            timeout_secs: 30,
+            trust_unknown_hosts: false,
+        };
+        let big = big.to_str().unwrap();
+        let small = small.to_str().unwrap();
+        let mut dosya = SftpProvider::new(config("sftp.dosya.dev"));
+        assert!(matches!(
+            dosya.upload(big, "/ws/big.bin", None).await,
+            Err(ProviderError::FileTooLarge(_))
+        ));
+        assert!(matches!(
+            dosya.resume_upload(big, "/ws/big.bin", 10, None).await,
+            Err(ProviderError::FileTooLarge(_))
+        ));
+        // Under the cap, or on another host, the upload goes on to connect.
+        assert!(matches!(
+            dosya.upload(small, "/ws/small.bin", None).await,
+            Err(ProviderError::NotConnected)
+        ));
+        let mut other = SftpProvider::new(config("example.com"));
+        assert!(matches!(
+            other.upload(big, "/big.bin", None).await,
+            Err(ProviderError::NotConnected)
+        ));
     }
 
     #[test]

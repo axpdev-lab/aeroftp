@@ -324,7 +324,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
         'IDrive e2', 'Filebase', 'Tigris', 'Fastly Object Storage', 'Coritan Object Storage', 'Neon', 'Storj', 'DigitalOcean Spaces', 'Oracle Cloud', 'Alibaba OSS', 'Tencent COS',
         'FileLu S5', 'MEGA S4 Object Storage', 'MinIO', 'CloudMe', 'Puter', 'DriveHQ', 'Koofr (WebDAV)', 'Jianguoyun',
         'InfiniCloud', 'Seafile', 'FileLu WebDAV', 'Nextcloud', 'Felicloud', 'Murena Workspace', 'LifetimeCloud', 'Hetzner Storage Box', 'Blomp', 'Drime',
-        'Dosya', 'Dosya (WebDAV)', 'STRG', 'Telnyx Cloud Storage', 'Edge Storage', 'Altare U3', 'Scaleway Object Storage', 'GMX (WebDAV)', 'mail.com (WebDAV)',
+        'Dosya', 'Dosya (WebDAV)', 'Dosya (SFTP)', 'STRG', 'Telnyx Cloud Storage', 'Edge Storage', 'Altare U3', 'Scaleway Object Storage', 'GMX (WebDAV)', 'mail.com (WebDAV)',
     ],
     // The protocol id shown when a session has no provider.
     'src/components/SessionTabs.tsx': ['FTP'],

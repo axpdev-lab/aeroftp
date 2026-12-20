@@ -81,6 +81,37 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
     });
 
+    it('Dosya WebDAV and SFTP of one email are one drive, Dosya S3 stays apart', () => {
+        // Both sign in with the account email (SFTP reads its letter case,
+        // the key does not); S3 signs in with an access key (Rust twin
+        // `dosya_webdav_and_sftp_of_one_email_are_one_drive_and_s3_stays_apart`).
+        const dav = make({
+            id: 'dw', protocol: 'webdav', providerId: 'dosya-webdav',
+            host: 'https://api.dosya.dev/webdav/', port: 443, username: 'alice@example.com',
+            used: 1_000, total: 5_000,
+        });
+        const sftp = make({
+            id: 'ds', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'Alice@Example.com',
+            used: 1_000, total: 5_000,
+        });
+        const s3 = make({
+            id: 'd3', protocol: 's3', providerId: 'dosya-s3',
+            host: 'https://api.dosya.dev/s3', port: 443, username: 'DOSYAKEY0123456789',
+        });
+        const other = make({
+            id: 'ds2', protocol: 'sftp', providerId: 'dosya-sftp',
+            host: 'sftp.dosya.dev', port: 2222, username: 'bob@example.com',
+        });
+        expect(getStorageDedupKey(dav)).toBe('family:dosya:alice@example.com');
+        expect(getStorageDedupKey(sftp)).toBe(getStorageDedupKey(dav));
+        expect(getStorageDedupKey(s3)).toMatch(/^s3:dosya-s3:/);
+        expect(getStorageDedupKey(other)).not.toBe(getStorageDedupKey(sftp));
+        const summary = aggregateByDedupKey([dav, sftp]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalUsed).toBe(1_000);
+    });
+
     it('Proton profiles of one account are one drive, in either mode', () => {
         const cli = make({ id: 'c', protocol: 'proton', username: 'Someone@Proton.me' });
         const native = make({ id: 'n', protocol: 'proton', username: 'someone@proton.me' });

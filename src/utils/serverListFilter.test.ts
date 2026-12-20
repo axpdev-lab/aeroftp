@@ -332,3 +332,23 @@ describe('deriveProviderId GMX, mail.com and Dosya WebDAV host boundary', () => 
         expect(deriveProviderId(dav('https://api.dosya.dev/webdavfoo'))).not.toBe('dosya-webdav');
     });
 });
+
+describe('deriveProviderId Dosya SFTP exact host', () => {
+    const ssh = (host: string, protocol = 'sftp') => ({ name: 'd', host, username: 'alice@example.com', protocol });
+
+    it('maps sftp.dosya.dev in any case, with a scheme, a user, a port or a root dot', () => {
+        expect(deriveProviderId(ssh('sftp.dosya.dev'))).toBe('dosya-sftp');
+        expect(deriveProviderId(ssh('SFTP.Dosya.Dev'))).toBe('dosya-sftp');
+        expect(deriveProviderId(ssh('sftp://sftp.dosya.dev:2222'))).toBe('dosya-sftp');
+        expect(deriveProviderId(ssh('alice@sftp.dosya.dev'))).toBe('dosya-sftp');
+        expect(deriveProviderId(ssh('sftp.dosya.dev.'))).toBe('dosya-sftp');
+    });
+
+    it('rejects lookalikes and the other protocols on the same host', () => {
+        expect(deriveProviderId(ssh('sftp.dosya.dev.evil.net'))).toBeUndefined();
+        expect(deriveProviderId(ssh('notsftp.dosya.dev'))).toBeUndefined();
+        expect(deriveProviderId(ssh('x.sftp.dosya.dev'))).toBeUndefined();
+        expect(deriveProviderId(ssh('api.dosya.dev'))).toBeUndefined();
+        expect(deriveProviderId(ssh('sftp.dosya.dev', 'ftp'))).toBeUndefined();
+    });
+});

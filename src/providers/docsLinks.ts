@@ -35,6 +35,7 @@ const PROVIDER_ID_TO_SLUG: Record<string, string> = {
     coritan: 'coritan',
     'dosya-s3': 'dosya',
     'dosya-webdav': 'dosya',
+    'dosya-sftp': 'dosya',
     strg: 'strg',
     telnyx: 'telnyx',
     'edge-storage': 'edge-storage',

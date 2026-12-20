@@ -199,6 +199,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'lifetimecloud': 'protocol.discoverLifetimeCloud',
     // FTP registry providers
     'hetzner-storage-box': 'protocol.discoverHetzner',
+    'dosya-sftp': 'protocol.discoverDosyaSftp',
     'sourceforge': 'protocol.discoverSourceForge',
     'filelu-ftp': 'protocol.discoverFileLuFtp',
     'filelu-ftps': 'protocol.discoverFileLuFtps',
@@ -370,9 +371,12 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
     // FileLu FTP surfaced in the Protocols grid (EF-13): FileLu already appears in
     // Cloud / S3 / WebDAV, so FTP was the only method missing from Add Service.
     const fileluFtp = ftpProviders.find(p => p.id === 'filelu-ftp');
+    // Dosya SFTP: Dosya's S3 and WebDAV presets sit in their own grids.
+    const dosyaSftp = ftpProviders.find(p => p.id === 'dosya-sftp');
     const protoItems = [
         ...PROTOCOL_ITEMS.filter(p => !p.demo),
         ...(hetzner ? [hetzner] : []),
+        ...(dosyaSftp ? [dosyaSftp] : []),
         ...(fileluFtp ? [fileluFtp] : []),
         ...PROTOCOL_ITEMS.filter(p => !!p.demo),
     ];

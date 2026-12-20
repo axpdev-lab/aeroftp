@@ -789,6 +789,14 @@
         "paid": false,
         "category": "webdav",
         "note": null
+      },
+      {
+        "label": "SFTP",
+        "protocol": "sftp",
+        "providerId": "dosya-sftp",
+        "paid": false,
+        "category": "protocols",
+        "note": null
       }
     ]
   },

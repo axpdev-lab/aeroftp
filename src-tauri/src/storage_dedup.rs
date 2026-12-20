@@ -345,6 +345,10 @@ fn dedup_family(provider_id: Option<&str>, protocol: &str) -> Option<&'static st
         (_, "yandexdisk") => Some("yandex"),
         (Some("filelu-webdav") | Some("filelu"), _) => Some("filelu"),
         (_, "filelu") => Some("filelu"),
+        // Dosya WebDAV and SFTP sign in with the account email and a dos_
+        // API key: one account, one drive. Dosya S3 is keyed by its access
+        // key and stays out, as FileLu S3 does below.
+        (Some("dosya-webdav") | Some("dosya-sftp"), _) => Some("dosya"),
         // FileLu S3 deliberately omitted: its access-key-based dedup cannot
         // reconcile with username-based WebDAV/REST without leaking the key.
         _ => None,
@@ -1250,6 +1254,64 @@ mod tests {
             !is_native_api_protocol("proton"),
             "the CLI banner keeps its token"
         );
+    }
+
+    #[test]
+    fn dosya_webdav_and_sftp_of_one_email_are_one_drive_and_s3_stays_apart() {
+        // WebDAV and SFTP both sign in with the account email (SFTP reads its
+        // letter case, the key does not), so they are one drive. The S3
+        // preset signs in with an access key that cannot be tied to the
+        // email, so it keeps its own key.
+        let profiles = [
+            p(
+                "dw",
+                "webdav",
+                Some("dosya-webdav"),
+                "https://api.dosya.dev/webdav/",
+                443,
+                "alice@example.com",
+                Some(1_000),
+                Some(5_000),
+            ),
+            p(
+                "ds",
+                "sftp",
+                Some("dosya-sftp"),
+                "sftp.dosya.dev",
+                2222,
+                "Alice@Example.com",
+                Some(1_000),
+                Some(5_000),
+            ),
+            p(
+                "d3",
+                "s3",
+                Some("dosya-s3"),
+                "https://api.dosya.dev/s3",
+                443,
+                "DOSYAKEY0123456789",
+                None,
+                None,
+            ),
+        ];
+        assert_eq!(dedup_key(&profiles[0]), "family:dosya:alice@example.com");
+        assert_eq!(dedup_key(&profiles[0]), dedup_key(&profiles[1]));
+        assert!(dedup_key(&profiles[2]).starts_with("s3:dosya-s3:"));
+        let summary = aggregate(&profiles[..2]);
+        assert_eq!(summary.unique_count, 1);
+        assert_eq!(summary.total_used, 1_000);
+        // Another account on the same gateway is another drive.
+        let other = p(
+            "ds2",
+            "sftp",
+            Some("dosya-sftp"),
+            "sftp.dosya.dev",
+            2222,
+            "bob@example.com",
+            None,
+            None,
+        );
+        assert_ne!(dedup_key(&other), dedup_key(&profiles[1]));
     }
 
     #[test]
