@@ -61,17 +61,19 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
-    dehydrate_refusal_ntstatus, effective_exclude_patterns, is_our_desktop_ini,
-    is_our_desktop_ini_bytes, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, packaged_tree_sync_disposition, pin_reset_hr_is_benign,
-    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
-    revert_hr_disposition, root_icon_resource, should_disconnect_connection_for_stale_epoch,
-    should_skip_tree_entry, startup_recovery_action_with_config_health, ConvertDisposition,
-    PackagedRootOwnership, PackagedTreeSyncDisposition, RevertDisposition, StartupRecoveryAction,
-    MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION,
-    PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE,
-    PROVIDER_STATUS_TERMINATED,
+    build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions,
+    convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
+    effective_exclude_patterns, is_our_desktop_ini, is_our_desktop_ini_bytes,
+    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
+    packaged_tree_sync_disposition, pin_reset_hr_is_benign, placeholder_identity_bytes,
+    provider_status_for_badge_state, provider_status_indicates_crash, revert_hr_disposition,
+    root_icon_resource, should_disconnect_connection_for_stale_epoch,
+    should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
+    startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
+    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition,
+    StartupRecoveryAction, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -120,6 +122,20 @@ impl SyncTreeFilter {
         })
     }
 
+    fn from_snapshot(snapshot: &PackagedSyncScopeSnapshot) -> Result<Self, String> {
+        let patterns = effective_exclude_patterns(&snapshot.exclude_patterns, true);
+        let excludes = crate::sync::compile_excludes(&patterns)?;
+        let aeroignore = snapshot
+            .aeroignore_text
+            .as_deref()
+            .and_then(crate::sync_ignore::AeroIgnore::parse);
+        Ok(Self {
+            excluded_folders: snapshot.excluded_folders.clone(),
+            excludes,
+            aeroignore,
+        })
+    }
+
     fn disposition(&self, root: &Path, path: &Path, is_dir: bool) -> PackagedTreeSyncDisposition {
         let Some(rel) = relative_path_under_root(root, path) else {
             return PackagedTreeSyncDisposition::Skip;
@@ -131,6 +147,36 @@ impl SyncTreeFilter {
             &self.excludes,
             self.aeroignore.as_ref(),
         )
+    }
+}
+
+/// Combines the pre-cycle snapshot (when provided) with the current disk config
+/// so removing or adding an exclusion mid-cycle can never mark un-synced files
+/// `IN_SYNC`.
+struct CombinedSyncTreeFilter {
+    pre: Option<SyncTreeFilter>,
+    post: SyncTreeFilter,
+}
+
+impl CombinedSyncTreeFilter {
+    fn load(root: &Path, pre_snapshot: Option<&PackagedSyncScopeSnapshot>) -> Result<Self, String> {
+        let post = SyncTreeFilter::load(root)?;
+        let pre = match pre_snapshot {
+            Some(snapshot) => Some(SyncTreeFilter::from_snapshot(snapshot)?),
+            None => None,
+        };
+        Ok(Self { pre, post })
+    }
+
+    fn disposition(&self, root: &Path, path: &Path, is_dir: bool) -> PackagedTreeSyncDisposition {
+        let post_disp = self.post.disposition(root, path, is_dir);
+        match &self.pre {
+            Some(pre) => combine_packaged_tree_sync_dispositions(
+                pre.disposition(root, path, is_dir),
+                post_disp,
+            ),
+            None => post_disp,
+        }
     }
 }
 
@@ -703,7 +749,7 @@ fn collect_tree_entries(
     walk_base: &Path,
     sync_root: &Path,
     root_file_id: i64,
-    filter: Option<&SyncTreeFilter>,
+    filter: Option<&CombinedSyncTreeFilter>,
 ) -> Result<Vec<TreeEntry>, String> {
     let mut entries = Vec::new();
     let mut pending = vec![walk_base.to_path_buf()];
@@ -1518,6 +1564,7 @@ fn restore_and_unregister_packaged_root_inner(
     let mut revert_errors = Vec::new();
     let mut revert_paths: Vec<PathBuf> = revert_entries
         .iter()
+        .filter(|entry| should_revert_entry_on_restore(entry.is_placeholder))
         .map(|entry| entry.path.clone())
         .collect();
     revert_paths.sort_by_key(|p| core::cmp::Reverse(p.components().count()));
@@ -1714,7 +1761,7 @@ pub fn register_and_connect_root_for_epoch(
 
     // Convert only unconverted items inside the sync scope WITHOUT marking
     // them in sync. Excluded folders/patterns are never converted or marked.
-    let filter = SyncTreeFilter::load(path)?;
+    let filter = CombinedSyncTreeFilter::load(path, None)?;
     let mut entries = collect_tree_entries(path, path, root_identity.1, Some(&filter))?;
     let newly_converted = match convert_unconverted_for_registration(path, &mut entries) {
         Ok(count) => count,
@@ -1747,10 +1794,13 @@ pub fn register_and_connect_root_for_epoch(
     Ok(())
 }
 
-/// Updates provider and placeholder state for a directory in a tracked root.
-pub fn update_packaged_directory_state(
+/// Updates provider and placeholder state for a directory in a tracked root,
+/// applying the conservative combination of `cycle_scope` (captured before the
+/// sync cycle scanned disk) and current disk exclusions.
+pub fn update_packaged_directory_state_with_scope(
     dir: &Path,
     state: crate::sync_badge::SyncBadgeState,
+    cycle_scope: Option<&PackagedSyncScopeSnapshot>,
 ) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -1772,7 +1822,7 @@ pub fn update_packaged_directory_state(
     match state {
         SyncBadgeState::Synced => {
             let result = (|| -> Result<(), String> {
-                let filter = SyncTreeFilter::load(&root)?;
+                let filter = CombinedSyncTreeFilter::load(&root, cycle_scope)?;
                 let dir_disposition = if root == dir {
                     PackagedTreeSyncDisposition::Include
                 } else {
@@ -1903,6 +1953,52 @@ pub fn disconnect_packaged_roots_for_stale_epoch(
             if should_disconnect_connection_for_stale_epoch(
                 active[index].epoch,
                 stale_epoch,
+                current_stop_epoch,
+                worker_running,
+            ) {
+                removed.push(active.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        removed
+    };
+    let mut errors = Vec::new();
+    for connection in removed {
+        if let Err(e) = disconnect_key(connection.connection_key, &connection.root_path) {
+            errors.push(e);
+        }
+        notify_explorer(&connection.root_path);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Disconnects only connections registered before `stop_epoch` (and untagged
+/// connections for that exact stop epoch), re-checking worker state UNDER
+/// `PACKAGED_OPS_LOCK` so an ordinary Stop finishing after a newer Start has
+/// already been admitted can never disconnect the newer worker's connection.
+pub fn disconnect_packaged_roots_for_stop(
+    stop_epoch: u64,
+    read_worker_state: impl FnOnce() -> (u64, bool),
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (current_stop_epoch, worker_running) = read_worker_state();
+    let removed = {
+        let mut active = ACTIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < active.len() {
+            if should_disconnect_connection_for_stop(
+                active[index].epoch,
+                stop_epoch,
                 current_stop_epoch,
                 worker_running,
             ) {

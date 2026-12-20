@@ -19,15 +19,16 @@
 //! `pub mod sync_badge;` would let this file pin it from outside as well.
 
 use ftp_client_gui_lib::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
-    dehydrate_refusal_ntstatus, effective_exclude_patterns,
-    evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource, is_in_excluded_folders,
-    is_our_desktop_ini, is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours,
-    packaged_context_matches, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, pin_reset_hr_is_benign, placeholder_identity_bytes,
-    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
-    should_disconnect_after_late_packaged_registration,
-    should_disconnect_connection_for_stale_epoch, should_proceed_with_packaged_registration,
+    build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions,
+    convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
+    effective_exclude_patterns, evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource,
+    is_in_excluded_folders, is_our_desktop_ini, is_our_desktop_ini_bytes,
+    is_packaged_sync_root_id_ours, packaged_context_matches, packaged_profile_hash,
+    packaged_sync_root_id, packaged_sync_root_policies, pin_reset_hr_is_benign,
+    placeholder_identity_bytes, provider_status_indicates_crash, revert_hr_disposition,
+    root_icon_resource, should_disconnect_after_late_packaged_registration,
+    should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
+    should_proceed_with_packaged_registration, should_revert_entry_on_restore,
     should_skip_tree_entry, startup_recovery_action, startup_recovery_action_with_config_health,
     ConvertDisposition, PackagedRootOwnership, PackagedTreeSyncDisposition, RevertDisposition,
     StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC, CONVERT_FLAG_NONE,
@@ -1053,4 +1054,86 @@ fn stale_epoch_disconnect_protects_newer_worker_connections() {
     assert!(!should_disconnect_connection_for_stale_epoch(
         None, 5, 6, false
     ));
+}
+
+/// P1 Round 3 regression: combining pre-cycle and post-cycle exclusion scopes
+/// must conservatively exclude any entry skipped by EITHER snapshot, so
+/// removing `Private` from `excluded_folders` (or editing `.aeroignore`) during
+/// a sync cycle never marks un-synced files `IN_SYNC`.
+#[test]
+fn combine_packaged_tree_sync_dispositions_covers_mid_cycle_exclusion_changes() {
+    use PackagedTreeSyncDisposition::{Include, Skip, WalkOnly};
+
+    let matrix = [
+        (Include, Include, Include),
+        (Include, WalkOnly, WalkOnly),
+        (Include, Skip, Skip),
+        (WalkOnly, Include, WalkOnly),
+        (WalkOnly, WalkOnly, WalkOnly),
+        (WalkOnly, Skip, Skip),
+        (Skip, Include, Skip),
+        (Skip, WalkOnly, Skip),
+        (Skip, Skip, Skip),
+    ];
+    for (pre, post, expected) in matrix {
+        assert_eq!(
+            combine_packaged_tree_sync_dispositions(pre, post),
+            expected,
+            "pre={pre:?} post={post:?}"
+        );
+    }
+
+    // Concrete scenario: `Private` was excluded when the cycle scanned disk,
+    // then removed from `excluded_folders` before the cycle finished.
+    let pre_disp = evaluate_packaged_tree_sync_disposition(
+        "Private/secret.txt",
+        false,
+        &["Private".to_string()],
+        &[],
+        None,
+    )
+    .unwrap();
+    let post_disp =
+        evaluate_packaged_tree_sync_disposition("Private/secret.txt", false, &[], &[], None)
+            .unwrap();
+    assert_eq!(pre_disp, Skip);
+    assert_eq!(post_disp, Include);
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions(pre_disp, post_disp),
+        Skip
+    );
+}
+
+/// P2 Round 3 regression: restore must call `CfRevertPlaceholder` ONLY on
+/// entries verified as placeholders; ordinary plain files (such as excluded
+/// files held open without write-share) must be skipped so Disable is never
+/// blocked by them.
+#[test]
+fn restore_reverts_only_verified_placeholders() {
+    assert!(should_revert_entry_on_restore(true));
+    assert!(!should_revert_entry_on_restore(false));
+}
+
+/// P2 Round 3 regression: an ordinary `stop_background_sync` that finishes
+/// after a newer Start has been admitted must NEVER disconnect the new
+/// worker's connection.
+#[test]
+fn stop_disconnect_protects_newer_worker_connections() {
+    // Worker 1 (epoch 5) stopped by Stop 1 (stop_epoch 6), no new worker -> disconnect.
+    assert!(should_disconnect_connection_for_stop(Some(5), 6, 6, false));
+
+    // Stop 1 (stop_epoch 6) races with Start 2 (admitted epoch 6, worker_running = true):
+    // NEVER disconnect, whether connection is still tagged 5 or already 6.
+    assert!(!should_disconnect_connection_for_stop(Some(5), 6, 6, true));
+    assert!(!should_disconnect_connection_for_stop(Some(6), 6, 6, true));
+
+    // Stop 1 (stop_epoch 6) arrives late after Start 2 (epoch 6) and Stop 2 (stop_epoch 7):
+    // Stop 1 must NOT disconnect epoch 6 (Stop 2 owns disconnecting epoch 6).
+    assert!(!should_disconnect_connection_for_stop(Some(6), 6, 7, false));
+    assert!(should_disconnect_connection_for_stop(Some(6), 7, 7, false));
+
+    // Untagged connection: disconnected only by the matching stop while stopped.
+    assert!(should_disconnect_connection_for_stop(None, 6, 6, false));
+    assert!(!should_disconnect_connection_for_stop(None, 6, 6, true));
+    assert!(!should_disconnect_connection_for_stop(None, 6, 7, false));
 }

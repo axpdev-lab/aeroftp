@@ -62,6 +62,10 @@ impl SyncBadgeState {
 struct SyncStateTracker {
     /// Per-file sync states
     states: HashMap<PathBuf, SyncBadgeState>,
+    /// Last cycle exclusion scope captured for packaged (MSIX) Synced updates
+    #[cfg(windows)]
+    packaged_sync_scopes:
+        HashMap<PathBuf, crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
     /// LRU access order (front = most recent)
     access_order: VecDeque<PathBuf>,
     /// Registered sync root directories
@@ -74,6 +78,8 @@ impl SyncStateTracker {
     fn new() -> Self {
         Self {
             states: HashMap::new(),
+            #[cfg(windows)]
+            packaged_sync_scopes: HashMap::new(),
             access_order: VecDeque::new(),
             sync_roots: Vec::new(),
             max_entries: 100_000,
@@ -121,6 +127,8 @@ impl SyncStateTracker {
     /// Clear all tracked states
     fn clear_all(&mut self) {
         self.states.clear();
+        #[cfg(windows)]
+        self.packaged_sync_scopes.clear();
         self.access_order.clear();
     }
 }
@@ -635,6 +643,17 @@ pub async fn stop_badge_server() {
 
 /// Update state for all files in a directory (recursive)
 pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
+    update_directory_state_with_scope(dir, state, None).await;
+}
+
+/// Update state for all files in a directory (recursive), forwarding an
+/// optional pre-cycle exclusion snapshot on packaged (MSIX) Windows builds so
+/// mid-cycle exclusion changes never mark un-synced entries `IN_SYNC`.
+pub async fn update_directory_state_with_scope(
+    dir: &Path,
+    state: SyncBadgeState,
+    cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
+) {
     let dir_buf = dir.to_path_buf();
 
     #[cfg(windows)]
@@ -654,11 +673,24 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
             }
             // Track the root directory itself so its badge state is known.
             tracker.set_state(dir_buf.clone(), state);
+            if state == SyncBadgeState::Synced {
+                if let Some(scope) = cycle_scope.clone() {
+                    tracker.packaged_sync_scopes.insert(dir_buf.clone(), scope);
+                } else {
+                    tracker.packaged_sync_scopes.remove(&dir_buf);
+                }
+            } else {
+                tracker.packaged_sync_scopes.remove(&dir_buf);
+            }
         }
 
         let dir_clone = dir_buf.clone();
         match tokio::task::spawn_blocking(move || {
-            crate::cloud_filter_packaged::update_packaged_directory_state(&dir_clone, state)
+            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+                &dir_clone,
+                state,
+                cycle_scope.as_ref(),
+            )
         })
         .await
         {
@@ -673,6 +705,9 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
         }
         return;
     }
+
+    #[cfg(not(windows))]
+    let _ = cycle_scope;
 
     {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
@@ -734,15 +769,19 @@ pub async fn register_sync_root_for_epoch(
                     // Reconcile if the background worker already recorded any
                     // sync state (Syncing, Synced, Error, etc.) while
                     // registration was running.
-                    let pending_state = {
+                    let (pending_state, pending_scope) = {
                         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-                        tracker.get_state(&path)
+                        let state = tracker.get_state(&path);
+                        let scope = tracker.packaged_sync_scopes.get(&path).cloned();
+                        (state, scope)
                     };
                     if let Some(state) = pending_state {
                         let dir_clone = path.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::cloud_filter_packaged::update_packaged_directory_state(
-                                &dir_clone, state,
+                            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+                                &dir_clone,
+                                state,
+                                pending_scope.as_ref(),
                             )
                         })
                         .await
@@ -800,15 +839,19 @@ pub async fn register_sync_root(path: PathBuf) {
                     // Reconcile if the background worker already recorded any
                     // sync state (Syncing, Synced, Error, etc.) while
                     // registration was running.
-                    let pending_state = {
+                    let (pending_state, pending_scope) = {
                         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-                        tracker.get_state(&path)
+                        let state = tracker.get_state(&path);
+                        let scope = tracker.packaged_sync_scopes.get(&path).cloned();
+                        (state, scope)
                     };
                     if let Some(state) = pending_state {
                         let dir_clone = path.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::cloud_filter_packaged::update_packaged_directory_state(
-                                &dir_clone, state,
+                            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+                                &dir_clone,
+                                state,
+                                pending_scope.as_ref(),
                             )
                         })
                         .await
@@ -940,23 +983,33 @@ pub async fn disconnect_packaged_sync_roots_for_stale_epoch(
     let _ = (stale_epoch, read_worker_state);
 }
 
-/// Disconnect all packaged (MSIX) Cloud Filter sync roots without
-/// unregistering them, clearing Explorer badge state on stop.
-pub async fn disconnect_packaged_sync_roots() {
+/// Disconnect packaged (MSIX) Cloud Filter sync roots belonging to epochs
+/// strictly older than `stop_epoch` (or untagged connections for that exact
+/// stop epoch), re-checking worker state under the packaged ops lock so an
+/// ordinary Stop racing with a newer Start cannot disconnect the new worker.
+pub async fn disconnect_packaged_sync_roots_for_stop(
+    stop_epoch: u64,
+    read_worker_state: impl FnOnce() -> (u64, bool) + Send + 'static,
+) {
     #[cfg(windows)]
     {
         if crate::windows_packaging::is_packaged() {
-            match tokio::task::spawn_blocking(
-                crate::cloud_filter_packaged::disconnect_all_packaged_roots,
-            )
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::disconnect_packaged_roots_for_stop(
+                    stop_epoch,
+                    read_worker_state,
+                )
+            })
             .await
             {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => warn!("Packaged Cloud Filter disconnect failed: {}", e),
-                Err(e) => warn!("Packaged Cloud Filter disconnect task failed: {}", e),
+                Ok(Err(e)) => warn!("Packaged Cloud Filter stop disconnect failed: {}", e),
+                Err(e) => warn!("Packaged Cloud Filter stop disconnect task failed: {}", e),
             }
+            return;
         }
     }
+    let _ = (stop_epoch, read_worker_state);
 }
 
 // ============================================================================

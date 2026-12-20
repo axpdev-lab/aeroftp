@@ -24813,6 +24813,7 @@ async fn finish_background_cycle(
     app: Option<&AppHandle>,
     config: &cloud_config::CloudConfig,
     result: &cloud_service::SyncOperationResult,
+    pre_cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
 ) {
     if !result.errors.is_empty() {
         warn!(
@@ -24841,13 +24842,19 @@ async fn finish_background_cycle(
     // Badge / tray use the (last) legacy config's local for now (Q4 full fanout later)
     {
         let local_folder = std::path::Path::new(&config.local_folder);
-        sync_badge::update_directory_state(
+        let scope_for_badges = if result.errors.is_empty() {
+            pre_cycle_scope
+        } else {
+            None
+        };
+        sync_badge::update_directory_state_with_scope(
             local_folder,
             if result.errors.is_empty() {
                 sync_badge::SyncBadgeState::Synced
             } else {
                 sync_badge::SyncBadgeState::Error
             },
+            scope_for_badges,
         )
         .await;
     }
@@ -25205,6 +25212,29 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 // connect can move away from the pre-cycle `pair_key`.
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
 
+                // Capture the exact exclusion snapshot that governs this cycle
+                // before any scan starts, so mid-cycle edits to excluded_folders,
+                // exclude_patterns, or .aeroignore cannot mark un-synced entries
+                // IN_SYNC when the cycle finishes.
+                let pre_cycle_scope = if visible && crate::windows_packaging::is_packaged() {
+                    let scope_cfg = runs
+                        .iter()
+                        .find(|(cfg, _)| cfg.local_folder == config.local_folder)
+                        .map(|(cfg, _)| cfg)
+                        .unwrap_or(&config);
+                    let aeroignore_text =
+                        std::fs::read_to_string(scope_cfg.local_folder.join(".aeroignore")).ok();
+                    Some(
+                        crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot {
+                            excluded_folders: scope_cfg.excluded_folders.clone(),
+                            exclude_patterns: scope_cfg.exclude_patterns.clone(),
+                            aeroignore_text,
+                        },
+                    )
+                } else {
+                    None
+                };
+
                 if visible {
                     let trigger_label = if startup {
                         "manual"
@@ -25378,7 +25408,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 
                 if visible {
-                    finish_background_cycle(app.as_ref(), &config, &agg).await;
+                    finish_background_cycle(app.as_ref(), &config, &agg, pre_cycle_scope).await;
                     last_sync_completed = tokio::time::Instant::now();
                 }
             }
@@ -25907,30 +25937,40 @@ enum StopWorkerState {
 
 /// Core stop transition shared by `stop_background_sync`, `pause_aerocloud`,
 /// and `disable_aerocloud`. Marks `drain_origin = UserStop` so a later Quit
-/// cannot claim restart ownership (7AWzX9), and waits for any active drain
-/// instead of returning `NotRunning` (7AWzX_).
-async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
-    let should_wait = {
+/// cannot claim restart ownership (7AWzX9), waits for any active drain
+/// instead of returning `NotRunning` (7AWzX_), and returns the stop epoch
+/// assigned to this transition.
+async fn stop_background_sync_worker_state_with_epoch(
+    timeout: std::time::Duration,
+) -> (StopWorkerState, u64) {
+    let (should_wait, stop_epoch) = {
         let mut guard = BACKGROUND_SYNC_HANDLE.lock().await;
-        note_background_sync_stop();
+        let stop_epoch = note_background_sync_stop();
         let was_running = BACKGROUND_SYNC_RUNNING.swap(false, Ordering::SeqCst);
         let has_worker = guard.is_busy();
         if !was_running && !has_worker {
-            false
+            (false, stop_epoch)
         } else {
             guard.drain_origin = Some(DrainOrigin::UserStop);
             cancel_background_sync_waits();
-            true
+            (true, stop_epoch)
         }
     };
     if !should_wait {
-        return StopWorkerState::NotRunning;
+        return (StopWorkerState::NotRunning, stop_epoch);
     }
     if await_background_sync_stop(timeout).await {
-        StopWorkerState::Stopped
+        (StopWorkerState::Stopped, stop_epoch)
     } else {
-        StopWorkerState::StillDraining
+        (StopWorkerState::StillDraining, stop_epoch)
     }
+}
+
+#[cfg(test)]
+async fn stop_background_sync_worker_state(timeout: std::time::Duration) -> StopWorkerState {
+    stop_background_sync_worker_state_with_epoch(timeout)
+        .await
+        .0
 }
 
 #[tauri::command]
@@ -25938,16 +25978,29 @@ async fn stop_background_sync(app: AppHandle) -> Result<String, String> {
     // Await the worker with a bounded grace window. Only emit `idle` when the
     // worker actually exited; if it is still running past the timeout, keep
     // the handle tracked so the quit guard still refuses exit until it drains.
-    let worker_state = stop_background_sync_worker_state(std::time::Duration::from_secs(5)).await;
+    let (worker_state, stop_epoch) =
+        stop_background_sync_worker_state_with_epoch(std::time::Duration::from_secs(5)).await;
     if worker_state == StopWorkerState::NotRunning {
-        sync_badge::disconnect_packaged_sync_roots().await;
+        sync_badge::disconnect_packaged_sync_roots_for_stop(stop_epoch, || {
+            (
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            )
+        })
+        .await;
         return Ok("Background sync not running".to_string());
     }
 
     // Stop badge server and clear sync roots
     sync_badge::stop_badge_server().await;
     sync_badge::clear_all_states().await;
-    sync_badge::disconnect_packaged_sync_roots().await;
+    sync_badge::disconnect_packaged_sync_roots_for_stop(stop_epoch, || {
+        (
+            BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+        )
+    })
+    .await;
 
     if worker_state == StopWorkerState::StillDraining {
         return Err("Background sync worker is still finishing an active transfer".to_string());

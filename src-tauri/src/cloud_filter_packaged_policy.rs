@@ -527,6 +527,66 @@ pub fn should_disconnect_connection_for_stale_epoch(
         )
 }
 
+/// Lock-scoped connection filter for ordinary `stop_background_sync` cleanup:
+/// under `PACKAGED_OPS_LOCK`, never disconnect while a worker is currently
+/// running, and never disconnect a connection registered by a newer Start
+/// (`epoch >= stop_epoch`). Untagged (`None`) connections are disconnected
+/// only when no later stop has superseded `stop_epoch`.
+pub fn should_disconnect_connection_for_stop(
+    connection_epoch: Option<u64>,
+    stop_epoch: u64,
+    current_stop_epoch: u64,
+    worker_running: bool,
+) -> bool {
+    if worker_running {
+        return false;
+    }
+    match connection_epoch {
+        Some(epoch) => epoch < stop_epoch,
+        None => current_stop_epoch == stop_epoch,
+    }
+}
+
+/// Only entries verified as cloud placeholders belonging to our root require
+/// `CfRevertPlaceholder` (which opens with `GENERIC_WRITE`). Ordinary plain
+/// files (such as excluded files held open without write-share by another app)
+/// must be skipped so they never block Disable.
+pub fn should_revert_entry_on_restore(is_placeholder: bool) -> bool {
+    is_placeholder
+}
+
+/// Snapshot of the exclusion scope that governed a sync cycle, captured before
+/// the cycle scans disk so mid-cycle edits to `excluded_folders`,
+/// `exclude_patterns`, or `.aeroignore` cannot cause un-synced entries to be
+/// marked `IN_SYNC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedSyncScopeSnapshot {
+    pub excluded_folders: Vec<String>,
+    pub exclude_patterns: Vec<String>,
+    pub aeroignore_text: Option<String>,
+}
+
+/// Combine pre-cycle and post-cycle sync dispositions conservatively: an entry
+/// is `Include` ONLY when BOTH the pre-cycle snapshot and current disk config
+/// include it. Any `Skip` on either side yields `Skip`; `WalkOnly` combined
+/// with `Include` or `WalkOnly` yields `WalkOnly`.
+pub fn combine_packaged_tree_sync_dispositions(
+    pre: PackagedTreeSyncDisposition,
+    post: PackagedTreeSyncDisposition,
+) -> PackagedTreeSyncDisposition {
+    match (pre, post) {
+        (PackagedTreeSyncDisposition::Skip, _) | (_, PackagedTreeSyncDisposition::Skip) => {
+            PackagedTreeSyncDisposition::Skip
+        }
+        (PackagedTreeSyncDisposition::WalkOnly, _) | (_, PackagedTreeSyncDisposition::WalkOnly) => {
+            PackagedTreeSyncDisposition::WalkOnly
+        }
+        (PackagedTreeSyncDisposition::Include, PackagedTreeSyncDisposition::Include) => {
+            PackagedTreeSyncDisposition::Include
+        }
+    }
+}
+
 /// Disposition of a relative path inside the sync root when applying Explorer
 /// placeholder conversion and in-sync states, mirroring `cloud_service.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
