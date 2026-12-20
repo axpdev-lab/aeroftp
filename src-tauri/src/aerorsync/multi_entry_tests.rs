@@ -6487,6 +6487,80 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
             }
         }
 
+        /// CodeRabbit on #1648 (review 6429761720, inline 4992595851): what
+        /// takes `link`'s place between the last check and the removal was
+        /// removed with it. No system removes a name only if it still names
+        /// a given object, so the name is kept to this user: the aside
+        /// directory is made 0700 and a parked link is removed only from a
+        /// directory owned by this user with no group or other bits, checked
+        /// on the held handle right before the removal (the new hook sits
+        /// between that check and the removal). One opened to others meanwhile
+        /// keeps the link, and a warning names it.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn a_parked_link_is_removed_only_where_only_its_owner_writes() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            use std::os::unix::fs::PermissionsExt;
+            let aside = format!(".aerorsync-aside-{}-0", std::process::id());
+            for case in ["owner only", "opened to others"] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let held = dest.path().join(&aside);
+                let checked = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let seen = std::sync::Arc::clone(&checked);
+                on_prepare(&d, move |stage| match stage {
+                    PrepareStage::LinkAside if case == "opened to others" => {
+                        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                    }
+                    PrepareStage::ParkedChecked => {
+                        let md = std::fs::metadata(&held).unwrap();
+                        *seen.lock().unwrap() = Some(md.permissions().mode() & 0o777);
+                    }
+                    _ => {}
+                });
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.push(ReplayEvent::ItemAnswer(
+                    1,
+                    file_answer(1, &content, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                let d = s.dest.path().join("d");
+                assert_eq!(row(&outcome, 0), EntryResult::Committed, "{case}");
+                assert_eq!(row(&outcome, 1), EntryResult::Committed, "{case}");
+                assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content, "{case}");
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                let parked = s.dest.path().join(&aside).join("link");
+                if case == "owner only" {
+                    assert_eq!(*checked.lock().unwrap(), Some(0o700), "checked at 0700");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                assert_eq!(*checked.lock().unwrap(), None, "{case}: never removed");
+                assert_eq!(std::fs::read_link(&parked).unwrap(), elsewhere.path());
+                assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&aside),
+                    "{:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
         /// Onda's review of round 11 (I1/A3): the parent check covered
         /// files and symlinks, but a child directory was still made by
         /// path, so a parent replaced after its preparation received the
