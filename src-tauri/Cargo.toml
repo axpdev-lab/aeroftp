@@ -277,6 +277,7 @@ arboard = "3"                                                         # Native c
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }  # Image editing + tray badge
 libc = "0.2"                                                              # Unix UID for badge socket path
 cap-std = "=4.0.3"                                                       # Confined worker file handles (Linux/macOS/Windows)
+rustix = { version = "1.1.6", features = ["fs"] }                        # aerorsync: rename without replace (renameat2 NOREPLACE, renameatx_np EXCL); already in the tree through cap-std
 
 # Cryptomator vault support (v1.6.0)
 scrypt = "0.11"                                                        # Cryptomator KDF

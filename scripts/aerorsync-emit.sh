@@ -354,7 +354,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(ci_lane3)'] }
 [dependencies]
 HEAD
     for d in async-trait russh secrecy serde sha2 ssh2 tokio xxhash-rust \
-             libc zstd tracing md-5 md4 sha1 base64 hex filetime; do
+             libc zstd tracing md-5 md4 sha1 base64 hex filetime cap-std rustix; do
         dep "$d"
     done
     # flate2 needs a zlib backend for `Compress::new_with_window_bits`, which

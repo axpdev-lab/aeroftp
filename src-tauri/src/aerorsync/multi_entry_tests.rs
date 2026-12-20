@@ -5444,6 +5444,39 @@ mod b3_2_reactive {
             assert_eq!(left, expected, "no temporary is left behind");
         }
 
+        /// Round 11 internal review: a child's parent is held through a
+        /// handle, which must not need a right that writing by path did not.
+        /// A directory that can be written and searched but not listed
+        /// (0333, as a drop directory) still takes its child, as before. Where
+        /// the system has a search-only open (`O_PATH` on Linux, `O_SEARCH`
+        /// on Apple systems and FreeBSD), which is where the handle needs no
+        /// read right.
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "freebsd"))]
+        #[tokio::test]
+        async fn a_directory_that_cannot_be_listed_still_takes_its_child() {
+            use std::os::unix::fs::PermissionsExt;
+            let content = b"dropped".to_vec();
+            let entries = vec![file_entry("drop/a.bin", &content)];
+            let ndx = noinc_ndx(&entries)[b"drop/a.bin".as_slice()];
+            let dest = tempfile::tempdir().unwrap();
+            let drop_dir = dest.path().join("drop");
+            std::fs::create_dir(&drop_dir).unwrap();
+            std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o333)).unwrap();
+            let sent = content.clone();
+            let events = noinc_walk_events(&entries, |_| true, move |_| sent.clone());
+            let s = run_session_in(false, events, 3, dest).await;
+            let drop_dir = s.dest.path().join("drop");
+            std::fs::set_permissions(&drop_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(row(&outcome, ndx), EntryResult::Committed);
+            assert_eq!(std::fs::read(drop_dir.join("a.bin")).unwrap(), content);
+            assert_eq!(
+                std::fs::read_dir(&drop_dir).unwrap().count(),
+                1,
+                "no temporary left"
+            );
+        }
+
         /// CodeRabbit on #1648 (review 6422015136, architecture): with
         /// metadata loss allowed, the writer's warnings were dropped
         /// (`Ok(_) => Committed`), while the single-file transport returns
@@ -6204,7 +6237,7 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
         /// used to fail its row and stop the session at the first child;
         /// it is replaced (never followed, so its target is untouched) and
         /// the child lands in the new directory.
-        #[cfg(unix)]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         #[tokio::test]
         async fn a_local_symlink_where_the_list_has_a_directory_is_replaced() {
             let content = b"child of the new directory".to_vec();
@@ -6233,6 +6266,387 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
             assert!(std::fs::symlink_metadata(&d).unwrap().is_dir());
             assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
             assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, architecture): a local
+        /// link where the list has a directory was removed before the mkdir
+        /// that replaces it, so a failed mkdir lost the link. It is moved
+        /// into a directory made for it, under a name `mkdir` takes only if
+        /// free, so nothing already there is overwritten (a file holds the
+        /// first candidate name here). When the mkdir fails it is put back
+        /// by a rename that never replaces what took the name; when that
+        /// is not possible (the name taken, or the move refused)
+        /// it stays parked and a warning names it. Either way the entry
+        /// fails and its child is never requested. Onda's review of round
+        /// 11 (o2): the move into that directory replaced a `link` made in
+        /// it meanwhile. The move refuses to replace: here a `link` is put
+        /// in the second candidate right after it is made, and is left
+        /// there, with the link parked under the third. Where the system
+        /// has a rename that refuses to replace (Linux, Android, Apple).
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn a_link_a_directory_cannot_replace_is_kept() {
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, FAIL_LINK_MKDIR, FAIL_LINK_RESTORE,
+            };
+            let first = format!(".aerorsync-aside-{}-0", std::process::id());
+            let filled = format!(".aerorsync-aside-{}-1", std::process::id());
+            let used = format!(".aerorsync-aside-{}-2", std::process::id());
+            for case in ["free", "taken", "not restored"] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                std::fs::write(dest.path().join(&first), b"sentinel").unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let at = d.clone();
+                let in_the_aside = dest.path().join(&filled).join("link");
+                let mut made = 0;
+                on_prepare(&d, move |stage| {
+                    if stage == PrepareStage::AsideMade {
+                        made += 1;
+                        if made == 1 {
+                            std::fs::write(&in_the_aside, b"made in the aside").unwrap();
+                        }
+                    }
+                    if stage == PrepareStage::LinkAside {
+                        match case {
+                            // Something else takes the name: the mkdir fails.
+                            "taken" => std::fs::write(&at, b"in the way").unwrap(),
+                            "free" => FAIL_LINK_MKDIR.with(|f| f.set(true)),
+                            _ => {
+                                FAIL_LINK_MKDIR.with(|f| f.set(true));
+                                FAIL_LINK_RESTORE.with(|f| f.set(true));
+                            }
+                        }
+                    }
+                });
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                assert_eq!(
+                    row(&outcome, 0),
+                    EntryResult::Failed(EntryFailure::LocalIo),
+                    "{case}"
+                );
+                assert_eq!(
+                    row(&outcome, 1),
+                    EntryResult::Failed(EntryFailure::LocalIo),
+                    "{case}"
+                );
+                assert!(
+                    requests_for(&s.outbound, 1).is_empty(),
+                    "{case}: never requested"
+                );
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(&first)).unwrap(),
+                    b"sentinel",
+                    "{case}: the first candidate name is left as it is"
+                );
+                assert_eq!(
+                    std::fs::read(s.dest.path().join(&filled).join("link")).unwrap(),
+                    b"made in the aside",
+                    "{case}: what was put in the aside meanwhile is never replaced"
+                );
+                let parked = s.dest.path().join(&used).join("link");
+                if case == "free" {
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path());
+                    let mut want = vec![
+                        std::ffi::OsString::from(&first),
+                        std::ffi::OsString::from(&filled),
+                        "d".into(),
+                    ];
+                    want.sort();
+                    assert_eq!(names_in(s.dest.path()), want, "nothing parked is left");
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                if case == "taken" {
+                    assert_eq!(std::fs::read(&d).unwrap(), b"in the way", "left as it is");
+                } else {
+                    assert!(std::fs::symlink_metadata(&d).is_err(), "not put back");
+                }
+                assert_eq!(
+                    std::fs::read_link(&parked).unwrap(),
+                    elsewhere.path(),
+                    "{case}"
+                );
+                assert_eq!(outcome.warnings.len(), 1, "{case}: {:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&used),
+                    "{case}: {:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
+        /// Onda's review of round 11 (o2b): the link was read as a symlink
+        /// before it was moved aside, so an object that took its name in
+        /// between was moved instead, and removed with the parked link once
+        /// the directory replaced it. What is moved is checked against the
+        /// link that was read (a symlink, same device and inode), and is
+        /// put back by a rename that never replaces when it is not; when
+        /// that cannot be done it is kept and a warning names it. The check
+        /// is repeated before the cleanup: a parked link that changed after
+        /// the move is kept, not removed. Here a regular file takes the
+        /// link's place right before the move ("put back", "not put back"),
+        /// or the parked link's place right before the mkdir ("changed
+        /// while parked"); its content is never lost.
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        #[tokio::test]
+        async fn an_object_that_takes_the_links_place_is_never_removed() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage, FAIL_LINK_RESTORE};
+            let aside = format!(".aerorsync-aside-{}-0", std::process::id());
+            for case in ["put back", "not put back", "changed while parked"] {
+                let content = b"child of the new directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let elsewhere = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                std::os::unix::fs::symlink(elsewhere.path(), &d).unwrap();
+                let at = d.clone();
+                let parked_at = dest.path().join(&aside).join("link");
+                on_prepare(&d, move |stage| match (case, stage) {
+                    ("put back" | "not put back", PrepareStage::AsideMade) => {
+                        std::fs::remove_file(&at).unwrap();
+                        std::fs::write(&at, b"sentinel").unwrap();
+                        if case == "not put back" {
+                            FAIL_LINK_RESTORE.with(|f| f.set(true));
+                        }
+                    }
+                    ("changed while parked", PrepareStage::LinkAside) => {
+                        std::fs::remove_file(&parked_at).unwrap();
+                        std::fs::write(&parked_at, b"sentinel").unwrap();
+                    }
+                    _ => {}
+                });
+                let committed = case == "changed while parked";
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                if committed {
+                    events.push(ReplayEvent::ItemAnswer(
+                        1,
+                        file_answer(1, &content, &mut ns),
+                    ));
+                }
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                let d = s.dest.path().join("d");
+                let parked = s.dest.path().join(&aside).join("link");
+                assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                if committed {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed, "{case}");
+                    assert_eq!(row(&outcome, 1), EntryResult::Committed, "{case}");
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
+                } else {
+                    for i in 0..2 {
+                        assert_eq!(
+                            row(&outcome, i),
+                            EntryResult::Failed(EntryFailure::LocalIo),
+                            "{case}: row {i}"
+                        );
+                    }
+                    assert!(
+                        requests_for(&s.outbound, 1).is_empty(),
+                        "{case}: never requested"
+                    );
+                }
+                if case == "put back" {
+                    assert_eq!(std::fs::read(&d).unwrap(), b"sentinel", "put back");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+                    continue;
+                }
+                if case == "not put back" {
+                    assert!(std::fs::symlink_metadata(&d).is_err(), "not put back");
+                }
+                assert_eq!(std::fs::read(&parked).unwrap(), b"sentinel", "{case}: kept");
+                assert_eq!(outcome.warnings.len(), 1, "{case}: {:?}", outcome.warnings);
+                assert!(
+                    outcome.warnings[0].contains(&aside),
+                    "{case}: {:?}",
+                    outcome.warnings
+                );
+            }
+        }
+
+        /// Onda's review of round 11 (I1/A3): the parent check covered
+        /// files and symlinks, but a child directory was still made by
+        /// path, so a parent replaced after its preparation received the
+        /// child directory, which then took its own children as the
+        /// directory its entry prepared. A child directory is made through
+        /// its verified parent too: with `d` replaced before `d/sub` is
+        /// prepared, `d/sub` and `d/sub/a.bin` fail `DirectoryReplaced`,
+        /// and neither the replacement nor the moved directory gets
+        /// anything.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_child_directory_is_never_made_in_a_replaced_parent() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            let content = b"two levels down".to_vec();
+            let entries = [
+                dir_entry("d"),
+                dir_entry("d/sub"),
+                file_entry("d/sub/a.bin", &content),
+            ];
+            let ndx = noinc_ndx(&entries);
+            let at_ndx = |p: &str| ndx[p.as_bytes()];
+            assert_eq!(
+                [at_ndx("d"), at_ndx("d/sub"), at_ndx("d/sub/a.bin")],
+                [0, 1, 2]
+            );
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            let moved = dest.path().join("moved");
+            let (at, to) = (d.clone(), moved.clone());
+            on_prepare(&d, move |stage| {
+                if stage == PrepareStage::AfterWiden {
+                    std::fs::rename(&at, &to).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&entries))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(1, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(
+                row(&outcome, 1),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert_eq!(
+                row(&outcome, 2),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert!(requests_for(&s.outbound, 2).is_empty(), "never requested");
+            assert!(names_in(&d).is_empty(), "the replacement gets nothing");
+            assert!(names_in(&moved).is_empty(), "nor does the moved directory");
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, inline 4990678989): a
+        /// child was published by path, so a directory put at its parent's
+        /// path while the sender answered received it over a file of its
+        /// own. The parent is checked again right before the publish: the
+        /// replacement and its file are left as they are, the prepared
+        /// directory (moved) keeps no temporary, and with the parent
+        /// unchanged the child lands as before.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_parent_replaced_while_its_child_is_answered_gets_nothing() {
+            for replace in [false, true] {
+                let content = b"child of the prepared directory".to_vec();
+                let dest = tempfile::tempdir().unwrap();
+                let d = dest.path().join("d");
+                let moved = dest.path().join("moved");
+                let mut ns = NdxState::default();
+                let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                    dir_entry("d"),
+                    file_entry("d/a.bin", &content),
+                ]))];
+                events.push(ReplayEvent::ItemAnswer(
+                    0,
+                    echo(0, DIR_ITEM_IFLAGS, &mut ns),
+                ));
+                if replace {
+                    let (at, to) = (d.clone(), moved.clone());
+                    events.push(ReplayEvent::Act(
+                        1,
+                        LocalAct(Box::new(move || {
+                            std::fs::rename(&at, &to).unwrap();
+                            std::fs::create_dir(&at).unwrap();
+                            std::fs::write(at.join("a.bin"), b"pre-existing").unwrap();
+                        })),
+                    ));
+                }
+                events.push(ReplayEvent::ItemAnswer(
+                    1,
+                    file_answer(1, &content, &mut ns),
+                ));
+                events.extend(closing_events(content.len() as i64, false, &mut ns));
+                let s = run_session_in(false, events, 3, dest).await;
+                let outcome = s.outcome.expect("the session completes");
+                if replace {
+                    assert_eq!(
+                        row(&outcome, 1),
+                        EntryResult::Failed(EntryFailure::DirectoryReplaced)
+                    );
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), b"pre-existing");
+                    assert_eq!(names_in(&d), ["a.bin"]);
+                    assert!(names_in(&moved).is_empty(), "no temporary left");
+                } else {
+                    assert_eq!(row(&outcome, 0), EntryResult::Committed);
+                    assert_eq!(row(&outcome, 1), EntryResult::Committed);
+                    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content);
+                    assert_eq!(names_in(&d), ["a.bin"]);
+                }
+            }
+        }
+
+        /// CodeRabbit on #1648 (review 6427317053, inline 4990678989 and the
+        /// basis architecture finding): a directory put at the parent's
+        /// path after the parent entry was prepared had its file signed as
+        /// the basis, its blocks described to the peer. The child of a
+        /// replaced parent fails before it is requested: nothing of the
+        /// replacement is read or changed.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_child_of_a_replaced_parent_is_never_requested() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
+            let content = b"child of the prepared directory".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            let (at, to) = (d.clone(), dest.path().join("moved"));
+            on_prepare(&d, move |stage| {
+                if stage == PrepareStage::AfterWiden {
+                    std::fs::rename(&at, &to).unwrap();
+                    std::fs::create_dir(&at).unwrap();
+                    std::fs::write(at.join("a.bin"), b"foreign basis").unwrap();
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("d"),
+                file_entry("d/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            assert_eq!(
+                row(&outcome, 1),
+                EntryResult::Failed(EntryFailure::DirectoryReplaced)
+            );
+            assert!(requests_for(&s.outbound, 1).is_empty(), "never requested");
+            assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), b"foreign basis");
+            assert_eq!(names_in(&d), ["a.bin"]);
         }
 
         /// Independent review of B3a: the copy tokens were range-checked

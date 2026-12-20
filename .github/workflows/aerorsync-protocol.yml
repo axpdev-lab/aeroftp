@@ -37,6 +37,11 @@ on:
       - '.github/workflows/aerorsync-protocol.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      # The test steps run through these: a change to one alone must run
+      # them.
+      - 'scripts/before-job-deadline.sh'
+      - 'scripts/before-job-deadline.test.sh'
+      - 'scripts/assert-tests-ran.sh'
   pull_request:
     branches:
       - main
@@ -49,6 +54,11 @@ on:
       - '.github/workflows/aerorsync-protocol.yml'
       - '.github/actions/apt-install/**'
       - '.github/actions/add-swap/**'
+      # The test steps run through these: a change to one alone must run
+      # them.
+      - 'scripts/before-job-deadline.sh'
+      - 'scripts/before-job-deadline.test.sh'
+      - 'scripts/assert-tests-ran.sh'
 
 # line-tables-only debug info for the dev and test profiles keeps the
 # whole-lib link inside the runner's memory, together with the add-swap
@@ -93,6 +103,11 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
         with:
           persist-credentials: false
+      # The helper every test step of this workflow runs through: its
+      # deadline, its margin, the exit status it passes on, a command that
+      # ignores SIGTERM, and a failure through the `| tee` pipeline.
+      - name: Deadline helper tests
+        run: scripts/before-job-deadline.test.sh
       # Extra swap for the whole-lib build: see the action for the measurements.
       - name: Add swap
         uses: ./.github/actions/add-swap

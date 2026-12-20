@@ -597,6 +597,26 @@ mod linux {
         Ok(())
     }
 
+    /// The rwx bits of the mode the access ACL [`apply_access_acl_fd`]
+    /// writes for `access` and `mode` leaves on the object: the owner's
+    /// from its owner entry, the group's from its mask (from its owning
+    /// group entry when it has none) and the others' from its other entry,
+    /// as the kernel sets them when the ACL is stored. `None` when the ACL
+    /// cannot be built, which [`check_dir_acls`] refuses first.
+    pub(crate) fn access_acl_mode_bits(access: &RsyncAcl, mode: u32) -> Option<u32> {
+        let acls = FileListAcls {
+            access: crate::aerorsync::real_wire::AclWireEntry::Literal(access.clone()),
+            default: None,
+        };
+        let posix = access_posix(&acls, mode).ok()?;
+        let owner = posix.get(Qualifier::UserObj)?;
+        let group = posix
+            .get(Qualifier::Mask)
+            .or_else(|| posix.get(Qualifier::GroupObj))?;
+        let other = posix.get(Qualifier::Other)?;
+        Some((owner << 6) | (group << 3) | other)
+    }
+
     /// The access ACL [`apply_access_acl_fd`] writes, built from the list
     /// for `mode`; [`check_dir_acls`] builds it the same way.
     fn access_posix(acls: &FileListAcls, mode: u32) -> Result<PosixACL, AclFsError> {
@@ -664,7 +684,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::check_dir_acls;
+pub(crate) use linux::{access_acl_mode_bits, check_dir_acls};
 #[cfg(target_os = "linux")]
 pub use linux::{
     apply_access_acl_fd, apply_default_acl_path, read_access_acl_fd, read_access_acl_model_fd,

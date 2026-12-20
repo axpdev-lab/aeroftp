@@ -419,12 +419,12 @@ pub fn apply_xattrs(
     }
 }
 
-/// [`apply_xattrs`] for a directory of a tree download, through the open
-/// handle it checked: the attributes reach the object the handle holds,
-/// never what its path names by then (`shown` only names it in messages).
-/// No support probe: its cache is keyed by path, and the real call is the
-/// authority anyway (see [`probe_xattr_support`]).
-pub(crate) fn apply_dir_xattrs(
+/// [`apply_xattrs`] through an open handle, for a directory or a file
+/// temporary of a tree download: the attributes reach the object the
+/// handle holds, never what its path names by then (`shown` only names it
+/// in messages). No support probe: its cache is keyed by path, and the
+/// real call is the authority anyway (see [`probe_xattr_support`]).
+pub(crate) fn apply_xattrs_by_handle(
     dir: &std::fs::File,
     shown: &Path,
     pairs: &[XattrPair],
@@ -1011,7 +1011,7 @@ mod tests {
         std::fs::rename(&path, &moved).expect("move it away");
         std::fs::create_dir(&path).expect("another directory at the path");
         let pairs = [XattrPair::inline("user.aeroftp.by_fd", b"v".to_vec())];
-        match apply_dir_xattrs(&opened, &path, &pairs, false) {
+        match apply_xattrs_by_handle(&opened, &path, &pairs, false) {
             XattrApplyOutcome::Applied { count } => assert_eq!(count, 1),
             XattrApplyOutcome::Unsupported { warnings } => {
                 eprintln!("skipping: no user xattrs here: {warnings:?}");
