@@ -345,9 +345,17 @@ impl TransferGraphProfile {
             && caps.multipart_upload.is_available()
             && file_size >= multipart_threshold;
 
+        // The provider may allow fewer parts than the specification (Scaleway:
+        // 1000); the clamp below then grows the chunk to cover the file.
+        let max_parts = caps.max_multipart_parts.filter(|parts| *parts > 0).map_or(
+            MAX_MULTIPART_PARTS,
+            |parts| {
+                usize::try_from(parts).map_or(MAX_MULTIPART_PARTS, |p| p.min(MAX_MULTIPART_PARTS))
+            },
+        );
         let upload_parts = if multipart_eligible {
             let parts = file_size.div_ceil(chunk_hint).max(1);
-            (parts as usize).clamp(1, MAX_MULTIPART_PARTS)
+            (parts as usize).clamp(1, max_parts)
         } else {
             1
         };
@@ -356,8 +364,8 @@ impl TransferGraphProfile {
         } else {
             1
         };
-        // `upload_parts` is clamped to `MAX_MULTIPART_PARTS`. When the file is
-        // larger than `MAX_MULTIPART_PARTS * chunk_hint` the clamp would leave
+        // `upload_parts` is clamped to `max_parts`. When the file is
+        // larger than `max_parts * chunk_hint` the clamp would leave
         // `parts * chunk_hint < file_size`, and the runner (which reads exactly
         // `part_size` bytes per part) would silently drop the tail. Grow the
         // effective chunk so the parts always cover the whole file. This only
@@ -1955,6 +1963,41 @@ mod tests {
         assert_eq!(nodes[built.transfer[1]].depends_on, vec![built.transfer[0]]);
         assert_eq!(nodes[built.transfer[2]].depends_on, vec![built.transfer[1]]);
         assert_eq!(nodes[built.verify].depends_on, built.transfer);
+    }
+
+    #[test]
+    fn shaped_upload_respects_a_provider_part_limit_below_the_specification() {
+        // Scaleway allows 1000 parts per upload, not 10000: a 20 GiB file at
+        // 8 MiB parts (2560 parts) must become at most 1000 larger parts that
+        // still cover the whole file, never a 2561st UploadPart the server
+        // refuses after gigabytes have gone up.
+        const MIB: u64 = 1024 * 1024;
+        let chunk = 8 * MIB;
+        let file_size = 20 * 1024 * MIB;
+        let caps = TransferCapabilities {
+            max_multipart_parts: Some(1000),
+            ..caps_multipart(chunk)
+        };
+        let built = TransferDagBuilder::shaped_file(TransferDirection::Upload, &caps, file_size);
+
+        assert!(
+            built.profile.upload_parts <= 1000,
+            "{} parts",
+            built.profile.upload_parts
+        );
+        assert!(
+            built.profile.upload_parts as u64 * built.profile.preferred_chunk_size >= file_size,
+            "the parts must cover the file"
+        );
+
+        // A limit above the specification never lifts the specification cap.
+        let loose = TransferCapabilities {
+            max_multipart_parts: Some(50_000),
+            ..caps_multipart(MIB)
+        };
+        let built =
+            TransferDagBuilder::shaped_file(TransferDirection::Upload, &loose, 20_000 * MIB);
+        assert_eq!(built.profile.upload_parts, MAX_MULTIPART_PARTS);
     }
 
     #[test]

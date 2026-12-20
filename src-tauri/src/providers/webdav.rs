@@ -7358,6 +7358,13 @@ impl StorageProvider for WebDavProvider {
             .await
             .map_err(ProviderError::IoError)?;
         let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+        if let Some(max) = webdav_request_body_ceiling(&self.config.url) {
+            if total_size > max {
+                return Err(ProviderError::NotSupported(format!(
+                    "{remote_path} has {total_size} bytes, and this server takes at most {max} bytes in one WebDAV upload"
+                )));
+            }
+        }
         let cursor = super::upload_cursor::SharedUploadCursor::from_tokio(file).await;
         // A refusal or Digest replay waits out the prior reader and rewinds
         // this handle. A renamed/replaced source path cannot change its bytes.
@@ -9066,6 +9073,15 @@ fn rejected_credentials_message(provider_id: Option<&str>) -> &'static str {
     }
 }
 
+/// The largest file one WebDAV PUT can carry on servers that cap the request
+/// body below any size worth sending: Dosya's gateway refuses a body over
+/// about 100 MB (the vendor calls the ceiling approximate and untested), so
+/// the app stops at 95 MiB with a clear message instead of a failed upload.
+fn webdav_request_body_ceiling(url: &str) -> Option<u64> {
+    let host = super::s3_vendor_limits::endpoint_host(url)?;
+    (host == "dosya.dev" || host.ends_with(".dosya.dev")).then_some(95 * 1024 * 1024)
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -9105,6 +9121,21 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn dosya_webdav_caps_one_upload_under_its_gateway_ceiling() {
+        let max = webdav_request_body_ceiling("https://api.dosya.dev/webdav/ws_123/").unwrap();
+        assert!(max < 100_000_000, "under the 100 MB gateway ceiling: {max}");
+        assert_eq!(webdav_request_body_ceiling("api.dosya.dev"), Some(max));
+        for other in [
+            "https://storage-file-eu.gmx.com/",
+            "https://api.dosya.dev.example/webdav/",
+            "https://notdosya.dev/",
+            "https://cloud.example.org/remote.php/dav/files/me/",
+        ] {
+            assert_eq!(webdav_request_body_ceiling(other), None, "{other}");
+        }
+    }
 
     /// A window the connection drops is resumed from its mark: a body cut
     /// halfway was a `TransferFailed`, which failed the download.

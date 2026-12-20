@@ -122,6 +122,7 @@ impl MtpProvider {
             ),
             multipart_threshold: u64::MAX,
             multipart_streaming_body: false,
+            max_multipart_parts: None,
         }
     }
 

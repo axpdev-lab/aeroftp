@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 
 use super::s3_delta::{DeltaOperation, S3DeltaCompleted, S3DeltaError, S3DeltaOutcome};
 use super::s3_delta_baseline::{BaselineHasher, BaselineKey, BaselineStore};
+use super::s3_vendor_limits::S3VendorLimits;
 use super::sts;
 use super::{
     FileVersion, MultipartHandle, ProviderError, ProviderTransferExecutorKind, ProviderType,
@@ -477,21 +478,23 @@ fn response_declares_opaque_etag(headers: &reqwest::header::HeaderMap) -> bool {
 /// dispatched as `x-amz-copy-source-range: bytes=A-B` headers.
 ///
 /// Pure function so the part-planning logic can be unit-tested without
-/// any HTTP mocking. The S3 cap of 10000 parts per upload is enforced
-/// before allocating the plan.
+/// any HTTP mocking. `max_parts` is the provider's cap on parts per upload
+/// (10000 in the S3 specification, fewer on some vendors), enforced before
+/// allocating the plan.
 fn plan_copy_parts(
     source_size: u64,
     part_size: u64,
+    max_parts: u64,
 ) -> Result<Vec<(u32, u64, u64)>, ProviderError> {
     if source_size == 0 || part_size == 0 {
         return Ok(Vec::new());
     }
     let total = source_size.div_ceil(part_size);
-    if total > 10_000 {
+    if total > max_parts {
         return Err(ProviderError::ServerError(format!(
             "Server-side copy of {} bytes would need {} parts at {} bytes each; \
-             exceeds S3 cap of 10000 parts per multipart upload",
-            source_size, total, part_size
+             exceeds the provider's cap of {} parts per multipart upload",
+            source_size, total, part_size, max_parts
         )));
     }
     let mut out = Vec::with_capacity(total as usize);
@@ -504,6 +507,21 @@ fn plan_copy_parts(
         part_number = part_number.saturating_add(1);
     }
     Ok(out)
+}
+
+/// The S3 specification's cap on parts per multipart upload, copies included.
+const S3_SPEC_MAX_COPY_PARTS: u64 = 10_000;
+
+/// The `UploadPartCopy` part size for a source of `source_size` bytes: 100 MiB,
+/// grown to whole MiB when that many parts would exceed `max_parts`, and never
+/// above the 5 GiB part maximum of the S3 specification.
+fn copy_part_size(source_size: u64, max_parts: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const MAX_PART: u64 = 5 * 1024 * MIB;
+    let needed = source_size.div_ceil(max_parts.max(1)).div_ceil(MIB) * MIB;
+    S3Provider::COPY_MULTIPART_PART_SIZE
+        .max(needed)
+        .min(MAX_PART)
 }
 
 /// Whether an endpoint is a *local bridge*, for the purpose of accepting a
@@ -925,6 +943,9 @@ pub struct S3Provider {
     /// Makes a loopback test double answer to the Fastly detector.
     #[cfg(test)]
     force_fastly: bool,
+    /// Makes a loopback test double use one vendor row of `s3_vendor_limits`.
+    #[cfg(test)]
+    force_vendor_limits: Option<S3VendorLimits>,
     /// Stands in for the region label of a Fastly endpoint host on a loopback
     /// double, whose host has no label.
     #[cfg(test)]
@@ -1578,6 +1599,8 @@ impl S3Provider {
             #[cfg(test)]
             force_fastly: false,
             #[cfg(test)]
+            force_vendor_limits: None,
+            #[cfg(test)]
             force_fastly_label: None,
         })
     }
@@ -1622,6 +1645,15 @@ impl S3Provider {
         // aborted and fell back, and the in-process memory of the refusal does
         // not outlive one CLI invocation.
         if self.is_filebase_endpoint() {
+            return Ok(S3DeltaOutcome::Refused("range_copy_unsupported"));
+        }
+        // The vendor table: no multipart at all (Telnyx eu-central-1), or no
+        // server-side copy of any kind (Telnyx, Altare), so no UploadPartCopy.
+        let limits = self.vendor_limits();
+        if !limits.multipart {
+            return Ok(S3DeltaOutcome::Refused("multipart_unsupported"));
+        }
+        if !limits.server_copy {
             return Ok(S3DeltaOutcome::Refused("range_copy_unsupported"));
         }
         let identity = self.endpoint_identity();
@@ -2002,6 +2034,11 @@ impl S3Provider {
         let missing_token = retired.lost;
         drop(retired);
         drop(temporary);
+        // Where the access key id is itself a secret (Telnyx: the account API
+        // key), an error that echoes it (`InvalidAccessKeyId`) must not.
+        if self.vendor_limits().access_key_is_secret && !self.config.access_key_id.is_empty() {
+            sent.push(self.config.access_key_id.clone());
+        }
         SentSecrets {
             values: sent,
             missing_token,
@@ -2905,6 +2942,59 @@ impl S3Provider {
             .await
     }
 
+    /// The copy for a vendor without server-side copy (Telnyx, Altare), or
+    /// one that answered the copy request with 501: the object comes down to
+    /// a temporary file (`download_checked`, so a corrupt read fails here)
+    /// and goes up again under the new key, its modification time carried by
+    /// the file. The size is read back before the caller hears the copy
+    /// exists, because a rename deletes its source right after.
+    async fn copy_by_transfer(
+        &mut self,
+        from: &str,
+        to: &str,
+        source_size: u64,
+    ) -> Result<(), ProviderError> {
+        crate::copy_fallback::copy_via_download_upload(self, from, to).await?;
+        let copied = self.stat(to).await?;
+        if copied.size != source_size {
+            return Err(ProviderError::TransferFailed(format!(
+                "the copy of {} has {} bytes where the source has {}: the source is kept",
+                shown_path(from, &self.sent_secrets()),
+                copied.size,
+                source_size
+            )));
+        }
+        self.log_copied_key(from.trim_start_matches('/'), to.trim_start_matches('/'));
+        Ok(())
+    }
+
+    /// The copy of a folder marker on a server without CopyObject: the marker
+    /// carries no data, so it is written the way `mkdir` writes it, but only
+    /// when HEAD names its length as exactly 0 with a strong ETag. A rename
+    /// (`record_validation`) binds the later delete of the source to that ETag
+    /// as `If-Match`, as the Coritan marker path does, so content written to
+    /// the marker after this HEAD is refused (412) and kept, never deleted
+    /// uncopied. Without that proof the refusal stands and the source is kept.
+    async fn copy_empty_marker_without_copy_object(
+        &mut self,
+        from_key: &str,
+        to_key: &str,
+        record_validation: bool,
+    ) -> Result<(), ProviderError> {
+        let Some(etag) = self.empty_marker_etag(from_key).await else {
+            return Err(ProviderError::NotSupported(
+                "this provider has no server-side copy, and the folder marker is not proven empty"
+                    .to_string(),
+            ));
+        };
+        self.put_folder_marker_as_copy(to_key).await?;
+        if record_validation {
+            self.marker_source_validations
+                .insert(from_key.to_string(), etag);
+        }
+        Ok(())
+    }
+
     /// [`Self::copy_prepared_source`] once the source HEAD is known, so a
     /// caller that has already read it does not send it twice.
     async fn copy_with_source_meta(
@@ -2918,12 +3008,50 @@ impl S3Provider {
         let to_key = to.trim_start_matches('/');
         let source_size = source_meta.size;
 
+        // A folder marker (a key with a trailing slash, or a directory-typed
+        // object) is never copied by transfer: it is written the way `mkdir`
+        // writes it once HEAD proves it empty, or the refusal stands.
+        let is_marker = from_key.ends_with('/')
+            || source_meta
+                .mime_type
+                .as_deref()
+                .is_some_and(is_s3_directory_content_type);
+
+        // A vendor without CopyObject (Telnyx, Altare) copies by transfer from
+        // the start: no request it is known to refuse.
+        if !self.vendor_limits().server_copy {
+            if is_marker {
+                return self
+                    .copy_empty_marker_without_copy_object(from_key, to_key, record_validation)
+                    .await;
+            }
+            return self.copy_by_transfer(from, to, source_size).await;
+        }
+
         if !self.copy_via_multipart(source_size) {
             return match self
                 .copy_object_single_detailed(from_key, to_key, false)
                 .await
             {
                 Ok(()) => Ok(()),
+                // 501 / NotImplemented: this server has no CopyObject. Copy
+                // by transfer, so a rename or a folder copy still completes
+                // on a vendor the table does not know yet.
+                Err(CopyFailure {
+                    error: ProviderError::NotSupported(_),
+                    ..
+                }) => {
+                    if is_marker {
+                        self.copy_empty_marker_without_copy_object(
+                            from_key,
+                            to_key,
+                            record_validation,
+                        )
+                        .await
+                    } else {
+                        self.copy_by_transfer(from, to, source_size).await
+                    }
+                }
                 // Coritan keeps a folder marker as a real directory: HEAD
                 // finds `folder/` with 0 bytes, but CopyObject from it answers
                 // 404 NoSuchKey (Tier 0, 2026-11-16). The HEAD above already
@@ -2979,14 +3107,22 @@ impl S3Provider {
             .metadata
             .get(Self::MTIME_METADATA_HEADER)
             .cloned();
-        self.server_side_copy_multipart(
-            from_key,
-            to_key,
-            source_size,
-            content_type.as_deref(),
-            source_mtime,
-        )
-        .await
+        match self
+            .server_side_copy_multipart(
+                from_key,
+                to_key,
+                source_size,
+                content_type.as_deref(),
+                source_mtime,
+            )
+            .await
+        {
+            // UploadPartCopy answered 501: no server-side copy here either.
+            Err(ProviderError::NotSupported(_)) => {
+                self.copy_by_transfer(from, to, source_size).await
+            }
+            other => other,
+        }
     }
 
     /// Server-side copy of a folder, which on S3 is the keys under `from/`:
@@ -4794,14 +4930,6 @@ impl S3Provider {
     /// number of parts (e.g. 1 GiB → 64 parts) without flooding the part
     /// list with thousands of tiny segments.
     const MULTIPART_PART_SIZE: usize = 16 * 1024 * 1024;
-    /// Fastly Object Storage ends any upload request that runs past 120 s
-    /// with a 408. A 200 MiB single PUT needs 13 Mbit/s sustained to make it,
-    /// so Fastly gets a lower cutoff (16 MiB needs about 1.1 Mbit/s) and
-    /// smaller parts (8 MiB needs about 0.6 Mbit/s).
-    const FASTLY_MULTIPART_THRESHOLD: usize = 16 * 1024 * 1024;
-    const FASTLY_MULTIPART_PART_SIZE: usize = 8 * 1024 * 1024;
-    /// S3 allows at most 10000 parts in one multipart upload.
-    const MULTIPART_MAX_PARTS: u64 = 10_000;
 
     /// S3 spec: single-PUT CopyObject (`x-amz-copy-source`) is hard-capped
     /// at 5 GiB. Above this size the copy must be expressed as a multipart
@@ -4815,47 +4943,95 @@ impl S3Provider {
     /// API round-trip vs. parallelism tradeoff.
     const COPY_MULTIPART_PART_SIZE: u64 = 100 * 1024 * 1024;
 
-    /// Effective part size, using override if set. Capped on the low end
-    /// at the S3 spec minimum (5 MiB), not at the multipart cutoff (which
-    /// is now 200 MiB and would otherwise reject any sane part size).
-    fn effective_part_size(&self) -> usize {
-        self.upload_chunk_override
-            .unwrap_or_else(|| self.default_part_size())
-            .max(Self::MULTIPART_PART_MIN)
+    /// The limits of the vendor behind this endpoint (`s3_vendor_limits`):
+    /// every sizing and capability switch below reads them from one table.
+    fn vendor_limits(&self) -> S3VendorLimits {
+        #[cfg(test)]
+        if let Some(limits) = self.force_vendor_limits {
+            return limits;
+        }
+        #[cfg(test)]
+        if self.force_fastly {
+            return super::s3_vendor_limits::FASTLY_LIMITS;
+        }
+        S3VendorLimits::for_endpoint(self.config.endpoint.as_deref())
     }
 
-    /// File size above which an upload goes multipart: the provider's own
-    /// request-duration limit when it has one (Fastly), else the global cutoff.
+    /// Effective part size, using override if set. Capped on the low end
+    /// at the S3 spec minimum (5 MiB), not at the multipart cutoff (which
+    /// is now 200 MiB and would otherwise reject any sane part size), and on
+    /// the high end at the vendor's largest request body (Dosya: about
+    /// 100 MB), so an override cannot ask for parts the gateway refuses.
+    fn effective_part_size(&self) -> usize {
+        let base = self
+            .upload_chunk_override
+            .unwrap_or_else(|| self.default_part_size())
+            .max(Self::MULTIPART_PART_MIN);
+        self.vendor_limits().clamp_part_size(base)
+    }
+
+    /// File size above which an upload goes multipart: the vendor's own
+    /// cutoff when it has one (Fastly's request-duration limit, Dosya's
+    /// request-body ceiling), else the global cutoff. A vendor with no
+    /// multipart upload at all (Telnyx eu-central-1) never goes multipart.
     fn multipart_threshold(&self) -> usize {
-        if self.is_fastly_endpoint() {
-            Self::FASTLY_MULTIPART_THRESHOLD
-        } else {
-            Self::MULTIPART_THRESHOLD
+        let limits = self.vendor_limits();
+        if !limits.multipart {
+            return usize::MAX;
         }
+        limits
+            .multipart_threshold
+            .unwrap_or(Self::MULTIPART_THRESHOLD)
     }
 
     /// Part size when no override is set.
     fn default_part_size(&self) -> usize {
-        if self.is_fastly_endpoint() {
-            Self::FASTLY_MULTIPART_PART_SIZE
-        } else {
-            Self::MULTIPART_PART_SIZE
-        }
+        self.vendor_limits()
+            .part_size
+            .unwrap_or(Self::MULTIPART_PART_SIZE)
     }
 
     /// The part size for an upload of `total_size` bytes: the effective part
-    /// size, grown in whole MiB only as far as needed to stay within the 10000
-    /// parts S3 allows. A part larger than the base can run past a provider's
-    /// request-duration limit on a slow link (Fastly: 120 s); that is the price
-    /// of reaching the largest object size at all.
+    /// size, grown in whole MiB only as far as needed to stay within the parts
+    /// the vendor allows (10000 in the S3 specification, 1000 on Scaleway). A
+    /// part larger than the base can run past a provider's request-duration
+    /// limit on a slow link (Fastly: 120 s); that is the price of reaching the
+    /// largest object size at all.
     fn part_size_for(&self, total_size: u64) -> usize {
         let base = self.effective_part_size() as u64;
-        let needed = total_size.div_ceil(Self::MULTIPART_MAX_PARTS);
+        let needed = total_size.div_ceil(self.vendor_limits().max_parts);
         if needed <= base {
             return base as usize;
         }
         const MIB: u64 = 1024 * 1024;
         (needed.div_ceil(MIB) * MIB) as usize
+    }
+
+    /// Why an upload of `total_size` bytes cannot reach this vendor at all,
+    /// checked before the first byte is sent. A vendor with no multipart upload
+    /// (Telnyx eu-central-1) takes the whole file in one request, up to its own
+    /// ceiling; a vendor with a request-body ceiling (Dosya) takes at most
+    /// `max_parts` parts of that size. Both the streaming upload and the DAG's
+    /// `begin_multipart_upload` ask, so neither grows a part past the ceiling.
+    fn upload_size_refusal(&self, remote_path: &str, total_size: u64) -> Option<ProviderError> {
+        let limits = self.vendor_limits();
+        let max = limits.max_request_body?;
+        let shown = || shown_path(remote_path, &self.sent_secrets());
+        if !limits.multipart {
+            return (total_size > max).then(|| {
+                ProviderError::FileTooLarge(format!(
+                    "{} has {total_size} bytes, and this endpoint takes at most {max} bytes in one upload and has no multipart upload",
+                    shown()
+                ))
+            });
+        }
+        let parts = limits.max_parts.max(1);
+        (total_size.div_ceil(parts) > max).then(|| {
+            ProviderError::FileTooLarge(format!(
+                "{} has {total_size} bytes, and this endpoint takes at most {parts} parts of {max} bytes each",
+                shown()
+            ))
+        })
     }
 
     /// The part size handed to the DAG, snapped up to a whole number of delta
@@ -4881,7 +5057,15 @@ impl S3Provider {
     /// declared limit, not an oversight.
     fn dag_aligned_part_size(&self) -> usize {
         let grid = super::s3_delta_plan::DELTA_PART_SIZE as usize;
-        self.effective_part_size().div_ceil(grid) * grid
+        let part = self.effective_part_size();
+        let aligned = part.div_ceil(grid) * grid;
+        // Snapping up must not cross the vendor's request-body ceiling (Dosya:
+        // 95 MiB would become 96 MiB, past 100 MB); snap down there instead.
+        if self.vendor_limits().clamp_part_size(aligned) < aligned {
+            (part / grid).max(1) * grid
+        } else {
+            aligned
+        }
     }
 
     /// Initiate a multipart upload, returns the UploadId.
@@ -5114,7 +5298,21 @@ impl S3Provider {
             if_match,
         )
         .await
-        .map_err(S3DeltaError::into_provider_error)
+        .map_err(|error| match error {
+            // UploadPartCopy is a server-side copy too: a vendor without it
+            // gets the same `NotSupported` as a refused CopyObject.
+            S3DeltaError::Response {
+                status,
+                code,
+                message,
+                ..
+            } if status == StatusCode::NOT_IMPLEMENTED.as_u16()
+                || code.as_deref() == Some("NotImplemented") =>
+            {
+                ProviderError::NotSupported(message)
+            }
+            other => other.into_provider_error(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5533,21 +5731,25 @@ impl S3Provider {
                 self.log_copied_key(from_key, to_key);
                 Ok(())
             }
-            _ => Err(CopyFailure {
-                error: ProviderError::ServerError(format_s3_error(
+            _ => {
+                let code = body
+                    .split("<Code>")
+                    .nth(1)
+                    .and_then(|s| s.split("</Code>").next())
+                    .map(|code| code.trim().to_string());
+                let message = format_s3_error(
                     "Copy failed",
                     status,
                     &body,
                     retry_header.as_deref(),
                     &self.sent_secrets(),
-                )),
-                status: Some(status),
-                code: body
-                    .split("<Code>")
-                    .nth(1)
-                    .and_then(|s| s.split("</Code>").next())
-                    .map(|code| code.trim().to_string()),
-            }),
+                );
+                Err(CopyFailure {
+                    error: copy_refused_error(status, code.as_deref(), message),
+                    status: Some(status),
+                    code,
+                })
+            }
         }
     }
 
@@ -5556,7 +5758,8 @@ impl S3Provider {
     /// Implementation:
     /// 1. `CreateMultipartUpload(to_key)` → `upload_id`, preserving the
     ///    source `content_type` best-effort.
-    /// 2. Plan the parts via `plan_copy_parts(source_size, part_size)`.
+    /// 2. Plan the parts via `plan_copy_parts(source_size, part_size, max_parts)`,
+    ///    the part size grown by `copy_part_size` to fit the vendor's part cap.
     /// 3. Fan out `UploadPartCopy` up to 4 concurrent server-to-server
     ///    requests (no client disk read, no client egress beyond signed
     ///    headers): `x-amz-copy-source` + `x-amz-copy-source-range`.
@@ -5576,8 +5779,12 @@ impl S3Provider {
     ) -> Result<(), ProviderError> {
         let copy_source = self.copy_source(from_key);
 
-        let part_size = Self::COPY_MULTIPART_PART_SIZE;
-        let planned = plan_copy_parts(source_size, part_size)?;
+        let max_parts = self
+            .vendor_limits()
+            .max_parts
+            .clamp(1, S3_SPEC_MAX_COPY_PARTS);
+        let part_size = copy_part_size(source_size, max_parts);
+        let planned = plan_copy_parts(source_size, part_size, max_parts)?;
 
         // UploadPartCopy carries no metadata directive: whatever the source
         // object holds must be re-emitted here or the copy loses it.
@@ -7653,6 +7860,9 @@ impl StorageProvider for S3Provider {
         // single-PUT path on that dialect (the server buffers the whole
         // request body in memory by design, per filen-s3 README).
         let force_single_put = self.is_filen_s3_endpoint();
+        if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
+            return Err(refusal);
+        }
         if total_size > self.multipart_threshold() as u64 && !force_single_put {
             return self
                 .upload_multipart_streaming(key, local_path, total_size, on_progress)
@@ -8173,7 +8383,10 @@ impl StorageProvider for S3Provider {
     }
 
     fn supports_share_links(&self) -> bool {
-        true
+        // A presigned URL carries the access key id in its query string; where
+        // that id is itself a secret (Telnyx: the account API key) a share
+        // link would publish it.
+        self.vendor_limits().presigned_urls
     }
 
     fn share_link_capabilities(&self) -> ShareLinkCapabilities {
@@ -8199,6 +8412,13 @@ impl StorageProvider for S3Provider {
         // single request, because it is a bearer credential that travels in
         // the clear every time anyone opens it.
         self.validate_endpoint_confidentiality()?;
+        // Every caller (GUI, CLI, MCP) ends here, not only the ones that ask
+        // `supports_share_links` first.
+        if !self.vendor_limits().presigned_urls {
+            return Err(ProviderError::NotSupported(
+                "share links are off for this provider: a presigned link would publish the access key, which here is the account API key".to_string(),
+            ));
+        }
 
         // A presigned URL cannot outlive the session token, so refresh first
         // (issue #301, Fase 3).
@@ -8476,11 +8696,13 @@ impl StorageProvider for S3Provider {
     }
 
     fn supports_server_copy(&self) -> bool {
-        true
+        self.vendor_limits().server_copy
     }
 
+    /// `false` on a vendor without CopyObject (Telnyx, Altare): the DAG then
+    /// plans a download and upload instead of a copy the server refuses.
     fn supports_server_side_copy(&self) -> bool {
-        true
+        self.vendor_limits().server_copy
     }
 
     async fn server_copy(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
@@ -8580,7 +8802,7 @@ impl StorageProvider for S3Provider {
     async fn begin_multipart_upload(
         &mut self,
         remote_path: &str,
-        _total_size: u64,
+        total_size: u64,
         content_type: Option<&str>,
         local_source_path: Option<&str>,
     ) -> Result<MultipartHandle, ProviderError> {
@@ -8595,6 +8817,9 @@ impl StorageProvider for S3Provider {
             return Err(ProviderError::NotSupported(
                 "S3 multipart upload disabled on filen-s3 endpoint".to_string(),
             ));
+        }
+        if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
+            return Err(refusal);
         }
         let key = remote_path.trim_start_matches('/');
         // A full DAG put does not hash the delta grid and does not write a
@@ -8743,10 +8968,17 @@ impl StorageProvider for S3Provider {
         // therefore made the lazy `begin_multipart_upload` fail the whole
         // transfer for anything above the chunk size (observed: 100M/1G
         // uploads returned code 7). Report single-shot only so the runner
-        // builds a whole-file UploadFile node instead.
-        let supports_multipart = !self.is_filen_s3_endpoint();
+        // builds a whole-file UploadFile node instead. A vendor without
+        // multipart upload (Telnyx eu-central-1) is single-shot the same way.
+        let limits = self.vendor_limits();
+        let supports_multipart = !self.is_filen_s3_endpoint() && limits.multipart;
         super::TransferOptimizationHints {
             supports_multipart,
+            // Only a limit below the specification travels: the DAG already
+            // holds the specification's own (`MAX_MULTIPART_PARTS`).
+            multipart_max_parts: (limits.max_parts
+                < super::s3_vendor_limits::S3_SPEC_LIMITS.max_parts)
+                .then_some(limits.max_parts),
             multipart_threshold: if supports_multipart {
                 self.multipart_threshold() as u64
             } else {
@@ -11094,6 +11326,20 @@ fn fastly_region_label(endpoint: &str) -> Option<String> {
 fn fastly_region_mismatch(endpoint: &str, region: &str) -> Option<String> {
     let label = fastly_region_label(endpoint)?;
     (region != label).then_some(label)
+}
+
+/// The error for a copy request the server answered with a failure. A 501 or
+/// the S3 code `NotImplemented` means the vendor has no server-side copy at
+/// all (Altare U3 answers CopyObject so): that is `NotSupported`, which every
+/// copy caller already answers with a download and upload, where any other
+/// failure stays a `ServerError`. Classified on the status and the code, never
+/// on the message text.
+fn copy_refused_error(status: StatusCode, code: Option<&str>, message: String) -> ProviderError {
+    if status == StatusCode::NOT_IMPLEMENTED || code == Some("NotImplemented") {
+        ProviderError::NotSupported(message)
+    } else {
+        ProviderError::ServerError(message)
+    }
 }
 
 /// The `<Code>` of an S3 XML error body, `None` when there is none.
@@ -17706,6 +17952,446 @@ mod tests {
         assert_eq!(hints.multipart_part_size, 16 * 1024 * 1024);
     }
 
+    /// One limits table drives every vendor's sizing: Scaleway's 1000 parts,
+    /// Dosya's request-body ceiling, Telnyx eu-central-1 without multipart.
+    #[test]
+    fn vendor_limits_drive_upload_sizing_and_the_dag_hints() {
+        let mib = 1024u64 * 1024;
+        let gib = 1024 * mib;
+
+        let scaleway = make_provider(Some("https://s3.fr-par.scw.cloud"));
+        for total in [20 * gib, 100 * gib, 5 * 1024 * gib] {
+            let part = scaleway.part_size_for(total) as u64;
+            assert!(
+                total.div_ceil(part) <= 1_000,
+                "{total} bytes in {part}-byte parts"
+            );
+        }
+        assert_eq!(
+            scaleway.transfer_optimization_hints().multipart_max_parts,
+            Some(1_000)
+        );
+        let aws = make_provider(Some("https://s3.us-east-1.amazonaws.com"));
+        assert_eq!(aws.transfer_optimization_hints().multipart_max_parts, None);
+        assert_eq!(aws.part_size_for(20 * gib), 16 * 1024 * 1024);
+
+        let mut dosya = make_provider(Some("https://api.dosya.dev/s3"));
+        assert_eq!(dosya.multipart_threshold(), 64 * 1024 * 1024);
+        assert_eq!(dosya.effective_part_size(), 16 * 1024 * 1024);
+        dosya.upload_chunk_override = Some(512 * 1024 * 1024);
+        assert_eq!(dosya.effective_part_size(), 95 * 1024 * 1024);
+        let dag_part = dosya.transfer_optimization_hints().multipart_part_size;
+        assert!(
+            dag_part < 100_000_000,
+            "DAG part {dag_part} under the 100 MB gateway ceiling"
+        );
+        assert_eq!(dag_part % super::super::s3_delta_plan::DELTA_PART_SIZE, 0);
+
+        let telnyx_eu = make_provider(Some("https://eu-central-1.telnyxcloudstorage.com"));
+        assert_eq!(telnyx_eu.multipart_threshold(), usize::MAX);
+        assert!(!telnyx_eu.transfer_optimization_hints().supports_multipart);
+        let telnyx_us = make_provider(Some("https://us-central-1.telnyxcloudstorage.com"));
+        assert!(telnyx_us.transfer_optimization_hints().supports_multipart);
+    }
+
+    #[test]
+    fn an_upload_past_the_vendor_ceiling_is_refused_before_it_starts() {
+        const MIB: u64 = 1024 * 1024;
+        let telnyx_eu = make_provider(Some("https://eu-central-1.telnyxcloudstorage.com"));
+        let ceiling = 5_000_000_000;
+        assert!(telnyx_eu.upload_size_refusal("/a.bin", ceiling).is_none());
+        let refusal = telnyx_eu
+            .upload_size_refusal("/a.bin", ceiling + 1)
+            .unwrap();
+        assert!(
+            matches!(refusal, ProviderError::FileTooLarge(_)),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains("no multipart upload"),
+            "{refusal}"
+        );
+
+        let dosya = make_provider(Some("https://api.dosya.dev/s3"));
+        let parts_cap = 95 * MIB * 10_000;
+        assert!(dosya.upload_size_refusal("/a.bin", parts_cap).is_none());
+        let refusal = dosya.upload_size_refusal("/a.bin", parts_cap + 1).unwrap();
+        assert!(
+            matches!(refusal, ProviderError::FileTooLarge(_)),
+            "{refusal:?}"
+        );
+        assert!(refusal.to_string().contains("10000 parts of"), "{refusal}");
+
+        // No ceiling, no refusal: the S3 specification and Scaleway.
+        let aws = make_provider(Some("https://s3.amazonaws.com"));
+        assert!(aws.upload_size_refusal("/a.bin", u64::MAX).is_none());
+        let scaleway = make_provider(Some("https://s3.fr-par.scw.cloud"));
+        assert!(scaleway.upload_size_refusal("/a.bin", u64::MAX).is_none());
+    }
+
+    #[test]
+    fn vendor_limits_turn_off_copy_and_share_links_where_the_vendor_lacks_them() {
+        let telnyx = make_provider(Some("https://us-east-1.telnyxcloudstorage.com"));
+        assert!(!telnyx.supports_share_links());
+        assert!(!telnyx.supports_server_copy());
+        assert!(!telnyx.supports_server_side_copy());
+
+        let altare = make_provider(Some("https://u3.altare.global"));
+        assert!(altare.supports_share_links());
+        assert!(!altare.supports_server_copy());
+        assert!(!altare.supports_server_side_copy());
+
+        let aws = make_provider(Some("https://s3.us-east-1.amazonaws.com"));
+        assert!(aws.supports_share_links() && aws.supports_server_copy());
+    }
+
+    /// The CLI and MCP reach `create_share_link` without asking
+    /// `supports_share_links`: the refusal must be in the signer itself.
+    #[tokio::test]
+    async fn telnyx_share_link_is_refused_in_the_signer() {
+        let mut telnyx = make_provider(Some("https://us-east-1.telnyxcloudstorage.com"));
+        telnyx.connected = true;
+        let result = telnyx
+            .create_share_link("/file.txt", ShareLinkOptions::default())
+            .await;
+        match result {
+            Err(ProviderError::NotSupported(message)) => {
+                assert!(message.contains("API key"), "{message}");
+            }
+            other => panic!("expected NotSupported, got {other:?}"),
+        }
+    }
+
+    /// Telnyx's access key id is the account API key: an error that echoes
+    /// it never shows it, where another vendor's key id stays readable.
+    #[test]
+    fn telnyx_errors_never_repeat_the_access_key() {
+        let body = "<Error><Code>InvalidAccessKeyId</Code><Message>The key KEY0123456789SECRET is not valid</Message><AWSAccessKeyId>KEY0123456789SECRET</AWSAccessKeyId></Error>";
+        let mut telnyx = make_provider(Some("https://us-central-1.telnyxcloudstorage.com"));
+        telnyx.config.access_key_id = "KEY0123456789SECRET".into();
+        let message = format_s3_error(
+            "List failed",
+            StatusCode::FORBIDDEN,
+            body,
+            None,
+            &telnyx.sent_secrets(),
+        );
+        assert!(!message.contains("KEY0123456789SECRET"), "{message}");
+
+        let mut other = make_provider(Some("https://s3.us-east-1.amazonaws.com"));
+        other.config.access_key_id = "AKIAEXAMPLEKEYID".into();
+        assert!(other.sent_secrets().values.is_empty());
+    }
+
+    /// 501 and the code `NotImplemented` mean "no such operation here"; every
+    /// other failure stays a server error. By status and code, never text.
+    #[test]
+    fn copy_refusals_are_classified_by_status_and_code() {
+        let classify = |status: u16, code: Option<&str>| {
+            copy_refused_error(
+                StatusCode::from_u16(status).unwrap(),
+                code,
+                "Copy failed".to_string(),
+            )
+        };
+        assert!(matches!(
+            classify(501, None),
+            ProviderError::NotSupported(_)
+        ));
+        assert!(matches!(
+            classify(501, Some("NotImplemented")),
+            ProviderError::NotSupported(_)
+        ));
+        assert!(matches!(
+            classify(400, Some("NotImplemented")),
+            ProviderError::NotSupported(_)
+        ));
+        for (status, code) in [
+            (500, None),
+            (503, Some("SlowDown")),
+            (403, Some("AccessDenied")),
+            (404, Some("NoSuchKey")),
+            (400, Some("InvalidRequest")),
+        ] {
+            assert!(
+                matches!(classify(status, code), ProviderError::ServerError(_)),
+                "{status} {code:?}"
+            );
+        }
+    }
+
+    type MemoryObjects = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+
+    /// A loopback S3 that keeps objects in memory and answers CopyObject with
+    /// 501 NotImplemented, as Altare U3 does (Tier 0, 2026-12-20). Returns the
+    /// endpoint, the objects and the number of copy requests it refused.
+    async fn spawn_no_copy_s3() -> (
+        String,
+        MemoryObjects,
+        Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let objects: MemoryObjects = Arc::default();
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (store, refused) = (objects.clone(), copies.clone());
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |req: axum::extract::Request| {
+                let (store, refused) = (store.clone(), refused.clone());
+                async move {
+                    let method = req.method().clone();
+                    let path = urlencoding::decode(req.uri().path()).unwrap().into_owned();
+                    let key = path
+                        .strip_prefix("/test-bucket")
+                        .unwrap_or(&path)
+                        .trim_start_matches('/')
+                        .to_string();
+                    let url = reqwest::Url::parse(&format!("http://fixture{}", req.uri())).unwrap();
+                    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                    let copy = req.headers().contains_key("x-amz-copy-source");
+                    let if_match = req
+                        .headers()
+                        .get("if-match")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap();
+                    let etag = |data: &[u8]| {
+                        use md5::{Digest, Md5};
+                        format!("\"{}\"", hex::encode(Md5::digest(data)))
+                    };
+                    let reply = |status: u16| axum::http::Response::builder().status(status);
+                    let mut objects = store.lock().unwrap();
+                    if method == Method::PUT && copy {
+                        refused.fetch_add(1, Ordering::SeqCst);
+                        return reply(501)
+                            .body(axum::body::Body::from(
+                                "<Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented</Message></Error>",
+                            ))
+                            .unwrap();
+                    }
+                    if method == Method::PUT {
+                        let tag = etag(&body);
+                        objects.insert(key, body.to_vec());
+                        return reply(200).header("ETag", tag).body(axum::body::Body::empty()).unwrap();
+                    }
+                    if method == Method::POST && query.contains_key("delete") {
+                        let text = String::from_utf8_lossy(&body).into_owned();
+                        let mut deleted = String::new();
+                        for part in text.split("<Key>").skip(1) {
+                            let gone = part.split("</Key>").next().unwrap_or_default();
+                            let gone = quick_xml::escape::unescape(gone).unwrap().into_owned();
+                            objects.remove(&gone);
+                            deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", quick_xml::escape::escape(&gone)));
+                        }
+                        return reply(200)
+                            .body(axum::body::Body::from(format!("<DeleteResult>{deleted}</DeleteResult>")))
+                            .unwrap();
+                    }
+                    if method == Method::GET && (query.contains_key("prefix") || query.contains_key("list-type")) {
+                        let prefix = query.get("prefix").cloned().unwrap_or_default();
+                        let delimiter = query.get("delimiter").cloned().filter(|d| !d.is_empty());
+                        let mut contents = String::new();
+                        let mut folders = std::collections::BTreeSet::new();
+                        for (name, data) in objects.iter().filter(|(name, _)| name.starts_with(&prefix)) {
+                            let rest = &name[prefix.len()..];
+                            if let Some(delimiter) = &delimiter {
+                                if let Some(cut) = rest.find(delimiter.as_str()) {
+                                    folders.insert(format!("{prefix}{}", &rest[..cut + delimiter.len()]));
+                                    continue;
+                                }
+                            }
+                            contents.push_str(&format!(
+                                "<Contents><Key>{}</Key><Size>{}</Size><ETag>{}</ETag><LastModified>2026-12-20T10:00:00Z</LastModified></Contents>",
+                                quick_xml::escape::escape(name),
+                                data.len(),
+                                quick_xml::escape::escape(&etag(data))
+                            ));
+                        }
+                        let common: String = folders
+                            .iter()
+                            .map(|f| format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", quick_xml::escape::escape(f)))
+                            .collect();
+                        return reply(200)
+                            .body(axum::body::Body::from(format!(
+                                "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}{common}</ListBucketResult>"
+                            )))
+                            .unwrap();
+                    }
+                    if method == Method::DELETE {
+                        // `If-Match` as S3 applies it: a tag that no longer
+                        // names the object refuses the delete.
+                        if let Some(expected) = &if_match {
+                            if objects.get(&key).map(|data| etag(data)).as_ref() != Some(expected) {
+                                return reply(412).body(axum::body::Body::empty()).unwrap();
+                            }
+                        }
+                        objects.remove(&key);
+                        return reply(204).body(axum::body::Body::empty()).unwrap();
+                    }
+                    let Some(data) = objects.get(&key).cloned() else {
+                        return reply(404)
+                            .body(axum::body::Body::from(if method == Method::HEAD {
+                                String::new()
+                            } else {
+                                "<Error><Code>NoSuchKey</Code></Error>".to_string()
+                            }))
+                            .unwrap();
+                    };
+                    let builder = reply(200)
+                        .header("Content-Length", data.len())
+                        .header("ETag", etag(&data))
+                        .header("Last-Modified", "Sun, 20 Dec 2026 10:00:00 GMT");
+                    if method == Method::HEAD {
+                        builder.body(axum::body::Body::empty()).unwrap()
+                    } else {
+                        builder.body(axum::body::Body::from(data)).unwrap()
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), objects, copies, server)
+    }
+
+    async fn no_copy_provider(
+        endpoint: &str,
+        objects: &MemoryObjects,
+        seed: &[(&str, &[u8])],
+    ) -> S3Provider {
+        let mut provider = make_provider(Some(endpoint));
+        provider.connected = true;
+        provider.config.skip_dir_markers = true;
+        let mut store = objects.lock().unwrap();
+        for (key, data) in seed {
+            store.insert((*key).to_string(), data.to_vec());
+        }
+        provider
+    }
+
+    /// The class fix, on a vendor the table does not know: CopyObject answers
+    /// 501, the rename copies by transfer and still completes, where 4.2.9
+    /// failed with a misleading "path does not exist".
+    #[tokio::test]
+    async fn a_rename_completes_when_copy_object_answers_501() {
+        use std::sync::atomic::Ordering;
+        let (endpoint, objects, refused, server) = spawn_no_copy_s3().await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src/a.txt", b"hello")]).await;
+
+        let result = provider.rename("/src/a.txt", "/dst/a.txt").await;
+        server.abort();
+        assert!(result.is_ok(), "{result:?}");
+        let store = objects.lock().unwrap();
+        assert_eq!(
+            store.get("dst/a.txt").map(Vec::as_slice),
+            Some(&b"hello"[..])
+        );
+        assert!(
+            !store.contains_key("src/a.txt"),
+            "the source is gone after the move"
+        );
+        assert_eq!(
+            refused.load(Ordering::SeqCst),
+            1,
+            "one CopyObject, refused once"
+        );
+    }
+
+    /// A vendor the table marks without CopyObject (Telnyx, Altare) never
+    /// sends one: a folder moves key by key through a transfer copy, and a
+    /// plain copy keeps its source.
+    #[tokio::test]
+    async fn a_vendor_without_copy_object_moves_and_copies_without_sending_one() {
+        use std::sync::atomic::Ordering;
+        let (endpoint, objects, refused, server) = spawn_no_copy_s3().await;
+        let mut provider = no_copy_provider(
+            &endpoint,
+            &objects,
+            &[
+                ("src/d/", b""),
+                ("src/d/one.txt", b"one"),
+                ("src/d/two.txt", b"second"),
+            ],
+        )
+        .await;
+        provider.force_vendor_limits = Some(super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        });
+
+        let moved = provider.rename("/src/d", "/moved").await;
+        let copied =
+            StorageProvider::server_side_copy(&mut provider, "/moved/one.txt", "/copy.txt").await;
+        server.abort();
+        assert!(moved.is_ok(), "{moved:?}");
+        assert!(copied.is_ok(), "{copied:?}");
+        let store = objects.lock().unwrap();
+        let keys: Vec<&str> = store.keys().map(String::as_str).collect();
+        // The folder marker moved too, written as a marker.
+        assert_eq!(
+            keys,
+            ["copy.txt", "moved/", "moved/one.txt", "moved/two.txt"]
+        );
+        assert_eq!(store["moved/two.txt"], b"second");
+        assert_eq!(store["copy.txt"], b"one");
+        assert_eq!(
+            refused.load(Ordering::SeqCst),
+            0,
+            "no CopyObject is ever sent"
+        );
+    }
+
+    /// A marker copied without CopyObject binds the rename's delete of its
+    /// source to the ETag HEAD validated: content written to the marker after
+    /// that HEAD is refused (412) and kept, never deleted uncopied.
+    #[tokio::test]
+    async fn a_marker_moved_without_copy_object_keeps_a_late_write() {
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3().await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src/d/", b"")]).await;
+        provider.force_vendor_limits = Some(super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        });
+
+        let copied = provider
+            .server_side_copy_recorded("/src/d/", "/moved/", true)
+            .await;
+        assert!(copied.is_ok(), "{copied:?}");
+        assert!(
+            provider.marker_source_validations.contains_key("src/d/"),
+            "the rename's delete is bound to the validated ETag"
+        );
+        objects
+            .lock()
+            .unwrap()
+            .insert("src/d/".to_string(), b"late".to_vec());
+        let deleted = provider.delete_rename_source("/src/d/").await;
+        server.abort();
+        assert!(deleted.is_err(), "{deleted:?}");
+        assert_eq!(objects.lock().unwrap()["src/d/"], b"late");
+
+        // A marker HEAD cannot prove empty is not written and not bound.
+        let (endpoint, objects, _refused, server) = spawn_no_copy_s3().await;
+        let mut provider = no_copy_provider(&endpoint, &objects, &[("src/full/", b"bytes")]).await;
+        provider.force_vendor_limits = Some(super::super::s3_vendor_limits::S3VendorLimits {
+            server_copy: false,
+            ..super::super::s3_vendor_limits::S3_SPEC_LIMITS
+        });
+        let copied = provider
+            .server_side_copy_recorded("/src/full/", "/moved/", true)
+            .await;
+        server.abort();
+        assert!(
+            matches!(copied, Err(ProviderError::NotSupported(_))),
+            "{copied:?}"
+        );
+        assert!(provider.marker_source_validations.is_empty());
+        assert!(!objects.lock().unwrap().contains_key("moved/"));
+    }
+
     /// An explicit part size (the CLI upload buffer) still wins on Fastly.
     #[test]
     fn fastly_part_size_override_wins() {
@@ -21186,13 +21872,17 @@ mod tests {
     /// in the owner-side MinIO smoke documented in the task plan.
     #[test]
     fn plan_copy_parts_returns_empty_for_zero_size_or_part_size() {
-        assert!(plan_copy_parts(0, 100).unwrap().is_empty());
-        assert!(plan_copy_parts(1024, 0).unwrap().is_empty());
+        assert!(plan_copy_parts(0, 100, S3_SPEC_MAX_COPY_PARTS)
+            .unwrap()
+            .is_empty());
+        assert!(plan_copy_parts(1024, 0, S3_SPEC_MAX_COPY_PARTS)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
     fn plan_copy_parts_rejects_more_than_ten_thousand_parts() {
-        let error = plan_copy_parts(10_001, 1).unwrap_err();
+        let error = plan_copy_parts(10_001, 1, S3_SPEC_MAX_COPY_PARTS).unwrap_err();
         assert!(matches!(&error, ProviderError::ServerError(_)));
         let message = error.to_string();
         assert!(message.contains("10001 parts"), "{message}");
@@ -21200,8 +21890,36 @@ mod tests {
     }
 
     #[test]
+    fn copy_part_size_grows_to_fit_the_vendor_part_cap() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let base = S3Provider::COPY_MULTIPART_PART_SIZE;
+        // Small sources keep the 100 MiB part on every vendor.
+        assert_eq!(copy_part_size(6 * GIB, 10_000), base);
+        assert_eq!(copy_part_size(6 * GIB, 1_000), base);
+        // 200 GiB at Scaleway's 1000 parts: 100 MiB would need 2048 parts.
+        let source = 200 * GIB;
+        let part = copy_part_size(source, 1_000);
+        assert!(part > base && part % MIB == 0, "{part}");
+        let plan = plan_copy_parts(source, part, 1_000).unwrap();
+        assert!(plan.len() <= 1_000, "{}", plan.len());
+        assert_eq!(plan.last().unwrap().2, source - 1);
+        // The old fixed part size is refused against the same cap.
+        assert!(plan_copy_parts(source, base, 1_000).is_err());
+        // Never above the 5 GiB part maximum.
+        assert_eq!(copy_part_size(u64::MAX / 2, 1_000), 5 * GIB);
+    }
+
+    #[test]
+    fn plan_copy_parts_rejects_more_parts_than_the_vendor_allows() {
+        let error = plan_copy_parts(1_001, 1, 1_000).unwrap_err();
+        assert!(error.to_string().contains("cap of 1000 parts"), "{error}");
+        assert_eq!(plan_copy_parts(1_000, 1, 1_000).unwrap().len(), 1_000);
+    }
+
+    #[test]
     fn plan_copy_parts_allows_exactly_ten_thousand_parts() {
-        let parts = plan_copy_parts(10_000, 1).unwrap();
+        let parts = plan_copy_parts(10_000, 1, S3_SPEC_MAX_COPY_PARTS).unwrap();
         assert_eq!(parts.len(), 10_000);
         assert_eq!(parts.first(), Some(&(1, 0, 0)));
         assert_eq!(parts.last(), Some(&(10_000, 9_999, 9_999)));
@@ -21209,21 +21927,21 @@ mod tests {
 
     #[test]
     fn plan_copy_parts_rejects_u64_max_before_allocation() {
-        let error = plan_copy_parts(u64::MAX, 1).unwrap_err();
+        let error = plan_copy_parts(u64::MAX, 1, S3_SPEC_MAX_COPY_PARTS).unwrap_err();
         assert!(matches!(&error, ProviderError::ServerError(_)));
         assert!(error.to_string().contains("18446744073709551615 parts"));
     }
 
     #[test]
     fn plan_copy_parts_single_aligned_full_part() {
-        let parts = plan_copy_parts(100, 100).unwrap();
+        let parts = plan_copy_parts(100, 100, S3_SPEC_MAX_COPY_PARTS).unwrap();
         assert_eq!(parts, vec![(1, 0, 99)]);
     }
 
     #[test]
     fn plan_copy_parts_unaligned_tail_under_part_size() {
         // 250 bytes at part size 100 → parts [0-99], [100-199], [200-249]
-        let parts = plan_copy_parts(250, 100).unwrap();
+        let parts = plan_copy_parts(250, 100, S3_SPEC_MAX_COPY_PARTS).unwrap();
         assert_eq!(parts, vec![(1, 0, 99), (2, 100, 199), (3, 200, 249)]);
     }
 
@@ -21233,7 +21951,7 @@ mod tests {
         // Last part covers 44 MiB and 1-indexed numbering caps at 62.
         let six_gib: u64 = 6 * 1024 * 1024 * 1024;
         let hundred_mib: u64 = 100 * 1024 * 1024;
-        let parts = plan_copy_parts(six_gib, hundred_mib).unwrap();
+        let parts = plan_copy_parts(six_gib, hundred_mib, S3_SPEC_MAX_COPY_PARTS).unwrap();
         assert_eq!(parts.len(), 62);
         // Part numbers are contiguous starting at 1.
         for (idx, (pn, _, _)) in parts.iter().enumerate() {
@@ -21262,7 +21980,7 @@ mod tests {
         // emits the obvious one-part plan when called below the cap.
         let four_gib: u64 = 4 * 1024 * 1024 * 1024;
         let huge_part: u64 = 8 * 1024 * 1024 * 1024;
-        let parts = plan_copy_parts(four_gib, huge_part).unwrap();
+        let parts = plan_copy_parts(four_gib, huge_part, S3_SPEC_MAX_COPY_PARTS).unwrap();
         assert_eq!(parts, vec![(1, 0, four_gib - 1)]);
     }
 
@@ -23054,9 +23772,13 @@ mod tests {
         // UploadPartCopy parts: prove the planner really would plan them,
         // then prove the Filebase gate suppresses the whole path.
         assert!(
-            plan_copy_parts(above, S3Provider::COPY_MULTIPART_PART_SIZE)
-                .unwrap()
-                .len()
+            plan_copy_parts(
+                above,
+                S3Provider::COPY_MULTIPART_PART_SIZE,
+                S3_SPEC_MAX_COPY_PARTS
+            )
+            .unwrap()
+            .len()
                 > 1
         );
         assert!(!filebase.copy_via_multipart(below));
