@@ -6495,14 +6495,24 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
         /// directory owned by this user with no group or other bits, checked
         /// on the held handle right before the removal (the new hook sits
         /// between that check and the removal). One opened to others meanwhile
-        /// keeps the link, and a warning names it.
+        /// keeps the link, and a warning names it. Internal review of that
+        /// fix: an aside that cannot be closed to others (a file system with
+        /// fixed modes, simulated by a chmod right after its mkdir) leaves
+        /// the link and says why; and the hook between the check and the
+        /// removal shows the stated limit: what this same user puts at
+        /// `link` there is removed, as the user could remove it anyway.
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         #[tokio::test]
         async fn a_parked_link_is_removed_only_where_only_its_owner_writes() {
             use crate::aerorsync::tree_driver::{on_prepare, PrepareStage};
             use std::os::unix::fs::PermissionsExt;
             let aside = format!(".aerorsync-aside-{}-0", std::process::id());
-            for case in ["owner only", "opened to others"] {
+            for case in [
+                "owner only",
+                "opened to others",
+                "exposed when made",
+                "same user after the check",
+            ] {
                 let content = b"child of the new directory".to_vec();
                 let dest = tempfile::tempdir().unwrap();
                 let elsewhere = tempfile::tempdir().unwrap();
@@ -6516,9 +6526,18 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                         std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
                             .unwrap();
                     }
+                    PrepareStage::AsideMkdir if case == "exposed when made" => {
+                        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755))
+                            .unwrap();
+                    }
                     PrepareStage::ParkedChecked => {
                         let md = std::fs::metadata(&held).unwrap();
                         *seen.lock().unwrap() = Some(md.permissions().mode() & 0o777);
+                        if case == "same user after the check" {
+                            let sentinel = held.join("sentinel");
+                            std::fs::write(&sentinel, b"put there after the check").unwrap();
+                            std::fs::rename(&sentinel, held.join("link")).unwrap();
+                        }
                     }
                     _ => {}
                 });
@@ -6531,20 +6550,40 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
                     0,
                     echo(0, DIR_ITEM_IFLAGS, &mut ns),
                 ));
-                events.push(ReplayEvent::ItemAnswer(
-                    1,
-                    file_answer(1, &content, &mut ns),
-                ));
+                // An entry whose parent failed is never requested.
+                if case != "exposed when made" {
+                    events.push(ReplayEvent::ItemAnswer(
+                        1,
+                        file_answer(1, &content, &mut ns),
+                    ));
+                }
                 events.extend(closing_events(content.len() as i64, false, &mut ns));
                 let s = run_session_in(false, events, 3, dest).await;
                 let outcome = s.outcome.expect("the session completes");
                 let d = s.dest.path().join("d");
+                if case == "exposed when made" {
+                    assert_eq!(
+                        row(&outcome, 0),
+                        EntryResult::Failed(EntryFailure::LocalIo),
+                        "{case}"
+                    );
+                    assert_eq!(std::fs::read_link(&d).unwrap(), elsewhere.path(), "{case}");
+                    assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
+                    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+                    assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+                    assert!(
+                        outcome.warnings[0].contains("not closed to other users"),
+                        "{:?}",
+                        outcome.warnings
+                    );
+                    continue;
+                }
                 assert_eq!(row(&outcome, 0), EntryResult::Committed, "{case}");
                 assert_eq!(row(&outcome, 1), EntryResult::Committed, "{case}");
                 assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), content, "{case}");
                 assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
                 let parked = s.dest.path().join(&aside).join("link");
-                if case == "owner only" {
+                if case == "owner only" || case == "same user after the check" {
                     assert_eq!(*checked.lock().unwrap(), Some(0o700), "checked at 0700");
                     assert_eq!(names_in(s.dest.path()), vec![std::ffi::OsString::from("d")]);
                     assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);

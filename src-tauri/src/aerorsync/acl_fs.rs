@@ -504,7 +504,7 @@ mod linux {
             }
         };
         #[cfg(test)]
-        if forced_enotsup() {
+        if forced_enotsup() || forced_default_enotsup() {
             return loss(
                 "acl_set_file ENOTSUP (test seam); destination does not support POSIX ACLs".into(),
             );
@@ -734,6 +734,7 @@ use std::cell::Cell;
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static FORCE_ENOTSUP: Cell<bool> = const { Cell::new(false) };
+    static FORCE_DEFAULT_ENOTSUP: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -746,6 +747,17 @@ pub(crate) fn forced_enotsup() -> bool {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn set_forced_enotsup(on: bool) {
     FORCE_ENOTSUP.with(|flag| flag.set(on));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn forced_default_enotsup() -> bool {
+    FORCE_DEFAULT_ENOTSUP.with(Cell::get)
+}
+
+/// [`set_forced_enotsup`] for this thread's default ACL writes only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_forced_default_enotsup(on: bool) {
+    FORCE_DEFAULT_ENOTSUP.with(|flag| flag.set(on));
 }
 
 #[cfg(test)]

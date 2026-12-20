@@ -1137,13 +1137,6 @@ struct PendingDir {
     /// the object that still has this identity at the path.
     #[cfg(unix)]
     identity: LocalIdentity,
-    /// The setuid, setgid and sticky bits this walk's own widening took
-    /// away (a chmod by an owner outside the directory's group clears its
-    /// setgid bit): the final mode gives them back on top of the bits the
-    /// directory has then, and the pass reports a bit the system did not
-    /// keep.
-    #[cfg(unix)]
-    cleared: u32,
     /// Windows has no stable file id in `std`: the handle that prepared the
     /// directory is kept, opened without delete sharing, so nothing can
     /// rename or remove the directory until its time is set through it.
@@ -1390,6 +1383,13 @@ fn make_tree_dir_in(
                     let aside = match park_link_in(dir, name, local, &md) {
                         Parking::Parked(aside) => aside,
                         Parking::Left => return Err(EntryFailure::LocalIo),
+                        Parking::Exposed => {
+                            warnings.push(format!(
+                                "{}: the local link is not replaced by the directory: the directory made next to it to hold it while the new one is made is not closed to other users (a file system with fixed modes?), so the link is left as it is",
+                                local.display()
+                            ));
+                            return Err(EntryFailure::LocalIo);
+                        }
                         Parking::Kept(aside) => {
                             warnings.push(format!(
                                 "{}: something took the place of the local link while it was moved aside, and could not be put back without risking what may have taken its name; it is kept as {}",
@@ -1417,7 +1417,7 @@ fn make_tree_dir_in(
                     }
                     if !drop_parked_link(dir, &aside, local) {
                         warnings.push(format!(
-                            "{}: the directory replaced the local link, but what was moved aside changed meanwhile, or others can write where it was moved; it is kept as {}",
+                            "{}: the directory replaced the local link, but the directory it was moved to was opened to other users, or what is in it changed meanwhile; it is kept as {}",
                             local.display(),
                             local.with_file_name(&aside.name).join("link").display()
                         ));
@@ -1499,6 +1499,11 @@ enum Parking {
     Parked(ParkedLink),
     /// Nothing moved: what is at the name is where it was.
     Left,
+    /// Nothing moved, because the directory made to hold the link is not
+    /// closed to other users (a file system with fixed modes, or a mode
+    /// another user's process changed): what is at the name is where it
+    /// was, and the caller says why.
+    Exposed,
     /// What was moved is not that link (something took its place between
     /// the read and the move) and could not be put back without replacing
     /// anything: it is kept, as `link` in the directory with this name.
@@ -1510,8 +1515,10 @@ enum Parking {
 /// group or other bits. No system removes a name only if it still names a
 /// given object, so this is what makes a removal in it safe against other
 /// users; this user, or root, can change it between a check and the
-/// removal, and could remove what they put there anyway. Elsewhere there
-/// is no parked link (see [`rename_no_replace`]).
+/// removal, and could remove what they put there anyway. Only the mode is
+/// read: on Apple systems an access control entry the directory inherited
+/// from its parent can still let another user add a name to it. Elsewhere
+/// there is no parked link (see [`rename_no_replace`]).
 fn only_its_owner_writes(held: &cap_std::fs::Dir) -> bool {
     #[cfg(unix)]
     {
@@ -1564,8 +1571,9 @@ fn is_the_parked_link(aside: &ParkedLink) -> bool {
 /// [`restore_link_in`], which never replaces; [`Parking::Kept`] when it
 /// cannot be, so it is never removed with the parked link.
 ///
-/// [`Parking::Left`] when no directory can be made, or the link cannot be
-/// moved without replacing anything (always where the system has no such
+/// [`Parking::Exposed`] when the directory made for it is not closed to
+/// other users. [`Parking::Left`] when no directory can be made, or the
+/// link cannot be moved without replacing anything (always where the system has no such
 /// rename, see [`rename_no_replace`]), or what was moved has been put back:
 /// what is at `name` is then where it was. `local` is the entry's path, for
 /// the test hooks.
@@ -1579,6 +1587,7 @@ fn park_link_in(
     for n in 0..ASIDE_ATTEMPTS {
         let aside =
             std::ffi::OsString::from(format!(".aerorsync-aside-{}-{n}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = cap_std::fs::DirBuilder::new();
         #[cfg(unix)]
         cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1587,9 +1596,15 @@ fn park_link_in(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return Parking::Left,
         }
+        #[cfg(all(test, unix))]
+        prepare_hook(local, PrepareStage::AsideMkdir);
         let held = match open_dir_nofollow_in(dir, &aside) {
             Ok(held) if only_its_owner_writes(&held) => held,
-            _ => {
+            Ok(_) => {
+                let _ = dir.remove_dir(&aside);
+                return Parking::Exposed;
+            }
+            Err(_) => {
                 let _ = dir.remove_dir(&aside);
                 return Parking::Left;
             }
@@ -1716,8 +1731,9 @@ fn restore_link_in(dir: &cap_std::fs::Dir, name: &std::ffi::OsStr, aside: &Parke
 /// parked is kept, and the caller says where. The check and the removal
 /// are two steps, not one: what this process's user or root puts at
 /// `link` between them is removed, which they could do themselves; no
-/// other user can put anything there. `local` is the entry's path, for
-/// the test hooks.
+/// other user can put anything there through the mode (see
+/// [`only_its_owner_writes`] for the access control entries of Apple
+/// systems). `local` is the entry's path, for the test hooks.
 fn drop_parked_link(dir: &cap_std::fs::Dir, aside: &ParkedLink, local: &Path) -> bool {
     let _ = local;
     if !only_its_owner_writes(&aside.dir) || !is_the_parked_link(aside) {
@@ -1986,7 +2002,7 @@ impl WidenedDir {
         if file.metadata().is_ok_and(|md| {
             identity_of(&md) == self.identity && md.permissions().mode() & 0o7777 == self.wide
         }) {
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(self.mode));
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(chmod_mode(self.mode)));
         }
     }
 }
@@ -2028,6 +2044,10 @@ thread_local! {
     pub(crate) static FAIL_LINK_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test seam: the next read-back of a widened directory's mode fails.
     pub(crate) static FAIL_WIDEN_READBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: [`chmod_keeps_setgid`] predicts the bit kept while
+    /// [`CLEARS_SETGID`] still clears it, as a prediction the system
+    /// proves wrong.
+    pub(crate) static PREDICTS_SETGID_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The mode a chmod of the tree download leaves for `mode`; in tests
@@ -2059,6 +2079,9 @@ pub(crate) enum PrepareStage {
     /// A link at a directory entry's path moved aside, before the mkdir
     /// that replaces it.
     LinkAside,
+    /// The directory a link is moved into made, before it is opened and
+    /// checked to be closed to other users.
+    AsideMkdir,
     /// The directory a link is moved into made and held, before the link
     /// is moved.
     AsideMade,
@@ -2140,7 +2163,6 @@ fn by_fd(file: &std::fs::File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-/// Set the mode of the directory `reference` holds.
 /// Whether a chmod of the directory `md` describes, made by this process,
 /// keeps its setgid bit. The kernel clears it (Linux `setattr_copy`, the
 /// BSDs alike) when the caller is not privileged and the directory's group
@@ -2157,7 +2179,7 @@ fn chmod_keeps_setgid(md: &std::fs::Metadata) -> bool {
     }
     #[cfg(test)]
     if CLEARS_SETGID.with(|c| c.get()) {
-        return false;
+        return PREDICTS_SETGID_KEPT.with(|c| c.get());
     }
     if rustix::process::geteuid().is_root() {
         return true;
@@ -2168,6 +2190,7 @@ fn chmod_keeps_setgid(md: &std::fs::Metadata) -> bool {
             .is_ok_and(|groups| groups.iter().any(|group| group.as_raw() == gid))
 }
 
+/// Set the mode of the directory `reference` holds.
 #[cfg(unix)]
 fn set_mode_by_ref(reference: &std::fs::File, mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -2317,7 +2340,9 @@ fn prepare_tree_dir(
         // those both its mkdir (the umask) and the peer's mode grant. The
         // peer's mode itself waits for the final pass, so a walk that ends
         // early, or a directory moved away meanwhile (which is not
-        // restored), is never left wider than that plus its owner's rwx.
+        // restored), is never left wider than that plus its owner's rwx,
+        // except a made directory whose narrowing would clear its setgid
+        // bit (below), left as its mkdir made it if moved away.
         // The setuid, setgid and sticky bits are the directory's own (a
         // sticky shared directory, a setgid one inherited from its parent)
         // and are kept; the peer's are never applied.
@@ -2346,8 +2371,8 @@ fn prepare_tree_dir(
         // for the owner's rwx bits, the entry fails and none of its
         // children is written; needed only to narrow a directory this
         // download made, it is left as its mkdir made it until the final
-        // pass. So every chmod made before the final pass, and the restore
-        // that undoes it, keeps the bit.
+        // pass, or, if the walk ends early, given the entry's mode then.
+        // So every chmod made while children are written keeps the bit.
         let keeps_setgid = !changed || chmod_keeps_setgid(&before);
         if !keeps_setgid && original & 0o0700 != 0o0700 {
             return PreparedDir {
@@ -2386,9 +2411,10 @@ fn prepare_tree_dir(
                 Ok(md) => Some(std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777)
                     .filter(|&read| set_by_this_walk(read, wide)),
                 // The set succeeded and cannot be read back: armed with
-                // the mode it asked, so it is undone at once (only if the
-                // directory still has that mode, as for any restore), and
-                // the entry fails rather than go on unchecked.
+                // the mode it asked, so the walk's guard undoes it at the
+                // walk's end like any other widening (only if the directory
+                // still has that mode), and the entry fails rather than go
+                // on unchecked.
                 Err(_) => {
                     if restore != wide {
                         widened.arm(WidenedDir {
@@ -2409,25 +2435,38 @@ fn prepare_tree_dir(
         } else {
             Some(original)
         };
-        let cleared = now.map_or(0, |read| wide & !read & 0o7000);
-        // Nothing to undo for a directory left as its mkdir made it.
-        if restore != wide && keeps_setgid {
-            if let Some(wide) = now {
-                widened.arm(WidenedDir {
-                    path: local.clone(),
-                    follow,
-                    identity,
-                    mode: restore,
-                    wide,
-                });
-            }
+        // Armed against the mode the directory has now, this set's or, when
+        // it was not changed, the one found: a directory this download made
+        // and left as its mkdir made it (wider than the entry's mode, its
+        // setgid kept) still gets the entry's mode if the walk ends early.
+        if let Some(now) = now.filter(|&now| now != restore) {
+            widened.arm(WidenedDir {
+                path: local.clone(),
+                follow,
+                identity,
+                mode: restore,
+                wide: now,
+            });
+        }
+        // The setgid bit lost anyway (the prediction above wrong: more
+        // groups than the server takes, a squashed root, a namespace's
+        // unmapped group): the children would take another group, so the
+        // entry fails, and the record just armed undoes the widening.
+        if now.is_some_and(|read| wide & !read & 0o2000 != 0) {
+            return PreparedDir {
+                warning: Some(format!(
+                    "{}: its children are not written: the chmod that gave its owner rwx took its setgid bit away, so they would no longer take its group",
+                    local.display()
+                )),
+                widened,
+                identity: Some(identity),
+                ..PreparedDir::failed(EntryFailure::LocalIo)
+            };
         }
         #[cfg(all(test, unix))]
         prepare_hook(&local, PrepareStage::AfterWiden);
-        (identity, cleared)
+        identity
     };
-    #[cfg(unix)]
-    let (identity, cleared) = identity;
     #[cfg(not(unix))]
     let handle = {
         let _ = (existed, &mut widened);
@@ -2479,8 +2518,6 @@ fn prepare_tree_dir(
             follow,
             #[cfg(unix)]
             identity,
-            #[cfg(unix)]
-            cleared,
             #[cfg(not(unix))]
             handle,
         }),
@@ -2604,13 +2641,18 @@ fn tree_symlink_target_is_safe(link_rel: &Path, target: &str) -> bool {
 /// `root` once resolved through the destination as it is now: every link
 /// already on the path (one the destination had, or one this download
 /// made) is followed by reading it, never by opening through it, at most
-/// [`TREE_LINK_HOPS`] of them, and an absolute target of one, a `..` above
-/// `root`, or a name that cannot be read leads outside. The lexical check
+/// [`TREE_LINK_HOPS`] of them. An absolute target of one counts only when
+/// it starts with `root`'s canonical path, and is then resolved from
+/// `root`. A `..` above `root`, a `..` after a name that is not a
+/// directory there now (missing, a file: what it will be is not known, and
+/// a link made there later would change where the `..` leads), and a name
+/// that cannot be read all count as leading outside, so the check refuses
+/// whenever it cannot tell. The lexical check
 /// ([`tree_symlink_target_is_safe`]) cannot see a link of the destination
 /// itself that points out of it, through which a consumer of the tree
-/// following the new link would leave it. A name not there yet is taken as
-/// written. It holds when the link is made: what changes in the tree
-/// afterwards is the caller's (see `drive_download_tree`).
+/// following the new link would leave it. It holds when the link is made:
+/// what changes in the tree afterwards is the caller's (see
+/// `drive_download_tree`).
 #[cfg(unix)]
 fn tree_symlink_resolves_inside(root: &Path, link_rel: &Path, target: &str) -> bool {
     use std::path::Component;
@@ -2630,31 +2672,35 @@ fn tree_symlink_resolves_inside(root: &Path, link_rel: &Path, target: &str) -> b
         }
         Some(out)
     }
-    let mut at: Vec<std::ffi::OsString> = Vec::new();
+    // The names from `root` to where the walk is, each with whether it is
+    // a directory there now; the link's own parent was prepared as one.
+    let mut at: Vec<(std::ffi::OsString, bool)> = Vec::new();
     for step in link_rel.parent().and_then(steps).unwrap_or_default() {
         match step {
-            Step::Name(name) => at.push(name),
+            Step::Name(name) => at.push((name, true)),
             Step::Up => return false,
         }
     }
     let Some(first) = steps(Path::new(target)) else {
         return false;
     };
+    let mut canonical_root: Option<Option<PathBuf>> = None;
     let mut pending: std::collections::VecDeque<Step> = first.into();
     let mut hops = 0;
     while let Some(step) = pending.pop_front() {
         let name = match step {
             Step::Up => {
-                if at.pop().is_none() {
-                    return false;
+                match at.pop() {
+                    Some((_, true)) => {}
+                    Some((_, false)) | None => return false,
                 }
                 continue;
             }
             Step::Name(name) => name,
         };
-        at.push(name);
+        at.push((name, false));
         let here: PathBuf = std::iter::once(root.as_os_str())
-            .chain(at.iter().map(|n| n.as_os_str()))
+            .chain(at.iter().map(|(n, _)| n.as_os_str()))
             .collect();
         match std::fs::symlink_metadata(&here) {
             Ok(md) if md.file_type().is_symlink() => {
@@ -2662,16 +2708,38 @@ fn tree_symlink_resolves_inside(root: &Path, link_rel: &Path, target: &str) -> b
                 if hops > TREE_LINK_HOPS {
                     return false;
                 }
-                let Some(next) = std::fs::read_link(&here).ok().and_then(|next| steps(&next))
-                else {
+                let Ok(next) = std::fs::read_link(&here) else {
                     return false;
                 };
                 at.pop();
+                let next = if next.is_absolute() {
+                    let canonical =
+                        canonical_root.get_or_insert_with(|| std::fs::canonicalize(root).ok());
+                    let Some(inside) = canonical
+                        .as_deref()
+                        .and_then(|canonical| next.strip_prefix(canonical).ok())
+                    else {
+                        return false;
+                    };
+                    at.clear();
+                    steps(inside)
+                } else {
+                    steps(&next)
+                };
+                let Some(next) = next else {
+                    return false;
+                };
                 for step in next.into_iter().rev() {
                     pending.push_front(step);
                 }
             }
-            Ok(_) => {}
+            Ok(md) => {
+                if md.is_dir() {
+                    if let Some(last) = at.last_mut() {
+                        last.1 = true;
+                    }
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return false,
         }
@@ -2930,6 +2998,11 @@ fn finalize_pending_dirs(
                 widened.restore(&dir.identity);
                 failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
             }
+            Ok(DirFinal::StoppedAfterAccessAcl) => {
+                #[cfg(unix)]
+                widened.release(&dir.identity);
+                failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
+            }
             Err((failure, _changed_to)) => {
                 #[cfg(all(test, unix))]
                 prepare_hook(&dir.path, PrepareStage::FinalizeFailed);
@@ -2984,14 +3057,21 @@ enum DirFinal {
     /// [`apply_dir_metadata`]): its ACLs, xattrs and mode are as they were
     /// before the pass, the source's mode is not applied (it would rewrite
     /// the mask of an extended ACL the directory keeps), and its time is
-    /// set. Also when a write failed while the options forbid the loss:
-    /// the writes before it stay, as in rsync, and nothing after it is
-    /// made, neither an ACL nor the source's mode. The caller undoes its widening as for a walk that ends early:
-    /// a directory that existed gets its own mode back; one this download
-    /// made gets the entry's mode (its ACL is the one its mkdir inherited,
-    /// and that mode is never wider than the peer asked, where the mkdir's
-    /// own could be).
+    /// set. Also when a write failed while the options forbid the loss,
+    /// before the access ACL was written: the writes before it stay, as in
+    /// rsync, and nothing after it is made, neither an ACL nor the
+    /// source's mode. The caller undoes its widening as for a walk that
+    /// ends early: a directory that existed gets its own mode back; one
+    /// this download made gets the entry's mode (its ACL is the one its
+    /// mkdir inherited, and that mode is never wider than the peer asked,
+    /// where the mkdir's own could be).
     Refused,
+    /// As `Refused`, for a write that failed after the access ACL was
+    /// written (the default ACL, under strict preservation): the directory
+    /// keeps the mode that ACL gave it, and the caller forgets its widening
+    /// instead of undoing it, since a chmod now would rewrite the owner
+    /// and mask entries of the ACL just written.
+    StoppedAfterAccessAcl,
 }
 
 /// Set one prepared directory's metadata. A failure carries the mode this
@@ -3037,14 +3117,17 @@ fn finalize_dir(
         if set.refused || set.stopped {
             filetime::set_file_handle_times(&file, None, Some(mtime))
                 .map_err(|_| (EntryFailure::LocalIo, None))?;
-            return Ok(DirFinal::Refused);
+            return Ok(if set.access_acl_set {
+                DirFinal::StoppedAfterAccessAcl
+            } else {
+                DirFinal::Refused
+            });
         }
         // The peer's rwx bits; the setuid, setgid and sticky bits stay the
         // directory's own, as it has them now (a shared directory keeps its
         // sticky bit, and a bit someone else changed during the walk stays
-        // as they left it) plus any this walk's widening took away, and the
-        // peer's are never applied.
-        let final_mode = (found & 0o7000) | dir.cleared | (dir.mode & 0o0777);
+        // as they left it), and the peer's are never applied.
+        let final_mode = (found & 0o7000) | (dir.mode & 0o0777);
         #[cfg(all(test, unix))]
         prepare_hook(&dir.path, PrepareStage::BeforeFinalMode);
         #[cfg(all(test, unix))]
@@ -3405,20 +3488,30 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   its row is `MetadataNotApplied`. In strict mode the same holds
     ///   once a write fails: what was written before it stays, as in
     ///   rsync, and nothing after it is written, neither an ACL nor the
-    ///   source's mode. A directory keeps the
-    ///   setuid, setgid and sticky bits it has. Before the final pass no
-    ///   chmod that would clear its setgid bit is made (an owner outside
-    ///   the directory's group, not root): a directory that needs its
-    ///   owner's rwx bits for that fails with `LocalIo` and a warning, and
-    ///   none of its children is written, so none takes another group. A
-    ///   bit the final mode's chmod does not keep is a warning, or
-    ///   `MetadataNotApplied` in strict mode.
+    ///   source's mode; once the access ACL is written, the directory
+    ///   keeps the mode it gave. A directory keeps the setuid, setgid and
+    ///   sticky bits it has. While children are written no chmod that
+    ///   would clear its setgid bit is made (an owner outside the
+    ///   directory's group, not root): a directory that needs its owner's
+    ///   rwx bits for that fails with `LocalIo` and a warning, and none of
+    ///   its children is written, so none takes another group; one this
+    ///   download made that would only be narrowed is left as its mkdir
+    ///   made it until the final pass, or until the walk ends early, when
+    ///   it gets the entry's mode. A setgid bit the widening loses anyway
+    ///   (a wrong prediction) fails the entry the same way. A bit the final
+    ///   mode's chmod does not keep is a warning, or `MetadataNotApplied`
+    ///   in strict mode.
     /// - A symlink's target is checked when the link is made: lexically,
     ///   and resolved through the destination as it is then, following
     ///   every link already there by reading it; one that leads outside
-    ///   the root is `UnsafeSymlink`. A link the destination gets later,
-    ///   by anything other than this download, can still lead a consumer
-    ///   of the tree outside it.
+    ///   the root, or whose resolution cannot be told (a `..` after a name
+    ///   missing there, a name that cannot be read), is `UnsafeSymlink`.
+    ///   Links the destination already has are not checked themselves:
+    ///   one whose target goes through a name missing when it was made
+    ///   can lead outside once that name exists, whoever makes it, this
+    ///   download included, and a link the destination gets later, by
+    ///   anything other than this download, can lead a consumer of the
+    ///   tree outside it.
     /// - Two downloads into destinations that overlap are not coordinated:
     ///   the receiver takes no lock on a directory, in this process or
     ///   across processes, two AeroFTP sessions included. A directory's
@@ -3429,9 +3522,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     ///   whose destinations overlap.
     /// - A local symlink where the list has a directory is replaced by it
     ///   only where the system has a rename that refuses to replace (Linux,
-    ///   Android, Apple systems): it is moved aside, never removed, and put
-    ///   back or kept if the directory cannot be made. Elsewhere it is left
-    ///   as it is and its entry fails with `LocalIo`.
+    ///   Android, Apple systems): it is moved aside into a directory made
+    ///   for it, closed to other users, and put back or kept if the
+    ///   directory cannot be made. Once the directory exists the parked
+    ///   link is removed if it is still that link in a directory still
+    ///   closed to others, and otherwise kept with a warning naming it.
+    ///   Elsewhere, or where that directory cannot be closed to others (a
+    ///   file system with fixed modes; a warning says so), the link is
+    ///   left as it is and its entry fails with `LocalIo`.
     /// - `Ok`: the walk completed, not every entry. Read
     ///   [`TreeDownloadOutcome::results`] (a row per entry),
     ///   [`TreeDownloadOutcome::io_error`] (the sender's I/O error flags,
@@ -5474,6 +5572,27 @@ mod tests {
         assert!(inside("x", "not/there/yet"), "taken as written");
         assert!(inside("d/e/x", "../../d"));
         assert!(!inside("d/x", "../.."));
+
+        // Internal review of the round 12 fix. A `..` after a name that is
+        // not a directory there now cannot be told: a link made at that
+        // name later (by this download too) would change where it leads.
+        std::fs::write(r.join("f"), b"").unwrap();
+        std::os::unix::fs::symlink("nf/../../elsewhere", r.join("d/q")).unwrap();
+        std::os::unix::fs::symlink("../f/../d", r.join("d/q2")).unwrap();
+        assert!(!inside("x", "d/q"), "a `..` after a missing name");
+        assert!(!inside("x", "d/q2"), "a `..` after a file");
+        // An absolute target of a link already there counts when it is
+        // under the root's canonical path, resolved from the root.
+        let canonical = std::fs::canonicalize(r).unwrap();
+        std::os::unix::fs::symlink(canonical.join("d/e"), r.join("abs")).unwrap();
+        std::os::unix::fs::symlink(canonical.join("d/up/.."), r.join("abs-up")).unwrap();
+        std::os::unix::fs::symlink(canonical.parent().unwrap(), r.join("abs-out")).unwrap();
+        assert!(inside("x", "abs/f"), "an absolute link into the root");
+        assert!(!inside("x", "abs-up"), "resolved from the root: above it");
+        assert!(
+            !inside("x", "abs-out/f"),
+            "an absolute link out of the root"
+        );
     }
 
     /// Independent review of B3a, a second download into the same tree:
@@ -6275,7 +6394,6 @@ mod tests {
             meta: no_dir_metadata(),
             follow: false,
             identity: identity_of(&md),
-            cleared: 0,
         }
     }
 
@@ -6957,8 +7075,8 @@ mod tests {
 
         // A directory this download made, which only a narrowing would
         // change, is left as its mkdir made it: no chmod before the final
-        // pass, nothing armed to restore. The final mode's chmod then
-        // loses the bit, reported as before.
+        // pass. The final mode's chmod then loses the bit, reported as
+        // before.
         let made = parent.join("made-narrowed");
         std::fs::create_dir(&made).unwrap();
         std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o2775)).unwrap();
@@ -6986,6 +7104,77 @@ mod tests {
         assert_eq!(mode(&made), 0o0750, "the final mode, without the bit");
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(lost.len(), 1, "{lost:?}");
+
+        // The same directory when the walk ends early: it is not left as
+        // its mkdir made it, wider than the entry asks, but gets the
+        // entry's mode (internal review of the round 12 fix).
+        for (peer, after) in [(0o040750, 0o0750), (0o040700, 0o0700)] {
+            let made = parent.join(format!("made-narrowed-dropped-{peer:o}"));
+            std::fs::create_dir(&made).unwrap();
+            std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o2775)).unwrap();
+            let seen = std::fs::symlink_metadata(&made).unwrap();
+            CLEARS_SETGID.with(|c| c.set(true));
+            let prepared = prepare_tree_dir(
+                made.clone(),
+                false,
+                false,
+                seen,
+                4,
+                peer,
+                1_000_000,
+                None,
+                no_dir_metadata(),
+            );
+            let prepared_mode = mode(&made);
+            drop(prepared);
+            CLEARS_SETGID.with(|c| c.set(false));
+            assert_eq!(prepared_mode, 0o2775, "{peer:o}: left as made while out");
+            assert_eq!(
+                mode(&made),
+                after,
+                "{peer:o}: the entry's mode at the early end"
+            );
+        }
+
+        // A setgid bit the widening loses although it was predicted kept
+        // (more groups than a server takes, a squashed root): the entry
+        // fails with a warning, and its widening is undone (the bit cannot
+        // be given back by this user).
+        let d = parent.join("mispredicted");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o2555)).unwrap();
+        let seen = std::fs::symlink_metadata(&d).unwrap();
+        CLEARS_SETGID.with(|c| c.set(true));
+        PREDICTS_SETGID_KEPT.with(|c| c.set(true));
+        let prepared = prepare_tree_dir(
+            d.clone(),
+            false,
+            true,
+            seen,
+            5,
+            0o040755,
+            1_000_000,
+            None,
+            no_dir_metadata(),
+        );
+        PREDICTS_SETGID_KEPT.with(|c| c.set(false));
+        let prepared_mode = mode(&d);
+        let (result, warning) = (prepared.result, prepared.warning.clone());
+        assert!(
+            prepared.pending.is_none(),
+            "nothing left for the final pass"
+        );
+        drop(prepared);
+        CLEARS_SETGID.with(|c| c.set(false));
+        assert_eq!(result, EntryResult::Failed(EntryFailure::LocalIo));
+        assert!(
+            warning
+                .as_deref()
+                .is_some_and(|w| w.contains("took its setgid bit away")),
+            "{warning:?}"
+        );
+        assert_eq!(prepared_mode, 0o0755, "the widening lost the bit");
+        assert_eq!(mode(&d), 0o0555, "the widening undone");
 
         // A bit someone else changes during the walk stays as they left
         // it: a sticky bit set after the preparation is not taken away by
@@ -7114,6 +7303,62 @@ mod tests {
         assert!(lost.is_empty(), "{lost:?}");
         assert_eq!(acls(&dir), own_acls, "no ACL written after the failure");
         assert_eq!(mode(&dir), own_mode, "nor the source's mode");
+
+        // Only the default ACL fails, after the access ACL was written
+        // (internal review of the round 12 fix): the directory keeps the
+        // mode that ACL gave it and its own default ACL. Its widening is
+        // forgotten, not undone: the peer's 0755 is also the widened mode
+        // of this 0555 directory, so an undo would chmod it back to 0555,
+        // a write after the known failure that rewrites the ACL just set.
+        let dir = root.path().join("d2");
+        std::fs::create_dir(&dir).unwrap();
+        let mut own = PosixACL::read_acl(&dir).unwrap();
+        own.set(Qualifier::User(other), ACL_READ);
+        own.write_acl(&dir).unwrap();
+        PosixACL::new(0o750).write_default_acl(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let own_default = acls(&dir).1;
+        let seen = std::fs::symlink_metadata(&dir).unwrap();
+        let prepared = prepare_tree_dir(
+            dir.clone(),
+            false,
+            true,
+            seen,
+            2,
+            0o040755,
+            1_000_000,
+            None,
+            DirMetadata {
+                access_acl: Some(RsyncAcl::empty()),
+                default_acl: Some(RsyncAcl::empty()),
+                xattrs: None,
+                fail_on_metadata_loss: true,
+            },
+        );
+        assert_eq!(prepared.result, EntryResult::Committed);
+        assert_eq!(mode(&dir), 0o755, "widened");
+        crate::aerorsync::acl_fs::set_forced_default_enotsup(true);
+        let (failures, lost, _) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &|| false,
+        );
+        crate::aerorsync::acl_fs::set_forced_default_enotsup(false);
+        assert_eq!(failures, vec![(2, EntryFailure::MetadataNotApplied)]);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(
+            PosixACL::read_acl(&dir)
+                .unwrap()
+                .get(Qualifier::User(other)),
+            None,
+            "the source's access ACL was written"
+        );
+        assert_eq!(acls(&dir).1, own_default, "its own default ACL");
+        assert_eq!(
+            mode(&dir),
+            0o755,
+            "the mode the access ACL gave, not undone"
+        );
     }
 
     /// CodeRabbit on #1648 (review 6427317053, inline 4990678997): a child
