@@ -5186,3 +5186,205 @@ fn crash_between_download_renames_never_propagates_delete_remote_on_restart() {
         crate::sync::remove_sync_index(&local_str, &config.remote_folder);
     });
 }
+
+/// P1 regression (symmetric packaged-only artifact reservation):
+/// - Unpackaged (MSI/NSIS/portable): a previously synced user file named
+///   `.aeroftp_bak_report.aerotmp` with a sibling `keep.txt` MUST NOT be hidden
+///   locally or deleted remotely; unpackaged bidirectional full + incremental
+///   sync keeps working identically to pre-1D behavior.
+/// - Packaged (MSIX): `.aeroftp_bak_*.aerotmp` and `.aeroftp_dl_*.aerotmp` are
+///   reserved SYMMETRICALLY across local scan, remote scan, incremental plan,
+///   and comparison BEFORE `.aeroignore` negations (`!.aeroftp_bak_report.aerotmp`),
+///   so a pre-existing baseline + sibling file NEVER triggers `DeleteRemote`
+///   even if the local file is absent and `.aeroignore` negates it.
+#[test]
+fn packaged_download_artifact_reservation_is_symmetric_and_leaves_unpackaged_intact() {
+    run_with_isolated_sync_index(|| async {
+        // Part A: Unpackaged bidirectional pair with pre-existing baseline for
+        // `.aeroftp_bak_report.aerotmp` + sibling `keep.txt`.
+        let root_unpkg = tempfile::tempdir().unwrap();
+        let mut cfg_unpkg = pair(root_unpkg.path());
+        cfg_unpkg.sync_direction = CompareDirection::Bidirectional;
+        cfg_unpkg.preserve_remote_deletes = false;
+        let local_unpkg = cfg_unpkg.local_folder.to_string_lossy().to_string();
+
+        let bak_name = ".aeroftp_bak_report.aerotmp";
+        let bak_path = root_unpkg.path().join(bak_name);
+        let keep_path = root_unpkg.path().join("keep.txt");
+        std::fs::write(&bak_path, b"USER-REPORT-V1").unwrap();
+        std::fs::write(&keep_path, b"SIBLING").unwrap();
+        set_mtime(&bak_path, SYNCED_AT);
+        set_mtime(&keep_path, SYNCED_AT);
+
+        let mut remote_unpkg = MemRemote::new();
+        let mut init_unpkg = empty_index(&cfg_unpkg);
+        synced(
+            &mut init_unpkg,
+            &remote_unpkg,
+            root_unpkg.path(),
+            bak_name,
+            b"USER-REPORT-V1",
+        );
+        synced(
+            &mut init_unpkg,
+            &remote_unpkg,
+            root_unpkg.path(),
+            "keep.txt",
+            b"SIBLING",
+        );
+        save_sync_index(&init_unpkg).unwrap();
+
+        // Unpackaged full sync: ZERO deletes, file stays intact on both sides.
+        let svc_unpkg = CloudService::new();
+        assert!(!svc_unpkg.force_packaged_download_guard);
+        svc_unpkg.init(cfg_unpkg.clone()).await;
+        let res_unpkg = svc_unpkg
+            .perform_full_sync_with_provider(&mut remote_unpkg)
+            .await
+            .unwrap();
+        assert!(res_unpkg.errors.is_empty(), "{:?}", res_unpkg.errors);
+        assert!(
+            remote_unpkg.state().deletes.is_empty(),
+            "unpackaged sync must NEVER delete baselined .aeroftp_bak_report.aerotmp: {:?}",
+            remote_unpkg.state().deletes
+        );
+        assert_eq!(
+            remote_unpkg
+                .state()
+                .files
+                .get("/remote/.aeroftp_bak_report.aerotmp")
+                .map(|(b, _)| b.as_slice()),
+            Some(b"USER-REPORT-V1".as_slice())
+        );
+
+        // Editing `.aeroftp_bak_report.aerotmp` on unpackaged syncs normally (incremental + full).
+        std::fs::write(&bak_path, b"USER-REPORT-V2").unwrap();
+        set_mtime(&bak_path, SYNCED_AT + 50);
+        let unpkg_inc_prep = plan_with_packaged(
+            &cfg_unpkg,
+            Some(init_unpkg.clone()),
+            &changes(root_unpkg.path(), &[bak_name], &[]),
+            EXACT,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(unpkg_inc_prep, IncrementalPrep::Work { .. }),
+            "unpackaged incremental must still sync user files named like .aeroftp_bak_*.aerotmp"
+        );
+        let res_unpkg_v2 = svc_unpkg
+            .perform_full_sync_with_provider(&mut remote_unpkg)
+            .await
+            .unwrap();
+        assert!(res_unpkg_v2.errors.is_empty(), "{:?}", res_unpkg_v2.errors);
+        assert_eq!(
+            remote_unpkg
+                .state()
+                .files
+                .get("/remote/.aeroftp_bak_report.aerotmp")
+                .map(|(b, _)| b.as_slice()),
+            Some(b"USER-REPORT-V2".as_slice())
+        );
+        crate::sync::remove_sync_index(&local_unpkg, &cfg_unpkg.remote_folder);
+
+        // Part B: Packaged (MSIX) bidirectional pair with pre-existing baseline
+        // for `.aeroftp_bak_report.aerotmp`, sibling `keep.txt`, AND an explicit
+        // `.aeroignore` negation `!.aeroftp_bak_report.aerotmp`.
+        let root_pkg = tempfile::tempdir().unwrap();
+        let mut cfg_pkg = pair(root_pkg.path());
+        cfg_pkg.sync_direction = CompareDirection::Bidirectional;
+        cfg_pkg.preserve_remote_deletes = false;
+        let local_pkg = cfg_pkg.local_folder.to_string_lossy().to_string();
+
+        // Negation in .aeroignore MUST NOT override packaged reservation!
+        std::fs::write(
+            root_pkg.path().join(".aeroignore"),
+            "!.aeroftp_bak_report.aerotmp\n!.aeroftp_dl_other.aerotmp\n",
+        )
+        .unwrap();
+        let pkg_bak = root_pkg.path().join(bak_name);
+        let pkg_keep = root_pkg.path().join("keep.txt");
+        std::fs::write(&pkg_bak, b"REMOTE-PREEXISTING").unwrap();
+        std::fs::write(&pkg_keep, b"SIBLING").unwrap();
+        set_mtime(&pkg_bak, SYNCED_AT);
+        set_mtime(&pkg_keep, SYNCED_AT);
+
+        let mut remote_pkg = MemRemote::new();
+        let mut init_pkg = empty_index(&cfg_pkg);
+        synced(
+            &mut init_pkg,
+            &remote_pkg,
+            root_pkg.path(),
+            bak_name,
+            b"REMOTE-PREEXISTING",
+        );
+        synced(
+            &mut init_pkg,
+            &remote_pkg,
+            root_pkg.path(),
+            "keep.txt",
+            b"SIBLING",
+        );
+        save_sync_index(&init_pkg).unwrap();
+
+        // Remove the local file so an asymmetric local-only filter would see
+        // RemoteOnly + previously_synced -> DeleteRemote!
+        std::fs::remove_file(&pkg_bak).unwrap();
+        // Also place a local staging file to prove it is never uploaded.
+        std::fs::write(
+            root_pkg.path().join(".aeroftp_dl_other.aerotmp"),
+            b"LOCAL-STAGING",
+        )
+        .unwrap();
+
+        let mut svc_pkg = CloudService::new();
+        svc_pkg.force_packaged_download_guard = true;
+        svc_pkg.init(cfg_pkg.clone()).await;
+        let res_pkg = svc_pkg
+            .perform_full_sync_with_provider(&mut remote_pkg)
+            .await
+            .unwrap();
+        assert!(res_pkg.errors.is_empty(), "{:?}", res_pkg.errors);
+        assert!(
+            remote_pkg.state().deletes.is_empty(),
+            "packaged symmetric reservation must NEVER propagate DeleteRemote: {:?}",
+            remote_pkg.state().deletes
+        );
+        assert_eq!(
+            remote_pkg
+                .state()
+                .files
+                .get("/remote/.aeroftp_bak_report.aerotmp")
+                .map(|(b, _)| b.as_slice()),
+            Some(b"REMOTE-PREEXISTING".as_slice()),
+            "remote copy of baselined .aeroftp_bak_report.aerotmp must remain intact"
+        );
+        assert!(
+            !remote_pkg
+                .state()
+                .files
+                .contains_key("/remote/.aeroftp_dl_other.aerotmp"),
+            "packaged staging artifact must never be uploaded even under .aeroignore negation"
+        );
+
+        // Packaged incremental watcher event on the deleted artifact settles
+        // with ZERO work (neither DeleteRemote nor Upload), even under negation!
+        let pkg_inc_prep = plan_with_packaged(
+            &cfg_pkg,
+            Some(init_pkg),
+            &changes(
+                root_pkg.path(),
+                &[bak_name, ".aeroftp_dl_other.aerotmp"],
+                &[],
+            ),
+            EXACT,
+            true,
+        )
+        .unwrap();
+        assert!(
+            matches!(pkg_inc_prep, IncrementalPrep::Settled { .. }),
+            "packaged incremental must symmetrically reserve internal artifacts before .aeroignore negations"
+        );
+        crate::sync::remove_sync_index(&local_pkg, &cfg_pkg.remote_folder);
+    });
+}

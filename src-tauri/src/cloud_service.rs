@@ -329,16 +329,17 @@ struct ScanScope {
 
 impl ScanScope {
     fn new(config: &CloudConfig) -> Result<Self, String> {
+        Self::new_with_packaged(config, crate::windows_packaging::is_packaged())
+    }
+
+    fn new_with_packaged(config: &CloudConfig, packaged: bool) -> Result<Self, String> {
         let (aeroignore, aeroignore_raw) =
             crate::sync_ignore::AeroIgnore::load_with_raw(&config.local_folder);
         Ok(Self {
             aeroignore,
             aeroignore_raw,
             // An invalid configured exclude fails the cycle, as it fails the scan.
-            excludes: compile_aerocloud_excludes(
-                &config.exclude_patterns,
-                crate::windows_packaging::is_packaged(),
-            )?,
+            excludes: compile_aerocloud_excludes(&config.exclude_patterns, packaged)?,
             excluded_folders: config
                 .excluded_folders
                 .iter()
@@ -3401,13 +3402,15 @@ impl CloudService {
         let local_file_count = local_files.values().filter(|file| !file.is_dir).count();
         let remote_file_count = remote_files.values().filter(|file| !file.is_dir).count();
         // Only a scan that saw the whole tree can say a path is gone.
+        let packaged = self.use_packaged_download_guard();
         let gone_on_both = if local_complete && remote_complete {
-            Self::gone_on_both(
+            Self::gone_on_both_with_packaged(
                 config,
                 &local_str,
                 &local_files,
                 &remote_files,
                 index.as_ref(),
+                packaged,
             )?
         } else {
             Vec::new()
@@ -3433,7 +3436,7 @@ impl CloudService {
             compare_checksum: has_checksums,
             exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
                 &config.exclude_patterns,
-                crate::windows_packaging::is_packaged(),
+                packaged,
             ),
             direction: config.sync_direction,
             // The scans read `.aeroignore`; the compare reads the same rule.
@@ -3441,7 +3444,7 @@ impl CloudService {
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
-            reserve_packaged_root_desktop_ini: crate::windows_packaging::is_packaged(),
+            reserve_packaged_root_desktop_ini: packaged,
             collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
         };
@@ -4108,6 +4111,7 @@ impl CloudService {
     /// entry. Forgetting a path never deletes anything: a file the scans
     /// missed without saying so is at worst copied back where it was deleted,
     /// which is the side the delete safety gate errs on too.
+    #[cfg(test)]
     fn gone_on_both(
         config: &CloudConfig,
         local_root: &str,
@@ -4115,10 +4119,28 @@ impl CloudService {
         remotes: &HashMap<String, FileInfo>,
         index: Option<&SyncIndex>,
     ) -> Result<Vec<String>, String> {
+        Self::gone_on_both_with_packaged(
+            config,
+            local_root,
+            locals,
+            remotes,
+            index,
+            crate::windows_packaging::is_packaged(),
+        )
+    }
+
+    fn gone_on_both_with_packaged(
+        config: &CloudConfig,
+        local_root: &str,
+        locals: &HashMap<String, FileInfo>,
+        remotes: &HashMap<String, FileInfo>,
+        index: Option<&SyncIndex>,
+        packaged: bool,
+    ) -> Result<Vec<String>, String> {
         let Some(index) = index else {
             return Ok(Vec::new());
         };
-        let scope = ScanScope::new(config)?;
+        let scope = ScanScope::new_with_packaged(config, packaged)?;
         let candidates: Vec<&str> = index
             .files
             .iter()
@@ -4180,7 +4202,7 @@ impl CloudService {
         // An invalid configured exclude fails the cycle instead of being dropped.
         let excludes = compile_aerocloud_excludes(
             &config.exclude_patterns,
-            crate::windows_packaging::is_packaged(),
+            self.use_packaged_download_guard(),
         )?;
         let collect_proofs = Self::should_collect_verified_proofs();
         let mut local_proofs: HashMap<
@@ -4236,11 +4258,6 @@ impl CloudService {
 
                 // Skip symlinks entirely to prevent symlink-following attacks
                 if metadata.file_type().is_symlink() {
-                    continue;
-                }
-                if crate::cloud_filter_packaged_policy::is_internal_download_artifact_name(
-                    &entry.file_name().to_string_lossy(),
-                ) {
                     continue;
                 }
 
@@ -4399,7 +4416,7 @@ impl CloudService {
         self.record_aeroignore_raw(aeroignore_raw);
         let excludes = compile_aerocloud_excludes(
             &config.exclude_patterns,
-            crate::windows_packaging::is_packaged(),
+            self.use_packaged_download_guard(),
         )?;
 
         // Stack-based recursive scan with depth tracking
@@ -4869,9 +4886,9 @@ impl CloudService {
             .unwrap_or(&comparison.relative_path);
         validate_relative_path(local_rel)?;
         validate_relative_path(remote_rel)?;
-        if crate::windows_packaging::is_packaged()
-            && (crate::sync_exclude::is_packaged_root_desktop_ini_path(local_rel)
-                || crate::sync_exclude::is_packaged_root_desktop_ini_path(remote_rel))
+        if self.use_packaged_download_guard()
+            && (crate::sync_exclude::is_packaged_reserved_path(local_rel)
+                || crate::sync_exclude::is_packaged_reserved_path(remote_rel))
         {
             return Ok(false);
         }
@@ -4963,9 +4980,9 @@ impl CloudService {
             .unwrap_or(&comparison.relative_path);
         validate_relative_path(local_rel)?;
         validate_relative_path(remote_rel)?;
-        if crate::windows_packaging::is_packaged()
-            && (crate::sync_exclude::is_packaged_root_desktop_ini_path(local_rel)
-                || crate::sync_exclude::is_packaged_root_desktop_ini_path(remote_rel))
+        if self.use_packaged_download_guard()
+            && (crate::sync_exclude::is_packaged_reserved_path(local_rel)
+                || crate::sync_exclude::is_packaged_reserved_path(remote_rel))
         {
             return Ok(SyncAction::Skip);
         }

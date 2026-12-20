@@ -304,9 +304,6 @@ impl<'a> Disk<'a> {
     /// `Disk::entry` and `Disk::walk` so walked descendants carry planning-time
     /// proofs without triggering artificial divergence during execution.
     fn read_local_with_proof(&mut self, key: &str, path: &Path, name: String) -> Local {
-        if crate::cloud_filter_packaged_policy::is_internal_download_artifact_name(&name) {
-            return Local::Skipped;
-        }
         let captured_proof = if CloudService::should_collect_verified_proofs() {
             CloudService::capture_local_proof(path)
         } else {
@@ -458,6 +455,22 @@ fn plan(
     changes: &LocalChanges,
     hints: IncrementalHints,
 ) -> Result<IncrementalPrep, String> {
+    plan_with_packaged(
+        config,
+        index,
+        changes,
+        hints,
+        crate::windows_packaging::is_packaged(),
+    )
+}
+
+fn plan_with_packaged(
+    config: &CloudConfig,
+    index: Option<SyncIndex>,
+    changes: &LocalChanges,
+    hints: IncrementalHints,
+    packaged: bool,
+) -> Result<IncrementalPrep, String> {
     let root = config.local_folder.as_path();
     if !root.is_dir() {
         return Err(format!(
@@ -480,7 +493,7 @@ fn plan(
                 .to_string(),
         ));
     }
-    let scope = ScanScope::new(config)?;
+    let scope = ScanScope::new_with_packaged(config, packaged)?;
     let mut disk = Disk::new(root);
     let mut full_scan_wanted = None;
 
@@ -1229,20 +1242,21 @@ impl CloudService {
         let (exec_aeroignore, exec_aeroignore_raw) =
             AeroIgnore::load_with_raw(&config.local_folder);
         self.record_aeroignore_raw(exec_aeroignore_raw);
+        let packaged = self.use_packaged_download_guard();
         let options = CompareOptions {
             compare_timestamp: true,
             compare_size: provider.reports_exact_size(),
             compare_checksum: remotes.values().any(|f| f.checksum.is_some()),
             exclude_patterns: crate::cloud_filter_packaged_policy::effective_exclude_patterns(
                 &config.exclude_patterns,
-                crate::windows_packaging::is_packaged(),
+                packaged,
             ),
             direction: config.sync_direction,
             aeroignore: exec_aeroignore.map(std::sync::Arc::new),
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
-            reserve_packaged_root_desktop_ini: crate::windows_packaging::is_packaged(),
+            reserve_packaged_root_desktop_ini: packaged,
             collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
         };

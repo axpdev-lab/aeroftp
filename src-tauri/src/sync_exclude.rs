@@ -103,6 +103,33 @@ pub fn is_packaged_root_desktop_ini_path(rel_path: &str) -> bool {
     trimmed.eq_ignore_ascii_case("desktop.ini")
 }
 
+/// True for AeroFTP's internal packaged download staging and transactional
+/// backup sibling artifacts (`.aeroftp_dl_*.aerotmp` and `.aeroftp_bak_*.aerotmp`,
+/// case-insensitive).
+pub fn is_packaged_internal_download_artifact_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    (lower.starts_with(".aeroftp_dl_") || lower.starts_with(".aeroftp_bak_"))
+        && lower.ends_with(".aerotmp")
+}
+
+/// True when `rel_path` ends with an internal packaged download staging or
+/// backup sibling artifact name at any directory depth.
+pub fn is_packaged_internal_download_artifact_path(rel_path: &str) -> bool {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    rel_path
+        .split(separators)
+        .rfind(|segment| !segment.is_empty())
+        .is_some_and(is_packaged_internal_download_artifact_name)
+}
+
+/// True for any path reserved exclusively for packaged (MSIX) AeroCloud sync
+/// roots outside user-overridable `.aeroignore` negations: root `desktop.ini`
+/// and internal `.aeroftp_dl_*.aerotmp` / `.aeroftp_bak_*.aerotmp` artifacts.
+pub fn is_packaged_reserved_path(rel_path: &str) -> bool {
+    is_packaged_root_desktop_ini_path(rel_path)
+        || is_packaged_internal_download_artifact_path(rel_path)
+}
+
 /// A pattern that is not a valid glob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcludePatternError {
@@ -237,7 +264,7 @@ impl ExcludeMatcher {
         if !self.exclude_packaged_root_desktop_ini {
             return false;
         }
-        is_packaged_root_desktop_ini_path(rel_path)
+        is_packaged_reserved_path(rel_path)
     }
 
     pub(crate) fn excludes_reserved_path(&self, rel_path: &str) -> bool {

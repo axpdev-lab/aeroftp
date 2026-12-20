@@ -1756,16 +1756,63 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         TransactionalReplaceError, TransactionalReplaceOps, VerifiedLocalProof,
     };
 
-    // Internal staging/backup artifacts are skipped by Explorer tree sweeps.
+    // Internal staging/backup artifacts are skipped by Explorer tree sweeps
+    // and symmetrically reserved before `.aeroignore` negations ONLY when
+    // packaged (never on unpackaged MSI/NSIS/portable builds).
     assert!(is_internal_download_artifact_name(
         ".aeroftp_bak_123.aerotmp"
     ));
     assert!(is_internal_download_artifact_name(
         ".aeroftp_dl_abc.aerotmp"
     ));
+    assert!(is_internal_download_artifact_name(
+        ".AEROFTP_BAK_UPPER.AEROTMP"
+    ));
     assert!(!is_internal_download_artifact_name("user.aerotmp"));
     assert!(should_skip_tree_entry(".aeroftp_bak_123.aerotmp", false));
     assert!(should_skip_tree_entry(".aeroftp_dl_abc.aerotmp", false));
+    {
+        use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+            evaluate_packaged_tree_sync_disposition, PackagedTreeSyncDisposition,
+        };
+        use ftp_client_gui_lib::sync_exclude::ExcludeMatcher;
+
+        let pkg_matcher = ExcludeMatcher::for_sync::<&str>(&[])
+            .unwrap()
+            .with_packaged_root_desktop_ini_reserved(true);
+        let unpkg_matcher = ExcludeMatcher::for_sync::<&str>(&[])
+            .unwrap()
+            .with_packaged_root_desktop_ini_reserved(false);
+        assert!(pkg_matcher.is_excluded(".aeroftp_bak_report.aerotmp"));
+        assert!(pkg_matcher.is_excluded("sub/.aeroftp_dl_x.aerotmp"));
+        assert!(!unpkg_matcher.is_excluded(".aeroftp_bak_report.aerotmp"));
+        assert!(!unpkg_matcher.is_excluded("sub/.aeroftp_dl_x.aerotmp"));
+        // Packaged tree disposition skips internal download artifacts even with
+        // explicit `.aeroignore` negations.
+        let ignore_text = Some("!.aeroftp_bak_report.aerotmp\n!sub/.aeroftp_dl_x.aerotmp\n");
+        assert_eq!(
+            evaluate_packaged_tree_sync_disposition(
+                ".aeroftp_bak_report.aerotmp",
+                false,
+                &[],
+                &[],
+                ignore_text,
+            )
+            .unwrap(),
+            PackagedTreeSyncDisposition::Skip
+        );
+        assert_eq!(
+            evaluate_packaged_tree_sync_disposition(
+                "sub/.aeroftp_dl_x.aerotmp",
+                false,
+                &[],
+                &[],
+                ignore_text,
+            )
+            .unwrap(),
+            PackagedTreeSyncDisposition::Skip
+        );
+    }
 
     let expected = VerifiedLocalProof {
         size: 100,

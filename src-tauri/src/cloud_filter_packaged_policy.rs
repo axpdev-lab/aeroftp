@@ -851,8 +851,9 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
 /// which scans, watchers, and Explorer placeholder passes must never treat as
 /// user content or delete.
 pub fn is_internal_download_artifact_name(file_name: &str) -> bool {
-    (file_name.starts_with(".aeroftp_dl_") || file_name.starts_with(".aeroftp_bak_"))
-        && file_name.ends_with(".aerotmp")
+    let lower = file_name.to_ascii_lowercase();
+    (lower.starts_with(".aeroftp_dl_") || lower.starts_with(".aeroftp_bak_"))
+        && lower.ends_with(".aerotmp")
 }
 
 /// Structured failure outcome from a transactional download replacement so
@@ -1101,7 +1102,7 @@ pub(crate) fn packaged_tree_sync_disposition(
     if norm.is_empty() {
         return PackagedTreeSyncDisposition::Include;
     }
-    if crate::sync_exclude::is_packaged_root_desktop_ini_path(&norm) {
+    if crate::sync_exclude::is_packaged_reserved_path(&norm) {
         return PackagedTreeSyncDisposition::Skip;
     }
     if is_in_excluded_folders(&norm, excluded_folders) {
