@@ -764,6 +764,147 @@
     ]
   },
   {
+    "company": "Dosya",
+    "logoId": "dosya",
+    "country": "AU",
+    "freeGb": 5,
+    "freeNote": null,
+    "freeRequiresCard": false,
+    "regions": [
+      "AU"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "dosya",
+        "paid": false,
+        "category": "object-storage",
+        "note": null
+      },
+      {
+        "label": "WebDAV",
+        "protocol": "webdav",
+        "providerId": "dosya-webdav",
+        "paid": false,
+        "category": "webdav",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "STRG",
+    "logoId": "strg",
+    "country": "AT",
+    "freeGb": 10,
+    "freeNote": null,
+    "freeRequiresCard": true,
+    "regions": [
+      "NL",
+      "US"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "strg",
+        "paid": true,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "Telnyx",
+    "logoId": "telnyx",
+    "country": "US",
+    "freeGb": 10,
+    "freeNote": "US regions only",
+    "freeRequiresCard": false,
+    "regions": [
+      "US",
+      "DE",
+      "AU",
+      "CA"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "telnyx",
+        "paid": false,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "Edge Storage",
+    "logoId": "edge-storage",
+    "country": "GB",
+    "freeGb": 5,
+    "freeNote": null,
+    "freeRequiresCard": true,
+    "regions": [
+      "GB"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "edge-storage",
+        "paid": true,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "Altare",
+    "logoId": "altare",
+    "country": "US",
+    "freeGb": 10,
+    "freeNote": "5 buckets",
+    "freeRequiresCard": false,
+    "regions": [
+      "US"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "altare-u3",
+        "paid": false,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "Scaleway",
+    "logoId": "scaleway",
+    "country": "FR",
+    "freeGb": null,
+    "freeNote": "90-day trial, 750 GB",
+    "freeRequiresCard": false,
+    "regions": [
+      "FR",
+      "NL",
+      "PL",
+      "IT"
+    ],
+    "protocols": [
+      {
+        "label": "S3",
+        "protocol": "s3",
+        "providerId": "scaleway",
+        "paid": true,
+        "category": "object-storage",
+        "note": null
+      }
+    ]
+  },
+  {
     "company": "IBM Cloud Object Storage",
     "logoId": "ibm-cos",
     "country": "US",
@@ -1012,6 +1153,48 @@
         "label": "WebDAV",
         "protocol": "webdav",
         "providerId": "mailru-cloud",
+        "paid": false,
+        "category": "webdav",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "GMX",
+    "logoId": "gmx",
+    "country": "DE",
+    "freeGb": 2,
+    "freeNote": "app password required",
+    "freeRequiresCard": false,
+    "regions": [
+      "DE"
+    ],
+    "protocols": [
+      {
+        "label": "WebDAV",
+        "protocol": "webdav",
+        "providerId": "gmx-webdav",
+        "paid": false,
+        "category": "webdav",
+        "note": null
+      }
+    ]
+  },
+  {
+    "company": "mail.com",
+    "logoId": "mailcom",
+    "country": "US",
+    "freeGb": 2,
+    "freeNote": "app password required",
+    "freeRequiresCard": false,
+    "regions": [
+      "US"
+    ],
+    "protocols": [
+      {
+        "label": "WebDAV",
+        "protocol": "webdav",
+        "providerId": "mailcom-webdav",
         "paid": false,
         "category": "webdav",
         "note": null

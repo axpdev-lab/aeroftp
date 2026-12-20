@@ -1052,6 +1052,49 @@ describe('storageDedup', () => {
         expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
     });
 
+    it('case 4e3: STRG same access key in two regions counts one drive', () => {
+        // A STRG access key is account-wide; the region is only the host label.
+        const profiles = [
+            make({
+                id: 's1', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.eu-central-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 1_000_000_000, total: 10_000_000_000,
+            }),
+            make({
+                id: 's2', protocol: 's3', providerId: 'strg',
+                host: 'https://s3.us-east-1.strg.net', port: 443,
+                username: 'STRGEXAMPLEKEY',
+                used: 2_000_000_000, total: 10_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0]).startsWith('s3:strg:')).toBe(true);
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
+    it('case 4e4: GMX WebDAV same email on two profiles counts one drive', () => {
+        // A GMX app password belongs to the mailbox, not to the profile: two
+        // profiles of the same account are one drive.
+        const profiles = [
+            make({
+                id: 'g1', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+            make({
+                id: 'g2', protocol: 'webdav', providerId: 'gmx-webdav',
+                host: 'https://storage-file-eu.gmx.com', port: 443,
+                username: 'name@gmx.com',
+                used: 1_000_000_000, total: 2_000_000_000,
+            }),
+        ];
+        expect(aggregateByDedupKey(profiles).uniqueCount).toBe(1);
+        expect(getStorageDedupKey(profiles[0])).toBe('webdav:gmx-webdav:name@gmx.com');
+        expect(getStorageDedupKey(profiles[0])).toBe(getStorageDedupKey(profiles[1]));
+    });
+
     it('case 4f: a stored preset alias keys like its preset (counted once)', () => {
         // fastly-object-storage, backblaze-b2 and azure-blob are manifest
         // aliases: an old or hand-edited profile may carry them.

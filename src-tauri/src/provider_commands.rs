@@ -28388,6 +28388,67 @@ mod tests {
     }
 
     #[test]
+    fn test_s3_provider_params_b1_presets_fetch_resolves_endpoint_region_and_path_style() {
+        // A Fetch with no endpoint gets the preset's endpoint (static, or
+        // the region template filled with the picked region), that region
+        // as the signing region, and path-style addressing.
+        let fetch = |preset: &str, region: Option<&str>| {
+            let mut params = s3_params(None);
+            params.server = String::new();
+            params.port = None;
+            params.provider_id = Some(preset.to_string());
+            params.region = region.map(String::from);
+            params.endpoint = None;
+            params.to_provider_config().unwrap()
+        };
+        for (preset, region, endpoint, signing) in [
+            (
+                "strg",
+                None,
+                "https://s3.eu-central-1.strg.net",
+                "eu-central-1",
+            ),
+            (
+                "strg",
+                Some("us-east-1"),
+                "https://s3.us-east-1.strg.net",
+                "us-east-1",
+            ),
+            (
+                "telnyx",
+                None,
+                "https://us-central-1.telnyxcloudstorage.com",
+                "us-central-1",
+            ),
+            (
+                "telnyx",
+                Some("eu-central-1"),
+                "https://eu-central-1.telnyxcloudstorage.com",
+                "eu-central-1",
+            ),
+            ("scaleway", None, "https://s3.fr-par.scw.cloud", "fr-par"),
+            (
+                "scaleway",
+                Some("nl-ams"),
+                "https://s3.nl-ams.scw.cloud",
+                "nl-ams",
+            ),
+            ("altare-u3", None, "https://u3.altare.global", "auto"),
+            ("dosya", None, "https://api.dosya.dev/s3", "us-east-1"),
+        ] {
+            let config = fetch(preset, region);
+            assert_eq!(
+                config.extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "{preset} {region:?}"
+            );
+            let s3 = crate::providers::S3Config::from_provider_config(&config).unwrap();
+            assert_eq!(s3.region, signing, "{preset} {region:?}");
+            assert!(s3.path_style, "{preset} {region:?}");
+        }
+    }
+
+    #[test]
     fn test_s3_provider_params_absent_session_token() {
         let config = s3_params(None).to_provider_config().unwrap();
         assert!(!config.extra.contains_key("session_token"));

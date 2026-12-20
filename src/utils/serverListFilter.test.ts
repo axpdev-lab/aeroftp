@@ -300,3 +300,35 @@ describe('deriveProviderId preset host rules cannot shadow one another', () => {
         }
     });
 });
+
+describe('deriveProviderId GMX, mail.com and Dosya WebDAV host boundary', () => {
+    const dav = (host: string) => ({ name: 'd', host, username: 'alice', protocol: 'webdav' as const });
+
+    it('matches the fixed storage hosts and their subdomains, before the substring rules', () => {
+        expect(deriveProviderId(dav('https://storage-file-eu.gmx.com'))).toBe('gmx-webdav');
+        expect(deriveProviderId(dav('storage-file-eu.gmx.com'))).toBe('gmx-webdav');
+        expect(deriveProviderId(dav('webdavs://storage-file-eu.gmx.com:443/'))).toBe('gmx-webdav');
+        expect(deriveProviderId(dav('https://storage-file-us.mail.com'))).toBe('mailcom-webdav');
+        expect(deriveProviderId(dav('https://webdav.mail.com/dav/'))).toBe('mailcom-webdav');
+    });
+
+    it('rejects the lookalikes a bare mail.com or gmx.com substring would catch', () => {
+        expect(deriveProviderId(dav('https://gmail.com'))).not.toBe('mailcom-webdav');
+        expect(deriveProviderId(dav('https://hotmail.com'))).not.toBe('mailcom-webdav');
+        expect(deriveProviderId(dav('https://mail.com.evil.net'))).not.toBe('mailcom-webdav');
+        expect(deriveProviderId(dav('https://notgmx.com'))).not.toBe('gmx-webdav');
+        expect(deriveProviderId(dav('https://gmx.com.evil.net'))).not.toBe('gmx-webdav');
+    });
+
+    it('maps only the /webdav path of the shared api.dosya.dev host', () => {
+        expect(deriveProviderId(dav('https://api.dosya.dev/webdav/ws_123/'))).toBe('dosya-webdav');
+        expect(deriveProviderId(dav('https://api.dosya.dev/webdav/'))).toBe('dosya-webdav');
+        // The same host without the /webdav path is not the WebDAV preset.
+        expect(deriveProviderId(dav('https://api.dosya.dev'))).not.toBe('dosya-webdav');
+        expect(deriveProviderId(dav('https://api.dosya.dev/s3'))).not.toBe('dosya-webdav');
+        // The path is a segment, in any case: /webdavfoo is not it.
+        expect(deriveProviderId(dav('https://api.dosya.dev/WebDAV/ws_123/'))).toBe('dosya-webdav');
+        expect(deriveProviderId(dav('https://api.dosya.dev/webdav'))).toBe('dosya-webdav');
+        expect(deriveProviderId(dav('https://api.dosya.dev/webdavfoo'))).not.toBe('dosya-webdav');
+    });
+});

@@ -73,6 +73,9 @@ const WEBDAV_PRESET_IDS = new Set<string>([
     'puter-webdav',
     'lifetimecloud',
     'murena',
+    'dosya-webdav',
+    'gmx-webdav',
+    'mailcom-webdav',
     // Hosted Nextcloud presets on one fixed server: the account is the user
     // name, so the port a profile writes never splits it (Rust `is_webdav_preset`).
     'felicloud',
@@ -105,6 +108,12 @@ const S3_PRESET_IDS = new Set<string>([
     'fastly',
     'neon-s3',
     'coritan',
+    'dosya',
+    'strg',
+    'telnyx',
+    'edge-storage',
+    'altare-u3',
+    'scaleway',
 ]);
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */
