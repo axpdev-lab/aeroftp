@@ -1860,13 +1860,13 @@ impl S3Config {
             .filter(|s| !s.is_empty())
             .map(|s| secrecy::SecretString::from(s.to_string()));
 
+        let (access_key_id, secret_access_key) = s3_access_key_pair(config);
+
         Ok(Self {
             endpoint,
             region,
-            access_key_id: config.username.clone().unwrap_or_default(),
-            secret_access_key: secrecy::SecretString::from(
-                config.password.clone().unwrap_or_default(),
-            ),
+            access_key_id,
+            secret_access_key,
             session_token,
             role_arn,
             role_external_id,
@@ -1891,6 +1891,39 @@ impl S3Config {
     pub(crate) fn needs_dir_marker(&self) -> bool {
         !self.skip_dir_markers
     }
+}
+
+/// Placeholder secret sent for a Telnyx profile. Telnyx checks only the access
+/// key id and ignores the secret and the signature.
+pub const TELNYX_PLACEHOLDER_SECRET: &str = "telnyx";
+
+/// The access key id and secret the S3 client signs with.
+///
+/// Telnyx authenticates with the account API key as the access key id. The
+/// profile keeps that key only in `password` (the vault secret) and a
+/// non-secret label in `username`, so lists, search and exports never show
+/// the key. Every other provider signs with `username` / `password` as stored.
+fn s3_access_key_pair(config: &ProviderConfig) -> (String, secrecy::SecretString) {
+    if s3_provider_id(config) == Some("telnyx") {
+        // A profile with no secret at all (`profile add --username <key>` and
+        // no password) has its key in `username`: the only candidate there is.
+        let api_key = config
+            .password
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .or_else(|| config.username.as_deref().map(str::trim))
+            .unwrap_or_default()
+            .to_string();
+        return (
+            api_key,
+            secrecy::SecretString::from(TELNYX_PLACEHOLDER_SECRET.to_string()),
+        );
+    }
+    (
+        config.username.clone().unwrap_or_default(),
+        secrecy::SecretString::from(config.password.clone().unwrap_or_default()),
+    )
 }
 
 /// Preset id as each surface writes it. The GUI and `apply_profile_options`
@@ -4332,6 +4365,66 @@ mod s3_config_assume_role_tests {
         assert!(!file.is_walkable_dir());
         file.is_symlink = true;
         assert!(!file.is_walkable_dir());
+    }
+}
+
+#[cfg(test)]
+mod s3_config_telnyx_credential_tests {
+    use super::*;
+    use secrecy::ExposeSecret;
+
+    fn config(provider_id: Option<&str>, username: &str, password: &str) -> ProviderConfig {
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("bucket".to_string(), "data".to_string());
+        if let Some(id) = provider_id {
+            extra.insert("provider_id".to_string(), id.to_string());
+        }
+        ProviderConfig {
+            name: "test".to_string(),
+            provider_type: ProviderType::S3,
+            host: "us-central-1.telnyxcloudstorage.com".to_string(),
+            port: None,
+            username: Some(username.to_string()),
+            password: Some(password.to_string()),
+            initial_path: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn telnyx_signs_with_the_api_key_from_the_secret_not_the_label() {
+        let cfg =
+            S3Config::from_provider_config(&config(Some("telnyx"), "label", " KEY123 ")).unwrap();
+        assert_eq!(cfg.access_key_id, "KEY123");
+        assert_ne!(cfg.secret_access_key.expose_secret(), "KEY123");
+        assert_eq!(
+            cfg.secret_access_key.expose_secret(),
+            TELNYX_PLACEHOLDER_SECRET
+        );
+    }
+
+    #[test]
+    fn a_telnyx_profile_without_a_secret_signs_with_its_username() {
+        let cfg = S3Config::from_provider_config(&config(Some("telnyx"), "KEY123", "  ")).unwrap();
+        assert_eq!(cfg.access_key_id, "KEY123");
+        assert_eq!(
+            cfg.secret_access_key.expose_secret(),
+            TELNYX_PLACEHOLDER_SECRET
+        );
+    }
+
+    #[test]
+    fn other_s3_profiles_keep_username_and_password() {
+        for provider_id in [None, Some("custom-s3"), Some("wasabi")] {
+            let cfg =
+                S3Config::from_provider_config(&config(provider_id, "AKID", "secret")).unwrap();
+            assert_eq!(cfg.access_key_id, "AKID", "{provider_id:?}");
+            assert_eq!(
+                cfg.secret_access_key.expose_secret(),
+                "secret",
+                "{provider_id:?}"
+            );
+        }
     }
 }
 
