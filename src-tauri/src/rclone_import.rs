@@ -1473,7 +1473,7 @@ fn map_remote(
                         "tigris"
                             | "fastly"
                             | "coritan"
-                            | "dosya"
+                            | "dosya-s3"
                             | "strg"
                             | "telnyx"
                             | "edge-storage"
@@ -1491,7 +1491,7 @@ fn map_remote(
                 _ if matches!(
                     provider_id,
                     "coritan"
-                        | "dosya"
+                        | "dosya-s3"
                         | "strg"
                         | "telnyx"
                         | "edge-storage"
@@ -6264,7 +6264,7 @@ pub fn export_rclone(
                         if !matches!(
                             provider_id,
                             "fastly"
-                                | "dosya"
+                                | "dosya-s3"
                                 | "strg"
                                 | "telnyx"
                                 | "edge-storage"
@@ -6372,7 +6372,7 @@ pub fn export_rclone(
                 // same resolver so the manifest stays the only owner.
                 let bundle_region = matches!(
                     provider_id,
-                    "dosya" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
+                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
                 )
                 .then(|| {
                     resolved_endpoint
@@ -6454,7 +6454,7 @@ pub fn export_rclone(
                 // written by the general rule below.
                 if matches!(
                     provider_id,
-                    "dosya" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
+                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
                 ) {
                     if !region_written {
                         if let Some(region) = &bundle_region {
@@ -6470,13 +6470,13 @@ pub fn export_rclone(
                     // Keys that cannot create buckets, or vendors that ask
                     // for the flag: rclone would otherwise probe the bucket
                     // with a HeadBucket the account may not run.
-                    if matches!(provider_id, "dosya" | "altare-u3" | "strg") {
+                    if matches!(provider_id, "dosya-s3" | "altare-u3" | "strg") {
                         body.push_str("no_check_bucket = true\n");
                     }
                     // Dosya's gateway rewrites Accept-Encoding, which breaks
                     // the signature rclone computes over the request; the
                     // vendor's rclone page documents the flag.
-                    if provider_id == "dosya" {
+                    if provider_id == "dosya-s3" {
                         body.push_str("sign_accept_encoding = false\n");
                     }
                 }
@@ -10543,8 +10543,8 @@ region = pl-waw
         let result = import_rclone(&tmp).expect("should parse");
         std::fs::remove_file(&tmp).ok();
         for (name, preset, region) in [
-            ("dosya-no-region", "dosya", "us-east-1"),
-            ("dosya-blank-region", "dosya", "us-east-1"),
+            ("dosya-no-region", "dosya-s3", "us-east-1"),
+            ("dosya-blank-region", "dosya-s3", "us-east-1"),
             // The template names the region: the endpoint's label wins.
             ("strg-no-region", "strg", "us-east-1"),
             ("strg-blank-region", "strg", "eu-central-1"),
@@ -10603,7 +10603,7 @@ region = pl-waw
             std::fs::read_to_string(path).unwrap()
         };
         for (preset, token, endpoint, region) in [
-            ("dosya", "Other", "https://api.dosya.dev/s3", "us-east-1"),
+            ("dosya-s3", "Other", "https://api.dosya.dev/s3", "us-east-1"),
             (
                 "strg",
                 "Other",
@@ -10656,7 +10656,7 @@ region = pl-waw
         }
         // no_check_bucket for the three whose keys cannot create buckets
         // (or that ask for it), and never for the others.
-        for preset in ["dosya", "strg", "altare-u3"] {
+        for preset in ["dosya-s3", "strg", "altare-u3"] {
             let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
             assert!(
                 section_of(&conf, preset).contains("no_check_bucket = true\n"),
@@ -10672,9 +10672,9 @@ region = pl-waw
         }
         // sign_accept_encoding only for Dosya, whose gateway rewrites the
         // header.
-        let conf = export("dosya", serde_json::json!({ "bucket": "photos" }));
+        let conf = export("dosya-s3", serde_json::json!({ "bucket": "photos" }));
         assert!(
-            section_of(&conf, "dosya").contains("sign_accept_encoding = false\n"),
+            section_of(&conf, "dosya-s3").contains("sign_accept_encoding = false\n"),
             "{conf}"
         );
         let conf = export("strg", serde_json::json!({ "bucket": "photos" }));
@@ -10814,7 +10814,7 @@ region = pl-waw
             "dosya-webdav",
             "https://api.dosya.dev/webdav/",
             "url = https://api.dosya.dev/webdav/\n",
-            "dosya",
+            "dosya-s3",
         );
     }
 

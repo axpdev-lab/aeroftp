@@ -777,7 +777,7 @@
       {
         "label": "S3",
         "protocol": "s3",
-        "providerId": "dosya",
+        "providerId": "dosya-s3",
         "paid": false,
         "category": "object-storage",
         "note": null

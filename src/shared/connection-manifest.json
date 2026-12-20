@@ -774,7 +774,7 @@
       "firstRegion": "fra"
     },
     {
-      "id": "dosya",
+      "id": "dosya-s3",
       "protocol": "s3",
       "generic": false,
       "defaults": {
