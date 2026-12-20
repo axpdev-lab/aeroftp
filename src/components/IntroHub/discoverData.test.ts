@@ -72,3 +72,20 @@ describe('Add Service grid: localized card descriptions', () => {
         expect(missing).toEqual([]);
     });
 });
+
+describe('Add Service grid: Dosya SFTP tile', () => {
+    it('appears in the Protocols grid after Hetzner, launching the dosya-sftp preset over SFTP', () => {
+        const protocols = buildDiscoverCategories().find(c => c.id === 'protocols')!;
+        const ids = protocols.items.map(i => i.id);
+        const tile = protocols.items.find(i => i.id === 'dosya-sftp');
+        expect(tile).toBeDefined();
+        expect(tile!.protocol).toBe('sftp');
+        expect(tile!.providerId).toBe('dosya-sftp');
+        expect(tile!.badge).toBe('SSH');
+        expect(ids.indexOf('dosya-sftp')).toBe(ids.indexOf('hetzner-storage-box') + 1);
+        expect(DISCOVER_DESC_KEYS['dosya-sftp']).toBe('protocol.discoverDosyaSftp');
+        // Counted once, in Protocols only.
+        const everywhere = buildDiscoverCategories().flatMap(c => c.items).filter(i => i.id === 'dosya-sftp');
+        expect(everywhere).toHaveLength(1);
+    });
+});

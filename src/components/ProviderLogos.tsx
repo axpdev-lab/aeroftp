@@ -848,6 +848,7 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     'dosya': DosyaLogo,
     'dosya-s3': DosyaLogo,
     'dosya-webdav': DosyaLogo,
+    'dosya-sftp': DosyaLogo,
     'strg': StrgLogo,
     'telnyx': TelnyxLogo,
     'edge-storage': EdgeStorageLogo,

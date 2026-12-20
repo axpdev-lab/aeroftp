@@ -2205,6 +2205,48 @@ export const PROVIDERS: ProviderConfig[] = [
         signupUrl: 'https://accounts.hetzner.com/login',
     },
     {
+        // sftp.dosya.dev:2222 from the connection manifest. Password login
+        // only: the gateway has no SSH key login, and 5 failed logins from one
+        // IP within a minute ban that IP for 15 minutes.
+        id: 'dosya-sftp',
+        name: 'Dosya (SFTP)',
+        description: 'Dosya cloud storage over SFTP with an API key (5 GB free, no card)',
+        protocol: 'sftp',
+        category: 'ftp',
+        icon: 'Cloud',
+        color: '#16A34A',
+        stable: true,
+        fields: [
+            {
+                ...COMMON_FIELDS.username,
+                label: 'Account email',
+                placeholder: 'name@example.com',
+                helpText: 'The email of your Dosya account, with the same capital letters',
+                pattern: '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$',
+                patternMessageKey: 'connection.fieldExpectsEmail',
+            },
+            {
+                ...COMMON_FIELDS.password,
+                label: 'API Key',
+                helpText: 'A dos_ API key with SFTP allowed (Profile > API keys). Not your account password',
+            },
+        ],
+        features: {
+            shareLink: false,
+            sync: true,
+        },
+        helpUrl: 'https://help.dosya.dev/integrations/sftp-connect',
+        signupUrl: 'https://dosya.dev',
+        setupInstructions: [
+            'Use your Dosya account email as the username, with the same capital letters',
+            'Use a dos_ API key as the password: Read-only or Full scope, SFTP allowed, not anchored to a folder and with no IP allowlist (such keys are refused over SFTP)',
+            'The server key is ED25519 SHA256:on10rX3hp/rGeg5i9oZ6OUb5+mPgMKmvT/oH1U1k5Mw: compare it with the fingerprint shown when you first connect',
+            'The root lists your workspaces; files go inside /<workspace>/',
+            'One upload can be at most 352 MiB and cannot be resumed; use the S3 method for larger files',
+            'Five failed logins from one IP within a minute block that IP for 15 minutes',
+        ],
+    },
+    {
         id: 'sourceforge',
         name: 'SourceForge',
         description: 'Upload releases to SourceForge File Release System via SFTP',

@@ -1178,6 +1178,16 @@
       "firstRegion": null
     },
     {
+      "id": "dosya-sftp",
+      "protocol": "sftp",
+      "generic": false,
+      "defaults": {
+        "server": "sftp.dosya.dev",
+        "port": 2222
+      },
+      "firstRegion": null
+    },
+    {
       "id": "sourceforge",
       "protocol": "sftp",
       "generic": false,
