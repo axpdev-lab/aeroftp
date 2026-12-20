@@ -201,6 +201,9 @@ const dedupFamily = (
     if (protocol === 'yandexdisk') return 'yandex';
     if (providerId === 'filelu-webdav' || providerId === 'filelu') return 'filelu';
     if (protocol === 'filelu') return 'filelu';
+    // Dosya WebDAV and SFTP sign in with the account email: one drive. Dosya
+    // S3 is keyed by its access key and stays out (Rust `dedup_family`).
+    if (providerId === 'dosya-webdav' || providerId === 'dosya-sftp') return 'dosya';
     return undefined;
 };
 

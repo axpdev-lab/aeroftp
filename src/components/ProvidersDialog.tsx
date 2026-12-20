@@ -322,6 +322,9 @@ const ALL_PROVIDERS: ProviderFeatures[] = [
   { name: 'Hetzner Storage Box', logoId: 'hetzner',
     base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
     advanced: [] },
+  { name: 'Dosya (SFTP)', logoId: 'dosya',
+    base: ['upload', 'download', 'delete', 'rename', 'move', 'mkdir', 'search'],
+    advanced: [] },
 
   // ── OpenStack Swift ──
   { name: 'Blomp', logoId: 'blomp', section: 'swift',

@@ -29,7 +29,7 @@ aeroftp.app / docs.aeroftp.app provider tables mirror this list.
 | CloudMe | SE | 3 GB | WebDAV |
 | Coritan | US | 10 GB | S3 |
 | DigitalOcean Spaces | US | paid plan | S3* |
-| Dosya | AU | 5 GB | S3, WebDAV |
+| Dosya | AU | 5 GB | S3, WebDAV, SFTP |
 | Drime | FR | 20 GB | API |
 | DriveHQ | US | 5 GB | WebDAV |
 | Dropbox | US | 2 GB | OAuth |
@@ -90,7 +90,7 @@ aeroftp.app / docs.aeroftp.app provider tables mirror this list.
 | Yandex Object Storage | RU | 1 GB (always-free, card req.) | S3* |
 | Zoho WorkDrive | IN | 5 GB | OAuth |
 
-<sub>72 providers, 87 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
+<sub>72 providers, 88 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
 
 <!-- END PROVIDERS-TABLE -->
 

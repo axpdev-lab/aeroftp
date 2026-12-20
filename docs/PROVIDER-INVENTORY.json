@@ -4,14 +4,14 @@
   "counts": {
     "transport_protocols": 8,
     "native_integrations": 26,
-    "presets": 63,
-    "presets_over_transport": 59,
-    "connection_forms": 68,
+    "presets": 64,
+    "presets_over_transport": 60,
+    "connection_forms": 69,
     "connection_forms_generic": 2,
     "connection_forms_named_without_defaults": 3,
     "providers": 72,
-    "connection_methods": 87,
-    "catalog_services": 96
+    "connection_methods": 88,
+    "catalog_services": 97
   },
   "transport_protocols": [
     "ftp",
@@ -53,6 +53,7 @@
   ],
   "presets_by_category": {
     "ftp": [
+      "dosya-sftp",
       "filelu-ftp",
       "filelu-ftps",
       "hetzner-storage-box",
@@ -138,7 +139,7 @@
     "filelu"
   ],
   "catalog_categories": {
-    "protocols": 8,
+    "protocols": 9,
     "object-storage": 33,
     "webdav": 25,
     "cloud-storage": 21,
@@ -230,7 +231,8 @@
       "id": "dosya",
       "protocols": [
         "s3",
-        "webdav"
+        "webdav",
+        "sftp"
       ]
     },
     {

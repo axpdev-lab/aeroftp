@@ -76,6 +76,13 @@ export function deriveProviderId(server: SearchableServer): string | undefined {
         if (host.includes('felicloud')) return 'felicloud-webdav';
         if (host.includes('tab.digital') || host.includes('tabdigital.cloud')) return 'tabdigital-webdav';
     }
+    if (proto === 'sftp') {
+        // The exact host, never a substring: `sftp.dosya.dev.example` and
+        // `notsftp.dosya.dev` name no preset. Scheme, user and port dropped,
+        // a trailing root dot trimmed.
+        const sshHost = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].split('@').pop()!.split(':')[0].replace(/\.$/, '');
+        if (sshHost === 'sftp.dosya.dev') return 'dosya-sftp';
+    }
     return undefined;
 }
 

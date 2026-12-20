@@ -295,6 +295,7 @@ export const PROVIDER_CATALOG: CatalogCompany[] = [
       protocols: [
           { label: 'S3', protocol: 's3', providerId: 'dosya-s3', category: 'object-storage' },
           { label: 'WebDAV', protocol: 'webdav', providerId: 'dosya-webdav', category: 'webdav' },
+          { label: 'SFTP', protocol: 'sftp', providerId: 'dosya-sftp', category: 'protocols' },
       ] },
     // Plan card from the vendor page (checked 2026-12-20): 10 GB free, a verified card is required.
     { company: 'STRG', logoId: 'strg', countryCode: 'AT', freeStorageGb: 10,
