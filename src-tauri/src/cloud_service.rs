@@ -553,6 +553,10 @@ pub struct CloudService {
     /// unverified rename, concurrent edit, or transfer error) warrants a
     /// retryable full scan with backoff/floor.
     cycle_needs_retry_full_scan: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only switch to exercise the packaged (MSIX) transactional download
+    /// guard in end-to-end tests on Linux without altering unpackaged behavior.
+    #[cfg(test)]
+    force_packaged_download_guard: bool,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -672,6 +676,19 @@ impl CloudService {
             cycle_verified_entries: Arc::default(),
             cycle_pending_reconciliation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cycle_needs_retry_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            force_packaged_download_guard: false,
+        }
+    }
+
+    fn use_packaged_download_guard(&self) -> bool {
+        #[cfg(test)]
+        {
+            crate::windows_packaging::is_packaged() || self.force_packaged_download_guard
+        }
+        #[cfg(not(test))]
+        {
+            crate::windows_packaging::is_packaged()
         }
     }
 
@@ -714,8 +731,11 @@ impl CloudService {
         }
     }
 
-    /// Snapshot the destination path before a staged packaged download so a
-    /// concurrently created or modified local file is never overwritten.
+    /// Snapshot a destination path in tests when exercising the low-level
+    /// transactional installer directly. Production downloads NEVER re-snapshot
+    /// disk right before download; they carry the original planning/scan proof
+    /// via `expected_download_destination_proof`.
+    #[cfg(test)]
     pub(crate) fn snapshot_download_destination(
         dest_path: &Path,
     ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
@@ -741,10 +761,37 @@ impl CloudService {
         }
     }
 
-    /// Install a staged download file onto `dest_path` ONLY if `dest_path`
-    /// still matches `expected_pre` (`None` = still absent; `Some(pre)` = exact
-    /// same identity/version/USN). Preserves any concurrently created or edited
-    /// local file untouched and removes `staging_path` on every exit path.
+    /// Resolve the authoritative pre-download destination proof captured during
+    /// incremental planning or full-scan local traversal (never re-snapshotting
+    /// disk right before download, which would silently accept concurrent edits):
+    /// - `comparison.local_info.is_none()` => destination was absent at
+    ///   scan/plan time => `Ok(None)`.
+    /// - `comparison.local_info.is_some()` => MUST match the proof captured in
+    ///   `cycle_local_proofs`; if missing or mismatched, fail closed and preserve
+    ///   the local file.
+    fn expected_download_destination_proof(
+        &self,
+        comparison: &FileComparison,
+        local_rel: &str,
+    ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
+        let Some(scanned_info) = comparison.local_info.as_ref() else {
+            return Ok(None);
+        };
+        match self.lookup_local_proof(local_rel) {
+            Some(proof) if Self::proof_matches_file_info(&proof, scanned_info) => Ok(Some(proof)),
+            _ => Err(format!(
+                "Missing original scan/planning proof for download destination '{}'; local file preserved",
+                local_rel
+            )),
+        }
+    }
+
+    /// Install a staged download file onto `dest_path` transactionally ONLY if
+    /// `dest_path` still matches `expected_pre` (`None` = still absent;
+    /// `Some(pre)` = exact same identity/version/USN). Preserves any
+    /// concurrently created or edited local file untouched, keeps a recoverable
+    /// backup during replacement so partial writes never corrupt the original,
+    /// and removes `staging_path` on every exit path.
     pub(crate) fn install_staged_download_guarded(
         staging_path: &Path,
         dest_path: &Path,
@@ -762,53 +809,180 @@ impl CloudService {
         }
         #[cfg(not(windows))]
         {
-            if let Some(mtime) = remote_mtime {
-                crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
-            }
-            let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
-                let _ = std::fs::remove_file(staging_path);
-                return Err("Failed to capture staged download proof".to_string());
-            };
-            match expected_pre {
-                None => {
-                    // Kernel-atomic no-overwrite link: fails with AlreadyExists
-                    // if any file appeared concurrently at `dest_path`.
-                    if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
-                        let _ = std::fs::remove_file(staging_path);
-                        if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            return Err(
-                                "Download destination was created concurrently; local file preserved"
-                                    .to_string(),
-                            );
-                        }
-                        return Err(format!("Download install failed: {e}"));
-                    }
-                    let _ = std::fs::remove_file(staging_path);
+            Self::install_staged_download_guarded_unix(
+                staging_path,
+                dest_path,
+                expected_pre,
+                remote_mtime,
+                None,
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(crate) fn install_staged_download_guarded_unix(
+        staging_path: &Path,
+        dest_path: &Path,
+        expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
+        remote_mtime: Option<DateTime<Utc>>,
+        promote_fault: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> Result<crate::cloud_filter_packaged_policy::VerifiedLocalProof, String> {
+        use crate::cloud_filter_packaged_policy::{
+            run_transactional_replace, TransactionalReplaceOps, VerifiedLocalProof,
+        };
+
+        match expected_pre {
+            None => {
+                if let Some(mtime) = remote_mtime {
+                    crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
                 }
-                Some(expected) => {
-                    let current = Self::capture_local_proof(dest_path);
-                    if current != Some(expected) {
+                let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
+                    let _ = std::fs::remove_file(staging_path);
+                    return Err("Failed to capture staged download proof".to_string());
+                };
+                if let Some(hook) = promote_fault {
+                    if let Err(e) = hook() {
                         let _ = std::fs::remove_file(staging_path);
+                        return Err(e);
+                    }
+                }
+                // Kernel-atomic no-overwrite link: fails with AlreadyExists
+                // if any file appeared concurrently at `dest_path`.
+                if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
+                    let _ = std::fs::remove_file(staging_path);
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
                         return Err(
-                            "Download destination changed concurrently during download; local edit preserved"
+                            "Download destination was created concurrently; local file preserved"
                                 .to_string(),
                         );
                     }
-                    if let Err(e) = std::fs::rename(staging_path, dest_path) {
-                        let _ = std::fs::remove_file(staging_path);
-                        return Err(format!("Download install failed: {e}"));
+                    return Err(format!("Download install failed: {e}"));
+                }
+                let _ = std::fs::remove_file(staging_path);
+                let installed = Self::capture_local_proof(dest_path)
+                    .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+                if !installed.matches_identity_and_version(&staged_proof) {
+                    return Err(
+                        "Download destination changed immediately after install; certification withheld"
+                            .to_string(),
+                    );
+                }
+                Ok(installed)
+            }
+            Some(expected) => {
+                struct UnixTransactionalReplace<'a, 'b> {
+                    staging_path: &'a Path,
+                    dest_path: &'a Path,
+                    remote_mtime: Option<DateTime<Utc>>,
+                    promote_fault: Option<&'b mut dyn FnMut() -> Result<(), String>>,
+                }
+
+                impl TransactionalReplaceOps for UnixTransactionalReplace<'_, '_> {
+                    type BackupToken = PathBuf;
+
+                    fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
+                        if let Some(mtime) = self.remote_mtime {
+                            crate::preserve_remote_mtime_dt(self.staging_path, Some(mtime));
+                        }
+                        CloudService::capture_local_proof(self.staging_path)
+                            .ok_or_else(|| "Failed to capture staged download proof".to_string())
+                    }
+
+                    fn verify_and_backup_destination(
+                        &mut self,
+                        expected: &VerifiedLocalProof,
+                    ) -> Result<Self::BackupToken, String> {
+                        let current = CloudService::capture_local_proof(self.dest_path);
+                        if current != Some(*expected) {
+                            return Err(
+                                "Download destination changed concurrently during download; local edit preserved"
+                                    .to_string(),
+                            );
+                        }
+                        let backup_path = self.dest_path.with_file_name(format!(
+                            ".aeroftp_bak_{}.aerotmp",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        std::fs::rename(self.dest_path, &backup_path).map_err(|e| {
+                            format!(
+                                "Cannot move verified destination to recoverable backup; original untouched: {e}"
+                            )
+                        })?;
+                        // Re-verify the moved backup matches `expected`; if a swap
+                        // raced immediately before rename, roll it right back.
+                        if CloudService::capture_local_proof(&backup_path) != Some(*expected) {
+                            let _ = std::fs::hard_link(&backup_path, self.dest_path)
+                                .and_then(|()| std::fs::remove_file(&backup_path));
+                            return Err(
+                                "Download destination changed concurrently during backup; local edit preserved"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(backup_path)
+                    }
+
+                    fn promote_staging_to_destination(&mut self) -> Result<(), String> {
+                        if let Some(hook) = self.promote_fault.as_deref_mut() {
+                            hook()?;
+                        }
+                        std::fs::hard_link(self.staging_path, self.dest_path).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                                "Destination became occupied concurrently before promotion"
+                                    .to_string()
+                            } else {
+                                format!("Download promotion failed: {e}")
+                            }
+                        })?;
+                        let _ = std::fs::remove_file(self.staging_path);
+                        Ok(())
+                    }
+
+                    fn rollback_backup_to_destination(
+                        &mut self,
+                        backup: &mut Self::BackupToken,
+                    ) -> Result<(), String> {
+                        std::fs::hard_link(&*backup, self.dest_path)
+                            .map_err(|e| format!("backup retained at {}: {e}", backup.display()))?;
+                        let _ = std::fs::remove_file(&*backup);
+                        Ok(())
+                    }
+
+                    fn verify_installed_destination(
+                        &mut self,
+                        staged_proof: &VerifiedLocalProof,
+                    ) -> Result<VerifiedLocalProof, String> {
+                        let installed = CloudService::capture_local_proof(self.dest_path)
+                            .ok_or_else(|| {
+                                "Failed to verify installed download proof".to_string()
+                            })?;
+                        if !installed.matches_identity_and_version(staged_proof) {
+                            return Err(
+                                "Download destination changed immediately after install; certification withheld"
+                                    .to_string(),
+                            );
+                        }
+                        Ok(installed)
+                    }
+
+                    fn discard_backup(&mut self, backup: Self::BackupToken) {
+                        let _ = std::fs::remove_file(&backup);
+                    }
+
+                    fn preserve_backup(&mut self, _backup: Self::BackupToken) {}
+
+                    fn cleanup_staging(&mut self) {
+                        let _ = std::fs::remove_file(self.staging_path);
                     }
                 }
+
+                let mut ops = UnixTransactionalReplace {
+                    staging_path,
+                    dest_path,
+                    remote_mtime,
+                    promote_fault,
+                };
+                run_transactional_replace(&mut ops, &expected)
             }
-            let installed = Self::capture_local_proof(dest_path)
-                .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
-            if !installed.matches_identity_and_version(&staged_proof) {
-                return Err(
-                    "Download destination changed immediately after install; certification withheld"
-                        .to_string(),
-                );
-            }
-            Ok(installed)
         }
     }
 
@@ -4103,21 +4277,21 @@ impl CloudService {
                     None
                 };
 
-                files.insert(
-                    relative.clone(),
-                    FileInfo {
-                        name: entry.file_name().to_string_lossy().to_string(),
-                        path: path.to_string_lossy().to_string(),
-                        size,
-                        modified,
-                        is_dir,
-                        checksum_alg: None,
-                        checksum: None,
-                    },
-                );
+                let file_info = FileInfo {
+                    name: entry.file_name().to_string_lossy().to_string(),
+                    path: path.to_string_lossy().to_string(),
+                    size,
+                    modified,
+                    is_dir,
+                    checksum_alg: None,
+                    checksum: None,
+                };
                 if let (Some(proofs), Some(proof)) = (local_proofs.as_deref_mut(), captured_proof) {
-                    proofs.insert(relative.clone(), proof);
+                    if CloudService::proof_matches_file_info(&proof, &file_info) {
+                        proofs.insert(relative.clone(), proof);
+                    }
                 }
+                files.insert(relative.clone(), file_info);
 
                 if is_dir {
                     scan_recursive(
@@ -4974,14 +5148,22 @@ impl CloudService {
                     }
 
                     self.revoke_cloud_receipt(comparison);
-                    if crate::windows_packaging::is_packaged() {
-                        // Packaged (MSIX) path: snapshot destination BEFORE
-                        // download, stage into a unique sibling temp file, and
-                        // install ONLY if destination is still absent/unchanged
-                        // so concurrent local creations or edits are preserved.
-                        let expected_pre = Self::snapshot_download_destination(&local_path)?;
+                    if self.use_packaged_download_guard() {
+                        // Packaged (MSIX) path: carry the ORIGINAL planning/scan
+                        // destination proof (including Absent = None) all the way
+                        // to transactional installation so concurrent local edits
+                        // or creations since scan/planning are NEVER overwritten.
+                        let expected_pre =
+                            match self.expected_download_destination_proof(comparison, local_rel) {
+                                Ok(expected) => expected,
+                                Err(e) => {
+                                    self.note_pending_reconciliation();
+                                    self.note_retry_full_scan();
+                                    return Err(e);
+                                }
+                            };
                         let staging_path = local_path.with_file_name(format!(
-                            ".aeroftp_dl_{}.tmp",
+                            ".aeroftp_dl_{}.aerotmp",
                             uuid::Uuid::new_v4().simple()
                         ));
                         let dl_result = provider

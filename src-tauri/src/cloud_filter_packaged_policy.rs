@@ -846,6 +846,91 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
+/// Operations required for a transactional, non-destructive replacement of a
+/// verified existing destination file.
+///
+/// The original file is never written to in place:
+/// 1. The staged file is prepared and proofed completely outside the destination.
+/// 2. The destination is exclusively locked, verified against `expected`, and
+///    moved to a recoverable sibling backup without altering its contents.
+/// 3. The staged file is atomically promoted to the vacant destination using
+///    strict no-overwrite semantics.
+/// 4. If promotion fails, the backup is rolled back into the destination using
+///    strict no-overwrite semantics (so a concurrently created file is never
+///    overwritten, and the backup remains recoverable on disk).
+/// 5. Only after promotion succeeds is the obsolete backup removed.
+pub trait TransactionalReplaceOps {
+    type BackupToken;
+
+    fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String>;
+
+    fn verify_and_backup_destination(
+        &mut self,
+        expected: &VerifiedLocalProof,
+    ) -> Result<Self::BackupToken, String>;
+
+    fn promote_staging_to_destination(&mut self) -> Result<(), String>;
+
+    fn rollback_backup_to_destination(
+        &mut self,
+        backup: &mut Self::BackupToken,
+    ) -> Result<(), String>;
+
+    fn verify_installed_destination(
+        &mut self,
+        staged_proof: &VerifiedLocalProof,
+    ) -> Result<VerifiedLocalProof, String>;
+
+    fn discard_backup(&mut self, backup: Self::BackupToken);
+
+    fn preserve_backup(&mut self, backup: Self::BackupToken);
+
+    fn cleanup_staging(&mut self);
+}
+
+/// Execute a transactional replacement of an existing verified destination file.
+pub fn run_transactional_replace<O: TransactionalReplaceOps>(
+    ops: &mut O,
+    expected: &VerifiedLocalProof,
+) -> Result<VerifiedLocalProof, String> {
+    let staged_proof = match ops.prepare_staging() {
+        Ok(proof) => proof,
+        Err(e) => {
+            ops.cleanup_staging();
+            return Err(e);
+        }
+    };
+    let mut backup = match ops.verify_and_backup_destination(expected) {
+        Ok(token) => token,
+        Err(e) => {
+            ops.cleanup_staging();
+            return Err(e);
+        }
+    };
+    if let Err(promote_err) = ops.promote_staging_to_destination() {
+        ops.cleanup_staging();
+        return match ops.rollback_backup_to_destination(&mut backup) {
+            Ok(()) => {
+                // Backup is restored at destination; release handle without deleting.
+                ops.preserve_backup(backup);
+                Err(format!(
+                    "Download install failed ({promote_err}); original file restored intact"
+                ))
+            }
+            Err(rollback_err) => {
+                // Destination became occupied; preserve both destination and backup.
+                ops.preserve_backup(backup);
+                Err(format!(
+                    "Download install failed ({promote_err}) and original backup preserved ({rollback_err})"
+                ))
+            }
+        };
+    }
+    let verify_result = ops.verify_installed_destination(&staged_proof);
+    ops.discard_backup(backup);
+    verify_result
+}
+
 /// Combine pre-cycle and post-cycle sync dispositions conservatively: an entry
 /// is `Include` ONLY when BOTH the pre-cycle snapshot and current disk config
 /// include it. Any `Skip` on either side yields `Skip`; `WalkOnly` combined

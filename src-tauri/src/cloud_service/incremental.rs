@@ -296,16 +296,23 @@ impl<'a> Disk<'a> {
             return Local::Skipped;
         }
         let path = self.root.join(key);
+        let name = key.rsplit('/').next().unwrap_or(key).to_string();
+        self.read_local_with_proof(key, &path, name)
+    }
+
+    /// Shared local metadata + identity/USN proof capture used by both
+    /// `Disk::entry` and `Disk::walk` so walked descendants carry planning-time
+    /// proofs without triggering artificial divergence during execution.
+    fn read_local_with_proof(&mut self, key: &str, path: &Path, name: String) -> Local {
         let captured_proof = if CloudService::should_collect_verified_proofs() {
-            CloudService::capture_local_proof(&path)
+            CloudService::capture_local_proof(path)
         } else {
             None
         };
-        match std::fs::symlink_metadata(&path) {
+        match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => Local::Skipped,
             Ok(meta) => {
-                let name = key.rsplit('/').next().unwrap_or(key).to_string();
-                let local = local_info(&path, &meta, name);
+                let local = local_info(path, &meta, name);
                 if let (Some(proof), Some(info)) = (captured_proof, local.info()) {
                     if CloudService::proof_matches_file_info(&proof, info) {
                         self.proofs.insert(key.to_string(), proof);
@@ -333,26 +340,23 @@ impl<'a> Disk<'a> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
             let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                 continue;
             };
+            let child = format!("{key}/{name}");
+            let local = self.read_local_with_proof(&child, &path, name.clone());
+            if matches!(local, Local::Skipped | Local::Absent) {
+                continue;
+            }
             // A bulk download stages its files beside their destination
             // (Proton, MEGAcmd): partial files there are never content, as
             // for the full scan and the watchers.
-            if meta.is_dir() && crate::providers::atomic_write::is_download_staging_dir_name(&name)
-            {
+            let is_dir = matches!(local, Local::Dir(_));
+            if is_dir && crate::providers::atomic_write::is_download_staging_dir_name(&name) {
+                self.proofs.remove(&child);
                 continue;
             }
             *budget = budget.checked_sub(1).ok_or(())?;
-            let child = format!("{key}/{name}");
-            let local = local_info(&path, &meta, name);
-            let is_dir = matches!(local, Local::Dir(_));
             out.insert(child.clone(), local);
             if is_dir && scope.walks(&child) {
                 self.walk(&child, scope, out, budget)?;
@@ -1119,24 +1123,8 @@ impl CloudService {
                 projected.insert(key.clone(), remote_key.clone());
             }
             let remote_path = format!("{remote_root}/{remote_key}");
-            match remote_state(provider, &remote_path).await {
-                Ok(Some(entry)) => {
-                    remotes.insert(
-                        remote_key.to_string(),
-                        remote_info(&remote_key, &remote_path, &entry),
-                    );
-                }
-                Ok(None) if local.is_none() => {
-                    // The checked projection has no other local owner.
-                    // Retire only that one exact/legacy baseline, not twins.
-                    let baseline = if index.files.contains_key(key) {
-                        key
-                    } else {
-                        &remote_key
-                    };
-                    gone_on_both.push(baseline.to_string());
-                }
-                Ok(None) => {}
+            let remote_lookup = match remote_state(provider, &remote_path).await {
+                Ok(entry) => entry,
                 Err(e) => {
                     self.notify_reauth_if_token_revoked(&config.protocol_type, &e);
                     result
@@ -1148,12 +1136,15 @@ impl CloudService {
                     });
                     continue;
                 }
-            }
+            };
             if let Some(info) = local {
                 if Self::should_collect_verified_proofs() {
                     // Use ONLY the identity/USN proof captured at planning time,
                     // verifying disk has NOT diverged (even via a same-size,
                     // same-mtime replacement) during the remote stat await.
+                    // Any divergent path is EXCLUDED immediately from comparison
+                    // so it can never trigger a Download/Upload/Delete over the
+                    // concurrent local modification.
                     match (
                         work_proofs.get(key).copied(),
                         Self::capture_local_proof(Path::new(&info.path)),
@@ -1165,12 +1156,68 @@ impl CloudService {
                             self.record_local_proof(key, planned);
                         }
                         _ => {
+                            projected.remove(key);
                             self.note_pending_reconciliation();
                             self.note_retry_full_scan();
+                            result.skipped += 1;
+                            result.skipped_details.push(SkippedEntry {
+                                path: key.clone(),
+                                reason: "Local path changed after incremental planning; deferred to full scan".to_string(),
+                                is_dir: info.is_dir,
+                                needs_review: false,
+                            });
+                            continue;
                         }
                     }
                 }
+                if let Some(entry) = remote_lookup {
+                    remotes.insert(
+                        remote_key.to_string(),
+                        remote_info(&remote_key, &remote_path, &entry),
+                    );
+                }
                 locals.insert(key.clone(), info.clone());
+            } else {
+                // Destination was absent at planning time: verify it is still
+                // absent before allowing comparison or baseline retirement.
+                if Self::should_collect_verified_proofs() {
+                    let local_path = config.local_folder.join(key);
+                    let still_absent = matches!(
+                        std::fs::symlink_metadata(&local_path),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    if !still_absent {
+                        projected.remove(key);
+                        self.note_pending_reconciliation();
+                        self.note_retry_full_scan();
+                        result.skipped += 1;
+                        result.skipped_details.push(SkippedEntry {
+                            path: key.clone(),
+                            reason: "Local path appeared after incremental planning; deferred to full scan".to_string(),
+                            is_dir: false,
+                            needs_review: false,
+                        });
+                        continue;
+                    }
+                }
+                match remote_lookup {
+                    Some(entry) => {
+                        remotes.insert(
+                            remote_key.to_string(),
+                            remote_info(&remote_key, &remote_path, &entry),
+                        );
+                    }
+                    None => {
+                        // The checked projection has no other local owner.
+                        // Retire only that one exact/legacy baseline, not twins.
+                        let baseline = if index.files.contains_key(key) {
+                            key
+                        } else {
+                            &remote_key
+                        };
+                        gone_on_both.push(baseline.to_string());
+                    }
+                }
             }
         }
         Self::bound_local_scan_paths(&local_str, &mut locals, &mut remotes);

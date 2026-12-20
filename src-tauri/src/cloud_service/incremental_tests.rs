@@ -3785,41 +3785,21 @@ async fn incremental_identical_file_with_older_baseline_records_verified_proof()
     assert!(!svc.take_pending_reconciliation());
 }
 
-/// Helper that isolates the SQLite sync index under a fresh temporary
-/// `XDG_CONFIG_HOME` (on Linux) while holding `crate::test_env::lock()`, so
-/// full-sync tests that persist `sync_index.db` never race sibling env-mutating
-/// tests or pollute the user's real config directory.
+/// Serialize full-sync tests that touch the SQLite sync index against sibling
+/// tests that temporarily swap `XDG_CONFIG_HOME` under `crate::test_env::lock()`
+/// (without mutating the process environment itself, so unrelated tests running
+/// in parallel never observe a disappearing temporary config directory).
 fn run_with_isolated_sync_index<F, Fut>(f: F)
 where
-    F: FnOnce() -> Fut + std::panic::UnwindSafe,
+    F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
     let _env = crate::test_env::lock();
-    #[cfg(target_os = "linux")]
-    let (data, prev_xdg) = {
-        let data = tempfile::tempdir().unwrap();
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", data.path());
-        (data, prev_xdg)
-    };
-    let outcome = std::panic::catch_unwind(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime")
-            .block_on(f())
-    });
-    #[cfg(target_os = "linux")]
-    {
-        match prev_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        drop(data);
-    }
-    if let Err(panic) = outcome {
-        std::panic::resume_unwind(panic);
-    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(f());
 }
 
 /// Group 6 regression: a rejected remote `mkdir` on an empty local directory
@@ -4337,4 +4317,620 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     assert_eq!(std::fs::read(&dest_c).unwrap(), b"updated-remote-v2");
     assert_eq!(proof_d.size, b"updated-remote-v2".len() as u64);
     assert!(!staging_d.exists());
+}
+
+/// P1-1 regression (incremental): when a planned local file diverges during the
+/// remote stat await AND the remote has a newer version (so comparison would
+/// normally choose `SyncAction::Download`), the divergent path MUST be excluded
+/// immediately from comparison so `Download` never runs and the concurrent local
+/// modification is 100% preserved.
+#[tokio::test]
+async fn incremental_diverged_file_excluded_from_download_comparison() {
+    struct SwapBeforeNewerRemoteStat {
+        inner: MemRemote,
+        swap_target: std::path::PathBuf,
+        swapped: std::sync::atomic::AtomicBool,
+        download_calls: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl StorageProvider for SwapBeforeNewerRemoteStat {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            self.inner.provider_type()
+        }
+        fn display_name(&self) -> String {
+            "swap-before-download".to_string()
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/remote".into())
+        }
+        async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.inner.cd(path).await
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            self.inner.list(path).await
+        }
+        async fn download(
+            &mut self,
+            r: &str,
+            l: &str,
+            p: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.download(r, l, p).await
+        }
+        async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+            self.inner.download_to_bytes(r).await
+        }
+        async fn upload(
+            &mut self,
+            l: &str,
+            r: &str,
+            p: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.inner.upload(l, r, p).await
+        }
+        async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.inner.mkdir(path).await
+        }
+        async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.inner.delete(path).await
+        }
+        async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.inner.rmdir(path).await
+        }
+        async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+            self.inner.rmdir_recursive(path).await
+        }
+        async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+            self.inner.rename(from, to).await
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            if !self.swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let replacement = self.swap_target.with_file_name("report.swap");
+                std::fs::write(&replacement, b"USER-CONCURRENT-EDIT").unwrap();
+                set_mtime(&replacement, SYNCED_AT);
+                std::fs::rename(&replacement, &self.swap_target).unwrap();
+            }
+            self.inner.stat(path).await
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            self.inner.size(path).await
+        }
+        async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+            self.inner.exists(path).await
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("swap-before-download".into())
+        }
+        fn transfer_optimization_hints(&self) -> crate::providers::TransferOptimizationHints {
+            crate::providers::TransferOptimizationHints::default()
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut config = pair(root.path());
+    // Receive-only ensures comparison would choose Download for a newer remote.
+    config.sync_direction = CompareDirection::RemoteToLocal;
+    let report_path = root.path().join("report.txt");
+    std::fs::write(&report_path, b"OLD1").unwrap();
+    set_mtime(&report_path, SYNCED_AT);
+
+    let inner = MemRemote::new();
+    inner.put("/remote/report.txt", b"REMOTE-NEWER-BYTES", SYNCED_AT + 100);
+    let mut index = empty_index(&config);
+    index.files.insert(
+        "report.txt".to_string(),
+        SyncIndexEntry {
+            size: 1,
+            modified: DateTime::<Utc>::from_timestamp(SYNCED_AT - 100, 0),
+            is_dir: false,
+            uploaded_at: None,
+        },
+    );
+
+    let prepared = work(prep(&config, &index, &["report.txt"]));
+
+    let mut remote = SwapBeforeNewerRemoteStat {
+        inner,
+        swap_target: report_path.clone(),
+        swapped: std::sync::atomic::AtomicBool::new(false),
+        download_calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut svc = CloudService::new();
+    svc.force_packaged_download_guard = true;
+    svc.init(config.clone()).await;
+    let (run, _) = svc
+        .execute_incremental(&mut remote, prepared, None)
+        .await
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+
+    assert_eq!(
+        remote
+            .download_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "diverged path must be excluded BEFORE comparison and never trigger Download"
+    );
+    assert_eq!(
+        std::fs::read(&report_path).unwrap(),
+        b"USER-CONCURRENT-EDIT",
+        "concurrent local edit must remain 100% intact"
+    );
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(result.skipped >= 1);
+    assert!(svc.take_cycle_verified_entries().is_empty());
+    assert!(svc.take_pending_reconciliation());
+    assert!(svc.take_needs_retry_full_scan());
+}
+
+/// P1-1 regression (full scan): full-scan downloads carry the ORIGINAL scan
+/// destination proof (including Absent = None) all the way into installation,
+/// never re-snapshotting disk right before download. Both a concurrently
+/// created file (absent at scan) and a concurrently edited file (same size and
+/// mtime after scan) are preserved untouched.
+#[test]
+fn full_scan_download_carries_original_scan_proof_and_preserves_concurrent_changes() {
+    run_with_isolated_sync_index(|| async {
+        struct MutateBeforeDownloadRemote {
+            inner: MemRemote,
+            root: std::path::PathBuf,
+            mutated_absent: std::sync::atomic::AtomicBool,
+            mutated_existing: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl StorageProvider for MutateBeforeDownloadRemote {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn provider_type(&self) -> ProviderType {
+                self.inner.provider_type()
+            }
+            fn display_name(&self) -> String {
+                "mutate-before-dl".to_string()
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn connect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn disconnect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn pwd(&mut self) -> Result<String, ProviderError> {
+                Ok("/remote".into())
+            }
+            async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.cd(path).await
+            }
+            async fn cd_up(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+                self.inner.list(path).await
+            }
+            async fn download(
+                &mut self,
+                r: &str,
+                l: &str,
+                p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                if r.ends_with("/absent_at_scan.txt")
+                    && !self
+                        .mutated_absent
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    std::fs::write(
+                        self.root.join("absent_at_scan.txt"),
+                        b"USER-CREATED-AFTER-SCAN",
+                    )
+                    .unwrap();
+                }
+                if r.ends_with("/present_at_scan.txt")
+                    && !self
+                        .mutated_existing
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let swap = self.root.join("present_swap.tmp");
+                    std::fs::write(&swap, b"USR1").unwrap();
+                    set_mtime(&swap, SYNCED_AT);
+                    std::fs::rename(&swap, self.root.join("present_at_scan.txt")).unwrap();
+                }
+                self.inner.download(r, l, p).await
+            }
+            async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+                self.inner.download_to_bytes(r).await
+            }
+            async fn upload(
+                &mut self,
+                l: &str,
+                r: &str,
+                p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.inner.upload(l, r, p).await
+            }
+            async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.mkdir(path).await
+            }
+            async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.delete(path).await
+            }
+            async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir(path).await
+            }
+            async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir_recursive(path).await
+            }
+            async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+                self.inner.rename(from, to).await
+            }
+            async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+                self.inner.stat(path).await
+            }
+            async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+                self.inner.size(path).await
+            }
+            async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+                self.inner.exists(path).await
+            }
+            async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn server_info(&mut self) -> Result<String, ProviderError> {
+                Ok("mutate-before-dl".into())
+            }
+            fn transfer_optimization_hints(&self) -> crate::providers::TransferOptimizationHints {
+                crate::providers::TransferOptimizationHints::default()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pair(root.path());
+        config.sync_direction = CompareDirection::RemoteToLocal;
+        let present_path = root.path().join("present_at_scan.txt");
+        std::fs::write(&present_path, b"OLD1").unwrap();
+        set_mtime(&present_path, SYNCED_AT);
+
+        let inner = MemRemote::new();
+        inner.put("/remote/absent_at_scan.txt", b"REMOTE-NEW", SYNCED_AT + 50);
+        inner.put("/remote/present_at_scan.txt", b"REM1", SYNCED_AT + 50);
+        inner.put("/remote/clean_dl.txt", b"CLEAN-REMOTE", SYNCED_AT + 50);
+
+        let mut remote = MutateBeforeDownloadRemote {
+            inner,
+            root: root.path().to_path_buf(),
+            mutated_absent: std::sync::atomic::AtomicBool::new(false),
+            mutated_existing: std::sync::atomic::AtomicBool::new(false),
+        };
+        let mut svc = CloudService::new();
+        svc.force_packaged_download_guard = true;
+        svc.init(config).await;
+
+        let res = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        // Both concurrent local mutations must be preserved intact.
+        assert_eq!(
+            std::fs::read(root.path().join("absent_at_scan.txt")).unwrap(),
+            b"USER-CREATED-AFTER-SCAN"
+        );
+        assert_eq!(std::fs::read(&present_path).unwrap(), b"USR1");
+        assert_eq!(
+            std::fs::read(root.path().join("clean_dl.txt")).unwrap(),
+            b"CLEAN-REMOTE"
+        );
+        assert_eq!(res.errors.len(), 2, "{:?}", res.errors);
+        let verified = svc.take_cycle_verified_entries();
+        assert!(verified.iter().any(|e| e.relative_path == "clean_dl.txt"));
+        assert!(!verified
+            .iter()
+            .any(|e| e.relative_path == "absent_at_scan.txt"));
+        assert!(!verified
+            .iter()
+            .any(|e| e.relative_path == "present_at_scan.txt"));
+        assert!(svc.take_pending_reconciliation());
+        assert!(svc.take_needs_retry_full_scan());
+    });
+}
+
+/// P1-2 regression (fault injection):
+/// 1. Fault injected AFTER the first 64 KiB block written during staged
+///    download leaves the existing destination 100% byte-for-byte identical
+///    (same inode, zero partial overwrite, staging cleaned up).
+/// 2. Fault injected during transactional promotion (after destination was
+///    moved to recoverable backup) atomically rolls back the original intact.
+/// 3. If a concurrent user file occupies destination before rollback, rollback
+///    refuses to overwrite the user's file AND preserves the recoverable backup.
+#[test]
+fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollback() {
+    run_with_isolated_sync_index(|| async {
+        struct FailAfterFirst64KiBRemote {
+            inner: MemRemote,
+            payload: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl StorageProvider for FailAfterFirst64KiBRemote {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn provider_type(&self) -> ProviderType {
+                self.inner.provider_type()
+            }
+            fn display_name(&self) -> String {
+                "fail-after-64k".to_string()
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn connect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn disconnect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn pwd(&mut self) -> Result<String, ProviderError> {
+                Ok("/remote".into())
+            }
+            async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.cd(path).await
+            }
+            async fn cd_up(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+                self.inner.list(path).await
+            }
+            async fn download(
+                &mut self,
+                _r: &str,
+                l: &str,
+                _p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                use std::io::Write;
+                let mut f = std::fs::File::create(l).unwrap();
+                // Write the first 64 KiB block, then inject a mid-stream I/O fault.
+                f.write_all(&self.payload[..64 * 1024]).unwrap();
+                f.flush().unwrap();
+                Err(ProviderError::Other(
+                    "injected I/O failure after first 64 KiB block".to_string(),
+                ))
+            }
+            async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+                self.inner.download_to_bytes(r).await
+            }
+            async fn upload(
+                &mut self,
+                l: &str,
+                r: &str,
+                p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.inner.upload(l, r, p).await
+            }
+            async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.mkdir(path).await
+            }
+            async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.delete(path).await
+            }
+            async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir(path).await
+            }
+            async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir_recursive(path).await
+            }
+            async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+                self.inner.rename(from, to).await
+            }
+            async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+                self.inner.stat(path).await
+            }
+            async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+                self.inner.size(path).await
+            }
+            async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+                self.inner.exists(path).await
+            }
+            async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn server_info(&mut self) -> Result<String, ProviderError> {
+                Ok("fail-after-64k".into())
+            }
+            fn transfer_optimization_hints(&self) -> crate::providers::TransferOptimizationHints {
+                crate::providers::TransferOptimizationHints::default()
+            }
+        }
+
+        // Part 1: mid-stream fault after first 64 KiB block written.
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pair(root.path());
+        config.sync_direction = CompareDirection::RemoteToLocal;
+        let original_bytes = vec![b'O'; 150_000];
+        let remote_bytes = vec![b'R'; 150_000];
+        let dest = root.path().join("big.bin");
+        std::fs::write(&dest, &original_bytes).unwrap();
+        set_mtime(&dest, SYNCED_AT);
+        let original_proof = CloudService::capture_local_proof(&dest).unwrap();
+
+        let inner = MemRemote::new();
+        inner.put("/remote/big.bin", &remote_bytes, SYNCED_AT + 100);
+        let mut remote = FailAfterFirst64KiBRemote {
+            inner,
+            payload: remote_bytes,
+        };
+        let mut svc = CloudService::new();
+        svc.force_packaged_download_guard = true;
+        svc.init(config).await;
+
+        let res = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(!res.errors.is_empty(), "mid-stream fault must report error");
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            original_bytes,
+            "original file must be 100% byte-for-byte untouched after first-chunk fault"
+        );
+        assert_eq!(
+            CloudService::capture_local_proof(&dest),
+            Some(original_proof),
+            "original file identity/inode must be untouched"
+        );
+        assert!(svc.take_cycle_verified_entries().is_empty());
+        let leftovers: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".aerotmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed staged download must leave zero .aerotmp leftovers"
+        );
+
+        // Part 2 & 3 (Unix): transactional promote fault -> rollback restores
+        // original byte-for-byte with the exact same inode, or preserves BOTH
+        // a concurrently created file and the recoverable backup.
+        #[cfg(not(windows))]
+        {
+            let mtime = DateTime::<Utc>::from_timestamp(SYNCED_AT + 200, 0);
+            let staging_rb = root.path().join(".aeroftp_dl_rb.aerotmp");
+            std::fs::write(&staging_rb, b"NEW-REMOTE-DATA").unwrap();
+            let mut fail_promote = || Err("injected promote failure after backup".to_string());
+            let err_rb = CloudService::install_staged_download_guarded_unix(
+                &staging_rb,
+                &dest,
+                Some(original_proof),
+                mtime,
+                Some(&mut fail_promote),
+            )
+            .unwrap_err();
+            assert!(err_rb.contains("original file restored intact"), "{err_rb}");
+            assert_eq!(std::fs::read(&dest).unwrap(), original_bytes);
+            assert_eq!(
+                CloudService::capture_local_proof(&dest),
+                Some(original_proof)
+            );
+            assert!(!staging_rb.exists());
+
+            let staging_occ = root.path().join(".aeroftp_dl_occ.aerotmp");
+            std::fs::write(&staging_occ, b"NEW-REMOTE-DATA").unwrap();
+            let dest_clone = dest.clone();
+            let mut occupy_and_fail = move || {
+                std::fs::write(&dest_clone, b"CONCURRENT-USER-FILE").unwrap();
+                Err("injected promote failure with occupied dest".to_string())
+            };
+            let err_occ = CloudService::install_staged_download_guarded_unix(
+                &staging_occ,
+                &dest,
+                Some(original_proof),
+                mtime,
+                Some(&mut occupy_and_fail),
+            )
+            .unwrap_err();
+            assert!(err_occ.contains("original backup preserved"), "{err_occ}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"CONCURRENT-USER-FILE");
+            let backups: Vec<_> = std::fs::read_dir(root.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".aeroftp_bak_"))
+                .collect();
+            assert_eq!(backups.len(), 1, "recoverable original backup must be kept");
+            assert_eq!(
+                std::fs::read(backups[0].path()).unwrap(),
+                original_bytes,
+                "recoverable backup must hold 100% of original bytes"
+            );
+        }
+    });
+}
+
+/// P2-3 regression: a watcher event naming ONLY a directory containing newly
+/// added descendants (`Disk::walk`) MUST capture planning-time proofs for every
+/// walked descendant so execution uploads and certifies them cleanly without
+/// artificial proof divergence or full-scan retries.
+#[tokio::test]
+async fn directory_only_event_with_new_descendants_captures_walk_proofs_cleanly() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    std::fs::create_dir_all(root.path().join("album/sub")).unwrap();
+    let a = root.path().join("album/a.jpg");
+    let b = root.path().join("album/sub/b.jpg");
+    std::fs::write(&a, b"photo-a").unwrap();
+    std::fs::write(&b, b"photo-b").unwrap();
+    set_mtime(&a, SYNCED_AT);
+    set_mtime(&b, SYNCED_AT);
+
+    let index = empty_index(&config);
+    // Watcher event reports ONLY the top directory "album", NOT its children.
+    let prepared = work(prep(&config, &index, &["album"]));
+    assert!(
+        prepared.work_proofs.contains_key("album/a.jpg"),
+        "Disk::walk must populate planning proof for direct child"
+    );
+    assert!(
+        prepared.work_proofs.contains_key("album/sub/b.jpg"),
+        "Disk::walk must populate planning proof for nested descendant"
+    );
+
+    let mut remote = MemRemote::new();
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, _) = svc
+        .execute_incremental(&mut remote, prepared, None)
+        .await
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert_eq!(result.skipped, 0, "{:?}", result.skipped_details);
+    assert_eq!(
+        remote
+            .state()
+            .files
+            .get("/remote/album/a.jpg")
+            .map(|(b, _)| b.as_slice()),
+        Some(b"photo-a".as_slice())
+    );
+    assert_eq!(
+        remote
+            .state()
+            .files
+            .get("/remote/album/sub/b.jpg")
+            .map(|(b, _)| b.as_slice()),
+        Some(b"photo-b".as_slice())
+    );
+    let verified = svc.take_cycle_verified_entries();
+    assert!(verified.iter().any(|e| e.relative_path == "album/a.jpg"));
+    assert!(verified
+        .iter()
+        .any(|e| e.relative_path == "album/sub/b.jpg"));
+    assert!(
+        !svc.take_pending_reconciliation(),
+        "walked descendants with valid planning proofs must not trigger artificial Pending"
+    );
+    assert!(
+        !svc.take_needs_retry_full_scan(),
+        "walked descendants with valid planning proofs must not request artificial full scan"
+    );
 }

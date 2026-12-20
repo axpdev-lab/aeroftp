@@ -1748,3 +1748,154 @@ fn version_proof_desktop_ini_hardlink_and_badge_ordering_gates() {
         PackagedBadgeUpdateDecision::StaleEpoch
     );
 }
+
+#[test]
+fn transactional_replace_state_machine_covers_rollback_and_backup_preservation() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        run_transactional_replace, TransactionalReplaceOps, VerifiedLocalProof,
+    };
+
+    let expected = VerifiedLocalProof {
+        size: 100,
+        modified_nanos: Some(1_000),
+        volume_serial: Some(1),
+        file_index: Some(10),
+        usn: Some(50),
+    };
+    let staged = VerifiedLocalProof {
+        size: 200,
+        modified_nanos: Some(2_000),
+        volume_serial: Some(1),
+        file_index: Some(20),
+        usn: Some(60),
+    };
+
+    #[derive(Default)]
+    struct MockOps {
+        fail_stage: bool,
+        fail_backup: bool,
+        fail_promote: bool,
+        fail_rollback: bool,
+        fail_verify: bool,
+        staged_proof: Option<VerifiedLocalProof>,
+        rolled_back: bool,
+        discarded_backup: bool,
+        preserved_backup: bool,
+        cleaned_staging: bool,
+    }
+
+    impl TransactionalReplaceOps for MockOps {
+        type BackupToken = u32;
+
+        fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
+            if self.fail_stage {
+                return Err("stage failed".into());
+            }
+            Ok(self.staged_proof.unwrap())
+        }
+        fn verify_and_backup_destination(
+            &mut self,
+            _expected: &VerifiedLocalProof,
+        ) -> Result<Self::BackupToken, String> {
+            if self.fail_backup {
+                return Err("backup lock failed".into());
+            }
+            Ok(7)
+        }
+        fn promote_staging_to_destination(&mut self) -> Result<(), String> {
+            if self.fail_promote {
+                return Err("promote failed".into());
+            }
+            Ok(())
+        }
+        fn rollback_backup_to_destination(
+            &mut self,
+            _backup: &mut Self::BackupToken,
+        ) -> Result<(), String> {
+            self.rolled_back = true;
+            if self.fail_rollback {
+                return Err("dest occupied".into());
+            }
+            Ok(())
+        }
+        fn verify_installed_destination(
+            &mut self,
+            staged_proof: &VerifiedLocalProof,
+        ) -> Result<VerifiedLocalProof, String> {
+            if self.fail_verify {
+                return Err("post-install diverged".into());
+            }
+            Ok(*staged_proof)
+        }
+        fn discard_backup(&mut self, _backup: Self::BackupToken) {
+            self.discarded_backup = true;
+        }
+        fn preserve_backup(&mut self, _backup: Self::BackupToken) {
+            self.preserved_backup = true;
+        }
+        fn cleanup_staging(&mut self) {
+            self.cleaned_staging = true;
+        }
+    }
+
+    // 1. Happy path: backup discarded, staging not cleaned via failure path.
+    let mut ok_ops = MockOps {
+        staged_proof: Some(staged),
+        ..Default::default()
+    };
+    assert_eq!(
+        run_transactional_replace(&mut ok_ops, &expected),
+        Ok(staged)
+    );
+    assert!(ok_ops.discarded_backup);
+    assert!(!ok_ops.preserved_backup);
+    assert!(!ok_ops.rolled_back);
+
+    // 2. Backup/lock failure: destination untouched, staging cleaned up.
+    let mut lock_ops = MockOps {
+        staged_proof: Some(staged),
+        fail_backup: true,
+        ..Default::default()
+    };
+    assert!(run_transactional_replace(&mut lock_ops, &expected).is_err());
+    assert!(lock_ops.cleaned_staging);
+    assert!(!lock_ops.discarded_backup);
+    assert!(!lock_ops.rolled_back);
+
+    // 3. Promote failure with clean rollback: original restored, backup NOT deleted.
+    let mut rb_ops = MockOps {
+        staged_proof: Some(staged),
+        fail_promote: true,
+        ..Default::default()
+    };
+    let err = run_transactional_replace(&mut rb_ops, &expected).unwrap_err();
+    assert!(err.contains("original file restored intact"), "{err}");
+    assert!(rb_ops.rolled_back);
+    assert!(rb_ops.preserved_backup);
+    assert!(!rb_ops.discarded_backup);
+    assert!(rb_ops.cleaned_staging);
+
+    // 4. Promote failure + occupied dest on rollback: backup preserved on disk.
+    let mut occ_ops = MockOps {
+        staged_proof: Some(staged),
+        fail_promote: true,
+        fail_rollback: true,
+        ..Default::default()
+    };
+    let err = run_transactional_replace(&mut occ_ops, &expected).unwrap_err();
+    assert!(err.contains("original backup preserved"), "{err}");
+    assert!(occ_ops.rolled_back);
+    assert!(occ_ops.preserved_backup);
+    assert!(!occ_ops.discarded_backup);
+
+    // 5. Post-install verification failure: promotion already succeeded, obsolete
+    //    backup discarded and certification withheld.
+    let mut ver_ops = MockOps {
+        staged_proof: Some(staged),
+        fail_verify: true,
+        ..Default::default()
+    };
+    assert!(run_transactional_replace(&mut ver_ops, &expected).is_err());
+    assert!(ver_ops.discarded_backup);
+    assert!(!ver_ops.rolled_back);
+}

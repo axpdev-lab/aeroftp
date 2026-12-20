@@ -45,16 +45,16 @@ use windows::Win32::Storage::CloudFilters::{
     CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetEndOfFile,
-    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
+    GetFileAttributesW, GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
+    ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
+    WriteFile, BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_BEGIN,
     FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Ioctl::{
@@ -74,14 +74,15 @@ use crate::cloud_filter_packaged_policy::{
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
     provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
-    should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
-    should_revert_entry_on_restore, should_skip_tree_entry,
+    run_transactional_replace, should_disconnect_connection_for_stale_epoch,
+    should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
     startup_recovery_action_with_config_health, ConvertDisposition, PackagedBadgeUpdateDecision,
     PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
     PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition, RootBadgeOutcome,
-    StartupRecoveryAction, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    StartupRecoveryAction, TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof,
+    MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION,
+    PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE,
+    PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -575,14 +576,262 @@ pub(crate) fn stamp_mtime_and_verify_proof(
     Some((post_proof, stamped))
 }
 
-/// Install a staged download file onto `dest_path` while preserving any
-/// concurrently created or modified local file:
+/// Rename an already-open handle with `SetFileInformationByHandle(FileRenameInfo)`
+/// and `ReplaceIfExists = FALSE`, never overwriting any existing target.
+fn rename_handle_no_replace(handle: HANDLE, target: &Path) -> Result<(), String> {
+    let abs_target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("Cannot resolve target path {target:?}: {e}"))?
+            .join(target)
+    };
+    let h_target = path_hstring(&abs_target)?;
+    let wide = h_target.as_wide();
+    if wide.is_empty() {
+        return Err("Target path for handle rename is empty".to_string());
+    }
+    let name_bytes = wide
+        .len()
+        .checked_mul(core::mem::size_of::<u16>())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| "Target path length overflows FILE_RENAME_INFO".to_string())?;
+    let name_offset = core::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_bytes = name_offset
+        .checked_add((wide.len() + 1) * core::mem::size_of::<u16>())
+        .ok_or_else(|| "FILE_RENAME_INFO buffer size overflow".to_string())?;
+    let total_bytes_u32 = u32::try_from(total_bytes)
+        .map_err(|_| "FILE_RENAME_INFO buffer exceeds u32".to_string())?;
+    let qwords = total_bytes.div_ceil(core::mem::size_of::<u64>());
+    let mut buf = vec![0u64; qwords];
+    let info_ptr = buf.as_mut_ptr() as *mut FILE_RENAME_INFO;
+    // SAFETY: `buf` is 8-byte aligned (>= align_of::<FILE_RENAME_INFO>()),
+    // zero-initialized, and large enough for header + UTF-16 name + NUL.
+    unsafe {
+        (*info_ptr).Anonymous.ReplaceIfExists = BOOLEAN(0);
+        (*info_ptr).RootDirectory = HANDLE::default();
+        (*info_ptr).FileNameLength = name_bytes;
+        let dst_name = (buf.as_mut_ptr() as *mut u8).add(name_offset) as *mut u16;
+        core::ptr::copy_nonoverlapping(wide.as_ptr(), dst_name, wide.len());
+        *dst_name.add(wide.len()) = 0;
+        SetFileInformationByHandle(
+            handle,
+            FileRenameInfo,
+            buf.as_ptr() as *const core::ffi::c_void,
+            total_bytes_u32,
+        )
+        .map_err(|e| {
+            format!("SetFileInformationByHandle(FileRenameInfo) failed for {abs_target:?}: {e}")
+        })
+    }
+}
+
+fn unique_sibling_backup_path(dest_path: &Path) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    dest_path.with_file_name(format!(".aeroftp_bak_{pid}_{nanos}_{seq}.aerotmp"))
+}
+
+fn discard_backup_handle(handle: SafeHandle, backup_path: &Path) {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle.0 is valid with FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE.
+    if unsafe { GetFileInformationByHandle(handle.0, &mut info) }.is_ok()
+        && (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0) != 0
+    {
+        let cleared = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+        let basic = FILE_BASIC_INFO {
+            CreationTime: 0,
+            LastAccessTime: 0,
+            LastWriteTime: 0,
+            ChangeTime: 0,
+            FileAttributes: cleared,
+        };
+        // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                handle.0,
+                FileBasicInfo,
+                &basic as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+    }
+    let disp = FILE_DISPOSITION_INFO {
+        DeleteFile: BOOLEAN(1),
+    };
+    // SAFETY: handle.0 has DELETE access; FileDispositionInfo deletes backup on close.
+    let marked = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            &disp as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    drop(handle);
+    if marked.is_err() {
+        let _ = std::fs::remove_file(backup_path);
+    }
+}
+
+struct WindowsTransactionalReplace<'a> {
+    staging_path: &'a Path,
+    dest_path: &'a Path,
+    remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+struct WindowsBackupToken {
+    handle: SafeHandle,
+    backup_path: PathBuf,
+}
+
+impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
+    type BackupToken = WindowsBackupToken;
+
+    fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
+        if let Some(mtime) = self.remote_mtime {
+            crate::preserve_remote_mtime_dt(self.staging_path, Some(mtime));
+        }
+        let staged_proof = capture_local_proof(self.staging_path)
+            .ok_or_else(|| "Failed to capture staged download proof".to_string())?;
+        if !staged_proof.has_authoritative_windows_proof() {
+            return Err(
+                "Staged download lacks authoritative NTFS USN proof; original destination preserved"
+                    .to_string(),
+            );
+        }
+        Ok(staged_proof)
+    }
+
+    fn verify_and_backup_destination(
+        &mut self,
+        expected: &VerifiedLocalProof,
+    ) -> Result<Self::BackupToken, String> {
+        if !expected.has_authoritative_windows_proof() {
+            return Err(
+                "Original destination proof lacks authoritative NTFS USN; destination preserved"
+                    .to_string(),
+            );
+        }
+        let h_dst = path_hstring(self.dest_path)?;
+        // SAFETY: FILE_SHARE_READ ONLY (no FILE_WRITE_DATA, no FILE_SHARE_WRITE,
+        // no FILE_SHARE_DELETE) prevents concurrent writes, renames, or deletes
+        // while we verify identity/USN and move this exact handle to a recoverable
+        // sibling backup. The original file is never written to in place.
+        let raw = unsafe {
+            CreateFileW(
+                &h_dst,
+                FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0 | SYNCHRONIZE.0,
+                FILE_SHARE_READ,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| {
+            format!(
+                "Cannot lock download destination {} for transactional replace: {e}",
+                self.dest_path.display()
+            )
+        })?;
+        let handle = SafeHandle(raw);
+        let Some((current, is_dir, _)) = read_handle_proof(handle.0) else {
+            return Err(
+                "Download destination could not be verified on handle; local file preserved"
+                    .to_string(),
+            );
+        };
+        if is_dir
+            || !expected.matches_identity_and_version(&current)
+            || expected.usn.is_none()
+            || current.usn != expected.usn
+        {
+            return Err(
+                "Download destination changed concurrently during download; local edit preserved"
+                    .to_string(),
+            );
+        }
+        let backup_path = unique_sibling_backup_path(self.dest_path);
+        rename_handle_no_replace(handle.0, &backup_path).map_err(|e| {
+            format!(
+                "Cannot move verified destination to recoverable backup; original untouched: {e}"
+            )
+        })?;
+        Ok(WindowsBackupToken {
+            handle,
+            backup_path,
+        })
+    }
+
+    fn promote_staging_to_destination(&mut self) -> Result<(), String> {
+        let h_src = path_hstring(self.staging_path)?;
+        let h_dst = path_hstring(self.dest_path)?;
+        // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) strictly refuses
+        // to overwrite if any concurrent file appeared at dest_path.
+        unsafe { MoveFileExW(&h_src, &h_dst, MOVE_FILE_FLAGS(0)) }.map_err(|e| {
+            if e.code() == ERROR_FILE_EXISTS.to_hresult()
+                || e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
+            {
+                "Destination became occupied concurrently before promotion".to_string()
+            } else {
+                format!("MoveFileExW promotion failed: {e}")
+            }
+        })
+    }
+
+    fn rollback_backup_to_destination(
+        &mut self,
+        backup: &mut Self::BackupToken,
+    ) -> Result<(), String> {
+        rename_handle_no_replace(backup.handle.0, self.dest_path)
+    }
+
+    fn verify_installed_destination(
+        &mut self,
+        staged_proof: &VerifiedLocalProof,
+    ) -> Result<VerifiedLocalProof, String> {
+        let installed = capture_local_proof(self.dest_path)
+            .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+        if !installed.matches_identity_and_version(staged_proof)
+            || !installed.has_authoritative_windows_proof()
+        {
+            return Err(
+                "Download destination diverged after install; certification withheld".to_string(),
+            );
+        }
+        Ok(installed)
+    }
+
+    fn discard_backup(&mut self, backup: Self::BackupToken) {
+        discard_backup_handle(backup.handle, &backup.backup_path);
+    }
+
+    fn preserve_backup(&mut self, backup: Self::BackupToken) {
+        drop(backup.handle);
+    }
+
+    fn cleanup_staging(&mut self) {
+        let _ = std::fs::remove_file(self.staging_path);
+    }
+}
+
+/// Install a staged download file onto `dest_path` transactionally while
+/// preserving any concurrently created or modified local file and NEVER writing
+/// destructively in place onto an existing original:
 /// - When `expected_pre` is `None`, moves with `MoveFileExW(..., MOVE_FILE_FLAGS(0))`
 ///   (no `MOVEFILE_REPLACE_EXISTING`) so a concurrently created file is never overwritten.
-/// - When `expected_pre` is `Some(pre)`, opens `dest_path` with `FILE_SHARE_READ`
-///   (exclusive against concurrent writers/deletes), verifies identity, version,
-///   and non-zero USN match `pre`, writes the staged bytes + mtime through that
-///   same handle, and reads the authoritative post-write proof before closing.
+/// - When `expected_pre` is `Some(pre)`, locks `dest_path` with `FILE_SHARE_READ`
+///   only (no `FILE_WRITE_DATA`, no write/delete sharing), verifies identity,
+///   version, and non-zero USN match `pre`, moves that verified handle to a
+///   recoverable sibling backup via `FileRenameInfo` (`ReplaceIfExists = FALSE`),
+///   atomically promotes `staging_path` with `MOVE_FILE_FLAGS(0)`, rolls back the
+///   backup on any failure, and discards the backup only after promotion succeeds.
 pub(crate) fn install_staged_download_preserving_concurrent_changes(
     staging_path: &Path,
     dest_path: &Path,
@@ -601,6 +850,13 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
                 cleanup(staging_path);
                 return Err("Failed to capture staged download proof".to_string());
             };
+            if !staged_proof.has_authoritative_windows_proof() {
+                cleanup(staging_path);
+                return Err(
+                    "Staged download lacks authoritative NTFS USN proof; install aborted"
+                        .to_string(),
+                );
+            }
             let h_src = path_hstring(staging_path).inspect_err(|_| cleanup(staging_path))?;
             let h_dst = path_hstring(dest_path).inspect_err(|_| cleanup(staging_path))?;
             // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) refuses to
@@ -631,107 +887,12 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
             Ok(installed)
         }
         Some(expected) => {
-            let h_dst = path_hstring(dest_path).inspect_err(|_| cleanup(staging_path))?;
-            // SAFETY: FILE_SHARE_READ prevents concurrent edits/swaps while we
-            // verify the destination against `expected` and write the new bytes.
-            let raw = unsafe {
-                CreateFileW(
-                    &h_dst,
-                    FILE_READ_ATTRIBUTES.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
-                    FILE_SHARE_READ,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT,
-                    None,
-                )
-            }
-            .map_err(|e| {
-                cleanup(staging_path);
-                format!(
-                    "Cannot lock download destination {} for verified update: {e}",
-                    dest_path.display()
-                )
-            })?;
-            let handle = SafeHandle(raw);
-            let Some((current, is_dir, _)) = read_handle_proof(handle.0) else {
-                cleanup(staging_path);
-                return Err("Download destination could not be verified on handle".to_string());
+            let mut ops = WindowsTransactionalReplace {
+                staging_path,
+                dest_path,
+                remote_mtime,
             };
-            if is_dir
-                || !expected.matches_identity_and_version(&current)
-                || expected.usn.is_none()
-                || current.usn != expected.usn
-            {
-                cleanup(staging_path);
-                return Err(
-                    "Download destination changed concurrently during download; local edit preserved"
-                        .to_string(),
-                );
-            }
-            let mut staged_file = std::fs::File::open(staging_path).map_err(|e| {
-                cleanup(staging_path);
-                format!("Failed to open staged download: {e}")
-            })?;
-            // SAFETY: handle.0 is open with FILE_WRITE_DATA and exclusive
-            // against concurrent writers; destination was just verified.
-            unsafe {
-                SetFilePointerEx(handle.0, 0, None, FILE_BEGIN).map_err(|e| {
-                    cleanup(staging_path);
-                    format!("SetFilePointerEx failed for {dest_path:?}: {e}")
-                })?;
-            }
-            let mut copy_buf = [0u8; 64 * 1024];
-            loop {
-                let n = std::io::Read::read(&mut staged_file, &mut copy_buf).map_err(|e| {
-                    cleanup(staging_path);
-                    format!("Failed to read staged download: {e}")
-                })?;
-                if n == 0 {
-                    break;
-                }
-                if let Err(e) = write_all_on_handle(handle.0, &copy_buf[..n], dest_path) {
-                    cleanup(staging_path);
-                    return Err(e);
-                }
-            }
-            drop(staged_file);
-            // SAFETY: handle.0 is open with FILE_WRITE_DATA; sets exact new length.
-            unsafe {
-                SetEndOfFile(handle.0).map_err(|e| {
-                    cleanup(staging_path);
-                    format!("SetEndOfFile failed for {dest_path:?}: {e}")
-                })?;
-            }
-            if let Some(dt) = remote_mtime {
-                if let Some(ft) = datetime_to_filetime_i64(dt) {
-                    let basic = FILE_BASIC_INFO {
-                        CreationTime: 0,
-                        LastAccessTime: 0,
-                        LastWriteTime: ft,
-                        ChangeTime: 0,
-                        FileAttributes: 0,
-                    };
-                    // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
-                    let _ = unsafe {
-                        SetFileInformationByHandle(
-                            handle.0,
-                            FileBasicInfo,
-                            &basic as *const _ as *const core::ffi::c_void,
-                            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
-                        )
-                    };
-                }
-            }
-            let Some((post_proof, _, _)) = read_handle_proof(handle.0) else {
-                cleanup(staging_path);
-                return Err("Failed to capture post-install download proof".to_string());
-            };
-            drop(handle);
-            cleanup(staging_path);
-            if !post_proof.has_authoritative_windows_proof() {
-                return Err("Post-install download proof lacks authoritative USN".to_string());
-            }
-            Ok(post_proof)
+            run_transactional_replace(&mut ops, expected)
         }
     }
 }
