@@ -2093,6 +2093,9 @@ pub(crate) enum PrepareStage {
 thread_local! {
     /// Test seam: the next final-pass mode set on this thread fails.
     pub(crate) static FAIL_FINAL_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test seam: the next time set of a directory whose metadata stopped
+    /// or was refused fails.
+    pub(crate) static FAIL_DIR_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(all(test, unix))]
@@ -2396,8 +2399,8 @@ fn prepare_tree_dir(
         }
         // The mode as it reads back, taken only when it is this set's own
         // (`set_by_this_walk`): one someone else set in between is neither
-        // armed for the restore, so it is never undone, nor read for bits
-        // this set took away.
+        // armed for the restore, so it is never undone, nor checked for a
+        // setgid bit this set took away.
         let now = if changed {
             #[cfg(all(test, unix))]
             let read = if FAIL_WIDEN_READBACK.with(|f| f.replace(false)) {
@@ -2410,24 +2413,24 @@ fn prepare_tree_dir(
             match read {
                 Ok(md) => Some(std::os::unix::fs::PermissionsExt::mode(&md.permissions()) & 0o7777)
                     .filter(|&read| set_by_this_walk(read, wide)),
-                // The set succeeded and cannot be read back: armed with
-                // the mode it asked, so the walk's guard undoes it at the
-                // walk's end like any other widening (only if the directory
-                // still has that mode), and the entry fails rather than go
-                // on unchecked.
+                // The set succeeded and cannot be read back: undone now,
+                // with the mode it asked (only if the directory, reopened
+                // and checked, still has it), and the entry fails with no
+                // identity, so none of its children is written into a
+                // directory whose mode is not known. Now and not at the
+                // walk's end: a parent set meanwhile without its search
+                // bit would keep the walk's guard from reaching it.
                 Err(_) => {
-                    if restore != wide {
-                        widened.arm(WidenedDir {
-                            path: local.clone(),
-                            follow,
-                            identity,
-                            mode: restore,
-                            wide,
-                        });
+                    WidenedDir {
+                        path: local.clone(),
+                        follow,
+                        identity,
+                        mode: restore,
+                        wide,
                     }
+                    .restore();
                     return PreparedDir {
                         widened,
-                        identity: Some(identity),
                         ..PreparedDir::failed(EntryFailure::LocalIo)
                     };
                 }
@@ -2435,6 +2438,29 @@ fn prepare_tree_dir(
         } else {
             Some(original)
         };
+        // The setgid bit lost anyway (the prediction above wrong: more
+        // groups than the server takes, a squashed root, a namespace's
+        // unmapped group): the children would take another group, so the
+        // entry fails with no identity, none of its children is written,
+        // and the widening is undone now, as for a read-back that fails.
+        if let Some(read) = now.filter(|&read| wide & !read & 0o2000 != 0) {
+            WidenedDir {
+                path: local.clone(),
+                follow,
+                identity,
+                mode: restore,
+                wide: read,
+            }
+            .restore();
+            return PreparedDir {
+                warning: Some(format!(
+                    "{}: its children are not written: the chmod that gave its owner rwx took its setgid bit away, so they would no longer take its group",
+                    local.display()
+                )),
+                widened,
+                ..PreparedDir::failed(EntryFailure::LocalIo)
+            };
+        }
         // Armed against the mode the directory has now, this set's or, when
         // it was not changed, the one found: a directory this download made
         // and left as its mkdir made it (wider than the entry's mode, its
@@ -2447,21 +2473,6 @@ fn prepare_tree_dir(
                 mode: restore,
                 wide: now,
             });
-        }
-        // The setgid bit lost anyway (the prediction above wrong: more
-        // groups than the server takes, a squashed root, a namespace's
-        // unmapped group): the children would take another group, so the
-        // entry fails, and the record just armed undoes the widening.
-        if now.is_some_and(|read| wide & !read & 0o2000 != 0) {
-            return PreparedDir {
-                warning: Some(format!(
-                    "{}: its children are not written: the chmod that gave its owner rwx took its setgid bit away, so they would no longer take its group",
-                    local.display()
-                )),
-                widened,
-                identity: Some(identity),
-                ..PreparedDir::failed(EntryFailure::LocalIo)
-            };
         }
         #[cfg(all(test, unix))]
         prepare_hook(&local, PrepareStage::AfterWiden);
@@ -2998,10 +3009,10 @@ fn finalize_pending_dirs(
                 widened.restore(&dir.identity);
                 failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
             }
-            Ok(DirFinal::StoppedAfterAccessAcl) => {
-                #[cfg(unix)]
+            #[cfg(unix)]
+            Ok(DirFinal::StoppedAfterAccessAcl { failure }) => {
                 widened.release(&dir.identity);
-                failures.push((dir.ndx, EntryFailure::MetadataNotApplied));
+                failures.push((dir.ndx, failure));
             }
             Err((failure, _changed_to)) => {
                 #[cfg(all(test, unix))]
@@ -3070,8 +3081,11 @@ enum DirFinal {
     /// written (the default ACL, under strict preservation): the directory
     /// keeps the mode that ACL gave it, and the caller forgets its widening
     /// instead of undoing it, since a chmod now would rewrite the owner
-    /// and mask entries of the ACL just written.
-    StoppedAfterAccessAcl,
+    /// and mask entries of the ACL just written. `failure` is the row:
+    /// `MetadataNotApplied`, or `LocalIo` when the time set failed too.
+    /// Only Unix writes an access ACL.
+    #[cfg(unix)]
+    StoppedAfterAccessAcl { failure: EntryFailure },
 }
 
 /// Set one prepared directory's metadata. A failure carries the mode this
@@ -3115,13 +3129,28 @@ fn finalize_dir(
         };
         let set = apply_dir_metadata(&file, dir, warnings);
         if set.refused || set.stopped {
-            filetime::set_file_handle_times(&file, None, Some(mtime))
-                .map_err(|_| (EntryFailure::LocalIo, None))?;
-            return Ok(if set.access_acl_set {
-                DirFinal::StoppedAfterAccessAcl
-            } else {
-                DirFinal::Refused
-            });
+            #[cfg(all(test, unix))]
+            let forced = FAIL_DIR_TIME.with(|f| f.replace(false));
+            #[cfg(not(all(test, unix)))]
+            let forced = false;
+            let timed =
+                !forced && filetime::set_file_handle_times(&file, None, Some(mtime)).is_ok();
+            // After the access ACL a failed time set still forgets the
+            // widening rather than undo it: an undo would chmod the
+            // directory and rewrite that ACL.
+            if set.access_acl_set {
+                return Ok(DirFinal::StoppedAfterAccessAcl {
+                    failure: if timed {
+                        EntryFailure::MetadataNotApplied
+                    } else {
+                        EntryFailure::LocalIo
+                    },
+                });
+            }
+            if !timed {
+                return Err((EntryFailure::LocalIo, None));
+            }
+            return Ok(DirFinal::Refused);
         }
         // The peer's rwx bits; the setuid, setgid and sticky bits stay the
         // directory's own, as it has them now (a shared directory keeps its
@@ -7138,8 +7167,10 @@ mod tests {
 
         // A setgid bit the widening loses although it was predicted kept
         // (more groups than a server takes, a squashed root): the entry
-        // fails with a warning, and its widening is undone (the bit cannot
-        // be given back by this user).
+        // fails with a warning and no identity, so no child is written
+        // into it, and its widening is undone at once (the bit cannot be
+        // given back by this user). Onda's review of round 12: the
+        // identity was kept, and the walk still wrote the children.
         let d = parent.join("mispredicted");
         std::fs::create_dir(&d).unwrap();
         std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o2555)).unwrap();
@@ -7158,23 +7189,22 @@ mod tests {
             no_dir_metadata(),
         );
         PREDICTS_SETGID_KEPT.with(|c| c.set(false));
-        let prepared_mode = mode(&d);
-        let (result, warning) = (prepared.result, prepared.warning.clone());
+        CLEARS_SETGID.with(|c| c.set(false));
+        assert_eq!(prepared.result, EntryResult::Failed(EntryFailure::LocalIo));
+        assert!(prepared.identity.is_none(), "no directory for its children");
         assert!(
             prepared.pending.is_none(),
             "nothing left for the final pass"
         );
-        drop(prepared);
-        CLEARS_SETGID.with(|c| c.set(false));
-        assert_eq!(result, EntryResult::Failed(EntryFailure::LocalIo));
         assert!(
-            warning
+            prepared
+                .warning
                 .as_deref()
                 .is_some_and(|w| w.contains("took its setgid bit away")),
-            "{warning:?}"
+            "{:?}",
+            prepared.warning
         );
-        assert_eq!(prepared_mode, 0o0755, "the widening lost the bit");
-        assert_eq!(mode(&d), 0o0555, "the widening undone");
+        assert_eq!(mode(&d), 0o0555, "the widening undone before it returns");
 
         // A bit someone else changes during the walk stays as they left
         // it: a sticky bit set after the preparation is not taken away by
@@ -7237,9 +7267,8 @@ mod tests {
         );
         assert_eq!(prepared.result, EntryResult::Failed(EntryFailure::LocalIo));
         assert!(prepared.pending.is_none());
-        assert_eq!(mode(&d), 0o755, "widened before the result is dropped");
-        drop(prepared);
-        assert_eq!(mode(&d), 0o555, "and restored when it is");
+        assert!(prepared.identity.is_none(), "no directory for its children");
+        assert_eq!(mode(&d), 0o555, "undone before it returns");
     }
 
     /// CodeRabbit on #1648 (review 6429761720, architecture): in strict
@@ -7359,6 +7388,49 @@ mod tests {
             0o755,
             "the mode the access ACL gave, not undone"
         );
+
+        // The same with the time set failing too (Onda's review of round
+        // 12): the row is `LocalIo`, and the widening is still forgotten,
+        // not undone through the error path.
+        let dir = root.path().join("d3");
+        std::fs::create_dir(&dir).unwrap();
+        PosixACL::new(0o750).write_default_acl(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let own_default = acls(&dir).1;
+        let seen = std::fs::symlink_metadata(&dir).unwrap();
+        let prepared = prepare_tree_dir(
+            dir.clone(),
+            false,
+            true,
+            seen,
+            3,
+            0o040755,
+            1_000_000,
+            None,
+            DirMetadata {
+                access_acl: Some(RsyncAcl::empty()),
+                default_acl: Some(RsyncAcl::empty()),
+                xattrs: None,
+                fail_on_metadata_loss: true,
+            },
+        );
+        assert_eq!(prepared.result, EntryResult::Committed);
+        crate::aerorsync::acl_fs::set_forced_default_enotsup(true);
+        FAIL_DIR_TIME.with(|f| f.set(true));
+        let (failures, lost, _) = finalize_pending_dirs(
+            prepared.pending.into_iter().collect(),
+            prepared.widened,
+            &|| false,
+        );
+        crate::aerorsync::acl_fs::set_forced_default_enotsup(false);
+        assert!(
+            !FAIL_DIR_TIME.with(|f| f.replace(false)),
+            "the seam was reached"
+        );
+        assert_eq!(failures, vec![(3, EntryFailure::LocalIo)]);
+        assert!(lost.is_empty(), "{lost:?}");
+        assert_eq!(acls(&dir).1, own_default, "its own default ACL");
+        assert_eq!(mode(&dir), 0o755, "not undone through the error path");
     }
 
     /// CodeRabbit on #1648 (review 6427317053, inline 4990678997): a child

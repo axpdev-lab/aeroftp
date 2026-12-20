@@ -6600,6 +6600,132 @@ AERORSYNC_CASEFOLD_DIR="$1/cf" exec timeout -k 5 120 "$2" --exact "$3" --nocaptu
             }
         }
 
+        /// Onda's review of round 12 (A3): a widening that loses the setgid
+        /// bit although it was predicted kept failed its entry but kept its
+        /// identity, so the walk still requested and wrote the children,
+        /// which took another group. Driven through the session: the child
+        /// is never requested nor written, and the directory is back to its
+        /// own mode (without the bit, which this user cannot give back).
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_directory_that_lost_its_setgid_gets_no_children() {
+            use crate::aerorsync::tree_driver::{
+                on_prepare, PrepareStage, CLEARS_SETGID, PREDICTS_SETGID_KEPT,
+            };
+            use std::os::unix::fs::PermissionsExt;
+            let mode =
+                |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+            let content = b"would take another group".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let d = dest.path().join("d");
+            std::fs::create_dir(&d).unwrap();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o2555)).unwrap();
+            if mode(&d) != 0o2555 {
+                eprintln!("SKIP: {} does not keep a setgid bit", dest.path().display());
+                return;
+            }
+            on_prepare(&d, |stage| {
+                if stage == PrepareStage::BeforeOpen {
+                    CLEARS_SETGID.with(|c| c.set(true));
+                    PREDICTS_SETGID_KEPT.with(|c| c.set(true));
+                }
+            });
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                dir_entry("d"),
+                file_entry("d/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            let d = s.dest.path().join("d");
+            assert_eq!(row(&outcome, 0), EntryResult::Failed(EntryFailure::LocalIo));
+            assert_eq!(row(&outcome, 1), EntryResult::Failed(EntryFailure::LocalIo));
+            assert!(requests_for(&s.outbound, 1).is_empty(), "never requested");
+            assert!(names_in(&d).is_empty(), "nothing written into it");
+            assert_eq!(mode(&d), 0o0555, "its widening undone");
+            assert!(
+                outcome
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("took its setgid bit away")),
+                "{:?}",
+                outcome.warnings
+            );
+        }
+
+        /// Onda's review of round 12 (A4): a widening that could not be read
+        /// back kept its identity and left its undo to the walk's guard, so
+        /// its children were still written, and a parent finalized at 0600
+        /// kept the guard from reaching it at the end. Driven through the
+        /// session: the child is never requested, and the directory has its
+        /// own mode back although its parent ends without a search bit.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_widening_that_cannot_be_read_back_gets_no_children() {
+            use crate::aerorsync::tree_driver::{on_prepare, PrepareStage, FAIL_WIDEN_READBACK};
+            use std::os::unix::fs::PermissionsExt;
+            let set = |p: &std::path::Path, m: u32| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            let content = b"under an unread widening".to_vec();
+            let dest = tempfile::tempdir().unwrap();
+            let p = dest.path().join("p");
+            let c = p.join("c");
+            std::fs::create_dir_all(&c).unwrap();
+            set(&p, 0o600);
+            let refused = std::fs::read_dir(&c).is_err();
+            set(&p, 0o755);
+            if !refused {
+                eprintln!(
+                    "SKIP: a parent without its search bit does not stop the open here (root)"
+                );
+                return;
+            }
+            set(&c, 0o555);
+            on_prepare(&c, |stage| {
+                if stage == PrepareStage::BeforeOpen {
+                    FAIL_WIDEN_READBACK.with(|f| f.set(true));
+                }
+            });
+            let mut parent = dir_entry("p");
+            parent.mode = 0o040600;
+            let mut ns = NdxState::default();
+            let mut events = vec![ReplayEvent::List(noinc_list_bytes(&[
+                parent,
+                dir_entry("p/c"),
+                file_entry("p/c/a.bin", &content),
+            ]))];
+            events.push(ReplayEvent::ItemAnswer(
+                0,
+                echo(0, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.push(ReplayEvent::ItemAnswer(
+                1,
+                echo(1, DIR_ITEM_IFLAGS, &mut ns),
+            ));
+            events.extend(closing_events(content.len() as i64, false, &mut ns));
+            let s = run_session_in(false, events, 3, dest).await;
+            let outcome = s.outcome.expect("the session completes");
+            let (p, c) = (s.dest.path().join("p"), s.dest.path().join("p/c"));
+            assert_eq!(row(&outcome, 1), EntryResult::Failed(EntryFailure::LocalIo));
+            assert_eq!(row(&outcome, 2), EntryResult::Failed(EntryFailure::LocalIo));
+            assert!(requests_for(&s.outbound, 2).is_empty(), "never requested");
+            let parent_mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o7777;
+            set(&p, 0o755);
+            assert_eq!(parent_mode, 0o600, "the parent's final mode");
+            assert_eq!(
+                std::fs::metadata(&c).unwrap().permissions().mode() & 0o7777,
+                0o555,
+                "its widening undone before the parent was set"
+            );
+            assert!(names_in(&c).is_empty(), "nothing written into it");
+        }
+
         /// Onda's review of round 11 (I1/A3): the parent check covered
         /// files and symlinks, but a child directory was still made by
         /// path, so a parent replaced after its preparation received the
