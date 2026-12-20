@@ -264,10 +264,13 @@ struct BatchChanges {
 /// exists, and from any event under it (a name with children is a folder).
 /// It is forgotten at its removal, and at any sign that the name no longer
 /// is that folder: the folder renamed away, something renamed onto the name,
-/// a file event at it, or the disk showing something else there. A rescan,
-/// or more stages than
-/// [`KNOWN_STAGES_CAP`] (removals the watcher missed), forgets them all:
-/// an untyped removal then asks for a rescan again, as with none known.
+/// a file event at it, or the disk showing something else there; and so is
+/// every stage under a name forgotten that way (a parent renamed away or
+/// replaced). Events lost (a rescan, before and after its batch, since that
+/// batch's own events do not cover what was lost, or a watcher error that
+/// loses events), or more stages than [`KNOWN_STAGES_CAP`] (removals the
+/// watcher missed), forget them all: an untyped removal then asks for a
+/// rescan again, as with none known.
 #[derive(Debug, Default)]
 struct KnownStages(HashSet<PathBuf>);
 
@@ -286,8 +289,20 @@ impl KnownStages {
         self.0.contains(path)
     }
 
+    /// Forgets `path` and every stage under it.
     fn forget(&mut self, path: &Path) {
-        self.0.remove(path);
+        self.0.retain(|known| !known.starts_with(path));
+    }
+
+    /// Forgets every stage under `path`, not `path` itself.
+    fn forget_under(&mut self, path: &Path) {
+        self.0
+            .retain(|known| known == path || !known.starts_with(path));
+    }
+
+    /// Forgets every stage: events were lost.
+    fn forget_all(&mut self) {
+        self.0.clear();
     }
 }
 
@@ -304,8 +319,9 @@ fn collect_changes<'a>(
     let mut seen = HashSet::new();
     let mut changes = BatchChanges::default();
     let events: Vec<&notify::Event> = events.into_iter().collect();
-    if events.iter().any(|event| event.need_rescan()) {
-        known.0.clear();
+    let lost = events.iter().any(|event| event.need_rescan());
+    if lost {
+        known.forget_all();
     }
     let is_reserved = |path: &Path| {
         path.file_name()
@@ -349,6 +365,14 @@ fn collect_changes<'a>(
             if renamed_onto || file_event {
                 known.forget(path);
             }
+            // A rename whose side the backend does not say (kqueue, FSEvents):
+            // what was under the name may be elsewhere now, or replaced.
+            if matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            ) {
+                known.forget_under(path);
+            }
             if matches!(
                 event.kind,
                 EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
@@ -361,6 +385,12 @@ fn collect_changes<'a>(
             // next ones at the name are not.
             if renamed_away {
                 known.forget(path);
+            }
+            // A folder that left the watched tree (on Windows a move out of
+            // it, or to the Recycle Bin, is its removal alone): no event will
+            // come for what was under it.
+            if matches!(event.kind, EventKind::Remove(_)) && stage != StageEvent::Stage {
+                known.forget_under(path);
             }
             match stage {
                 StageEvent::Stage => {
@@ -382,6 +412,11 @@ fn collect_changes<'a>(
                 changes.paths.push(path.clone());
             }
         }
+    }
+    // What this batch's events taught holds only for what they show: the
+    // events the rescan reports lost may have changed any stage since.
+    if lost {
+        known.forget_all();
     }
 
     changes
@@ -670,6 +705,7 @@ impl FileWatcher {
                             error!("Watcher error: {:?}", e);
                             if error_loses_events(&e) {
                                 lost_events.store(true, Ordering::SeqCst);
+                                known_stages.forget_all();
                             }
                         }
                     }
@@ -732,6 +768,7 @@ impl FileWatcher {
                     error!("Poll watcher error: {:?}", e);
                     if error_loses_events(&e) {
                         lost_events.store(true, Ordering::SeqCst);
+                        known_stages.forget_all();
                     }
                 }
             },
@@ -1119,6 +1156,73 @@ mod tests {
             &mut known,
         );
         assert!(after_rescan.overflow, "a rescan forgets the stages");
+    }
+
+    /// CodeRabbit review 6432505740 on #1666 (additional comments): the
+    /// stages were forgotten before a batch with a rescan, and that batch's
+    /// own folder events taught them again, though the events the rescan
+    /// reports lost may have replaced the folder since. And a stage under a
+    /// parent renamed away stayed known, its own name never forgotten. A
+    /// later untyped removal at either was dropped as the stage's. Both now
+    /// ask for a rescan.
+    #[test]
+    fn stages_are_forgotten_at_a_loss_and_under_a_parent_that_moves() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join(".aeroftp-fallback-dl-Ab12");
+        let stage_str = stage.to_str().unwrap();
+        let removal = event(EventKind::Remove(RemoveKind::Any), &[stage_str]);
+
+        let mut known = KnownStages::default();
+        let rescan = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let created = event(EventKind::Create(CreateKind::Folder), &[stage_str]);
+        collect_changes([&created, &rescan], &mut known);
+        assert!(!known.contains(&stage), "a stage learned in a rescan batch");
+        assert!(collect_changes(std::iter::once(&removal), &mut known).overflow);
+
+        let parent = root.path().join("album");
+        let nested = parent.join(".aeroftp-fallback-dl-Cd34");
+        let nested_str = nested.to_str().unwrap();
+        let mut known = KnownStages::default();
+        collect_changes(
+            std::iter::once(&event(EventKind::Create(CreateKind::Folder), &[nested_str])),
+            &mut known,
+        );
+        assert!(known.contains(&nested), "the control: learned");
+        collect_changes(
+            std::iter::once(&event(
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                &[parent.to_str().unwrap()],
+            )),
+            &mut known,
+        );
+        assert!(!known.contains(&nested), "forgotten with its parent");
+        let leaf_removal = event(EventKind::Remove(RemoveKind::Any), &[nested_str]);
+        assert!(collect_changes(std::iter::once(&leaf_removal), &mut known).overflow);
+
+        // A rename the backend does not side (kqueue, FSEvents), and the
+        // parent's own removal (Windows, a folder moved out of the tree).
+        for parent_left in [
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Remove(RemoveKind::Any),
+        ] {
+            let mut known = KnownStages::default();
+            collect_changes(
+                std::iter::once(&event(EventKind::Create(CreateKind::Folder), &[nested_str])),
+                &mut known,
+            );
+            collect_changes(
+                std::iter::once(&event(parent_left, &[parent.to_str().unwrap()])),
+                &mut known,
+            );
+            assert!(
+                !known.contains(&nested),
+                "{parent_left:?}: forgotten under its parent"
+            );
+            assert!(
+                collect_changes(std::iter::once(&leaf_removal), &mut known).overflow,
+                "{parent_left:?}"
+            );
+        }
     }
 
     /// Review of #1666: a known stage renamed away, then a regular file

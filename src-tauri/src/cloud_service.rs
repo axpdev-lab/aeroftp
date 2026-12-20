@@ -3461,20 +3461,36 @@ impl CloudService {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        // What `bound_scan_paths` leaves out, for these paths: what the
-        // remote scan did not see, a local link, stage or unreadable folder
-        // above one, or the path itself a link. The scans' own bound probes
-        // only the paths the remote lists.
-        let bound = crate::sync_core::ScanBound::for_sync(
+        // What `bound_scan_paths` leaves out, for these paths: a local link,
+        // stage or unreadable folder above one, or the path itself a link,
+        // asked of the disk in the local spelling; and what the remote scan
+        // did not see, asked in the spelling the remote has the path in (a
+        // key `cafe\u{301}/...` recorded as `café/...` there sits under a
+        // remote boundary named `café/...`). The scans' own bound probes only
+        // the paths the remote lists.
+        let local_bound = crate::sync_core::ScanBound::for_sync(
             local_root,
             std::iter::empty(),
             candidates.iter().copied(),
+            &crate::sync_core::ScanBoundaries::default(),
+            crate::sync_core::ScanBoundaries::default(),
+        );
+        let remote_bound = crate::sync_core::ScanBound::for_sync(
+            local_root,
+            std::iter::empty(),
+            std::iter::empty(),
             &crate::sync_core::ScanBoundaries::default(),
             remote_boundaries.clone(),
         );
         Ok(candidates
             .into_iter()
-            .filter(|key| !bound.covers(key))
+            .filter(|key| {
+                let remote = index
+                    .remote_spellings
+                    .get(*key)
+                    .map_or(*key, String::as_str);
+                !local_bound.covers(key) && !remote_bound.covers(remote)
+            })
             .map(str::to_string)
             .collect())
     }
@@ -6139,6 +6155,64 @@ pub(crate) mod baseline_tests {
         )
         .unwrap()
         .is_empty());
+    }
+
+    /// CodeRabbit review 6432505740 on #1666: a baseline key spelled one way
+    /// here (`cafe\u{301}`, decomposed) and recorded the other way on the
+    /// remote (`café`) sits under a remote stage folder named in the remote
+    /// spelling. The cleanup asked the remote boundaries in the local
+    /// spelling, missed it, and a clean save dropped the entry. It now asks
+    /// them in the remote spelling the baseline recorded; without that
+    /// record the key is read in its own spelling, and is forgotten.
+    #[test]
+    fn a_remote_stage_bounds_a_baseline_key_spelled_differently_on_the_remote() {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            local_folder: root.path().into(),
+            ..Default::default()
+        };
+        let key = "cafe\u{301}/.aeroftp-fallback-dl-x/photo.jpg";
+        let mut boundaries = crate::sync_core::ScanBoundaries::default();
+        boundaries.unseen(
+            "caf\u{e9}/.aeroftp-fallback-dl-x",
+            "download_stage",
+            Some(true),
+        );
+        for recorded in [true, false] {
+            let mut index = SyncIndex::new(root.path().display().to_string(), "/remote".into());
+            index.files.insert(
+                key.into(),
+                SyncIndexEntry {
+                    size: 5,
+                    modified: None,
+                    is_dir: false,
+                    uploaded_at: None,
+                },
+            );
+            if recorded {
+                index.remote_spellings.insert(
+                    key.into(),
+                    "caf\u{e9}/.aeroftp-fallback-dl-x/photo.jpg".into(),
+                );
+            }
+            let gone = CloudService::gone_on_both(
+                &config,
+                &root.path().display().to_string(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(&index),
+                &boundaries,
+            )
+            .unwrap();
+            if recorded {
+                assert!(
+                    gone.is_empty(),
+                    "the remote stage keeps the entry: {gone:?}"
+                );
+            } else {
+                assert_eq!(gone, vec![key.to_string()], "the control");
+            }
+        }
     }
 
     #[test]

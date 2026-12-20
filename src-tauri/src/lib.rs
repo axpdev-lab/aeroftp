@@ -10335,16 +10335,9 @@ impl SourceTaker {
             return None;
         }
         if self.area.is_none() {
-            let mut builder = tempfile::Builder::new();
-            builder.prefix(MovePreparation::DIR_PREFIX);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                builder.permissions(std::fs::Permissions::from_mode(0o700));
-            }
-            match builder.tempdir_in(&self.parent) {
-                // Kept from the start: removed only once empty (`Drop`).
-                Ok(area) => self.area = Some(area.keep()),
+            match private_folder_beside(&self.parent) {
+                // Removed only once empty (`Drop`).
+                Ok(area) => self.area = Some(area),
                 Err(_) => {
                     self.unavailable = true;
                     return None;
@@ -10455,8 +10448,11 @@ mod move_hook {
     }
 
     #[cfg(unix)]
+    /// Ends the step failures and drops the hooks not reached, so nothing
+    /// set by one test is left on its thread for the next.
     pub(super) fn allow_all() {
         DENIED.with(|denied| denied.borrow_mut().clear());
+        HOOKS.with(|hooks| hooks.borrow_mut().clear());
     }
 }
 
@@ -10517,19 +10513,17 @@ async fn rename_local_file_admitted(
     }
 
     // The check above leaves a window: without overwrite the rename itself
-    // refuses an entry that appeared at `to` since. A volume with no such
-    // rename keeps the check alone, as before.
+    // refuses an entry that appeared at `to` since ([`move_no_replace`]). A
+    // volume with no such rename and no hard links keeps the check alone, as
+    // before.
     let renamed = if overwrite == Some(false) {
         match move_no_replace(std::path::Path::new(&from), std::path::Path::new(&to)) {
+            // Terminal, before the kinds and texts below: what is at `from`
+            // now is not the source.
+            Err(e) if is_source_set_aside(&e) => return Err(format!("Failed to rename: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 return Err(format!("{DEST_EXISTS_MARKER}: {to}"));
             }
-            Err(e) if is_move_source_kept(&e) => {
-                return Err(format!(
-                    "Failed to rename: {to} was made, but {from} could not be removed and is kept"
-                ));
-            }
-            Err(e) if is_no_replace_unavailable(&e) => tokio::fs::rename(&from, &to).await,
             other => other,
         }
     } else {
@@ -11392,49 +11386,40 @@ pub(crate) fn rename_no_replace(
     temp: &std::path::Path,
     to: &std::path::Path,
 ) -> std::io::Result<()> {
-    rename_no_replace_keeping(temp, to, false)
-}
-
-/// [`rename_no_replace`] for a move the user asked for: where it takes the
-/// hard link, a source whose name cannot then be removed is an error
-/// ([`is_move_source_kept`]), with the file at both names, never a move
-/// reported done. For a copy's temporary that is only a leftover name.
-#[cfg(not(windows))]
-pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    rename_no_replace_keeping(from, to, true)
-}
-
-#[cfg(windows)]
-pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
-    rename_no_replace(from, to)
-}
-
-/// What [`move_no_replace`] returns when the file reached `to` but its
-/// source name stayed.
-#[derive(Debug)]
-#[cfg_attr(windows, allow(dead_code))]
-struct MoveSourceKept;
-
-impl std::fmt::Display for MoveSourceKept {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the file reached its new name, but its old name could not be removed")
+    if let Some(renamed) = native_rename_no_replace(temp, to) {
+        return renamed;
+    }
+    let linked = if no_hard_links() {
+        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+    } else {
+        std::fs::hard_link(temp, to)
+    };
+    match linked {
+        Ok(()) => {
+            if std::fs::remove_file(temp).is_err() {
+                warn!("Copy published, but its temporary name could not be removed");
+            }
+            Ok(())
+        }
+        Err(e) if is_no_hard_link_error(&e) => {
+            #[cfg(test)]
+            if let Some(meanwhile) = WHERE_NEITHER_STEP_EXISTS.with(|hook| hook.borrow_mut().take())
+            {
+                meanwhile();
+            }
+            Err(no_replace_unavailable())
+        }
+        Err(e) => Err(e),
     }
 }
 
-impl std::error::Error for MoveSourceKept {}
-
-pub(crate) fn is_move_source_kept(error: &std::io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<MoveSourceKept>())
-}
-
+/// The rename that refuses an existing name, where the volume has it:
+/// `None` where it does not, and the caller takes the hard link.
 #[cfg(not(windows))]
-fn rename_no_replace_keeping(
-    temp: &std::path::Path,
+fn native_rename_no_replace(
+    from: &std::path::Path,
     to: &std::path::Path,
-    source_kept_is_an_error: bool,
-) -> std::io::Result<()> {
+) -> Option<std::io::Result<()>> {
     #[cfg(test)]
     let unsupported = NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get);
     #[cfg(not(test))]
@@ -11445,9 +11430,10 @@ fn rename_no_replace_keeping(
     let native = !unsupported;
     #[cfg(target_os = "linux")]
     if native {
-        use std::os::unix::ffi::OsStrExt;
-        let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
-        let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        let (source, target) = match c_paths(from, to) {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        };
         // SAFETY: both NUL-terminated paths live for the syscall.
         let result = unsafe {
             libc::renameat2(
@@ -11459,71 +11445,258 @@ fn rename_no_replace_keeping(
             )
         };
         if result == 0 {
-            return Ok(());
+            return Some(Ok(()));
         }
         let error = std::io::Error::last_os_error();
         if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(error);
+            return Some(Err(error));
         }
     }
     #[cfg(target_os = "macos")]
     if native {
-        use std::os::unix::ffi::OsStrExt;
-        let source = std::ffi::CString::new(temp.as_os_str().as_bytes())?;
-        let target = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+        let (source, target) = match c_paths(from, to) {
+            Ok(paths) => paths,
+            Err(e) => return Some(Err(e)),
+        };
         // SAFETY: both NUL-terminated paths live for the call.
         let result =
             unsafe { libc::renamex_np(source.as_ptr(), target.as_ptr(), libc::RENAME_EXCL) };
         if result == 0 {
-            return Ok(());
+            return Some(Ok(()));
         }
         let error = std::io::Error::last_os_error();
         if !matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP)) {
-            return Err(error);
+            return Some(Err(error));
         }
     }
-    let linked = if unsupported {
-        Err(std::io::Error::from_raw_os_error(libc::EPERM))
-    } else {
-        std::fs::hard_link(temp, to)
+    None
+}
+
+/// `from` and `to` as C strings, for the rename calls.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn c_paths(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<(std::ffi::CString, std::ffi::CString)> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok((
+        std::ffi::CString::new(from.as_os_str().as_bytes())?,
+        std::ffi::CString::new(to.as_os_str().as_bytes())?,
+    ))
+}
+
+/// Whether the volume under a test has no hard links.
+#[cfg(all(test, not(windows)))]
+fn no_hard_links() -> bool {
+    NEITHER_NO_REPLACE_NOR_LINK.with(std::cell::Cell::get)
+}
+
+#[cfg(all(not(test), not(windows)))]
+const fn no_hard_links() -> bool {
+    false
+}
+
+/// The rename without overwrite of a move the user asked for, `from` to
+/// `to` on one volume. Where the volume has the rename that refuses an
+/// existing name, that rename. Where it has only hard links, the link to
+/// `to` refuses an existing name the same way, but leaves the old name to
+/// remove, and by then another entry may stand at `from` (a download
+/// published there): removing that name would delete it. So `from` is first
+/// renamed, as whatever is there at that instant, into a private folder
+/// beside it, where nothing else can name it, linked to `to` from there and
+/// removed there. If `to` refuses it (taken, another volume), it goes back
+/// to `from` without replacing, and the caller reads the refusal as before;
+/// if it cannot go back, it stays in the folder, which is kept and named in
+/// an error of its own type ([`SourceSetAside`]) that ends the move. Where no hard link can be made (a folder, a
+/// volume with neither step) that is known before anything moves, with a
+/// probe link beside the source, and the caller's check alone stays, as
+/// before: the plain rename, with no private folder and no extra rename
+/// (which a folder without write permission, or a FUSE mount without
+/// renames across folders, would refuse). Declared limit: a process killed
+/// between the set-aside and the link leaves the file in the private
+/// folder, which the scans skip, until it is moved back by hand.
+#[cfg(not(windows))]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if let Some(renamed) = native_rename_no_replace(from, to) {
+        return renamed;
+    }
+    let parent = match from.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => std::path::Path::new("."),
     };
+    if !hard_link_possible(from, parent)? {
+        return std::fs::rename(from, to);
+    }
+    let folder = private_folder_beside(parent)?;
+    let aside = folder.join("1");
+    if let Err(e) = std::fs::rename(from, &aside) {
+        let _ = std::fs::remove_dir(&folder);
+        return Err(e);
+    }
+    #[cfg(test)]
+    move_hook::at("after the set-aside", from);
+    #[cfg(test)]
+    let linked = if move_hook::denied("the link") {
+        Err(std::io::Error::from_raw_os_error(libc::EXDEV))
+    } else {
+        std::fs::hard_link(&aside, to)
+    };
+    #[cfg(not(test))]
+    let linked = std::fs::hard_link(&aside, to);
     match linked {
         Ok(()) => {
             #[cfg(test)]
-            let unlinked = if UNLINK_AFTER_LINK_FAILS.with(std::cell::Cell::get) {
+            move_hook::at("after the link", from);
+            #[cfg(test)]
+            let unlinked = if move_hook::denied("the unlink") {
                 Err(std::io::Error::from_raw_os_error(libc::EACCES))
             } else {
-                std::fs::remove_file(temp)
+                std::fs::remove_file(&aside)
             };
             #[cfg(not(test))]
-            let unlinked = std::fs::remove_file(temp);
-            if unlinked.is_err() {
-                if source_kept_is_an_error {
-                    return Err(std::io::Error::other(MoveSourceKept));
+            let unlinked = std::fs::remove_file(&aside);
+            match unlinked {
+                Ok(()) => {
+                    let _ = std::fs::remove_dir(&folder);
                 }
-                warn!("Copy published, but its temporary name could not be removed");
+                Err(e) => warn!(
+                    "Moved to {}, but a second name of the file is left at {}: {}",
+                    to.display(),
+                    aside.display(),
+                    e
+                ),
             }
             Ok(())
         }
-        // link(2): EPERM where the filesystem has no hard links (FAT, exFAT),
-        // ENOTSUP / EOPNOTSUPP / ENOSYS from macOS volumes, SMB and FUSE.
-        Err(e)
-            if e.raw_os_error().is_some_and(|code| {
-                code == libc::EPERM
-                    || code == libc::ENOTSUP
-                    || code == libc::EOPNOTSUPP
-                    || code == libc::ENOSYS
-            }) =>
-        {
-            #[cfg(test)]
-            if let Some(meanwhile) = WHERE_NEITHER_STEP_EXISTS.with(|hook| hook.borrow_mut().take())
-            {
-                meanwhile();
+        // Refused at `to` (taken, another volume, anything else): the source
+        // goes back only with the rename that refuses an existing name, never
+        // with one that replaces; one that cannot go back is kept, and the
+        // error says so in its type, read before anything else the caller
+        // does with the error (a cross-device copy would take whatever is
+        // at `from` now).
+        Err(refused) => match rename_no_replace(&aside, from) {
+            Ok(()) => {
+                let _ = std::fs::remove_dir(&folder);
+                Err(refused)
             }
-            Err(no_replace_unavailable())
-        }
-        Err(e) => Err(e),
+            Err(_) => Err(std::io::Error::other(SourceSetAside {
+                refused,
+                kept: aside,
+            })),
+        },
     }
+}
+
+/// What [`move_no_replace`] returns when the source it set aside could not
+/// go back to its name: the move is over, and the source is at `kept`.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+struct SourceSetAside {
+    refused: std::io::Error,
+    kept: PathBuf,
+}
+
+impl std::fmt::Display for SourceSetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; the source was set aside and could not go back to its name: it is kept at {}",
+            self.refused,
+            self.kept.display()
+        )
+    }
+}
+
+impl std::error::Error for SourceSetAside {}
+
+fn is_source_set_aside(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<SourceSetAside>())
+}
+
+#[cfg(windows)]
+pub(crate) fn move_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    rename_no_replace(from, to)
+}
+
+/// Whether `from` can take a hard link on its volume, asked with a link at
+/// a new name beside it, removed at once: `false` for a folder and where the
+/// volume has none, an error for anything else the link meets. Only on a
+/// volume without the native no-replace rename. The probe is a file of the
+/// private prefix, so a watched folder sees it come and go (one change, or a
+/// rescan where the backend does not type its removal); a probe that cannot
+/// be removed is warned, a second name of the file left beside it.
+#[cfg(not(windows))]
+fn hard_link_possible(from: &std::path::Path, parent: &std::path::Path) -> std::io::Result<bool> {
+    if std::fs::symlink_metadata(from)?.is_dir() {
+        return Ok(false);
+    }
+    static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let probe = parent.join(format!(
+            "{}probe-{}-{}",
+            MovePreparation::DIR_PREFIX,
+            std::process::id(),
+            PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let linked = if no_hard_links() {
+            Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        } else {
+            std::fs::hard_link(from, &probe)
+        };
+        match linked {
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_file(&probe) {
+                    warn!(
+                        "A second name of {} is left at {}: {}",
+                        from.display(),
+                        probe.display(),
+                        e
+                    );
+                }
+                return Ok(true);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) if is_no_hard_link_error(&e) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// link(2): EPERM where the filesystem has no hard links (FAT, exFAT),
+/// ENOTSUP / EOPNOTSUPP / ENOSYS from macOS volumes, SMB and FUSE.
+#[cfg(not(windows))]
+fn is_no_hard_link_error(e: &std::io::Error) -> bool {
+    e.raw_os_error().is_some_and(|code| {
+        code == libc::EPERM
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+    })
+}
+
+/// A new private folder in `parent` for what a move sets aside there: 0700
+/// from its creation and, on macOS, without the ACL entries it inherits,
+/// which are evaluated before the mode (removed while it is empty, and the
+/// folder refused when they cannot be), so an entry set aside is never
+/// reachable by an account its own folder kept out. It is not removed on
+/// drop: its user removes it with `remove_dir`, once it is empty.
+fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(MovePreparation::DIR_PREFIX);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let folder = builder.tempdir_in(parent)?.keep();
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::fs::File::open(&folder).and_then(|open| crate::macos_acl::clear(&open)) {
+        let _ = std::fs::remove_dir(&folder);
+        return Err(e);
+    }
+    Ok(folder)
 }
 
 /// What a copy that must not overwrite meets on a volume with neither atomic
@@ -11562,8 +11735,6 @@ thread_local! {
     /// The filesystem under the test has hard links but no native no-replace
     /// rename.
     static ONLY_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The removal of the old name after the hard link fails.
-    static UNLINK_AFTER_LINK_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Run once where a publication finds neither atomic step, the moment
     /// another writer can reach the name.
     static WHERE_NEITHER_STEP_EXISTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -13867,6 +14038,43 @@ mod local_link_tests {
         }
     }
 
+    /// CodeRabbit review 6432505740 on #1666 (architecture finding): the
+    /// folder a move sets source entries aside in was made with mode 0700
+    /// but kept the ACL entries its parent grants for inheritance, which
+    /// macOS evaluates before the mode, so an entry set aside could be
+    /// reached by an account its own folder kept out. It now holds none.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_holding_folder_inherits_no_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let granted = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody allow read,list,file_inherit,directory_inherit",
+            ])
+            .arg(dir.path())
+            .output()
+            .expect("chmod runs");
+        assert!(
+            granted.status.success(),
+            "chmod +a refused: {}",
+            String::from_utf8_lossy(&granted.stderr)
+        );
+        let source = dir.path().join("source.txt");
+        std::fs::write(&source, b"private").unwrap();
+        let mut taker = super::SourceTaker::beside(&source);
+        let aside = taker.aside().expect("a holding folder");
+        let folder = aside.parent().unwrap();
+        assert!(
+            crate::macos_acl::read(&std::fs::File::open(folder).unwrap())
+                .unwrap()
+                .is_none(),
+            "the holding folder holds no ACL entry"
+        );
+        drop(taker);
+        assert!(!folder.exists(), "removed once empty");
+    }
+
     /// Review of #1666 (F15b): a source entry that cannot be set aside on
     /// its volume (the private folder cannot be made there, or the rename
     /// into it is refused) is kept, never removed by name after a last look,
@@ -14275,47 +14483,228 @@ mod rename_local_exdev_tests {
         assert_eq!(std::fs::read(to_dir.join("b.jpg")).unwrap(), b"b");
     }
 
-    /// Review of #1666: a rename without overwrite on a volume with hard
-    /// links but no native no-replace rename links the file to its new name
-    /// and removes the old one. When that removal failed, the helper, made
-    /// for a copy's temporary, still said done: the move was reported, and
-    /// the file tags followed it, with the source still there. It is now an
-    /// error that says the source is kept; with the removal working, the
-    /// move is done.
+    /// The seams [`super::move_no_replace`] reads on a volume with hard
+    /// links and no native no-replace rename, set for one test and cleared
+    /// however it ends.
+    #[cfg(not(windows))]
+    struct OnlyHardLinks;
+
+    #[cfg(not(windows))]
+    impl OnlyHardLinks {
+        fn set() -> Self {
+            super::ONLY_HARD_LINKS.with(|flag| flag.set(true));
+            Self
+        }
+    }
+
+    #[cfg(not(windows))]
+    impl Drop for OnlyHardLinks {
+        fn drop(&mut self) {
+            super::ONLY_HARD_LINKS.with(|flag| flag.set(false));
+            super::move_hook::allow_all();
+        }
+    }
+
+    /// No private folder of a move is left in `dir`.
+    #[cfg(not(windows))]
+    fn no_move_folder_in(dir: &std::path::Path) {
+        let left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".aeroftp-move-"))
+            .collect();
+        assert!(left.is_empty(), "left: {left:?}");
+    }
+
+    /// CodeRabbit review 6432505740 on #1666 (Major): a rename without
+    /// overwrite on a volume with hard links but no native no-replace rename
+    /// linked the file to its new name and then removed the old name. A file
+    /// published at the old name in between was deleted, and the move
+    /// reported done. The source is now set aside first, in a private folder
+    /// beside it, and removed there: a file that takes the old name during
+    /// the move stays, and the moved one is at the new name.
     #[cfg(not(windows))]
     #[tokio::test]
-    async fn a_rename_whose_old_name_stays_is_not_reported_done() {
-        struct Restore;
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                super::ONLY_HARD_LINKS.with(|flag| flag.set(false));
-                super::UNLINK_AFTER_LINK_FAILS.with(|flag| flag.set(false));
-            }
-        }
-        let _restore = Restore;
-        super::ONLY_HARD_LINKS.with(|flag| flag.set(true));
-        for unlink_fails in [true, false] {
-            super::UNLINK_AFTER_LINK_FAILS.with(|flag| flag.set(unlink_fails));
+    async fn a_name_replaced_during_a_hard_link_move_keeps_its_replacement() {
+        let _seams = OnlyHardLinks::set();
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("old.txt");
+        let to = dir.path().join("new.txt");
+        std::fs::write(&from, b"moved").unwrap();
+        super::move_hook::set("after the link", |from| {
+            std::fs::write(from, b"published meanwhile").unwrap()
+        });
+        rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+            .await
+            .expect("moved");
+        assert_eq!(std::fs::read(&to).unwrap(), b"moved");
+        assert_eq!(std::fs::read(&from).unwrap(), b"published meanwhile");
+        no_move_folder_in(dir.path());
+    }
+
+    /// The same move when an entry appears at the new name after the check:
+    /// the link refuses it, the source goes back to its name, and the move
+    /// reports the destination taken. When the old name was taken meanwhile
+    /// too, the source stays in the private folder, and the error names it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hard_link_move_refused_at_its_destination_puts_the_source_back() {
+        let _seams = OnlyHardLinks::set();
+        for name_taken in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let from = dir.path().join("old.txt");
             let to = dir.path().join("new.txt");
-            std::fs::write(&from, b"ok").unwrap();
+            std::fs::write(&from, b"source").unwrap();
+            let (taken_to, taken_from) = (to.clone(), from.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                std::fs::write(&taken_to, b"appeared").unwrap();
+                if name_taken {
+                    std::fs::write(&taken_from, b"new at the old name").unwrap();
+                }
+            });
+            let error = rename_local_file_inner(
+                &from.to_string_lossy(),
+                &to.to_string_lossy(),
+                Some(false),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(std::fs::read(&to).unwrap(), b"appeared");
+            if name_taken {
+                assert_eq!(std::fs::read(&from).unwrap(), b"new at the old name");
+                let kept = error.rsplit("it is kept at ").next().unwrap();
+                assert_eq!(std::fs::read(kept).unwrap(), b"source", "{error}");
+            } else {
+                assert!(error.contains(super::DEST_EXISTS_MARKER), "{error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"source");
+                no_move_folder_in(dir.path());
+            }
+        }
+    }
+
+    /// Review of the fix above: the set-aside ran before anything said a
+    /// hard link was possible, so a folder, and a file on a volume with
+    /// neither step, paid a private folder and two renames across folders
+    /// for the plain rename they end in, and a read-only folder or a FUSE
+    /// mount without renames across folders refused what the plain rename
+    /// did. A probe decides first: neither makes a private folder now.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_move_with_no_hard_link_possible_takes_the_plain_rename_only() {
+        struct Neither;
+        impl Drop for Neither {
+            fn drop(&mut self) {
+                super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(false));
+            }
+        }
+        for folder in [false, true] {
+            let _seams = OnlyHardLinks::set();
+            let _neither = (!folder).then(|| {
+                super::NEITHER_NO_REPLACE_NOR_LINK.with(|flag| flag.set(true));
+                Neither
+            });
+            super::move_hook::set("after the set-aside", |_| panic!("set aside"));
+            let dir = tempfile::tempdir().unwrap();
+            let from = dir.path().join("old");
+            let to = dir.path().join("new");
+            if folder {
+                std::fs::create_dir(&from).unwrap();
+                std::fs::write(from.join("f.txt"), b"in").unwrap();
+            } else {
+                std::fs::write(&from, b"ok").unwrap();
+            }
+            rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+                .await
+                .expect("moved");
+            assert!(!from.exists(), "folder {folder}");
+            if folder {
+                assert_eq!(std::fs::read(to.join("f.txt")).unwrap(), b"in");
+            } else {
+                assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+            }
+            no_move_folder_in(dir.path());
+        }
+    }
+
+    /// Review of the fix above: a link refused across volumes (EXDEV) puts
+    /// the source back; when another file had taken its name meanwhile, the
+    /// put-back failed and its message, carrying the EXDEV text, read as a
+    /// cross-device rename, so the copy fallback moved the file at `from`,
+    /// not the source, and the kept one was no longer named. The failed
+    /// put-back is now an error of its own type, terminal before any
+    /// reading of kinds or texts. With the put-back working, the EXDEV
+    /// fallback copies the source, as before; and a path that contains
+    /// "exdev" no longer passes for a cross-device error either.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_source_that_cannot_go_back_is_never_moved_as_cross_device() {
+        for (taken, folder) in [(true, "dir"), (false, "dir"), (true, "exdev-dir")] {
+            let _seams = OnlyHardLinks::set();
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join(folder);
+            std::fs::create_dir(&base).unwrap();
+            let from = base.join("old.txt");
+            let to = base.join("new.txt");
+            std::fs::write(&from, b"source").unwrap();
+            let exdev = folder == "dir";
+            if exdev {
+                super::move_hook::deny("the link");
+            }
+            let (taken_from, taken_to) = (from.clone(), to.clone());
+            super::move_hook::set("after the set-aside", move |_| {
+                if taken {
+                    std::fs::write(&taken_from, b"another file").unwrap();
+                }
+                if !exdev {
+                    std::fs::write(&taken_to, b"appeared").unwrap();
+                }
+            });
             let result = rename_local_file_inner(
                 &from.to_string_lossy(),
                 &to.to_string_lossy(),
                 Some(false),
             )
             .await;
-            assert_eq!(std::fs::read(&to).unwrap(), b"ok");
-            if unlink_fails {
+            let label = format!("taken {taken}, {folder}");
+            if taken {
                 let error = result.unwrap_err();
-                assert!(error.contains("is kept"), "{error}");
-                assert!(from.exists(), "the source is still there");
+                assert!(error.starts_with("Failed to rename:"), "{label}: {error}");
+                assert!(!error.contains("cross-device fallback"), "{label}: {error}");
+                assert_eq!(std::fs::read(&from).unwrap(), b"another file", "{label}");
+                let kept = error.rsplit("it is kept at ").next().unwrap();
+                assert_eq!(std::fs::read(kept).unwrap(), b"source", "{label}");
+                if exdev {
+                    assert!(!to.exists(), "{label}");
+                } else {
+                    assert_eq!(std::fs::read(&to).unwrap(), b"appeared", "{label}");
+                }
             } else {
-                result.unwrap();
-                assert!(!from.exists());
+                result.expect("the put-back works: the cross-device copy moves the source");
+                assert_eq!(std::fs::read(&to).unwrap(), b"source", "{label}");
+                assert!(!from.exists(), "{label}");
+                no_move_folder_in(&base);
             }
         }
+    }
+
+    /// The private name removed after the link: where that removal fails,
+    /// the move is still done (the old name is already gone), and the second
+    /// name is left in the private folder, with a warning, never at `from`.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_hard_link_move_whose_private_name_stays_is_done() {
+        let _seams = OnlyHardLinks::set();
+        super::move_hook::deny("the unlink");
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("old.txt");
+        let to = dir.path().join("new.txt");
+        std::fs::write(&from, b"ok").unwrap();
+        rename_local_file_inner(&from.to_string_lossy(), &to.to_string_lossy(), Some(false))
+            .await
+            .expect("moved");
+        assert_eq!(std::fs::read(&to).unwrap(), b"ok");
+        assert!(!from.exists());
     }
 
     #[tokio::test]

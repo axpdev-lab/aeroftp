@@ -737,28 +737,53 @@ fn read_record_bytes(record: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// Creates the record `record` with `bytes`, refusing a name already there.
+/// A record this call made whose bytes could not all be written is removed
+/// (a short or empty one would refuse every later hand-over at its name, and
+/// nothing reads it as the part's), only while the name still holds it, and
+/// before the caller lets the claim on its pair go.
 fn create_record(record: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(record)?
-        .write_all(bytes)
+        .open(record)?;
+    #[cfg(test)]
+    let written = if hand_over_hook::record_write_fails() {
+        Err(std::io::Error::other(
+            "the record write is refused by the test",
+        ))
+    } else {
+        file.write_all(bytes)
+    };
+    #[cfg(not(test))]
+    let written = file.write_all(bytes);
+    if let Err(e) = written {
+        if names_the_file(&file, record) {
+            let _ = std::fs::remove_file(record);
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Whether `path` names the file `claim` holds. Only a claim that took a
 /// lock gets this far, and those are on Linux.
-#[cfg(unix)]
 fn names_the_claimed(claim: &temp_claim::Claimed, path: &Path) -> bool {
+    names_the_file(claim.file(), path)
+}
+
+/// Whether `path` names the open file `file`.
+#[cfg(unix)]
+fn names_the_file(file: &std::fs::File, path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match (claim.file().metadata(), std::fs::symlink_metadata(path)) {
+    match (file.metadata(), std::fs::symlink_metadata(path)) {
         (Ok(held), Ok(named)) => held.dev() == named.dev() && held.ino() == named.ino(),
         _ => false,
     }
 }
 
 #[cfg(not(unix))]
-fn names_the_claimed(_claim: &temp_claim::Claimed, _path: &Path) -> bool {
+fn names_the_file(_file: &std::fs::File, _path: &Path) -> bool {
     false
 }
 
@@ -849,6 +874,17 @@ mod hand_over_hook {
         static AFTER_THE_PART: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
         static NO_HARD_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static LOCKS_UNUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static RECORD_WRITE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The next record written on this thread fails after its creation, as
+    /// on a full disk.
+    pub(super) fn fail_the_next_record_write() {
+        RECORD_WRITE_FAILS.with(|flag| flag.set(true));
+    }
+
+    pub(super) fn record_write_fails() -> bool {
+        RECORD_WRITE_FAILS.with(|flag| flag.replace(false))
     }
 
     /// The filesystem under the test has no hard links, on this thread,
@@ -2081,6 +2117,147 @@ pub struct AtomicFile {
     inplace: bool,
 }
 
+/// How long [`settle_inplace_opens`] waits before it warns that an open has
+/// not returned (a network mount that stopped answering). It goes on
+/// waiting: a cleanup that looked before the open landed would keep a file
+/// the open then truncates.
+const INPLACE_OPEN_SETTLE_WARNING: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Waits until no in-place open of `path` is in flight. An in-place download
+/// opens its target, truncating it, in a blocking task, which a dropped
+/// download (Ctrl-C) does not stop: a cleanup that looks at the target before
+/// that open lands sees it untouched and keeps it, and the truncate then
+/// leaves it empty. A cleanup settles first, so what it reads is what the
+/// download left. It waits as long as the open takes, with a warning past
+/// [`INPLACE_OPEN_SETTLE_WARNING`]; a second Ctrl-C ends the CLI meanwhile.
+pub async fn settle_inplace_opens(path: &Path) {
+    settle_inplace_opens_warning_after(path, INPLACE_OPEN_SETTLE_WARNING).await;
+}
+
+async fn settle_inplace_opens_warning_after(path: &Path, warning: std::time::Duration) {
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    while inplace_open::in_flight(path) {
+        if !warned && started.elapsed() >= warning {
+            tracing::warn!(
+                "{}: an in-place open is still in flight, waiting for it before the cleanup",
+                path.display()
+            );
+            warned = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Opens `path` to write it whole (created, truncated), counted for
+/// [`settle_inplace_opens`]: for a provider that writes its download at the
+/// final name itself.
+pub(crate) async fn open_to_write_whole(path: &Path) -> std::io::Result<tokio::fs::File> {
+    inplace_open::open(path).await
+}
+
+/// The in-place opens in flight ([`settle_inplace_opens`]): each counted from
+/// before its blocking task starts until the open returns in it.
+mod inplace_open {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static IN_FLIGHT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn in_flight_list() -> std::sync::MutexGuard<'static, Vec<PathBuf>> {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One open counted in [`IN_FLIGHT`] while it lives.
+    struct Counted(PathBuf);
+
+    impl Counted {
+        fn start(path: &Path) -> Self {
+            in_flight_list().push(path.to_path_buf());
+            Self(path.to_path_buf())
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            let mut list = in_flight_list();
+            if let Some(at) = list.iter().position(|path| *path == self.0) {
+                list.swap_remove(at);
+            }
+        }
+    }
+
+    pub(super) fn in_flight(path: &Path) -> bool {
+        in_flight_list().iter().any(|open| open == path)
+    }
+
+    /// Opens `path` to write it whole (created, truncated).
+    pub(super) async fn open(path: &Path) -> std::io::Result<tokio::fs::File> {
+        let counted = Counted::start(path);
+        let path = path.to_path_buf();
+        let file = tokio::task::spawn_blocking(move || {
+            let _counted = counted;
+            #[cfg(test)]
+            delay::wait(&path);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+
+    /// A test holds the open of one path, as a mount that stopped
+    /// answering, until it releases it.
+    #[cfg(test)]
+    pub(super) mod delay {
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+        static HELD: Mutex<Vec<(PathBuf, Gate)>> = Mutex::new(Vec::new());
+
+        /// Releases the open it holds when dropped.
+        pub(in super::super) struct Held(Gate);
+
+        impl Drop for Held {
+            fn drop(&mut self) {
+                *self.0 .0.lock().unwrap() = true;
+                self.0 .1.notify_all();
+            }
+        }
+
+        pub(in super::super) fn hold(path: &Path) -> Held {
+            let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+            HELD.lock()
+                .unwrap()
+                .push((path.to_path_buf(), gate.clone()));
+            Held(gate)
+        }
+
+        pub(super) fn wait(path: &Path) {
+            let gate = HELD
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(held, _)| held == path)
+                .map(|(_, gate)| gate.clone());
+            if let Some(gate) = gate {
+                let mut released = gate.0.lock().unwrap();
+                while !*released {
+                    released = gate.1.wait(released).unwrap();
+                }
+            }
+        }
+    }
+}
+
 impl AtomicFile {
     /// Create a new atomic file writer. The temp file is created immediately.
     /// In inplace mode, writes directly to the final path.
@@ -2105,14 +2282,7 @@ impl AtomicFile {
         let settlement_key = part_settlement::key(&temp_path).await?;
         part_settlement::wait(&settlement_key).await?;
         let file = if inplace {
-            ClaimedWriter::unclaimed(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&temp_path)
-                    .await?,
-            )
+            ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
         } else {
             let temp = temp_path.clone();
             let file = claimed(move || temp_claim::create(&temp)).await?;
@@ -2428,14 +2598,7 @@ impl ResumableFile {
         } else {
             // Fresh: create new file
             let file = if inplace {
-                ClaimedWriter::unclaimed(
-                    fs::OpenOptions::new()
-                        .create(true)
-                        .write(true)
-                        .truncate(true)
-                        .open(&temp_path)
-                        .await?,
-                )
+                ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
             } else {
                 let temp = temp_path.clone();
                 let file = claimed(move || temp_claim::create(&temp)).await?;
@@ -2485,14 +2648,7 @@ impl ResumableFile {
         let settlement_key = part_settlement::key(&temp_path).await?;
         part_settlement::wait(&settlement_key).await?;
         let file = if inplace {
-            ClaimedWriter::unclaimed(
-                fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&temp_path)
-                    .await?,
-            )
+            ClaimedWriter::unclaimed(inplace_open::open(&temp_path).await?)
         } else {
             // RESUME-01: open_fresh's contract is to discard any existing partial
             // data. A stale `.aerotmp` from a previous interrupted download would
@@ -2763,6 +2919,57 @@ mod tests {
         let stored = serde_json::to_string(&source).unwrap();
         assert!(
             !stored.contains("password") && !stored.contains("token") && !stored.contains("Alice")
+        );
+    }
+
+    /// CodeRabbit review 6432505740 on #1666: Ctrl-C drops an in-place
+    /// download while its target's open, which truncates it, runs in a
+    /// blocking task the drop does not stop. A cleanup that looked then saw
+    /// the target untouched and kept it, and the truncate left it empty.
+    /// The open is counted until it returns, and the cleanup settles on it
+    /// first. Then (review of the fix) the settle gave up after a limit and
+    /// the cleanup looked anyway, before an open held longer than that: it
+    /// now warns past the limit and waits for the open, so the cleanup that
+    /// follows reads the truncated file, which it removes, instead of the
+    /// untouched one, which it keeps.
+    #[tokio::test]
+    async fn an_inplace_open_dropped_in_flight_is_settled_before_the_target_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file.bin");
+        std::fs::write(&target, b"the user's file").unwrap();
+        let held = inplace_open::delay::hold(&target);
+        let path = target.to_string_lossy().into_owned();
+        let mut opening = Box::pin(AtomicFile::new_in(&path, true));
+        loop {
+            tokio::select! {
+                _ = &mut opening => panic!("the held open returned"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    if inplace_open::in_flight(&target) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Ctrl-C: the download is dropped, its open still held.
+        drop(opening);
+        let warning = std::time::Duration::from_millis(10);
+        let mut settling = Box::pin(settle_inplace_opens_warning_after(&target, warning));
+        tokio::select! {
+            () = &mut settling => panic!("the settle returned before the open"),
+            () = tokio::time::sleep(warning * 10) => {}
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"the user's file",
+            "past the warning the open has still not landed"
+        );
+        drop(held);
+        settling.await;
+        assert!(!inplace_open::in_flight(&target));
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().len(),
+            0,
+            "the open landed before the settle returned"
         );
     }
 
@@ -3351,6 +3558,44 @@ mod tests {
             .await
             .unwrap());
         assert!(dir.path().join("g.bin.aerotmp").exists());
+    }
+
+    /// CodeRabbit review 6432505740 on #1666: a record created at the
+    /// destination whose write then failed (a full disk) stayed there, empty
+    /// or short, and every later hand-over at that name refused on it, so
+    /// the download restarted from zero each time. The record this hand-over
+    /// made is removed, under the claim, and the pair stays whole where it
+    /// was; once the write works, the hand-over goes through.
+    #[tokio::test]
+    async fn a_record_whose_write_fails_is_removed_and_a_later_hand_back_succeeds() {
+        if hand_over_refused_here().await {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("stage").join("f.bin");
+        std::fs::create_dir(from.parent().unwrap()).unwrap();
+        let to = dir.path().join("f.bin");
+        let v1 = version(100, Some("\"v1\""), None);
+        leave_part(from.to_str().unwrap(), &v1, &[b'a'; 40]).await;
+        settle_part(&from).await;
+        hand_over_hook::fail_the_next_record_write();
+        assert!(hand_over_resumable_part_now(&from, &to).is_err());
+        assert!(
+            !part_record_path_for(&to).exists(),
+            "no record left at the destination"
+        );
+        assert!(
+            !AtomicFile::temp_path_for(&to).exists(),
+            "no part left at the destination"
+        );
+        assert_eq!(
+            resumable_part_len(&from).await,
+            40,
+            "the pair is whole where it was"
+        );
+        assert!(hand_over_resumable_part_now(&from, &to).unwrap());
+        assert_eq!(resumable_part_len(&to).await, 40);
+        assert_eq!(resumable_part_len(&from).await, 0);
     }
 
     /// CodeRabbit on #1666 (review 6431368305): a download, or another

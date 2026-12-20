@@ -11527,7 +11527,13 @@ fn inplace_change(before: Option<LocalFileState>, now: Option<LocalFileState>) -
 /// gone and the partial one goes. A change of its metadata alone keeps it,
 /// with a warning: removing on it would delete a user's file the download
 /// never touched whenever another program changed that metadata meanwhile.
-fn remove_inplace_leftover(local_path: &str, before: Option<LocalFileState>) -> InplaceChange {
+async fn remove_inplace_leftover(
+    local_path: &str,
+    before: Option<LocalFileState>,
+) -> InplaceChange {
+    // A download dropped by Ctrl-C may still have its open of the target in
+    // flight: what is read before it lands is not what the download left.
+    ftp_client_gui_lib::providers::atomic_write::settle_inplace_opens(Path::new(local_path)).await;
     let change = inplace_change(before, local_file_state(local_path));
     match change {
         InplaceChange::Written => match std::fs::remove_file(local_path) {
@@ -11623,10 +11629,10 @@ async fn interrupted_inplace_exit(
     local_path: &str,
     before: Option<LocalFileState>,
 ) -> i32 {
-    let first = remove_inplace_leftover(local_path, before);
+    let first = remove_inplace_leftover(local_path, before).await;
     close_after_interrupt(provider).await;
     if first == InplaceChange::Untouched {
-        remove_inplace_leftover(local_path, before);
+        remove_inplace_leftover(local_path, before).await;
     }
     report_interrupted(format, what)
 }
@@ -11980,7 +11986,7 @@ async fn download_transfer_on(
     // transfer can leave a truncated file behind. When --partial is disabled, match
     // the single-file commands and remove that partial artifact.
     if result.is_err() && cli.inplace && !cli.partial {
-        remove_inplace_leftover(&local_path, before);
+        remove_inplace_leftover(&local_path, before).await;
     }
 
     // Account transferred bytes, and keep the remote mtime on the local copy
@@ -39260,7 +39266,7 @@ async fn cmd_get(
             // download guard: clean up only when --inplace and --partial is off.
             // A staged download never wrote the target.
             if cli.inplace && !cli.partial && stage.is_none() {
-                remove_inplace_leftover(local_path, before);
+                remove_inplace_leftover(local_path, before).await;
             }
             print_error(
                 format,
@@ -40146,7 +40152,7 @@ async fn pget_fallback_single(
             // removing it here would erase a pre-existing file. Only clean up the
             // final path when --inplace wrote it directly and --partial is off.
             if cli.inplace && !cli.partial {
-                remove_inplace_leftover(local_path, before);
+                remove_inplace_leftover(local_path, before).await;
             }
             let code = provider_error_to_exit_code(&e);
             print_error(format, &format!("Download failed: {}", e), code);
