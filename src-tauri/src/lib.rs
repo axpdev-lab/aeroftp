@@ -24842,21 +24842,46 @@ async fn finish_background_cycle(
     // Badge / tray use the (last) legacy config's local for now (Q4 full fanout later)
     {
         let local_folder = std::path::Path::new(&config.local_folder);
-        let scope_for_badges = if result.errors.is_empty() {
-            pre_cycle_scope
-        } else {
-            None
-        };
-        sync_badge::update_directory_state_with_scope(
-            local_folder,
-            if result.errors.is_empty() {
-                sync_badge::SyncBadgeState::Synced
+        if crate::windows_packaging::is_packaged() {
+            if let Some(scope) = pre_cycle_scope {
+                use crate::cloud_filter_packaged_policy::RootBadgeOutcome;
+                let badge_state = match scope.root_outcome {
+                    RootBadgeOutcome::Synced => Some(sync_badge::SyncBadgeState::Synced),
+                    RootBadgeOutcome::Pending => Some(sync_badge::SyncBadgeState::New),
+                    RootBadgeOutcome::Conflict => Some(sync_badge::SyncBadgeState::Conflict),
+                    RootBadgeOutcome::Error => Some(sync_badge::SyncBadgeState::Error),
+                    RootBadgeOutcome::Unchanged => None,
+                };
+                if let Some(badge_state) = badge_state {
+                    sync_badge::update_directory_state_with_scope(
+                        local_folder,
+                        badge_state,
+                        Some(scope),
+                    )
+                    .await;
+                }
             } else {
-                sync_badge::SyncBadgeState::Error
-            },
-            scope_for_badges,
-        )
-        .await;
+                sync_badge::update_directory_state(
+                    local_folder,
+                    if result.errors.is_empty() {
+                        sync_badge::SyncBadgeState::Synced
+                    } else {
+                        sync_badge::SyncBadgeState::Error
+                    },
+                )
+                .await;
+            }
+        } else {
+            sync_badge::update_directory_state(
+                local_folder,
+                if result.errors.is_empty() {
+                    sync_badge::SyncBadgeState::Synced
+                } else {
+                    sync_badge::SyncBadgeState::Error
+                },
+            )
+            .await;
+        }
     }
 
     if let Some(app) = app {
@@ -25130,7 +25155,10 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 // wrote) needs no connection and no visible cycle.
                 let mut runs: Vec<(cloud_config::CloudConfig, PairRun)> = Vec::new();
                 let mut prep_errors: Vec<String> = Vec::new();
+                let mut root_prep_errors = false;
+                let mut root_prep_pending = false;
                 for (cfg, job) in jobs {
+                    let is_primary_root = cfg.local_folder == config.local_folder;
                     let key = pair_key(&cfg);
                     let run = match job {
                         PairJob::FullScan => PairRun::Full,
@@ -25154,11 +25182,17 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                     hints,
                                 ) {
                                     Err(e) => {
+                                        if is_primary_root {
+                                            root_prep_errors = true;
+                                        }
                                         prep_errors.push(e);
                                         PairRun::Settled
                                     }
                                     Ok(IncrementalPrep::Settled { full_scan_wanted }) => {
                                         if let Some(reason) = full_scan_wanted {
+                                            if is_primary_root {
+                                                root_prep_pending = true;
+                                            }
                                             ledger().request_full_scan(&key, &reason);
                                         }
                                         PairRun::Settled
@@ -25169,6 +25203,9 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                         } else {
                                             // The scan the floor still holds back
                                             // covers these changes when it runs.
+                                            if is_primary_root {
+                                                root_prep_pending = true;
+                                            }
                                             ledger().request_full_scan(&key, &reason);
                                             PairRun::Settled
                                         }
@@ -25184,6 +25221,9 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                             PairRun::Full
                                         } else {
                                             if let Some(reason) = full_scan_wanted {
+                                                if is_primary_root {
+                                                    root_prep_pending = true;
+                                                }
                                                 ledger().request_full_scan(&key, &reason);
                                             }
                                             PairRun::Incremental {
@@ -25199,6 +25239,17 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                     };
                     runs.push((cfg, run));
                 }
+
+                let root_participated = root_prep_errors
+                    || runs.iter().any(|(cfg, run)| {
+                        cfg.local_folder == config.local_folder
+                            && matches!(run, PairRun::Full | PairRun::Incremental { .. })
+                    });
+                let mut root_has_errors = root_prep_errors;
+                let mut root_has_conflicts = false;
+                let mut root_has_pending_work = root_prep_pending;
+                let mut verified_seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
 
                 let visible = !prep_errors.is_empty()
                     || runs
@@ -25230,6 +25281,8 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             exclude_patterns: scope_cfg.exclude_patterns.clone(),
                             aeroignore_snapshots: Vec::new(),
                             verified_relative_paths: Some(Vec::new()),
+                            root_outcome:
+                                crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged,
                         },
                     )
                 } else {
@@ -25260,7 +25313,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             }),
                         );
                     }
-                    {
+                    if !crate::windows_packaging::is_packaged() || root_participated {
                         let local_folder = std::path::Path::new(&config.local_folder);
                         sync_badge::update_directory_state(
                             local_folder,
@@ -25331,7 +25384,11 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                         }
                                     }
                                     if report.ran_full_scan {
-                                        ledger().record_full_scan(&report.placed_key, started);
+                                        ledger().record_full_scan_attempt(
+                                            &report.placed_key,
+                                            started,
+                                            report.result.errors.is_empty(),
+                                        );
                                         *run = PairRun::Full;
                                     }
                                 }
@@ -25370,6 +25427,26 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                 ledger().learn(&report.placed_key, traits);
                             }
                             if cfg.local_folder == config.local_folder {
+                                if !report.result.errors.is_empty() {
+                                    root_has_errors = true;
+                                }
+                                if report.result.conflicts > 0 {
+                                    root_has_conflicts = true;
+                                }
+                                if report.has_pending_reconciliation
+                                    || !report.failed_paths.is_empty()
+                                {
+                                    root_has_pending_work = true;
+                                }
+                                if crate::windows_packaging::is_packaged()
+                                    && report.has_pending_reconciliation
+                                    && !report.ran_full_scan
+                                {
+                                    ledger().request_full_scan(
+                                        &report.placed_key,
+                                        "incremental cycle left unverified renames or deferred paths",
+                                    );
+                                }
                                 if let Some(scope) = pre_cycle_scope.as_mut() {
                                     for raw in report.aeroignore_snapshots {
                                         if !scope.aeroignore_snapshots.contains(&raw) {
@@ -25382,7 +25459,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                                         scope.verified_relative_paths.as_mut()
                                     {
                                         for path in report.verified_paths {
-                                            if !verified.contains(&path) {
+                                            if verified_seen.insert(path.clone()) {
                                                 verified.push(path);
                                             }
                                         }
@@ -25401,6 +25478,9 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             agg.file_details.extend(r.file_details);
                         }
                         Some(Err(e)) => {
+                            if cfg.local_folder == config.local_folder {
+                                root_has_errors = true;
+                            }
                             if let Some(traits) = e.traits {
                                 ledger().learn(&e.placed_key, traits);
                             }
@@ -25425,6 +25505,32 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                         (key.clone(), cfg.local_folder.as_path(), covered)
                     })
                     .collect();
+                if let Some(scope) = pre_cycle_scope.as_mut() {
+                    if retry_paths
+                        .iter()
+                        .any(|path| path.starts_with(&config.local_folder))
+                    {
+                        root_has_pending_work = true;
+                    }
+                    {
+                        let ledger = ledger();
+                        for ((cfg, _), placed_key) in runs.iter().zip(&cycle_keys) {
+                            if cfg.local_folder == config.local_folder
+                                && ledger.has_pending_full_scan(placed_key)
+                            {
+                                root_has_pending_work = true;
+                            }
+                        }
+                    }
+                    scope.root_outcome =
+                        crate::cloud_filter_packaged_policy::resolve_root_badge_outcome(
+                            root_participated,
+                            root_has_errors,
+                            root_has_conflicts,
+                            root_has_pending_work,
+                        );
+                }
+
                 backlog.settle(&roots, std_now);
                 backlog.retry(retry_paths, tokio::time::Instant::now().into_std());
 

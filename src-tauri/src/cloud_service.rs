@@ -387,6 +387,27 @@ impl ScanScope {
     }
 }
 
+/// Case-sensitive order-preserving deduplicating collector for verified
+/// incremental paths (O(1) average insert instead of repeated `Vec::contains`).
+#[derive(Default)]
+struct VerifiedPaths {
+    seen: std::collections::HashSet<String>,
+    ordered: Vec<String>,
+}
+
+impl VerifiedPaths {
+    fn insert(&mut self, path: String) {
+        if !path.is_empty() && self.seen.insert(path.clone()) {
+            self.ordered.push(path);
+        }
+    }
+
+    fn take(&mut self) -> Vec<String> {
+        self.seen.clear();
+        std::mem::take(&mut self.ordered)
+    }
+}
+
 /// A file conflict that needs resolution
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileConflict {
@@ -487,7 +508,10 @@ pub struct CloudService {
     /// empty file, `Some(text)` = read content).
     cycle_aeroignore_raws: Arc<std::sync::Mutex<Vec<Option<String>>>>,
     /// Root-relative paths actually verified/synced by a pure incremental pass.
-    cycle_verified_paths: Arc<std::sync::Mutex<Vec<String>>>,
+    cycle_verified_paths: Arc<std::sync::Mutex<VerifiedPaths>>,
+    /// True when an incremental pass left deferred items or unverified remote
+    /// renames that still need a subsequent full scan to reconcile.
+    cycle_pending_reconciliation: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -603,6 +627,7 @@ impl CloudService {
             send_quiet_bound: SEND_QUIET_BOUND,
             cycle_aeroignore_raws: Arc::default(),
             cycle_verified_paths: Arc::default(),
+            cycle_pending_reconciliation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -629,16 +654,11 @@ impl CloudService {
     }
 
     pub(crate) fn record_verified_path(&self, rel_path: String) {
-        if rel_path.is_empty() {
-            return;
-        }
         let mut paths = self
             .cycle_verified_paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !paths.contains(&rel_path) {
-            paths.push(rel_path);
-        }
+        paths.insert(rel_path);
     }
 
     pub(crate) fn take_cycle_verified_paths(&self) -> Vec<String> {
@@ -646,7 +666,17 @@ impl CloudService {
             .cycle_verified_paths
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *paths)
+        paths.take()
+    }
+
+    pub(crate) fn note_pending_reconciliation(&self) {
+        self.cycle_pending_reconciliation
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_pending_reconciliation(&self) -> bool {
+        self.cycle_pending_reconciliation
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Note the time a transfer left on the local file, read now: the
@@ -5591,6 +5621,9 @@ pub struct PairCycleReport {
     /// (`ran_full_scan == false`). Empty on full scans because full scans
     /// verify the entire filtered tree.
     pub verified_paths: Vec<String>,
+    /// True when the cycle left deferred items or unverified remote renames
+    /// that still require a full scan before the root can be marked synced.
+    pub has_pending_reconciliation: bool,
 }
 
 /// A pair's background cycle that failed. A failure after the connection
@@ -5672,6 +5705,7 @@ pub async fn run_pair_full_cycle(
             placed_key,
             aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
             verified_paths: Vec::new(),
+            has_pending_reconciliation: false,
         }),
         Err(message) => Err(PairCycleError {
             message,

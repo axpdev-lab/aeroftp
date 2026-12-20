@@ -555,21 +555,59 @@ pub fn should_revert_entry_on_restore(is_placeholder: bool) -> bool {
     is_placeholder
 }
 
+/// Explicit root-level badge outcome computed from the cycle result for the
+/// packaged sync root, independent of how many local file paths were verified
+/// (a clean delete-only cycle verifies 0 local files yet still yields `Synced`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootBadgeOutcome {
+    Synced,
+    Pending,
+    Conflict,
+    Error,
+    Unchanged,
+}
+
+/// Compute the packaged root badge outcome from explicit cycle signals for the
+/// packaged root.
+pub fn resolve_root_badge_outcome(
+    root_participated: bool,
+    has_errors: bool,
+    has_conflicts: bool,
+    has_pending_work: bool,
+) -> RootBadgeOutcome {
+    if !root_participated {
+        return RootBadgeOutcome::Unchanged;
+    }
+    if has_errors {
+        return RootBadgeOutcome::Error;
+    }
+    if has_conflicts {
+        return RootBadgeOutcome::Conflict;
+    }
+    if has_pending_work {
+        return RootBadgeOutcome::Pending;
+    }
+    RootBadgeOutcome::Synced
+}
+
 /// Snapshot of the exclusion scope that governed a sync cycle, carrying the
 /// cycle's `excluded_folders`, `exclude_patterns`, every raw `.aeroignore`
 /// observation (`None` = absent/unreadable, `Some("")` = empty file,
-/// `Some(text)` = read content), and an optional incremental verified-path set.
+/// `Some(text)` = read content), an optional incremental verified-path set, and
+/// the autonomous root badge outcome.
 ///
 /// When `verified_relative_paths` is `Some(paths)`, the cycle did NOT run a
 /// full scan on this root and verified ONLY those relative paths; packaged
 /// `IN_SYNC` updates must touch ONLY those verified paths and never sweep the
-/// rest of the tree. When `None`, a full scan verified the entire filtered tree.
+/// rest of the tree (`Some(vec![])` must NEVER sweep the tree). When `None`, a
+/// full scan verified the entire filtered tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackagedSyncScopeSnapshot {
     pub excluded_folders: Vec<String>,
     pub exclude_patterns: Vec<String>,
     pub aeroignore_snapshots: Vec<Option<String>>,
     pub verified_relative_paths: Option<Vec<String>>,
+    pub root_outcome: RootBadgeOutcome,
 }
 
 /// Validates a root-relative path reported by an incremental cycle before
@@ -689,9 +727,38 @@ pub(crate) fn packaged_tree_sync_disposition(
     }
 }
 
-/// Evaluate [`packaged_tree_sync_disposition`] from raw configuration lists and
+/// Evaluate a single relative path against `excluded_folders`,
+/// `exclude_patterns`, and `.aeroignore` INCLUDING EVERY ANCESTOR DIRECTORY,
+/// replicating `ScanScope::reaches()` + `ScanScope::lists()`:
+/// - Any ancestor directory evaluating to `Skip` immediately returns `Skip`.
+/// - An ancestor evaluating to `WalkOnly` permits descent for `!` negations.
+/// - The target path itself is then evaluated with `is_dir`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn packaged_tree_path_disposition(
+    rel_path: &str,
+    is_dir: bool,
+    excluded_folders: &[String],
+    excludes: &crate::sync_exclude::ExcludeMatcher,
+    aeroignore: Option<&crate::sync_ignore::AeroIgnore>,
+) -> PackagedTreeSyncDisposition {
+    let norm = normalize_rel_sync_path(rel_path);
+    if norm.is_empty() {
+        return PackagedTreeSyncDisposition::Include;
+    }
+    for (end, _) in norm.match_indices('/') {
+        let ancestor = &norm[..end];
+        if packaged_tree_sync_disposition(ancestor, true, excluded_folders, excludes, aeroignore)
+            == PackagedTreeSyncDisposition::Skip
+        {
+            return PackagedTreeSyncDisposition::Skip;
+        }
+    }
+    packaged_tree_sync_disposition(&norm, is_dir, excluded_folders, excludes, aeroignore)
+}
+
+/// Evaluate [`packaged_tree_path_disposition`] from raw configuration lists and
 /// optional `.aeroignore` text so integration tests can pin the full exclusion
-/// pipeline without widening internal module visibility.
+/// pipeline (including ancestor hierarchy) without widening module visibility.
 pub fn evaluate_packaged_tree_sync_disposition(
     rel_path: &str,
     is_dir: bool,
@@ -702,7 +769,7 @@ pub fn evaluate_packaged_tree_sync_disposition(
     let patterns = effective_exclude_patterns(exclude_patterns, true);
     let excludes = crate::sync::compile_excludes(&patterns)?;
     let aeroignore = aeroignore_content.and_then(crate::sync_ignore::AeroIgnore::parse);
-    Ok(packaged_tree_sync_disposition(
+    Ok(packaged_tree_path_disposition(
         rel_path,
         is_dir,
         excluded_folders,

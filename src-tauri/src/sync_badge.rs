@@ -658,6 +658,11 @@ pub async fn update_directory_state_with_scope(
 
     #[cfg(windows)]
     if crate::windows_packaging::is_packaged() {
+        if cycle_scope.as_ref().is_some_and(|scope| {
+            scope.root_outcome == crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged
+        }) {
+            return;
+        }
         {
             let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
 
@@ -673,12 +678,8 @@ pub async fn update_directory_state_with_scope(
             }
             // Track the root directory itself so its badge state is known.
             tracker.set_state(dir_buf.clone(), state);
-            if state == SyncBadgeState::Synced {
-                if let Some(scope) = cycle_scope.clone() {
-                    tracker.packaged_sync_scopes.insert(dir_buf.clone(), scope);
-                } else {
-                    tracker.packaged_sync_scopes.remove(&dir_buf);
-                }
+            if let Some(scope) = cycle_scope.clone() {
+                tracker.packaged_sync_scopes.insert(dir_buf.clone(), scope);
             } else {
                 tracker.packaged_sync_scopes.remove(&dir_buf);
             }

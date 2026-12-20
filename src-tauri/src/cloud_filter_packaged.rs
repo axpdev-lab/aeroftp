@@ -65,12 +65,13 @@ use crate::cloud_filter_packaged_policy::{
     convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
     effective_exclude_patterns, is_our_desktop_ini, is_our_desktop_ini_bytes,
     is_safe_verified_relative_path, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, packaged_tree_sync_disposition, pin_reset_hr_is_benign,
-    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
-    revert_hr_disposition, root_icon_resource, should_disconnect_connection_for_stale_epoch,
-    should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
+    packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
+    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
+    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
+    should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
+    should_revert_entry_on_restore, should_skip_tree_entry,
     startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
-    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition,
+    PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition, RootBadgeOutcome,
     StartupRecoveryAction, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
     PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
     PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
@@ -148,6 +149,24 @@ impl SyncTreeFilter {
             self.aeroignore.as_ref(),
         )
     }
+
+    fn path_disposition(
+        &self,
+        root: &Path,
+        path: &Path,
+        is_dir: bool,
+    ) -> PackagedTreeSyncDisposition {
+        let Some(rel) = relative_path_under_root(root, path) else {
+            return PackagedTreeSyncDisposition::Skip;
+        };
+        packaged_tree_path_disposition(
+            &rel,
+            is_dir,
+            &self.excluded_folders,
+            &self.excludes,
+            self.aeroignore.as_ref(),
+        )
+    }
 }
 
 /// Combines every exclusion snapshot recorded during planning, scanning, and
@@ -184,6 +203,21 @@ impl CombinedSyncTreeFilter {
             self.filters
                 .iter()
                 .map(|filter| filter.disposition(root, path, is_dir)),
+        )
+    }
+
+    /// Evaluates every ancestor directory and then `path` across all retained
+    /// snapshots and the current disk rules.
+    fn path_disposition(
+        &self,
+        root: &Path,
+        path: &Path,
+        is_dir: bool,
+    ) -> PackagedTreeSyncDisposition {
+        combine_packaged_tree_sync_dispositions_iter(
+            self.filters
+                .iter()
+                .map(|filter| filter.path_disposition(root, path, is_dir)),
         )
     }
 }
@@ -1802,9 +1836,83 @@ pub fn register_and_connect_root_for_epoch(
     Ok(())
 }
 
+/// Verifies every intermediate ancestor directory strictly between `root` and
+/// `path` is a real directory inside our sync root (never a symlink, junction,
+/// or foreign reparse point) before operating on `path`.
+fn ancestors_within_sync_root_are_safe(
+    root: &Path,
+    path: &Path,
+    root_file_id: i64,
+) -> Result<bool, String> {
+    let Some(rel) = relative_path_under_root(root, path) else {
+        return Ok(false);
+    };
+    let norm = rel.replace('\\', "/");
+    let trimmed = norm.trim_matches('/');
+    if trimmed.is_empty() {
+        return Ok(true);
+    }
+    let mut current = root.to_path_buf();
+    let mut segments = trimmed.split('/').peekable();
+    while let Some(segment) = segments.next() {
+        if segments.peek().is_none() {
+            break;
+        }
+        current.push(segment);
+        match classify_tree_entry(&current, root_file_id)? {
+            Some(entry) if entry.is_dir => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Converts, pins, and marks `IN_SYNC` ONLY the explicitly verified relative
+/// paths from an incremental cycle, validating every ancestor directory for
+/// both reparse safety and exclusion hierarchy across all retained snapshots.
+fn apply_incremental_verified_paths(
+    root: &Path,
+    root_file_id: i64,
+    verified_paths: &[String],
+    filter: &CombinedSyncTreeFilter,
+) -> Result<(), String> {
+    let mut entries = Vec::new();
+    for rel in verified_paths {
+        if !is_safe_verified_relative_path(rel) {
+            continue;
+        }
+        let mut item_path = root.to_path_buf();
+        for segment in rel.replace('\\', "/").trim_end_matches('/').split('/') {
+            item_path.push(segment);
+        }
+        if !item_path.exists() {
+            continue;
+        }
+        if !ancestors_within_sync_root_are_safe(root, &item_path, root_file_id)? {
+            continue;
+        }
+        let Some(entry) = classify_tree_entry(&item_path, root_file_id)? else {
+            continue;
+        };
+        if matches!(
+            filter.path_disposition(root, &entry.path, entry.is_dir),
+            PackagedTreeSyncDisposition::Include
+        ) {
+            entries.push(entry);
+        }
+    }
+    convert_and_mark_tree_in_sync(root, &mut entries)?;
+    pin_entries_non_recursive(&entries)?;
+    for entry in &entries {
+        notify_explorer_item_and_parents(&entry.path, root);
+    }
+    Ok(())
+}
+
 /// Updates provider and placeholder state for a directory in a tracked root,
-/// applying the conservative combination of `cycle_scope` (captured before the
-/// sync cycle scanned disk) and current disk exclusions.
+/// applying the conservative combination of `cycle_scope` (captured during the
+/// sync cycle) and current disk exclusions, and honoring `RootBadgeOutcome`
+/// independently of how many individual files were verified.
 pub fn update_packaged_directory_state_with_scope(
     dir: &Path,
     state: crate::sync_badge::SyncBadgeState,
@@ -1816,67 +1924,143 @@ pub fn update_packaged_directory_state_with_scope(
     let Some(tracked) = active_connection_for_path(dir) else {
         return Ok(());
     };
+    if cycle_scope.map(|scope| scope.root_outcome) == Some(RootBadgeOutcome::Unchanged) {
+        return Ok(());
+    }
     let connection = ensure_connection_healthy(tracked)?;
-    update_provider_status(
-        connection.connection_key,
-        provider_status_for_badge_state(state),
-    )?;
     let root = connection.root_path.clone();
     let root_identity = match connection.root_identity {
         Some(identity) => identity,
         None => path_dir_identity(&root)?,
     };
 
+    if let Some(scope) = cycle_scope {
+        let effective_state = match scope.root_outcome {
+            RootBadgeOutcome::Synced => SyncBadgeState::Synced,
+            RootBadgeOutcome::Pending => SyncBadgeState::New,
+            RootBadgeOutcome::Conflict => SyncBadgeState::Conflict,
+            RootBadgeOutcome::Error => SyncBadgeState::Error,
+            RootBadgeOutcome::Unchanged => return Ok(()),
+        };
+        update_provider_status(
+            connection.connection_key,
+            provider_status_for_badge_state(effective_state),
+        )?;
+        match scope.root_outcome {
+            RootBadgeOutcome::Synced => {
+                let result = (|| -> Result<(), String> {
+                    let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
+                    if let Some(verified_paths) = scope.verified_relative_paths.as_deref() {
+                        // Pure incremental pass (including delete-only with
+                        // `Some(vec![])`): NEVER sweep the whole tree.
+                        apply_incremental_verified_paths(
+                            &root,
+                            root_identity.1,
+                            verified_paths,
+                            &filter,
+                        )?;
+                        // Non-recursive root status update, independent of
+                        // `verified_paths.is_empty()`.
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                        return Ok(());
+                    }
+
+                    // Full scan (`verified_relative_paths == None`).
+                    let dir_disposition = if root == dir {
+                        PackagedTreeSyncDisposition::Include
+                    } else {
+                        if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
+                            return Ok(());
+                        }
+                        filter.path_disposition(&root, dir, true)
+                    };
+                    if matches!(dir_disposition, PackagedTreeSyncDisposition::Skip) {
+                        return Ok(());
+                    }
+                    let mut entries =
+                        collect_tree_entries(dir, &root, root_identity.1, Some(&filter))?;
+                    convert_and_mark_tree_in_sync(&root, &mut entries)?;
+                    pin_entries_non_recursive(&entries)?;
+                    if matches!(dir_disposition, PackagedTreeSyncDisposition::Include) {
+                        set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
+                        set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
+                        if root != dir {
+                            set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = result {
+                    let _ = update_provider_status(
+                        connection.connection_key,
+                        provider_status_for_badge_state(SyncBadgeState::Error),
+                    );
+                    notify_explorer_item_and_parents(dir, &root);
+                    return Err(e);
+                }
+                notify_explorer_item_and_parents(dir, &root);
+                if root != dir {
+                    notify_explorer(&root);
+                }
+                if scope.verified_relative_paths.is_none() {
+                    if let Ok(children) = std::fs::read_dir(dir) {
+                        for child in children.flatten() {
+                            notify_explorer(&child.path());
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            RootBadgeOutcome::Pending => {
+                // Certify only paths genuinely verified by this cycle (if any),
+                // while keeping the root NOT_IN_SYNC until reconciliation runs.
+                if let Some(verified_paths) = scope.verified_relative_paths.as_deref() {
+                    if !verified_paths.is_empty() {
+                        let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
+                        if let Err(e) = apply_incremental_verified_paths(
+                            &root,
+                            root_identity.1,
+                            verified_paths,
+                            &filter,
+                        ) {
+                            let _ = update_provider_status(
+                                connection.connection_key,
+                                provider_status_for_badge_state(SyncBadgeState::Error),
+                            );
+                            notify_explorer(&root);
+                            return Err(e);
+                        }
+                    }
+                }
+                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                notify_explorer(&root);
+                return Ok(());
+            }
+            RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
+                set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                notify_explorer(&root);
+                return Ok(());
+            }
+            RootBadgeOutcome::Unchanged => return Ok(()),
+        }
+    }
+
+    update_provider_status(
+        connection.connection_key,
+        provider_status_for_badge_state(state),
+    )?;
+
     match state {
         SyncBadgeState::Synced => {
             let result = (|| -> Result<(), String> {
-                let filter = CombinedSyncTreeFilter::load(&root, cycle_scope)?;
-                if let Some(verified_paths) =
-                    cycle_scope.and_then(|scope| scope.verified_relative_paths.as_deref())
-                {
-                    // Incremental pass (or non-full cycle): NEVER sweep the
-                    // whole tree. Convert, pin, and mark IN_SYNC ONLY the exact
-                    // relative paths verified by this cycle (still gated by the
-                    // combined exclusion snapshots + current disk rules).
-                    let mut entries = Vec::new();
-                    for rel in verified_paths {
-                        if !is_safe_verified_relative_path(rel) {
-                            continue;
-                        }
-                        let mut item_path = root.clone();
-                        for segment in rel.replace('\\', "/").trim_end_matches('/').split('/') {
-                            item_path.push(segment);
-                        }
-                        if !item_path.exists() {
-                            continue;
-                        }
-                        let Some(entry) = classify_tree_entry(&item_path, root_identity.1)? else {
-                            continue;
-                        };
-                        if matches!(
-                            filter.disposition(&root, &entry.path, entry.is_dir),
-                            PackagedTreeSyncDisposition::Include
-                        ) {
-                            entries.push(entry);
-                        }
-                    }
-                    convert_and_mark_tree_in_sync(&root, &mut entries)?;
-                    pin_entries_non_recursive(&entries)?;
-                    for entry in &entries {
-                        notify_explorer_item_and_parents(&entry.path, &root);
-                    }
-                    if !entries.is_empty() {
-                        // Restore the root's own in-sync bit cleared when the
-                        // cycle entered Syncing (single-item, non-recursive).
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
-                    }
-                    return Ok(());
-                }
-
+                let filter = CombinedSyncTreeFilter::load(&root, None)?;
                 let dir_disposition = if root == dir {
                     PackagedTreeSyncDisposition::Include
                 } else {
-                    filter.disposition(&root, dir, true)
+                    if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
+                        return Ok(());
+                    }
+                    filter.path_disposition(&root, dir, true)
                 };
                 if matches!(dir_disposition, PackagedTreeSyncDisposition::Skip) {
                     return Ok(());
@@ -1916,9 +2100,12 @@ pub fn update_packaged_directory_state_with_scope(
         | SyncBadgeState::Conflict
         | SyncBadgeState::New => {
             if root != dir {
+                if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
+                    return Ok(());
+                }
                 let filter = SyncTreeFilter::load(&root)?;
                 if !matches!(
-                    filter.disposition(&root, dir, true),
+                    filter.path_disposition(&root, dir, true),
                     PackagedTreeSyncDisposition::Include
                 ) {
                     return Ok(());
@@ -1958,12 +2145,15 @@ pub fn set_packaged_file_state(
         Some(identity) => identity,
         None => path_dir_identity(&root)?,
     };
+    if !ancestors_within_sync_root_are_safe(&root, path, root_identity.1)? {
+        return Ok(());
+    }
     let Some(entry) = classify_tree_entry(path, root_identity.1)? else {
         return Ok(());
     };
     let filter = SyncTreeFilter::load(&root)?;
     if !matches!(
-        filter.disposition(&root, path, entry.is_dir),
+        filter.path_disposition(&root, path, entry.is_dir),
         PackagedTreeSyncDisposition::Include
     ) {
         return Ok(());

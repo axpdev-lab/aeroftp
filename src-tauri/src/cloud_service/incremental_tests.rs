@@ -3492,14 +3492,232 @@ fn record_aeroignore_raw_preserves_absent_and_empty_snapshots() {
         assert_eq!(report_disp, Include, "report.txt case={label}");
     }
 
-    // Verified path recording deduplicates and ignores empty strings.
+    // Verified path recording deduplicates linearly in O(1) average time,
+    // preserves insertion order and case sensitivity, and ignores empty paths.
     let svc = CloudService::new();
     svc.record_verified_path(String::new());
+    svc.record_verified_path("Report.txt".to_string());
     svc.record_verified_path("report.txt".to_string());
-    svc.record_verified_path("report.txt".to_string());
-    svc.record_verified_path("nested/doc.md".to_string());
+    svc.record_verified_path("Report.txt".to_string());
+    for i in 0..2000 {
+        svc.record_verified_path(format!("dir/file_{i}.txt"));
+    }
+    for i in 0..2000 {
+        svc.record_verified_path(format!("dir/file_{i}.txt"));
+    }
+    let taken = svc.take_cycle_verified_paths();
+    assert_eq!(taken.len(), 2002);
+    assert_eq!(taken[0], "Report.txt");
+    assert_eq!(taken[1], "report.txt");
+    assert_eq!(taken[2], "dir/file_0.txt");
+    assert_eq!(taken[2001], "dir/file_1999.txt");
+}
+
+/// P1-2 Round 6 regression: a remote directory rename moves the remote folder
+/// without verifying each descendant's existence or content, so baseline-derived
+/// descendants MUST NOT enter `verified_paths` (even when one remote file was
+/// deleted externally), local files remain intact, and pending reconciliation
+/// is flagged.
+#[tokio::test]
+async fn directory_rename_does_not_certify_missing_remote_descendant() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "photos/a.jpg", b"aaa");
+    synced(&mut index, &remote, root.path(), "photos/b.jpg", b"bbb");
+    index.files.insert(
+        "photos".to_string(),
+        SyncIndexEntry {
+            size: 0,
+            modified: None,
+            is_dir: true,
+            uploaded_at: None,
+        },
+    );
+
+    // Delete ONLY the remote copy of a.jpg before renaming locally.
+    remote.state().files.remove("/remote/photos/a.jpg");
+    std::fs::rename(root.path().join("photos"), root.path().join("pictures")).unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &["photos", "pictures"],
+            &[("photos", "pictures")],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let plan = work(prep);
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, _) = svc
+        .execute_incremental(&mut remote, plan, None)
+        .await
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+    // Remote directory rename succeeded.
+    let state = remote.state();
+    assert_eq!(state.files["/remote/pictures/b.jpg"].0, b"bbb");
+    assert!(!state.files.contains_key("/remote/photos/b.jpg"));
+
+    // Baseline-derived descendants must NOT be certified as verified.
+    let verified = svc.take_cycle_verified_paths();
+    assert!(
+        !verified.iter().any(|p| p == "pictures/a.jpg"),
+        "missing remote descendant pictures/a.jpg must not be in verified_paths: {verified:?}"
+    );
+    assert!(
+        !verified
+            .iter()
+            .any(|p| p == "pictures/b.jpg" || p == "pictures"),
+        "unverified directory rename paths must not be in verified_paths: {verified:?}"
+    );
+    assert!(
+        svc.take_pending_reconciliation(),
+        "unverified remote rename must flag pending reconciliation"
+    );
+
+    // Local copies remain completely intact.
     assert_eq!(
-        svc.take_cycle_verified_paths(),
-        vec!["report.txt".to_string(), "nested/doc.md".to_string()]
+        std::fs::read(root.path().join("pictures/a.jpg")).unwrap(),
+        b"aaa"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("pictures/b.jpg")).unwrap(),
+        b"bbb"
+    );
+}
+
+/// P1-2 Round 6 regression: same directory rename scenario when the remote
+/// descendant was modified externally instead of deleted.
+#[tokio::test]
+async fn directory_rename_does_not_certify_modified_remote_descendant() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    synced(&mut index, &remote, root.path(), "photos/a.jpg", b"local-a");
+    synced(&mut index, &remote, root.path(), "photos/b.jpg", b"local-b");
+    index.files.insert(
+        "photos".to_string(),
+        SyncIndexEntry {
+            size: 0,
+            modified: None,
+            is_dir: true,
+            uploaded_at: None,
+        },
+    );
+
+    // Modify ONLY the remote copy of a.jpg before renaming locally.
+    if let Some(entry) = remote.state().files.get_mut("/remote/photos/a.jpg") {
+        entry.0 = b"remote-modified-content".to_vec();
+    }
+    std::fs::rename(root.path().join("photos"), root.path().join("pictures")).unwrap();
+
+    let prep = plan(
+        &config,
+        Some(index),
+        &changes(
+            root.path(),
+            &["photos", "pictures"],
+            &[("photos", "pictures")],
+        ),
+        EXACT,
+    )
+    .unwrap();
+    let plan = work(prep);
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, _) = svc
+        .execute_incremental(&mut remote, plan, None)
+        .await
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+
+    // Remote directory rename succeeded.
+    let state = remote.state();
+    assert_eq!(
+        state.files["/remote/pictures/a.jpg"].0,
+        b"remote-modified-content"
+    );
+
+    // Modified remote descendant must NOT be certified as verified.
+    let verified = svc.take_cycle_verified_paths();
+    assert!(
+        !verified.iter().any(|p| p == "pictures/a.jpg"),
+        "modified remote descendant pictures/a.jpg must not be in verified_paths: {verified:?}"
+    );
+    assert!(svc.take_pending_reconciliation());
+
+    // Local copies remain completely intact.
+    assert_eq!(
+        std::fs::read(root.path().join("pictures/a.jpg")).unwrap(),
+        b"local-a"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("pictures/b.jpg")).unwrap(),
+        b"local-b"
+    );
+}
+
+/// P2 Round 7 regression: when `project_checked()` returns `None` for an
+/// ambiguous/occupied remote spelling, no transfer occurs, the path does NOT
+/// enter `verified_paths`, pending reconciliation IS flagged (driving
+/// `RootBadgeOutcome::Pending` and a full-scan request on packaged builds),
+/// and both local and remote copies remain intact.
+#[tokio::test]
+async fn ambiguous_remote_spelling_defers_to_pending_without_certifying_path() {
+    let root = tempfile::tempdir().unwrap();
+    let config = pair(root.path());
+    let mut remote = MemRemote::new();
+    let mut index = empty_index(&config);
+    let tracked = "cafe\u{301}/old.txt";
+    synced(&mut index, &remote, root.path(), tracked, b"original");
+    remote.state().files.remove(&format!("/remote/{tracked}"));
+    remote.put("/remote/café/old.txt", b"original", SYNCED_AT);
+    index
+        .remote_spellings
+        .insert(tracked.into(), "café/old.txt".into());
+    remote.put("/remote/café/new.txt", b"remote independent", SYNCED_AT);
+    std::fs::create_dir_all(root.path().join("café")).unwrap();
+    std::fs::write(root.path().join("café/new.txt"), b"new sibling bytes").unwrap();
+
+    let svc = CloudService::new();
+    svc.init(config.clone()).await;
+    let (run, _) = svc
+        .execute_incremental(
+            &mut remote,
+            work(prep(&config, &index, &["café/new.txt"])),
+            None,
+        )
+        .await
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+
+    assert_eq!(result.uploaded, 0);
+    assert_eq!(result.skipped, 1);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(
+        svc.take_cycle_verified_paths().is_empty(),
+        "ambiguous deferred path must not be certified in verified_paths"
+    );
+    assert!(
+        svc.take_pending_reconciliation(),
+        "ambiguous deferred path must flag pending reconciliation"
+    );
+    assert_eq!(
+        remote.state().files["/remote/café/new.txt"].0,
+        b"remote independent"
+    );
+    assert_eq!(
+        std::fs::read(root.path().join("café/new.txt")).unwrap(),
+        b"new sibling bytes"
     );
 }

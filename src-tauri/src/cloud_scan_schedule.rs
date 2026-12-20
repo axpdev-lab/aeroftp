@@ -119,12 +119,18 @@ impl ScanLedger {
         }
     }
 
-    /// Whether a full scan was asked for and may run now.
-    pub fn pending_full_scan_due(&self, key: &str, now: Instant) -> bool {
+    /// Whether a full scan was asked for this specific pair and is still
+    /// pending, independent of whether the provider's floor currently permits
+    /// running it.
+    pub fn has_pending_full_scan(&self, key: &str) -> bool {
         self.pairs
             .get(key)
             .is_some_and(|state| state.pending.is_some())
-            && self.full_scan_allowed(key, now)
+    }
+
+    /// Whether a full scan was asked for and may run now.
+    pub fn pending_full_scan_due(&self, key: &str, now: Instant) -> bool {
+        self.has_pending_full_scan(key) && self.full_scan_allowed(key, now)
     }
 
     /// Whether any pair waits for a full scan it asked for.
@@ -1077,5 +1083,67 @@ mod tests {
             backlog.settle(&[("b", Path::new(other), PairJob::FullScan)], now);
             assert!(backlog.is_empty());
         }
+    }
+
+    /// P1 Round 7 regression: a pending reconciliation requested for pair A
+    /// (e.g. after a remote rename) MUST keep `has_pending_full_scan("pair-a")`
+    /// true across an intervening clean incremental pass on another file while
+    /// the provider floor holds back the full scan, MUST NOT leak into another
+    /// root `"pair-b"`, and MUST clear to `Synced` once a full scan succeeds.
+    #[test]
+    fn pending_full_scan_survives_intervening_incremental_until_full_scan_succeeds() {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+
+        let mut ledger = ScanLedger::default();
+        let t0 = Instant::now();
+        // Record a prior full scan and a provider floor (300s) that holds back
+        // immediate reconciliation.
+        ledger.learn(
+            "pair-a",
+            ProviderScanTraits {
+                min_full_scan_interval: Some(Duration::from_secs(300)),
+                exact_sizes: true,
+            },
+        );
+        ledger.record_full_scan("pair-a", t0);
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+
+        // 1. Remote rename requests reconciliation -> Pending.
+        ledger.request_full_scan(
+            "pair-a",
+            "incremental cycle left unverified renames or deferred paths",
+        );
+        assert!(ledger.has_pending_full_scan("pair-a"));
+        assert!(!ledger.has_pending_full_scan("pair-b"));
+        assert!(!ledger.full_scan_allowed("pair-a", t0 + Duration::from_secs(10)));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Pending
+        );
+
+        // 2. Intervening clean incremental pass on another file (own cycle
+        //    has_pending == false, floor still blocks full scan) -> still Pending!
+        assert!(ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Pending
+        );
+        // Another root is unaffected.
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-b")),
+            RootBadgeOutcome::Synced
+        );
+
+        // 3. Failed full scan keeps pending armed -> still Pending/Error.
+        ledger.record_full_scan_attempt("pair-a", t0 + Duration::from_secs(301), false);
+        assert!(ledger.has_pending_full_scan("pair-a"));
+
+        // 4. Successful full scan clears pending -> Synced.
+        ledger.record_full_scan_attempt("pair-a", t0 + Duration::from_secs(400), true);
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
+            RootBadgeOutcome::Synced
+        );
     }
 }

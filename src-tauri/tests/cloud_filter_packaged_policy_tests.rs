@@ -26,14 +26,14 @@ use ftp_client_gui_lib::cloud_filter_packaged_policy::{
     is_our_desktop_ini, is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours,
     is_safe_verified_relative_path, packaged_context_matches, packaged_profile_hash,
     packaged_sync_root_id, packaged_sync_root_policies, pin_reset_hr_is_benign,
-    placeholder_identity_bytes, provider_status_indicates_crash, revert_hr_disposition,
-    root_icon_resource, should_disconnect_after_late_packaged_registration,
+    placeholder_identity_bytes, provider_status_indicates_crash, resolve_root_badge_outcome,
+    revert_hr_disposition, root_icon_resource, should_disconnect_after_late_packaged_registration,
     should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
     should_proceed_with_packaged_registration, should_revert_entry_on_restore,
     should_skip_tree_entry, startup_recovery_action, startup_recovery_action_with_config_health,
     ConvertDisposition, PackagedRootOwnership, PackagedTreeSyncDisposition, RevertDisposition,
-    StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC, CONVERT_FLAG_NONE,
-    HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
+    RootBadgeOutcome, StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC,
+    CONVERT_FLAG_NONE, HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
     HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, HRESULT_NOT_A_CLOUD_FILE, HYDRATION_POLICY_ALWAYS_FULL,
     HYDRATION_POLICY_MODIFIER_NONE, IN_SYNC_POLICY_DEFAULT, MAX_DESKTOP_INI_INSPECT_BYTES,
     NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED, PACKAGED_DESKTOP_INI_MARKER,
@@ -1303,4 +1303,137 @@ fn preserved_absent_aeroignore_snapshot_blocks_mid_cycle_negation_override() {
             "unsafe relative path {bad:?} must be rejected"
         );
     }
+}
+
+/// P1-1 Round 6 regression: incremental path evaluation MUST check every
+/// ancestor directory before the target path, matching recursive scan
+/// semantics (`ScanScope::reaches()` + `lists()`).
+#[test]
+fn hierarchy_exclusion_matches_recursive_scan_for_every_ancestor() {
+    use PackagedTreeSyncDisposition::{Include, Skip};
+
+    // Row 1: `private/` excludes `private/a.txt`.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "private/a.txt",
+            false,
+            &[],
+            &[],
+            Some("private/\n")
+        )
+        .unwrap(),
+        Skip
+    );
+    // Row 2: `private/` excludes nested `private/sub/a.txt`.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "private/sub/a.txt",
+            false,
+            &[],
+            &[],
+            Some("private/\n")
+        )
+        .unwrap(),
+        Skip
+    );
+    // Row 3: `pictures/private/` excludes `pictures/private/a.txt`.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "pictures/private/a.txt",
+            false,
+            &[],
+            &[],
+            Some("pictures/private/\n")
+        )
+        .unwrap(),
+        Skip
+    );
+    // Row 4: `private/` does NOT exclude sibling `private2/a.txt`.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "private2/a.txt",
+            false,
+            &[],
+            &[],
+            Some("private/\n")
+        )
+        .unwrap(),
+        Include
+    );
+    // Row 5 & 6: `logs/` + `logs/**` + `!logs/keep.txt` descends via WalkOnly
+    // and includes `logs/keep.txt` while skipping `logs/drop.txt`.
+    let logs_rules = Some("logs/\nlogs/**\n!logs/keep.txt\n");
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition("logs/keep.txt", false, &[], &[], logs_rules)
+            .unwrap(),
+        Include
+    );
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition("logs/drop.txt", false, &[], &[], logs_rules)
+            .unwrap(),
+        Skip
+    );
+    // Row 7: `private/` added during the cycle (planning None, final disk `private/`)
+    // -> combined disposition MUST be Skip for `private/a.txt`.
+    let plan_disp =
+        evaluate_packaged_tree_sync_disposition("private/a.txt", false, &[], &[], None).unwrap();
+    let disk_disp = evaluate_packaged_tree_sync_disposition(
+        "private/a.txt",
+        false,
+        &[],
+        &[],
+        Some("private/\n"),
+    )
+    .unwrap();
+    assert_eq!(plan_disp, Include);
+    assert_eq!(disk_disp, Skip);
+    assert_eq!(
+        combine_packaged_tree_sync_dispositions_iter([plan_disp, disk_disp]),
+        Skip
+    );
+}
+
+/// P2 Round 6 regression: explicit root badge outcome is decoupled from the
+/// number of verified local files (so delete-only cycles return `Synced`,
+/// while deferred reconciliation, conflicts, errors, and other-root cycles
+/// produce their exact distinct outcomes).
+#[test]
+fn root_badge_outcome_covers_delete_only_errors_conflicts_pending_and_other_root() {
+    // Clean delete-only (0 verified files) or clean upload/download -> Synced.
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, false, false),
+        RootBadgeOutcome::Synced
+    );
+    // Delete-only failed -> Error (dominates conflicts and pending).
+    assert_eq!(
+        resolve_root_badge_outcome(true, true, false, false),
+        RootBadgeOutcome::Error
+    );
+    assert_eq!(
+        resolve_root_badge_outcome(true, true, true, true),
+        RootBadgeOutcome::Error
+    );
+    // Conflict without transport error -> Conflict (dominates pending).
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, true, false),
+        RootBadgeOutcome::Conflict
+    );
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, true, true),
+        RootBadgeOutcome::Conflict
+    );
+    // Incremental with deferred reconciliation or unverified rename -> Pending.
+    assert_eq!(
+        resolve_root_badge_outcome(true, false, false, true),
+        RootBadgeOutcome::Pending
+    );
+    // Cycle exclusively on another pair -> Unchanged regardless of other flags.
+    assert_eq!(
+        resolve_root_badge_outcome(false, false, false, false),
+        RootBadgeOutcome::Unchanged
+    );
+    assert_eq!(
+        resolve_root_badge_outcome(false, true, true, true),
+        RootBadgeOutcome::Unchanged
+    );
 }

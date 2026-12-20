@@ -1035,10 +1035,10 @@ impl CloudService {
                         rename.from,
                         rename.to
                     );
-                    self.record_verified_path(rename.to.clone());
-                    for (_, new_key) in &rename.moved {
-                        self.record_verified_path(new_key.clone());
-                    }
+                    // A remote rename moves the remote entry without verifying
+                    // its content or descendants against disk: never certify
+                    // baseline-derived paths as IN_SYNC, and flag reconciliation.
+                    self.note_pending_reconciliation();
                 }
                 Err(reason) => {
                     tracing::info!(
@@ -1081,6 +1081,7 @@ impl CloudService {
                     &mut alias_listings,
                 )
             }) else {
+                self.note_pending_reconciliation();
                 result.skipped += 1;
                 result.skipped_details.push(SkippedEntry {
                     path: key.clone(),
@@ -1215,6 +1216,7 @@ impl CloudService {
                 self.resolve_action(&config, c, update_policy) == SyncAction::DeleteLocal
             });
         for c in &deferred {
+            self.note_pending_reconciliation();
             result.skipped += 1;
             result.skipped_details.push(SkippedEntry {
                 path: c.relative_path.clone(),
@@ -1288,6 +1290,10 @@ impl CloudService {
                         && comparison.status == SyncStatus::Identical)
                     {
                         self.record_verified_path(comparison.relative_path.clone());
+                    } else if action == SyncAction::Skip
+                        && comparison.status != SyncStatus::Identical
+                    {
+                        self.note_pending_reconciliation();
                     }
                     done.push(comparison.clone());
                 }
@@ -1463,6 +1469,7 @@ pub async fn run_pair_incremental_cycle(
             placed_key: placed_key.clone(),
             aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
             verified_paths: svc.take_cycle_verified_paths(),
+            has_pending_reconciliation: svc.take_pending_reconciliation(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1471,6 +1478,7 @@ pub async fn run_pair_incremental_cycle(
                 full.errors.splice(0..0, partial.errors);
                 full.duration_secs += partial.duration_secs;
                 let _ = svc.take_cycle_verified_paths();
+                let _ = svc.take_pending_reconciliation();
                 PairCycleReport {
                     result: full,
                     ran_full_scan: true,
@@ -1479,6 +1487,7 @@ pub async fn run_pair_incremental_cycle(
                     placed_key: placed_key.clone(),
                     aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
                     verified_paths: Vec::new(),
+                    has_pending_reconciliation: false,
                 }
             }),
         Err(e) => Err(e),
