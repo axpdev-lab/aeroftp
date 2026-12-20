@@ -1020,8 +1020,19 @@ mod tests {
             .collect();
         let spec = plan_delta_parts(file_len, &matches, grid, S3_MAX_PARTS).unwrap();
         assert!(spec.len() > 1_000, "{}", spec.len());
-        let scaleway = plan_delta_parts_within(file_len, &matches, grid, S3_PART_MAX, 1_000);
-        assert!(scaleway.map_or(true, |plan| plan.len() <= 1_000));
+        // That shape cannot fit 1000 parts, so it gets no plan.
+        assert_eq!(
+            plan_delta_parts_within(file_len, &matches, grid, S3_PART_MAX, 1_000),
+            None
+        );
+        // A shape that fits keeps its plan, within the cap.
+        let file_len = 800 * grid;
+        let matches: Vec<(u64, u64, u64)> = (0..400)
+            .map(|i| (2 * i * grid, 2 * i * grid, grid))
+            .collect();
+        let fits = plan_delta_parts_within(file_len, &matches, grid, S3_PART_MAX, 1_000)
+            .expect("800 parts fit a 1000-part vendor");
+        assert!(fits.len() <= 1_000, "{}", fits.len());
 
         // Dosya caps one request body at 95 MiB: a 250 MiB changed run is
         // never sent as one part.
