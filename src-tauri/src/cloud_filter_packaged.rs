@@ -79,10 +79,10 @@ use crate::cloud_filter_packaged_policy::{
     startup_recovery_action_with_config_health, ConvertDisposition, PackagedBadgeUpdateDecision,
     PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
     PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition, RootBadgeOutcome,
-    StartupRecoveryAction, TransactionalReplaceOps, VerifiedLocalEntry, VerifiedLocalProof,
-    MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION,
-    PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE,
-    PROVIDER_STATUS_TERMINATED,
+    StartupRecoveryAction, TransactionalReplaceError, TransactionalReplaceOps, VerifiedLocalEntry,
+    VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
+    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
+    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -808,6 +808,18 @@ impl TransactionalReplaceOps for WindowsTransactionalReplace<'_> {
         Ok(installed)
     }
 
+    fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
+        capture_local_proof(self.dest_path).is_some_and(|current| {
+            expected.matches_identity_and_version(&current)
+                && expected.usn.is_some()
+                && current.usn == expected.usn
+        })
+    }
+
+    fn backup_location(&self, backup: &Self::BackupToken) -> String {
+        backup.backup_path.display().to_string()
+    }
+
     fn discard_backup(&mut self, backup: Self::BackupToken) {
         discard_backup_handle(backup.handle, &backup.backup_path);
     }
@@ -837,9 +849,13 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
     dest_path: &Path,
     expected_pre: Option<&VerifiedLocalProof>,
     remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<VerifiedLocalProof, String> {
+) -> Result<VerifiedLocalProof, TransactionalReplaceError> {
     let cleanup = |p: &Path| {
         let _ = std::fs::remove_file(p);
+    };
+    let unrecovered = |message: String| TransactionalReplaceError::Unrecovered {
+        message,
+        backup_path: None,
     };
     match expected_pre {
         None => {
@@ -848,17 +864,23 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
             }
             let Some(staged_proof) = capture_local_proof(staging_path) else {
                 cleanup(staging_path);
-                return Err("Failed to capture staged download proof".to_string());
+                return Err(unrecovered(
+                    "Failed to capture staged download proof".to_string(),
+                ));
             };
             if !staged_proof.has_authoritative_windows_proof() {
                 cleanup(staging_path);
-                return Err(
+                return Err(unrecovered(
                     "Staged download lacks authoritative NTFS USN proof; install aborted"
                         .to_string(),
-                );
+                ));
             }
-            let h_src = path_hstring(staging_path).inspect_err(|_| cleanup(staging_path))?;
-            let h_dst = path_hstring(dest_path).inspect_err(|_| cleanup(staging_path))?;
+            let h_src = path_hstring(staging_path)
+                .inspect_err(|_| cleanup(staging_path))
+                .map_err(unrecovered)?;
+            let h_dst = path_hstring(dest_path)
+                .inspect_err(|_| cleanup(staging_path))
+                .map_err(unrecovered)?;
             // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) refuses to
             // overwrite any file that appeared concurrently at dest_path.
             let moved = unsafe { MoveFileExW(&h_src, &h_dst, MOVE_FILE_FLAGS(0)) };
@@ -867,22 +889,23 @@ pub(crate) fn install_staged_download_preserving_concurrent_changes(
                 if e.code() == ERROR_FILE_EXISTS.to_hresult()
                     || e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
                 {
-                    return Err(
+                    return Err(unrecovered(
                         "Download destination was created concurrently; local file preserved"
                             .to_string(),
-                    );
+                    ));
                 }
-                return Err(format!("Download install failed: {e}"));
+                return Err(unrecovered(format!("Download install failed: {e}")));
             }
-            let installed = capture_local_proof(dest_path)
-                .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+            let installed = capture_local_proof(dest_path).ok_or_else(|| {
+                unrecovered("Failed to verify installed download proof".to_string())
+            })?;
             if !installed.matches_identity_and_version(&staged_proof)
                 || !installed.has_authoritative_windows_proof()
             {
-                return Err(
+                return Err(unrecovered(
                     "Download destination diverged after install; certification withheld"
                         .to_string(),
-                );
+                ));
             }
             Ok(installed)
         }

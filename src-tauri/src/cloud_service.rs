@@ -557,6 +557,12 @@ pub struct CloudService {
     /// guard in end-to-end tests on Linux without altering unpackaged behavior.
     #[cfg(test)]
     force_packaged_download_guard: bool,
+    /// Test-only switch that aborts (panics with a sentinel) immediately AFTER
+    /// `drop_baseline_for` and moving `dest -> backup` and BEFORE promoting
+    /// `staging -> dest`, simulating an abrupt process crash between the two
+    /// renames with zero rollback and zero post-sync index save.
+    #[cfg(test)]
+    simulate_crash_between_download_renames: bool,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -678,6 +684,8 @@ impl CloudService {
             cycle_needs_retry_full_scan: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             force_packaged_download_guard: false,
+            #[cfg(test)]
+            simulate_crash_between_download_renames: false,
         }
     }
 
@@ -797,7 +805,10 @@ impl CloudService {
         dest_path: &Path,
         expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
         remote_mtime: Option<DateTime<Utc>>,
-    ) -> Result<crate::cloud_filter_packaged_policy::VerifiedLocalProof, String> {
+    ) -> Result<
+        crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        crate::cloud_filter_packaged_policy::TransactionalReplaceError,
+    > {
         #[cfg(windows)]
         {
             crate::cloud_filter_packaged::install_staged_download_preserving_concurrent_changes(
@@ -815,6 +826,7 @@ impl CloudService {
                 expected_pre,
                 remote_mtime,
                 None,
+                None,
             )
         }
     }
@@ -826,11 +838,20 @@ impl CloudService {
         expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
         remote_mtime: Option<DateTime<Utc>>,
         promote_fault: Option<&mut dyn FnMut() -> Result<(), String>>,
-    ) -> Result<crate::cloud_filter_packaged_policy::VerifiedLocalProof, String> {
+        post_verify_fault: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> Result<
+        crate::cloud_filter_packaged_policy::VerifiedLocalProof,
+        crate::cloud_filter_packaged_policy::TransactionalReplaceError,
+    > {
         use crate::cloud_filter_packaged_policy::{
-            run_transactional_replace, TransactionalReplaceOps, VerifiedLocalProof,
+            run_transactional_replace, TransactionalReplaceError, TransactionalReplaceOps,
+            VerifiedLocalProof,
         };
 
+        let unrecovered = |message: String| TransactionalReplaceError::Unrecovered {
+            message,
+            backup_path: None,
+        };
         match expected_pre {
             None => {
                 if let Some(mtime) = remote_mtime {
@@ -838,12 +859,14 @@ impl CloudService {
                 }
                 let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
                     let _ = std::fs::remove_file(staging_path);
-                    return Err("Failed to capture staged download proof".to_string());
+                    return Err(unrecovered(
+                        "Failed to capture staged download proof".to_string(),
+                    ));
                 };
                 if let Some(hook) = promote_fault {
                     if let Err(e) = hook() {
                         let _ = std::fs::remove_file(staging_path);
-                        return Err(e);
+                        return Err(unrecovered(e));
                     }
                 }
                 // Kernel-atomic no-overwrite link: fails with AlreadyExists
@@ -851,33 +874,40 @@ impl CloudService {
                 if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
                     let _ = std::fs::remove_file(staging_path);
                     if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        return Err(
+                        return Err(unrecovered(
                             "Download destination was created concurrently; local file preserved"
                                 .to_string(),
-                        );
+                        ));
                     }
-                    return Err(format!("Download install failed: {e}"));
+                    return Err(unrecovered(format!("Download install failed: {e}")));
                 }
                 let _ = std::fs::remove_file(staging_path);
-                let installed = Self::capture_local_proof(dest_path)
-                    .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+                if let Some(hook) = post_verify_fault {
+                    if let Err(e) = hook() {
+                        return Err(unrecovered(e));
+                    }
+                }
+                let installed = Self::capture_local_proof(dest_path).ok_or_else(|| {
+                    unrecovered("Failed to verify installed download proof".to_string())
+                })?;
                 if !installed.matches_identity_and_version(&staged_proof) {
-                    return Err(
+                    return Err(unrecovered(
                         "Download destination changed immediately after install; certification withheld"
                             .to_string(),
-                    );
+                    ));
                 }
                 Ok(installed)
             }
             Some(expected) => {
-                struct UnixTransactionalReplace<'a, 'b> {
+                struct UnixTransactionalReplace<'a, 'b, 'c> {
                     staging_path: &'a Path,
                     dest_path: &'a Path,
                     remote_mtime: Option<DateTime<Utc>>,
                     promote_fault: Option<&'b mut dyn FnMut() -> Result<(), String>>,
+                    post_verify_fault: Option<&'c mut dyn FnMut() -> Result<(), String>>,
                 }
 
-                impl TransactionalReplaceOps for UnixTransactionalReplace<'_, '_> {
+                impl TransactionalReplaceOps for UnixTransactionalReplace<'_, '_, '_> {
                     type BackupToken = PathBuf;
 
                     fn prepare_staging(&mut self) -> Result<VerifiedLocalProof, String> {
@@ -951,6 +981,9 @@ impl CloudService {
                         &mut self,
                         staged_proof: &VerifiedLocalProof,
                     ) -> Result<VerifiedLocalProof, String> {
+                        if let Some(hook) = self.post_verify_fault.as_deref_mut() {
+                            hook()?;
+                        }
                         let installed = CloudService::capture_local_proof(self.dest_path)
                             .ok_or_else(|| {
                                 "Failed to verify installed download proof".to_string()
@@ -962,6 +995,14 @@ impl CloudService {
                             );
                         }
                         Ok(installed)
+                    }
+
+                    fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool {
+                        CloudService::capture_local_proof(self.dest_path) == Some(*expected)
+                    }
+
+                    fn backup_location(&self, backup: &Self::BackupToken) -> String {
+                        backup.display().to_string()
                     }
 
                     fn discard_backup(&mut self, backup: Self::BackupToken) {
@@ -980,6 +1021,7 @@ impl CloudService {
                     dest_path,
                     remote_mtime,
                     promote_fault,
+                    post_verify_fault,
                 };
                 run_transactional_replace(&mut ops, &expected)
             }
@@ -4196,6 +4238,11 @@ impl CloudService {
                 if metadata.file_type().is_symlink() {
                     continue;
                 }
+                if crate::cloud_filter_packaged_policy::is_internal_download_artifact_name(
+                    &entry.file_name().to_string_lossy(),
+                ) {
+                    continue;
+                }
 
                 // G111: the key has to use `/` on every platform. The remote
                 // scanner below builds its own keys with `format!("{}/{}", ..)`,
@@ -5178,25 +5225,167 @@ impl CloudService {
                             let _ = std::fs::remove_file(&staging_path);
                             return Err(format!("Download failed: {}", e));
                         }
-                        match Self::install_staged_download_guarded(
-                            &staging_path,
-                            &local_path,
-                            expected_pre,
-                            remote_info.modified,
-                        ) {
-                            Ok(installed_proof) => {
-                                self.record_verified_entry(
-                                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
-                                        relative_path: local_rel.to_string(),
-                                        is_dir: false,
-                                        proof: installed_proof,
-                                    },
-                                );
-                            }
-                            Err(e) => {
+                        let replacing_existing = expected_pre.is_some();
+                        if replacing_existing {
+                            // Persist a durable active recovery fence and drop the
+                            // prior baseline BEFORE the first rename (dest -> backup)
+                            // so a crash between the two renames NEVER propagates
+                            // DeleteRemote on restart (mirrors KeepBoth recovery).
+                            if let Err(e) = self.drop_baseline_for(config, comparison) {
+                                let _ = std::fs::remove_file(&staging_path);
                                 self.note_pending_reconciliation();
                                 self.note_retry_full_scan();
-                                return Err(e);
+                                return Err(format!(
+                                    "Failed to persist download recovery fence before replace: {e}"
+                                ));
+                            }
+                        }
+                        let install_result = {
+                            #[cfg(all(test, not(windows)))]
+                            {
+                                if self.simulate_crash_between_download_renames {
+                                    let mut crash_hook = || -> Result<(), String> {
+                                        panic!("SIMULATED_CRASH_BETWEEN_DOWNLOAD_RENAMES");
+                                    };
+                                    Self::install_staged_download_guarded_unix(
+                                        &staging_path,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                        Some(&mut crash_hook),
+                                        None,
+                                    )
+                                } else {
+                                    Self::install_staged_download_guarded(
+                                        &staging_path,
+                                        &local_path,
+                                        expected_pre,
+                                        remote_info.modified,
+                                    )
+                                }
+                            }
+                            #[cfg(not(all(test, not(windows))))]
+                            {
+                                Self::install_staged_download_guarded(
+                                    &staging_path,
+                                    &local_path,
+                                    expected_pre,
+                                    remote_info.modified,
+                                )
+                            }
+                        };
+                        match install_result {
+                            Ok(installed_proof) => {
+                                if replacing_existing {
+                                    // Record landing metadata BEFORE retiring the
+                                    // pre-rename recovery fence, and retire it ONLY
+                                    // when verified on the captured local root.
+                                    landed = false;
+                                    self.note_landed_at(
+                                        config,
+                                        &comparison.relative_path,
+                                        local_rel,
+                                    );
+                                    let verified_on_captured_root = self
+                                        .landed
+                                        .lock()
+                                        .ok()
+                                        .and_then(|m| m.get(&comparison.relative_path).copied())
+                                        .is_some_and(|done| {
+                                            policy.root_identity.is_none()
+                                                || done.root_identity == policy.root_identity
+                                        })
+                                        && (policy.root_identity.is_none()
+                                            || LocalRootIdentity::read(&config.local_folder)
+                                                == policy.root_identity);
+                                    if verified_on_captured_root {
+                                        let fence_tokens: Vec<String> = self
+                                            .keepboth_fence_tokens
+                                            .lock()
+                                            .ok()
+                                            .and_then(|mut fences| {
+                                                fences.remove(&comparison.relative_path)
+                                            })
+                                            .unwrap_or_default()
+                                            .into_iter()
+                                            .map(|(_, tok)| tok)
+                                            .collect();
+                                        if !fence_tokens.is_empty() {
+                                            let local_str =
+                                                config.local_folder.to_string_lossy().into_owned();
+                                            if let Err(e) = crate::sync::retire_sync_intent_tokens(
+                                                &local_str,
+                                                &config.remote_folder,
+                                                &fence_tokens,
+                                            ) {
+                                                tracing::warn!(
+                                                    "AeroCloud: failed to retire landed download fence for '{}': {}",
+                                                    comparison.relative_path,
+                                                    e
+                                                );
+                                            }
+                                        }
+                                        if let Ok(mut kb) = self.keepboth_landed.lock() {
+                                            kb.insert(comparison.relative_path.clone());
+                                        }
+                                        if let Ok(mut owned) = self.keepboth_landed_owned.lock() {
+                                            owned.insert(
+                                                comparison.relative_path.clone(),
+                                                Self::row_owned_keys(comparison),
+                                            );
+                                        }
+                                        self.record_verified_entry(
+                                            crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                                relative_path: local_rel.to_string(),
+                                                is_dir: false,
+                                                proof: installed_proof,
+                                            },
+                                        );
+                                    } else {
+                                        self.record_dropped_baseline(comparison);
+                                        self.note_pending_reconciliation();
+                                        self.note_retry_full_scan();
+                                        return Err(
+                                            "Packaged download could not be verified on the captured local root"
+                                                .to_string(),
+                                        );
+                                    }
+                                } else {
+                                    self.record_verified_entry(
+                                        crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                            relative_path: local_rel.to_string(),
+                                            is_dir: false,
+                                            proof: installed_proof,
+                                        },
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                if replacing_existing {
+                                    let root_still_captured = policy.root_identity.is_none()
+                                        || LocalRootIdentity::read(&config.local_folder)
+                                            == policy.root_identity;
+                                    match &err {
+                                        crate::cloud_filter_packaged_policy::TransactionalReplaceError::RolledBackVerified { .. }
+                                            if root_still_captured =>
+                                        {
+                                            if let Ok(mut kr) = self.keepboth_restored.lock() {
+                                                kr.insert(local_rel.to_string());
+                                                kr.insert(comparison.relative_path.clone());
+                                                if let Some(b) = comparison.baseline_key.as_deref()
+                                                {
+                                                    kr.insert(b.to_string());
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            self.record_dropped_baseline(comparison);
+                                        }
+                                    }
+                                }
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                                return Err(err.message().to_string());
                             }
                         }
                     } else {

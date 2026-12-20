@@ -846,6 +846,41 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
+/// True for AeroFTP's internal packaged download staging and transactional
+/// backup sibling artifacts (`.aeroftp_dl_*.aerotmp`, `.aeroftp_bak_*.aerotmp`),
+/// which scans, watchers, and Explorer placeholder passes must never treat as
+/// user content or delete.
+pub fn is_internal_download_artifact_name(file_name: &str) -> bool {
+    (file_name.starts_with(".aeroftp_dl_") || file_name.starts_with(".aeroftp_bak_"))
+        && file_name.ends_with(".aerotmp")
+}
+
+/// Structured failure outcome from a transactional download replacement so
+/// callers know whether the original verified destination is confirmed intact
+/// at `dest_path` (safe to retire a pre-rename recovery fence when the root is
+/// unchanged) or whether recovery protection must remain active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransactionalReplaceError {
+    /// Original destination is confirmed untouched or atomically restored with
+    /// its exact expected identity/version proof.
+    RolledBackVerified { message: String },
+    /// Destination diverged concurrently, rollback could not reclaim an
+    /// occupied destination, or post-install verification failed (backup
+    /// preserved on disk). Caller MUST keep recovery protection active.
+    Unrecovered {
+        message: String,
+        backup_path: Option<String>,
+    },
+}
+
+impl TransactionalReplaceError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::RolledBackVerified { message } | Self::Unrecovered { message, .. } => message,
+        }
+    }
+}
+
 /// Operations required for a transactional, non-destructive replacement of a
 /// verified existing destination file.
 ///
@@ -858,7 +893,10 @@ pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
 /// 4. If promotion fails, the backup is rolled back into the destination using
 ///    strict no-overwrite semantics (so a concurrently created file is never
 ///    overwritten, and the backup remains recoverable on disk).
-/// 5. Only after promotion succeeds is the obsolete backup removed.
+/// 5. Only after post-install verification SUCCEEDS is the obsolete backup
+///    removed. If post-install verification fails, the backup is preserved on
+///    disk and its path is returned in the error without overwriting the
+///    destination.
 pub trait TransactionalReplaceOps {
     type BackupToken;
 
@@ -881,6 +919,10 @@ pub trait TransactionalReplaceOps {
         staged_proof: &VerifiedLocalProof,
     ) -> Result<VerifiedLocalProof, String>;
 
+    fn destination_still_matches(&mut self, expected: &VerifiedLocalProof) -> bool;
+
+    fn backup_location(&self, backup: &Self::BackupToken) -> String;
+
     fn discard_backup(&mut self, backup: Self::BackupToken);
 
     fn preserve_backup(&mut self, backup: Self::BackupToken);
@@ -892,43 +934,84 @@ pub trait TransactionalReplaceOps {
 pub fn run_transactional_replace<O: TransactionalReplaceOps>(
     ops: &mut O,
     expected: &VerifiedLocalProof,
-) -> Result<VerifiedLocalProof, String> {
+) -> Result<VerifiedLocalProof, TransactionalReplaceError> {
     let staged_proof = match ops.prepare_staging() {
         Ok(proof) => proof,
         Err(e) => {
             ops.cleanup_staging();
-            return Err(e);
+            return if ops.destination_still_matches(expected) {
+                Err(TransactionalReplaceError::RolledBackVerified { message: e })
+            } else {
+                Err(TransactionalReplaceError::Unrecovered {
+                    message: e,
+                    backup_path: None,
+                })
+            };
         }
     };
     let mut backup = match ops.verify_and_backup_destination(expected) {
         Ok(token) => token,
         Err(e) => {
             ops.cleanup_staging();
-            return Err(e);
+            return Err(TransactionalReplaceError::Unrecovered {
+                message: e,
+                backup_path: None,
+            });
         }
     };
     if let Err(promote_err) = ops.promote_staging_to_destination() {
         ops.cleanup_staging();
+        let backup_loc = ops.backup_location(&backup);
         return match ops.rollback_backup_to_destination(&mut backup) {
             Ok(()) => {
                 // Backup is restored at destination; release handle without deleting.
                 ops.preserve_backup(backup);
-                Err(format!(
-                    "Download install failed ({promote_err}); original file restored intact"
-                ))
+                if ops.destination_still_matches(expected) {
+                    Err(TransactionalReplaceError::RolledBackVerified {
+                        message: format!(
+                            "Download install failed ({promote_err}); original file restored intact"
+                        ),
+                    })
+                } else {
+                    Err(TransactionalReplaceError::Unrecovered {
+                        message: format!(
+                            "Download install failed ({promote_err}); restored destination could not be re-verified"
+                        ),
+                        backup_path: None,
+                    })
+                }
             }
             Err(rollback_err) => {
                 // Destination became occupied; preserve both destination and backup.
                 ops.preserve_backup(backup);
-                Err(format!(
-                    "Download install failed ({promote_err}) and original backup preserved ({rollback_err})"
-                ))
+                Err(TransactionalReplaceError::Unrecovered {
+                    message: format!(
+                        "Download install failed ({promote_err}) and original backup preserved at {backup_loc} ({rollback_err})"
+                    ),
+                    backup_path: Some(backup_loc),
+                })
             }
         };
     }
-    let verify_result = ops.verify_installed_destination(&staged_proof);
-    ops.discard_backup(backup);
-    verify_result
+    match ops.verify_installed_destination(&staged_proof) {
+        Ok(installed_proof) => {
+            // Discard obsolete backup ONLY after post-install verification succeeds.
+            ops.discard_backup(backup);
+            Ok(installed_proof)
+        }
+        Err(verify_err) => {
+            // Preserve backup on disk without overwriting any concurrent change at
+            // destination, and report the exact recovery path.
+            let backup_loc = ops.backup_location(&backup);
+            ops.preserve_backup(backup);
+            Err(TransactionalReplaceError::Unrecovered {
+                message: format!(
+                    "{verify_err}; recoverable original backup preserved at {backup_loc}"
+                ),
+                backup_path: Some(backup_loc),
+            })
+        }
+    }
 }
 
 /// Combine pre-cycle and post-cycle sync dispositions conservatively: an entry
@@ -1145,7 +1228,9 @@ pub fn dehydrate_refusal_ntstatus() -> i32 {
 /// points, plus any `desktop.ini` (the root icon file is written locally and
 /// never synced).
 pub fn should_skip_tree_entry(file_name: &str, is_symlink_or_foreign_reparse: bool) -> bool {
-    is_symlink_or_foreign_reparse || file_name.eq_ignore_ascii_case("desktop.ini")
+    is_symlink_or_foreign_reparse
+        || file_name.eq_ignore_ascii_case("desktop.ini")
+        || is_internal_download_artifact_name(file_name)
 }
 
 /// Identity bytes stored on a placeholder: the normalized relative path as

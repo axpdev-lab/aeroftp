@@ -304,6 +304,9 @@ impl<'a> Disk<'a> {
     /// `Disk::entry` and `Disk::walk` so walked descendants carry planning-time
     /// proofs without triggering artificial divergence during execution.
     fn read_local_with_proof(&mut self, key: &str, path: &Path, name: String) -> Local {
+        if crate::cloud_filter_packaged_policy::is_internal_download_artifact_name(&name) {
+            return Local::Skipped;
+        }
         let captured_proof = if CloudService::should_collect_verified_proofs() {
             CloudService::capture_local_proof(path)
         } else {

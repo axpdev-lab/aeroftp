@@ -4269,7 +4269,10 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     let err_a =
         CloudService::install_staged_download_guarded(&staging_a, &dest_a, expected_a, mtime)
             .unwrap_err();
-    assert!(err_a.contains("created concurrently"), "{err_a}");
+    assert!(
+        err_a.message().contains("created concurrently"),
+        "{err_a:?}"
+    );
     assert_eq!(std::fs::read(&dest_a).unwrap(), b"user-created-local");
     assert!(!staging_a.exists(), "staging temp file must be cleaned up");
 
@@ -4290,7 +4293,10 @@ fn guarded_staged_download_preserves_concurrent_create_and_edit() {
     let err_b =
         CloudService::install_staged_download_guarded(&staging_b, &dest_b, expected_b, mtime)
             .unwrap_err();
-    assert!(err_b.contains("changed concurrently"), "{err_b}");
+    assert!(
+        err_b.message().contains("changed concurrently"),
+        "{err_b:?}"
+    );
     assert_eq!(std::fs::read(&dest_b).unwrap(), b"USR1");
     assert!(!staging_b.exists(), "staging temp file must be cleaned up");
 
@@ -4824,9 +4830,20 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 Some(original_proof),
                 mtime,
                 Some(&mut fail_promote),
+                None,
             )
             .unwrap_err();
-            assert!(err_rb.contains("original file restored intact"), "{err_rb}");
+            assert!(
+                matches!(
+                    err_rb,
+                    crate::cloud_filter_packaged_policy::TransactionalReplaceError::RolledBackVerified { .. }
+                ),
+                "{err_rb:?}"
+            );
+            assert!(
+                err_rb.message().contains("original file restored intact"),
+                "{err_rb:?}"
+            );
             assert_eq!(std::fs::read(&dest).unwrap(), original_bytes);
             assert_eq!(
                 CloudService::capture_local_proof(&dest),
@@ -4847,9 +4864,13 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 Some(original_proof),
                 mtime,
                 Some(&mut occupy_and_fail),
+                None,
             )
             .unwrap_err();
-            assert!(err_occ.contains("original backup preserved"), "{err_occ}");
+            assert!(
+                err_occ.message().contains("original backup preserved"),
+                "{err_occ:?}"
+            );
             assert_eq!(std::fs::read(&dest).unwrap(), b"CONCURRENT-USER-FILE");
             let backups: Vec<_> = std::fs::read_dir(root.path())
                 .unwrap()
@@ -4861,6 +4882,58 @@ fn transactional_download_fault_injection_after_first_chunk_and_on_promote_rollb
                 std::fs::read(backups[0].path()).unwrap(),
                 original_bytes,
                 "recoverable backup must hold 100% of original bytes"
+            );
+            let _ = std::fs::remove_file(backups[0].path());
+
+            // Part 4 (P1-1 regression): post-install verification failure after
+            // promotion MUST preserve the recoverable backup on disk, report its
+            // path, and leave any concurrent post-install edit at dest untouched.
+            std::fs::write(&dest, &original_bytes).unwrap();
+            set_mtime(&dest, SYNCED_AT);
+            let orig_p4 = CloudService::capture_local_proof(&dest).unwrap();
+            let staging_p4 = root.path().join(".aeroftp_dl_p4.aerotmp");
+            std::fs::write(&staging_p4, b"PROMOTED-REMOTE-V2").unwrap();
+            let dest_for_edit = dest.clone();
+            let mut concurrent_post_edit = move || {
+                std::fs::write(&dest_for_edit, b"USER-EDITED-RIGHT-AFTER-PROMOTE").unwrap();
+                Ok(())
+            };
+            let err_p4 = CloudService::install_staged_download_guarded_unix(
+                &staging_p4,
+                &dest,
+                Some(orig_p4),
+                mtime,
+                None,
+                Some(&mut concurrent_post_edit),
+            )
+            .unwrap_err();
+            let preserved_backup_path = match &err_p4 {
+                crate::cloud_filter_packaged_policy::TransactionalReplaceError::Unrecovered {
+                    message,
+                    backup_path: Some(bp),
+                } => {
+                    assert!(
+                        message.contains("recoverable original backup preserved at"),
+                        "{message}"
+                    );
+                    assert!(message.contains(bp), "{message}");
+                    std::path::PathBuf::from(bp)
+                }
+                other => panic!("expected Unrecovered with backup_path, got {other:?}"),
+            };
+            assert_eq!(
+                std::fs::read(&dest).unwrap(),
+                b"USER-EDITED-RIGHT-AFTER-PROMOTE",
+                "concurrent post-install edit at dest must NOT be overwritten"
+            );
+            assert!(
+                preserved_backup_path.exists(),
+                "recoverable backup must remain on disk after final verification failure"
+            );
+            assert_eq!(
+                std::fs::read(&preserved_backup_path).unwrap(),
+                original_bytes,
+                "preserved backup must hold 100% of original bytes"
             );
         }
     });
@@ -4933,4 +5006,183 @@ async fn directory_only_event_with_new_descendants_captures_walk_proofs_cleanly(
         !svc.take_needs_retry_full_scan(),
         "walked descendants with valid planning proofs must not request artificial full scan"
     );
+}
+
+/// P1-2 regression (simulated crash between the two transactional renames):
+/// Bidirectional sync pair with previously synced `target.txt` AND a sibling
+/// `keep.txt` (so the mass-delete gate does not fire). Remote updates
+/// `target.txt` to newer `v2`. During transactional download replacement, the
+/// process crashes RIGHT AFTER `drop_baseline_for` + `dest -> backup` and
+/// BEFORE `staging -> dest` (zero rollback, zero post-sync save).
+///
+/// On restart with a brand-new `CloudService`:
+/// - `target.txt` MUST NOT propagate `DeleteRemote`!
+/// - `target.txt` MUST download cleanly (`REMOTE-V2`)!
+/// - The recoverable `.aeroftp_bak_*.aerotmp` backup MUST NOT be uploaded to
+///   remote and MUST remain intact on disk with `LOCAL-V1`!
+/// - After recovery download commits, the active recovery fence in SQLite is
+///   retired cleanly and `target.txt` has a fresh valid baseline!
+#[cfg(not(windows))]
+#[test]
+fn crash_between_download_renames_never_propagates_delete_remote_on_restart() {
+    run_with_isolated_sync_index(|| async {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pair(root.path());
+        config.sync_direction = CompareDirection::Bidirectional;
+        config.preserve_remote_deletes = false;
+        let local_str = config.local_folder.to_string_lossy().to_string();
+
+        let target_path = root.path().join("target.txt");
+        let keep_path = root.path().join("keep.txt");
+        std::fs::write(&target_path, b"LOCAL-V1").unwrap();
+        std::fs::write(&keep_path, b"SIBLING-KEEP").unwrap();
+        set_mtime(&target_path, SYNCED_AT);
+        set_mtime(&keep_path, SYNCED_AT);
+
+        let mut remote = MemRemote::new();
+
+        // Step 1: initial clean full sync uploads BOTH `target.txt` and
+        // `keep.txt` and persists their real SQLite baseline.
+        let mut svc_init = CloudService::new();
+        svc_init.force_packaged_download_guard = true;
+        svc_init.init(config.clone()).await;
+        let init_res = svc_init
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(init_res.errors.is_empty(), "{:?}", init_res.errors);
+        assert_eq!(init_res.uploaded, 2, "{init_res:?}");
+        let baseline_before = crate::sync::load_sync_index(&local_str, &config.remote_folder)
+            .unwrap()
+            .expect("baseline persisted in SQLite");
+        assert!(baseline_before.files.contains_key("target.txt"));
+        assert!(baseline_before.files.contains_key("keep.txt"));
+
+        // Step 2: remote updates `target.txt` to strictly newer `REMOTE-V2`
+        // (past MemRemote's default clock SYNCED_AT + 1_000).
+        remote.put("/remote/target.txt", b"REMOTE-V2", SYNCED_AT + 2_000);
+
+        // Step 3: run sync in a dedicated OS thread with simulated crash right
+        // between `dest -> backup` and `staging -> dest` (zero rollback, zero
+        // post-sync index save), verifying the exact panic sentinel.
+        let config_crash = config.clone();
+        let mut remote_crash = remote.clone();
+        let crash_result = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("crash runtime")
+                .block_on(async move {
+                    let mut svc_crash = CloudService::new();
+                    svc_crash.force_packaged_download_guard = true;
+                    svc_crash.simulate_crash_between_download_renames = true;
+                    svc_crash.init(config_crash).await;
+                    let _ = svc_crash
+                        .perform_full_sync_with_provider(&mut remote_crash)
+                        .await;
+                });
+        })
+        .join();
+        let panic_msg = match crash_result {
+            Err(payload) => payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_default(),
+            Ok(()) => panic!("crash simulation must unwind right between the two renames"),
+        };
+        assert!(
+            panic_msg.contains("SIMULATED_CRASH_BETWEEN_DOWNLOAD_RENAMES"),
+            "unexpected panic payload: {panic_msg}"
+        );
+
+        // Verify post-crash state on disk and in SQLite:
+        assert!(
+            !target_path.exists(),
+            "target.txt must be absent on disk in the crash window between renames"
+        );
+        assert!(keep_path.exists(), "sibling keep.txt stays on disk");
+        let crash_backups: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".aeroftp_bak_"))
+            .collect();
+        assert_eq!(
+            crash_backups.len(),
+            1,
+            "recoverable backup must exist on disk after crash"
+        );
+        assert_eq!(
+            std::fs::read(crash_backups[0].path()).unwrap(),
+            b"LOCAL-V1",
+            "recoverable backup must hold original LOCAL-V1 bytes"
+        );
+        let after_crash_idx = crate::sync::load_sync_index(&local_str, &config.remote_folder)
+            .unwrap()
+            .expect("SQLite index readable after crash");
+        assert!(
+            !after_crash_idx.files.contains_key("target.txt"),
+            "pre-rename drop_baseline_for must have retired target.txt baseline before crash"
+        );
+        assert!(
+            after_crash_idx.pending_recovery_keys.contains("target.txt"),
+            "durable active recovery fence for target.txt must survive crash in SQLite"
+        );
+
+        // Step 4: simulate process restart with a brand-new CloudService and
+        // run bidirectional full sync.
+        let mut svc_restart = CloudService::new();
+        svc_restart.force_packaged_download_guard = true;
+        svc_restart.init(config.clone()).await;
+        let restart_res = svc_restart
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(restart_res.errors.is_empty(), "{:?}", restart_res.errors);
+        assert!(
+            remote.state().deletes.is_empty(),
+            "crash between renames MUST NEVER propagate DeleteRemote on restart: {:?}",
+            remote.state().deletes
+        );
+        assert_eq!(
+            remote
+                .state()
+                .files
+                .get("/remote/target.txt")
+                .map(|(b, _)| b.as_slice()),
+            Some(b"REMOTE-V2".as_slice()),
+            "remote copy of target.txt must remain intact"
+        );
+        assert_eq!(
+            std::fs::read(&target_path).unwrap(),
+            b"REMOTE-V2",
+            "restart must cleanly download REMOTE-V2 into target.txt"
+        );
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"SIBLING-KEEP");
+        // Backup artifact was NEVER uploaded to remote and remains recoverable on disk.
+        assert!(
+            !remote
+                .state()
+                .files
+                .keys()
+                .any(|k| k.contains(".aeroftp_bak_") || k.contains(".aeroftp_dl_")),
+            "internal backup/staging artifacts must never be uploaded to remote: {:?}",
+            remote.state().files.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            crash_backups[0].path().exists(),
+            "recoverable backup file must remain intact on disk"
+        );
+        assert_eq!(std::fs::read(crash_backups[0].path()).unwrap(), b"LOCAL-V1");
+        // Active recovery fence is retired after verified recovery commit.
+        let recovered_idx = crate::sync::load_sync_index(&local_str, &config.remote_folder)
+            .unwrap()
+            .expect("recovered SQLite index");
+        assert!(recovered_idx.files.contains_key("target.txt"));
+        assert!(
+            !recovered_idx.pending_recovery_keys.contains("target.txt"),
+            "active recovery fence should retire cleanly once recovery download commits"
+        );
+        crate::sync::remove_sync_index(&local_str, &config.remote_folder);
+    });
 }

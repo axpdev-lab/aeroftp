@@ -1752,8 +1752,20 @@ fn version_proof_desktop_ini_hardlink_and_badge_ordering_gates() {
 #[test]
 fn transactional_replace_state_machine_covers_rollback_and_backup_preservation() {
     use ftp_client_gui_lib::cloud_filter_packaged_policy::{
-        run_transactional_replace, TransactionalReplaceOps, VerifiedLocalProof,
+        is_internal_download_artifact_name, run_transactional_replace, should_skip_tree_entry,
+        TransactionalReplaceError, TransactionalReplaceOps, VerifiedLocalProof,
     };
+
+    // Internal staging/backup artifacts are skipped by Explorer tree sweeps.
+    assert!(is_internal_download_artifact_name(
+        ".aeroftp_bak_123.aerotmp"
+    ));
+    assert!(is_internal_download_artifact_name(
+        ".aeroftp_dl_abc.aerotmp"
+    ));
+    assert!(!is_internal_download_artifact_name("user.aerotmp"));
+    assert!(should_skip_tree_entry(".aeroftp_bak_123.aerotmp", false));
+    assert!(should_skip_tree_entry(".aeroftp_dl_abc.aerotmp", false));
 
     let expected = VerifiedLocalProof {
         size: 100,
@@ -1777,6 +1789,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         fail_promote: bool,
         fail_rollback: bool,
         fail_verify: bool,
+        dest_still_expected: bool,
         staged_proof: Option<VerifiedLocalProof>,
         rolled_back: bool,
         discarded_backup: bool,
@@ -1827,6 +1840,12 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
             }
             Ok(*staged_proof)
         }
+        fn destination_still_matches(&mut self, _expected: &VerifiedLocalProof) -> bool {
+            self.dest_still_expected
+        }
+        fn backup_location(&self, backup: &Self::BackupToken) -> String {
+            format!("/tmp/.aeroftp_bak_{backup}.aerotmp")
+        }
         fn discard_backup(&mut self, _backup: Self::BackupToken) {
             self.discarded_backup = true;
         }
@@ -1838,7 +1857,7 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         }
     }
 
-    // 1. Happy path: backup discarded, staging not cleaned via failure path.
+    // 1. Happy path: backup discarded ONLY after post-install verification succeeds.
     let mut ok_ops = MockOps {
         staged_proof: Some(staged),
         ..Default::default()
@@ -1851,31 +1870,43 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
     assert!(!ok_ops.preserved_backup);
     assert!(!ok_ops.rolled_back);
 
-    // 2. Backup/lock failure: destination untouched, staging cleaned up.
+    // 2. Backup/lock failure: destination untouched, staging cleaned up, Unrecovered.
     let mut lock_ops = MockOps {
         staged_proof: Some(staged),
         fail_backup: true,
         ..Default::default()
     };
-    assert!(run_transactional_replace(&mut lock_ops, &expected).is_err());
+    assert!(matches!(
+        run_transactional_replace(&mut lock_ops, &expected),
+        Err(TransactionalReplaceError::Unrecovered { .. })
+    ));
     assert!(lock_ops.cleaned_staging);
     assert!(!lock_ops.discarded_backup);
     assert!(!lock_ops.rolled_back);
 
-    // 3. Promote failure with clean rollback: original restored, backup NOT deleted.
+    // 3. Promote failure with confirmed clean rollback: RolledBackVerified, backup NOT deleted.
     let mut rb_ops = MockOps {
         staged_proof: Some(staged),
         fail_promote: true,
+        dest_still_expected: true,
         ..Default::default()
     };
     let err = run_transactional_replace(&mut rb_ops, &expected).unwrap_err();
-    assert!(err.contains("original file restored intact"), "{err}");
+    assert!(
+        matches!(err, TransactionalReplaceError::RolledBackVerified { .. }),
+        "{err:?}"
+    );
+    assert!(
+        err.message().contains("original file restored intact"),
+        "{}",
+        err.message()
+    );
     assert!(rb_ops.rolled_back);
     assert!(rb_ops.preserved_backup);
     assert!(!rb_ops.discarded_backup);
     assert!(rb_ops.cleaned_staging);
 
-    // 4. Promote failure + occupied dest on rollback: backup preserved on disk.
+    // 4. Promote failure + occupied dest on rollback: Unrecovered + backup preserved on disk.
     let mut occ_ops = MockOps {
         staged_proof: Some(staged),
         fail_promote: true,
@@ -1883,19 +1914,57 @@ fn transactional_replace_state_machine_covers_rollback_and_backup_preservation()
         ..Default::default()
     };
     let err = run_transactional_replace(&mut occ_ops, &expected).unwrap_err();
-    assert!(err.contains("original backup preserved"), "{err}");
+    assert!(
+        matches!(
+            &err,
+            TransactionalReplaceError::Unrecovered {
+                backup_path: Some(p),
+                ..
+            } if p.contains(".aeroftp_bak_7.aerotmp")
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.message().contains("original backup preserved"),
+        "{}",
+        err.message()
+    );
     assert!(occ_ops.rolled_back);
     assert!(occ_ops.preserved_backup);
     assert!(!occ_ops.discarded_backup);
 
-    // 5. Post-install verification failure: promotion already succeeded, obsolete
-    //    backup discarded and certification withheld.
+    // 5. P1-1 regression: post-install verification failure MUST preserve the
+    //    recoverable backup on disk (NEVER call discard_backup) and report its
+    //    exact path without overwriting destination.
     let mut ver_ops = MockOps {
         staged_proof: Some(staged),
         fail_verify: true,
         ..Default::default()
     };
-    assert!(run_transactional_replace(&mut ver_ops, &expected).is_err());
-    assert!(ver_ops.discarded_backup);
+    let err = run_transactional_replace(&mut ver_ops, &expected).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            TransactionalReplaceError::Unrecovered {
+                backup_path: Some(p),
+                ..
+            } if p.contains(".aeroftp_bak_7.aerotmp")
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.message()
+            .contains("recoverable original backup preserved at /tmp/.aeroftp_bak_7.aerotmp"),
+        "{}",
+        err.message()
+    );
+    assert!(
+        ver_ops.preserved_backup,
+        "backup must be preserved when final verification fails"
+    );
+    assert!(
+        !ver_ops.discarded_backup,
+        "backup must NEVER be discarded when final verification fails"
+    );
     assert!(!ver_ops.rolled_back);
 }
