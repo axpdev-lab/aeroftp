@@ -38,14 +38,13 @@ use windows::Win32::Storage::CloudFilters::{
     CfGetSyncRootInfoByPath, CfQuerySyncProviderStatus, CfRevertPlaceholder, CfSetInSyncState,
     CfSetPinState, CfUnregisterSyncRoot, CfUpdateSyncProviderStatus, CF_CALLBACK_INFO,
     CF_CALLBACK_PARAMETERS, CF_CALLBACK_REGISTRATION, CF_CALLBACK_TYPE_NONE,
-    CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY, CF_CONNECT_FLAG_NONE,
-    CF_CONVERT_FLAG_ALWAYS_FULL, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_IN_SYNC_STATE,
-    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_OPERATION_ACK_DEHYDRATE_FLAGS,
-    CF_OPERATION_INFO, CF_OPERATION_PARAMETERS, CF_OPERATION_PARAMETERS_0,
-    CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE, CF_PIN_STATE,
-    CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED, CF_REVERT_FLAG_NONE, CF_SET_IN_SYNC_FLAGS,
-    CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD,
-    CF_SYNC_ROOT_STANDARD_INFO,
+    CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE, CF_CONNECTION_KEY, CF_CONNECT_FLAG_NONE, CF_CONVERT_FLAGS,
+    CF_IN_SYNC_STATE, CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC,
+    CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
+    CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE,
+    CF_PIN_STATE, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED, CF_REVERT_FLAG_NONE,
+    CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS,
+    CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, GetFileAttributesW, GetFileInformationByHandle,
@@ -62,11 +61,13 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, convert_hr_disposition, dehydrate_refusal_ntstatus,
-    is_our_desktop_ini, packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
-    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
-    revert_hr_disposition, root_icon_resource, should_skip_tree_entry, startup_recovery_action,
-    ConvertDisposition, PackagedRootOwnership, RevertDisposition, StartupRecoveryAction,
+    build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
+    dehydrate_refusal_ntstatus, is_our_desktop_ini, is_our_desktop_ini_bytes,
+    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
+    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
+    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
+    should_skip_tree_entry, startup_recovery_action_with_config_health, ConvertDisposition,
+    PackagedRootOwnership, RevertDisposition, StartupRecoveryAction, MAX_DESKTOP_INI_INSPECT_BYTES,
     PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
     PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
@@ -687,6 +688,7 @@ fn convert_to_placeholder(
     root: &Path,
     path: &Path,
     is_dir: bool,
+    mark_in_sync: bool,
 ) -> Result<ConvertDisposition, String> {
     let identity = placeholder_identity_bytes(&relative_identity_path(root, path));
     let identity_len = u32::try_from(identity.len())
@@ -696,11 +698,7 @@ fn convert_to_placeholder(
         GENERIC_READ.0 | GENERIC_WRITE.0,
         FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    let flags = if is_dir {
-        CF_CONVERT_FLAG_MARK_IN_SYNC
-    } else {
-        CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAG_ALWAYS_FULL
-    };
+    let flags = CF_CONVERT_FLAGS(convert_placeholder_flags(is_dir, mark_in_sync));
     let mut usn: i64 = 0;
     // SAFETY: handle.0 is a live OPEN_EXISTING no-follow handle with read/write
     // access. identity is live for the call, usn is writable, and no overlapped
@@ -753,6 +751,33 @@ fn set_pin_state(path: &Path, state: CF_PIN_STATE, flags: CF_SET_PIN_FLAGS) -> R
     Ok(())
 }
 
+/// Clears recursive pin state before unregistering a root. Only success or an
+/// already-plain HRESULT is accepted; any real failure aborts unregister so
+/// Pinned attributes are never stranded permanently.
+fn clear_pin_state_for_restore(path: &Path) -> Result<(), String> {
+    let handle = open_existing_handle(
+        path,
+        GENERIC_READ.0 | GENERIC_WRITE.0,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    // SAFETY: handle.0 is a live no-follow handle with read/write access.
+    let result = unsafe {
+        CfSetPinState(
+            handle.0,
+            CF_PIN_STATE_UNSPECIFIED,
+            CF_SET_PIN_FLAG_RECURSE,
+            None,
+        )
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if pin_reset_hr_is_benign(e.code().0) => Ok(()),
+        Err(e) => Err(format!(
+            "CfSetPinState(UNSPECIFIED, RECURSE) failed for {path:?}: {e}"
+        )),
+    }
+}
+
 fn revert_placeholder(path: &Path) -> Result<RevertDisposition, String> {
     let handle = open_existing_handle(
         path,
@@ -774,11 +799,54 @@ fn revert_placeholder(path: &Path) -> Result<RevertDisposition, String> {
     }
 }
 
-fn convert_and_mark_tree(root: &Path, entries: &mut [TreeEntry]) -> Result<(), String> {
+/// Converts only items that are not yet placeholders (e.g. files created while
+/// the provider was offline) WITHOUT marking them in sync, and flags newly
+/// converted items as NOT_IN_SYNC. Existing placeholders preserve whatever
+/// in-sync or not-in-sync state Windows already tracks, so offline edits never
+/// receive false green checkmarks before a real sync cycle completes.
+fn convert_unconverted_for_registration(
+    root: &Path,
+    entries: &mut [TreeEntry],
+) -> Result<usize, String> {
+    entries.sort_by_key(|entry| entry.path.components().count());
+    let mut errors = Vec::new();
+    let mut newly_converted = 0usize;
+    for entry in entries {
+        if entry.is_placeholder {
+            continue;
+        }
+        match convert_to_placeholder(root, &entry.path, entry.is_dir, false) {
+            Ok(ConvertDisposition::Converted) => {
+                newly_converted += 1;
+                if let Err(e) = set_in_sync_state(&entry.path, CF_IN_SYNC_STATE_NOT_IN_SYNC) {
+                    errors.push(e);
+                }
+            }
+            Ok(ConvertDisposition::AlreadyPlaceholder) => {}
+            Ok(ConvertDisposition::Failed) => {
+                errors.push(format!(
+                    "CfConvertToPlaceholder reported failure for {:?}",
+                    entry.path
+                ));
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        Ok(newly_converted)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Called only after a completed sync cycle with zero errors: converts any
+/// remaining non-placeholder entries with MARK_IN_SYNC and marks every entry
+/// in sync.
+fn convert_and_mark_tree_in_sync(root: &Path, entries: &mut [TreeEntry]) -> Result<(), String> {
     entries.sort_by_key(|entry| entry.path.components().count());
     let mut errors = Vec::new();
     for entry in entries {
-        if let Err(e) = convert_to_placeholder(root, &entry.path, entry.is_dir) {
+        if let Err(e) = convert_to_placeholder(root, &entry.path, entry.is_dir, true) {
             errors.push(e);
             continue;
         }
@@ -791,6 +859,14 @@ fn convert_and_mark_tree(root: &Path, entries: &mut [TreeEntry]) -> Result<(), S
     } else {
         Err(errors.join("; "))
     }
+}
+
+fn read_desktop_ini_bounded(file: &mut std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    file.take((MAX_DESKTOP_INI_INSPECT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
+    Ok(bytes)
 }
 
 fn classify_existing_desktop_ini(path: &Path) -> Result<ExistingDesktopIni, String> {
@@ -818,10 +894,9 @@ fn classify_existing_desktop_ini(path: &Path) -> Result<ExistingDesktopIni, Stri
     if attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         return Ok(ExistingDesktopIni::Foreign);
     }
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
-    if is_our_desktop_ini(&content) {
+    let bytes = read_desktop_ini_bounded(&mut file, path)?;
+    if is_our_desktop_ini_bytes(&bytes) {
+        let content = String::from_utf8(bytes).unwrap_or_default();
         Ok(ExistingDesktopIni::Ours(content))
     } else {
         Ok(ExistingDesktopIni::Foreign)
@@ -855,13 +930,11 @@ fn rewrite_our_desktop_ini(path: &Path, desired: &str) -> Result<DesktopIniDispo
     let mut file = options
         .open(path)
         .map_err(|e| format!("failed to open {path:?}: {e}"))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
-    if !is_our_desktop_ini(&content) {
+    let bytes = read_desktop_ini_bounded(&mut file, path)?;
+    if !is_our_desktop_ini_bytes(&bytes) {
         return Ok(DesktopIniDisposition::Foreign);
     }
-    if content == desired {
+    if bytes == desired.as_bytes() {
         return Ok(DesktopIniDisposition::AlreadyOurs);
     }
     file.seek(SeekFrom::Start(0))
@@ -1321,27 +1394,33 @@ fn restore_and_unregister_packaged_root_inner(
         warn!("Failed to disconnect packaged root {path:?} during restore: {e}");
     }
 
-    if let Err(e) = set_pin_state(path, CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAG_RECURSE) {
-        // An already plain root must not prevent an otherwise verified unregister.
-        warn!("Failed to clear recursive pin state on {path:?}: {e}");
-    }
+    // Abort BEFORE Unregister if clearing the recursive pin state fails with a
+    // real error: unregistering alone leaves the Pinned attribute behind (spike
+    // S3f), so failing early keeps the root registered for a clean retry.
+    clear_pin_state_for_restore(path)?;
 
+    let mut restore_errors = Vec::new();
     match remove_our_desktop_ini(path) {
         Ok(DesktopIniRemoval::RemovedOurs) => {
             info!("Removed AeroFTP desktop.ini from {path:?}");
             if let Err(e) = clear_root_readonly(path) {
                 warn!("Failed to clear read-only attribute on {path:?}: {e}");
+                restore_errors.push(e);
             }
         }
         Ok(DesktopIniRemoval::Absent) => {
             if let Err(e) = clear_root_readonly(path) {
                 warn!("Failed to clear read-only attribute on {path:?}: {e}");
+                restore_errors.push(e);
             }
         }
         Ok(DesktopIniRemoval::LeftForeign) => {
             warn!("Leaving foreign desktop.ini and root +R attribute untouched on {path:?}");
         }
-        Err(e) => warn!("Failed to remove AeroFTP desktop.ini under {path:?}: {e}"),
+        Err(e) => {
+            warn!("Failed to remove AeroFTP desktop.ini under {path:?}: {e}");
+            restore_errors.push(e);
+        }
     }
 
     StorageProviderSyncRootManager::Unregister(&HSTRING::from(sync_root_id)).map_err(|e| {
@@ -1358,9 +1437,14 @@ fn restore_and_unregister_packaged_root_inner(
         match revert_placeholder(&revert_path) {
             Ok(RevertDisposition::Reverted | RevertDisposition::AlreadyPlain) => {}
             Ok(RevertDisposition::Failed) => {
-                warn!("CfRevertPlaceholder reported failure for {revert_path:?}");
+                let msg = format!("CfRevertPlaceholder reported failure for {revert_path:?}");
+                warn!("{msg}");
+                restore_errors.push(msg);
             }
-            Err(e) => warn!("Failed to revert packaged placeholder {revert_path:?}: {e}"),
+            Err(e) => {
+                warn!("Failed to revert packaged placeholder {revert_path:?}: {e}");
+                restore_errors.push(e);
+            }
         }
     }
 
@@ -1368,7 +1452,14 @@ fn restore_and_unregister_packaged_root_inner(
     if let Some(parent) = path.parent() {
         notify_explorer(parent);
     }
-    Ok(())
+    if restore_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "packaged root {path:?} unregistered with incomplete restore: {}",
+            restore_errors.join("; ")
+        ))
+    }
 }
 
 fn unregister_packaged_if_owned_inner(path: &Path) -> Result<bool, String> {
@@ -1481,30 +1572,44 @@ pub fn register_and_connect_root(
     StorageProviderSyncRootManager::Register(&info)
         .map_err(|e| format!("StorageProviderSyncRootManager::Register failed: {e}"))?;
 
-    ensure_root_attributes(path, &icon_resource)?;
+    // Cosmetic folder icon setup must not abort provider connection and leave
+    // a registered root disconnected.
+    if let Err(e) = ensure_root_attributes(path, &icon_resource) {
+        warn!("Failed to update packaged root desktop.ini/attributes for {path:?}: {e}");
+    }
     connect_and_track(path, &sync_root_id, root_identity)?;
 
+    // Convert only unconverted items (e.g. offline additions) WITHOUT marking
+    // them in sync. Existing placeholders keep their OS-tracked sync state so
+    // offline edits never show false green checkmarks before a real sync runs.
     let mut entries = collect_tree_entries(path, root_identity.1)?;
-    if let Err(e) = convert_and_mark_tree(path, &mut entries) {
-        if let Some(connection) = active_connection_for_root(path, &sync_root_id) {
-            let _ = update_provider_status(
-                connection.connection_key,
-                provider_status_for_badge_state(SyncBadgeState::Error),
-            );
+    let newly_converted = match convert_unconverted_for_registration(path, &mut entries) {
+        Ok(count) => count,
+        Err(e) => {
+            if let Some(connection) = active_connection_for_root(path, &sync_root_id) {
+                let _ = update_provider_status(
+                    connection.connection_key,
+                    provider_status_for_badge_state(SyncBadgeState::Error),
+                );
+            }
+            return Err(format!("packaged placeholder conversion incomplete: {e}"));
         }
-        return Err(format!("packaged placeholder conversion incomplete: {e}"));
-    }
+    };
 
-    set_in_sync_state(path, CF_IN_SYNC_STATE_IN_SYNC)?;
+    if newly_converted > 0 {
+        set_in_sync_state(path, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+    }
     set_pin_state(path, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
     let connection = active_connection_for_root(path, &sync_root_id)
         .ok_or_else(|| "packaged connection disappeared after connect".to_string())?;
     update_provider_status(connection.connection_key, PROVIDER_STATUS_IDLE)?;
-    notify_explorer(path);
+    notify_root_and_children(path);
     if let Some(parent) = path.parent() {
         notify_explorer(parent);
     }
-    info!("Registered and connected packaged Cloud Filter root {path:?}");
+    info!(
+        "Registered and connected packaged Cloud Filter root {path:?} ({newly_converted} new item(s) pending sync)"
+    );
     Ok(())
 }
 
@@ -1534,7 +1639,7 @@ pub fn update_packaged_directory_state(
         SyncBadgeState::Synced => {
             let result = (|| -> Result<(), String> {
                 let mut entries = collect_tree_entries(dir, root_identity.1)?;
-                convert_and_mark_tree(&root, &mut entries)?;
+                convert_and_mark_tree_in_sync(&root, &mut entries)?;
                 set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
                 set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
                 if root != dir {
@@ -1603,7 +1708,7 @@ pub fn set_packaged_file_state(
     };
 
     if state == SyncBadgeState::Synced && !entry.is_placeholder {
-        convert_to_placeholder(&root, path, entry.is_dir)?;
+        convert_to_placeholder(&root, path, entry.is_dir, true)?;
     }
     let in_sync = if state == SyncBadgeState::Synced {
         CF_IN_SYNC_STATE_IN_SYNC
@@ -1726,8 +1831,12 @@ fn clear_terminated_provider_status(root: &Path) -> Result<(), String> {
 }
 
 /// Applies the policy startup action to each packaged root owned by this user.
+///
+/// When `config` is `None` (cloud_config.json could not be read or parsed),
+/// existing packaged roots are NEVER unregistered; only a crashed provider
+/// status (`0xC0000001`) is cleared so stale checkmarks do not persist.
 pub fn heal_and_check_crash_on_startup(
-    config: &crate::cloud_config::CloudConfig,
+    config: Option<&crate::cloud_config::CloudConfig>,
 ) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -1746,7 +1855,6 @@ pub fn heal_and_check_crash_on_startup(
         ) {
             continue;
         }
-        let configured_root = paths_match(&root.path, &config.local_folder);
         let info = match query_sync_root_by_path(&root.path) {
             Ok(info) => info,
             Err(e) => {
@@ -1755,12 +1863,25 @@ pub fn heal_and_check_crash_on_startup(
             }
         };
         let provider_status = info.as_ref().map(|info| info.provider_status);
-        let action = startup_recovery_action(
-            config.enabled && configured_root,
-            config.paused,
-            config.sync_on_startup,
-            provider_status,
-        );
+        let action = match config {
+            Some(cfg) => {
+                let configured_root = paths_match(&root.path, &cfg.local_folder);
+                startup_recovery_action_with_config_health(
+                    true,
+                    cfg.enabled && configured_root,
+                    cfg.paused,
+                    cfg.sync_on_startup,
+                    provider_status,
+                )
+            }
+            None => startup_recovery_action_with_config_health(
+                false,
+                false,
+                false,
+                false,
+                provider_status,
+            ),
+        };
         if matches!(&action, StartupRecoveryAction::None) {
             continue;
         }

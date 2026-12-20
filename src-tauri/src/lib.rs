@@ -25674,9 +25674,28 @@ async fn do_start_background_sync_for_epoch_typed(
         warn!("Badge server failed to start (non-fatal): {}", e);
     }
 
-    // Register sync root so files in local folder show green badge
+    // Register sync root so files in local folder show Explorer badges.
+    // In packaged (MSIX) mode guard against a concurrent Stop/Pause so a late
+    // registration cannot leave a connected provider after the worker stopped.
     let local_folder = std::path::PathBuf::from(&config.local_folder);
-    sync_badge::register_sync_root(local_folder).await;
+    if crate::windows_packaging::is_packaged() {
+        if crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
+            admitted_epoch,
+            BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+            BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+        ) {
+            sync_badge::register_sync_root(local_folder).await;
+            if crate::cloud_filter_packaged_policy::should_disconnect_after_late_packaged_registration(
+                admitted_epoch,
+                BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+            ) {
+                sync_badge::disconnect_packaged_sync_roots().await;
+            }
+        }
+    } else {
+        sync_badge::register_sync_root(local_folder).await;
+    }
 
     // Emit status only if no Pause/Stop superseded this start while the badge
     // server and sync root were starting (7AWzX4).

@@ -715,32 +715,31 @@ pub async fn register_sync_root(path: PathBuf) {
             .await
             {
                 Ok(Ok(())) => {
-                    // Reconcile if the background worker already transitioned
-                    // this root to Syncing/Error while registration was running.
+                    // Reconcile if the background worker already recorded any
+                    // sync state (Syncing, Synced, Error, etc.) while
+                    // registration was running.
                     let pending_state = {
                         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
                         tracker.get_state(&path)
                     };
                     if let Some(state) = pending_state {
-                        if state != SyncBadgeState::Synced {
-                            let dir_clone = path.clone();
-                            match tokio::task::spawn_blocking(move || {
-                                crate::cloud_filter_packaged::update_packaged_directory_state(
-                                    &dir_clone, state,
-                                )
-                            })
-                            .await
-                            {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => warn!(
-                                    "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
-                                    path, e
-                                ),
-                                Err(e) => warn!(
-                                    "Packaged Cloud Filter post-register reconcile task failed: {}",
-                                    e
-                                ),
-                            }
+                        let dir_clone = path.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::cloud_filter_packaged::update_packaged_directory_state(
+                                &dir_clone, state,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => warn!(
+                                "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
+                                path, e
+                            ),
+                            Err(e) => warn!(
+                                "Packaged Cloud Filter post-register reconcile task failed: {}",
+                                e
+                            ),
                         }
                     }
                 }
@@ -796,9 +795,21 @@ pub async fn heal_cloud_roots_on_startup() {
             Err(e) => warn!("Cloud Filter heal on startup: {}", e),
         }
         if packaged {
-            let cfg_clone = config.clone();
+            // Strict load for packaged startup heal: a transient read/parse
+            // failure must NEVER look like `enabled = false` and unregister an
+            // active MSIX sync root.
+            let strict_cfg = match crate::cloud_config::load_cloud_config_strict() {
+                Ok(cfg) => Some(cfg),
+                Err(e) => {
+                    warn!(
+                        "Packaged Cloud Filter startup heal keeping existing roots because cloud config could not be read: {}",
+                        e
+                    );
+                    None
+                }
+            };
             match tokio::task::spawn_blocking(move || {
-                crate::cloud_filter_packaged::heal_and_check_crash_on_startup(&cfg_clone)
+                crate::cloud_filter_packaged::heal_and_check_crash_on_startup(strict_cfg.as_ref())
             })
             .await
             {

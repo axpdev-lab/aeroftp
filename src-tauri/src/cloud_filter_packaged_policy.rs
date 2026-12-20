@@ -317,28 +317,94 @@ pub fn build_desktop_ini(icon_resource: &str) -> Result<String, String> {
     ))
 }
 
-/// True ONLY when the content has our marker line, a `[.ShellClassInfo]`
-/// section line (case-insensitive, trimmed) and an `IconResource=` line
-/// (case-insensitive). Arbitrary user `desktop.ini` files never match.
+/// `CF_CONVERT_FLAG_NONE`.
+pub const CONVERT_FLAG_NONE: i32 = 0x0;
+/// `CF_CONVERT_FLAG_MARK_IN_SYNC`.
+pub const CONVERT_FLAG_MARK_IN_SYNC: i32 = 0x1;
+/// `CF_CONVERT_FLAG_ALWAYS_FULL`.
+pub const CONVERT_FLAG_ALWAYS_FULL: i32 = 0x8;
+
+/// Maximum byte size read when inspecting an existing root `desktop.ini`.
+/// Any larger file is treated as foreign without risking unbounded allocation.
+pub const MAX_DESKTOP_INI_INSPECT_BYTES: usize = 64 * 1024;
+
+/// Placeholder conversion flags for one entry.
+///
+/// Registration (`mark_in_sync == false`) converts new items without claiming
+/// they are already in sync with the remote server; only a completed sync cycle
+/// (`mark_in_sync == true`) sets `CF_CONVERT_FLAG_MARK_IN_SYNC`. Files always
+/// carry `CF_CONVERT_FLAG_ALWAYS_FULL` so dehydration is disallowed.
+pub fn convert_placeholder_flags(is_dir: bool, mark_in_sync: bool) -> i32 {
+    let mut flags = if is_dir {
+        CONVERT_FLAG_NONE
+    } else {
+        CONVERT_FLAG_ALWAYS_FULL
+    };
+    if mark_in_sync {
+        flags |= CONVERT_FLAG_MARK_IN_SYNC;
+    }
+    flags
+}
+
+/// True when `CfSetPinState(UNSPECIFIED)` returned a benign outcome during
+/// restore: success or already-plain / not-under-sync-root. Any other HRESULT
+/// (such as access denied or sharing violation) must abort unregister so the
+/// root does not leave permanent Pinned attributes behind.
+pub fn pin_reset_hr_is_benign(hr: i32) -> bool {
+    matches!(
+        hr,
+        0 | HRESULT_NOT_A_CLOUD_FILE | HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT
+    )
+}
+
+/// True ONLY when the content contains exclusively AeroFTP's own three
+/// non-empty lines (ignoring blank lines and an optional UTF-8 BOM):
+/// `[.ShellClassInfo]`, `IconResource=<non-empty>`, and
+/// [`PACKAGED_DESKTOP_INI_MARKER`], each exactly once and with ZERO extra
+/// non-empty lines. Any user customization (such as `InfoTip=`) or foreign
+/// content returns `false` so it is never overwritten or deleted.
 pub fn is_our_desktop_ini(content: &str) -> bool {
-    let mut has_marker = false;
-    let mut has_section = false;
-    let mut has_icon_resource = false;
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut marker_count = 0usize;
+    let mut section_count = 0usize;
+    let mut icon_count = 0usize;
     for raw_line in content.lines() {
         let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if line == PACKAGED_DESKTOP_INI_MARKER {
-            has_marker = true;
-        }
-        if line.trim().eq_ignore_ascii_case("[.ShellClassInfo]") {
-            has_section = true;
-        }
-        let bytes = line.as_bytes();
-        let prefix = b"IconResource=";
-        if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
-            has_icon_resource = true;
+            marker_count += 1;
+        } else if trimmed.eq_ignore_ascii_case("[.ShellClassInfo]") {
+            section_count += 1;
+        } else if trimmed
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case("IconResource="))
+            && !trimmed[13..].trim().is_empty()
+        {
+            icon_count += 1;
+        } else {
+            // Any additional property, section, or comment means user or
+            // third-party customization: never classify as exclusively ours.
+            return false;
         }
     }
-    has_marker && has_section && has_icon_resource
+    marker_count == 1 && section_count == 1 && icon_count == 1
+}
+
+/// Inspect raw bytes from an existing `desktop.ini`. Non-UTF-8 files (such as
+/// Windows Explorer's UTF-16 LE BOM `desktop.ini`) and oversized files return
+/// `false` (foreign) instead of raising a decode error that could abort
+/// sync-root activation.
+pub fn is_our_desktop_ini_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() > MAX_DESKTOP_INI_INSPECT_BYTES {
+        return false;
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => is_our_desktop_ini(text),
+        Err(_) => false,
+    }
 }
 
 /// True when the provider status means the sync provider process crashed.
@@ -375,6 +441,50 @@ pub fn startup_recovery_action(
         return StartupRecoveryAction::ReconnectAndRescan;
     }
     StartupRecoveryAction::None
+}
+
+/// Startup recovery when `cloud_config.json` could not be read or parsed
+/// (`config_readable == false`): NEVER unregister an existing packaged root,
+/// because a transient read/parse failure must never be mistaken for an
+/// intentional disable. If the provider previously crashed (`0xC0000001`),
+/// still clear the stale terminated status without removing the registration.
+pub fn startup_recovery_action_with_config_health(
+    config_readable: bool,
+    enabled: bool,
+    paused: bool,
+    sync_on_startup: bool,
+    root_provider_status: Option<u32>,
+) -> StartupRecoveryAction {
+    if !config_readable {
+        if root_provider_status.is_some_and(provider_status_indicates_crash) {
+            return StartupRecoveryAction::ClearStaleTerminatedStatus;
+        }
+        return StartupRecoveryAction::None;
+    }
+    startup_recovery_action(enabled, paused, sync_on_startup, root_provider_status)
+}
+
+/// Guard before packaged sync-root registration inside an admitted background
+/// sync start: proceed only while the admitted epoch is still current and the
+/// background worker is running.
+pub fn should_proceed_with_packaged_registration(
+    admitted_epoch: u64,
+    current_stop_epoch: u64,
+    worker_running: bool,
+) -> bool {
+    current_stop_epoch == admitted_epoch && worker_running
+}
+
+/// Guard after packaged sync-root registration completes: if Stop/Pause ran
+/// concurrently and no newer worker is running, disconnect the late-connected
+/// provider so it cannot outlive a stopped worker. If a newer worker has
+/// already started (`worker_running == true`), do NOT disconnect its root.
+pub fn should_disconnect_after_late_packaged_registration(
+    admitted_epoch: u64,
+    current_stop_epoch: u64,
+    worker_running: bool,
+) -> bool {
+    current_stop_epoch != admitted_epoch && !worker_running
 }
 
 /// Disposition of a placeholder conversion from its HRESULT.

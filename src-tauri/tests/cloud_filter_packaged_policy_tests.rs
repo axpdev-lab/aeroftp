@@ -19,15 +19,18 @@
 //! `pub mod sync_badge;` would let this file pin it from outside as well.
 
 use ftp_client_gui_lib::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, convert_hr_disposition, dehydrate_refusal_ntstatus,
-    effective_exclude_patterns, is_our_desktop_ini, is_packaged_sync_root_id_ours,
-    packaged_context_matches, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, placeholder_identity_bytes, provider_status_indicates_crash,
-    revert_hr_disposition, root_icon_resource, should_skip_tree_entry, startup_recovery_action,
-    ConvertDisposition, PackagedRootOwnership, RevertDisposition, StartupRecoveryAction,
-    HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
+    build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
+    dehydrate_refusal_ntstatus, effective_exclude_patterns, is_our_desktop_ini,
+    is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours, packaged_context_matches,
+    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
+    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_indicates_crash,
+    revert_hr_disposition, root_icon_resource, should_disconnect_after_late_packaged_registration,
+    should_proceed_with_packaged_registration, should_skip_tree_entry, startup_recovery_action,
+    startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
+    RevertDisposition, StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC,
+    CONVERT_FLAG_NONE, HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
     HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, HRESULT_NOT_A_CLOUD_FILE, HYDRATION_POLICY_ALWAYS_FULL,
-    HYDRATION_POLICY_MODIFIER_NONE, IN_SYNC_POLICY_DEFAULT,
+    HYDRATION_POLICY_MODIFIER_NONE, IN_SYNC_POLICY_DEFAULT, MAX_DESKTOP_INI_INSPECT_BYTES,
     NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED, PACKAGED_DESKTOP_INI_MARKER,
     PACKAGED_ROOT_DESKTOP_INI_EXCLUDE, PACKAGED_SYNC_ROOT_CONTEXT, PACKAGED_SYNC_ROOT_ID_PREFIX,
     POPULATION_POLICY_ALWAYS_FULL, PROTECTION_MODE_UNKNOWN, PROVIDER_STATUS_DISCONNECTED,
@@ -703,4 +706,146 @@ fn effective_exclude_patterns_add_desktop_ini_only_when_packaged() {
         effective_exclude_patterns(&[], true),
         vec!["/desktop.ini".to_string()]
     );
+}
+
+/// P1-1 regression: registration converts new files WITHOUT MARK_IN_SYNC so
+/// Explorer never shows green checkmarks before a real sync cycle completes;
+/// files still keep ALWAYS_FULL so dehydration stays disallowed.
+#[test]
+fn convert_placeholder_flags_separates_registration_from_synced_completion() {
+    let reg_file = convert_placeholder_flags(false, false);
+    assert_eq!(reg_file, CONVERT_FLAG_ALWAYS_FULL);
+    assert_eq!(reg_file & CONVERT_FLAG_MARK_IN_SYNC, 0);
+
+    let reg_dir = convert_placeholder_flags(true, false);
+    assert_eq!(reg_dir, CONVERT_FLAG_NONE);
+    assert_eq!(reg_dir & CONVERT_FLAG_MARK_IN_SYNC, 0);
+
+    let synced_file = convert_placeholder_flags(false, true);
+    assert_eq!(
+        synced_file,
+        CONVERT_FLAG_ALWAYS_FULL | CONVERT_FLAG_MARK_IN_SYNC
+    );
+
+    let synced_dir = convert_placeholder_flags(true, true);
+    assert_eq!(synced_dir, CONVERT_FLAG_MARK_IN_SYNC);
+}
+
+/// P1-2 & P2-4 regression: any user customization (e.g. InfoTip=) or UTF-16
+/// BOM / oversized desktop.ini is classified as foreign and never overwritten
+/// or deleted.
+#[test]
+fn desktop_ini_rejects_user_customizations_utf16_and_oversized_files() {
+    let ours = build_desktop_ini("C:\\Program Files\\WindowsApps\\AeroFTP\\AeroFTP.exe,0").unwrap();
+    assert!(is_our_desktop_ini(&ours));
+    assert!(is_our_desktop_ini_bytes(ours.as_bytes()));
+
+    // UTF-8 BOM on our exact 3 lines still round-trips.
+    let with_utf8_bom = format!("\u{feff}{ours}");
+    assert!(is_our_desktop_ini(&with_utf8_bom));
+    assert!(is_our_desktop_ini_bytes(with_utf8_bom.as_bytes()));
+
+    // User adds InfoTip= to an AeroFTP-generated desktop.ini -> MUST be foreign.
+    let customized = format!("{ours}InfoTip=My personal synced work\r\n");
+    assert!(!is_our_desktop_ini(&customized));
+    assert!(!is_our_desktop_ini_bytes(customized.as_bytes()));
+
+    // Duplicate IconResource or extra comment -> foreign.
+    let extra_comment = format!("{ours}; user note\r\n");
+    assert!(!is_our_desktop_ini(&extra_comment));
+    let duplicate_icon = format!("{ours}IconResource=C:\\other.ico,0\r\n");
+    assert!(!is_our_desktop_ini(&duplicate_icon));
+    let empty_icon =
+        format!("[.ShellClassInfo]\r\nIconResource=\r\n{PACKAGED_DESKTOP_INI_MARKER}\r\n");
+    assert!(!is_our_desktop_ini(&empty_icon));
+
+    // Windows Explorer UTF-16 LE BOM desktop.ini -> foreign (false, never error).
+    let mut utf16_le = vec![0xFFu8, 0xFEu8];
+    for unit in ours.encode_utf16() {
+        utf16_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    assert!(!is_our_desktop_ini_bytes(&utf16_le));
+
+    // Oversized file -> foreign.
+    let oversized = vec![b' '; MAX_DESKTOP_INI_INSPECT_BYTES + 1];
+    assert!(!is_our_desktop_ini_bytes(&oversized));
+}
+
+/// P1-3 regression: an unreadable or unparseable cloud_config.json MUST NEVER
+/// unregister an existing packaged sync root on startup.
+#[test]
+fn unreadable_config_never_unregisters_packaged_roots_on_startup() {
+    // Even if enabled=false (the default fallback), config_readable=false must
+    // never produce UnregisterOrphan.
+    assert_eq!(
+        startup_recovery_action_with_config_health(false, false, false, false, None),
+        StartupRecoveryAction::None
+    );
+    assert_eq!(
+        startup_recovery_action_with_config_health(
+            false,
+            false,
+            false,
+            false,
+            Some(PROVIDER_STATUS_IDLE)
+        ),
+        StartupRecoveryAction::None
+    );
+    // A crashed provider status is still cleared without unregistering.
+    assert_eq!(
+        startup_recovery_action_with_config_health(
+            false,
+            false,
+            false,
+            false,
+            Some(PROVIDER_STATUS_TERMINATED)
+        ),
+        StartupRecoveryAction::ClearStaleTerminatedStatus
+    );
+    // Readable disabled config still unregisters orphans as expected.
+    assert_eq!(
+        startup_recovery_action_with_config_health(true, false, false, false, None),
+        StartupRecoveryAction::UnregisterOrphan
+    );
+}
+
+/// P2-5 regression: only success or already-plain HRESULTs allow restore to
+/// proceed past recursive pin reset; real errors must abort before Unregister.
+#[test]
+fn pin_reset_hr_is_benign_only_for_ok_or_already_plain() {
+    assert!(pin_reset_hr_is_benign(0));
+    assert!(pin_reset_hr_is_benign(HRESULT_NOT_A_CLOUD_FILE));
+    assert!(pin_reset_hr_is_benign(
+        HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT
+    ));
+    // Access denied (0x80070005), sharing violation (0x80070020), invalid request.
+    assert!(!pin_reset_hr_is_benign(0x8007_0005_u32 as i32));
+    assert!(!pin_reset_hr_is_benign(0x8007_0020_u32 as i32));
+    assert!(!pin_reset_hr_is_benign(HRESULT_CLOUD_FILE_INVALID_REQUEST));
+}
+
+/// P2-6 regression: epoch guards prevent late packaged registration after Stop
+/// while never disconnecting a newer running worker.
+#[test]
+fn packaged_registration_epoch_guards_stop_and_restart_races() {
+    // Active matching epoch: proceed, and do not disconnect after.
+    assert!(should_proceed_with_packaged_registration(5, 5, true));
+    assert!(!should_disconnect_after_late_packaged_registration(
+        5, 5, true
+    ));
+
+    // Stop ran before register: do not proceed.
+    assert!(!should_proceed_with_packaged_registration(5, 6, false));
+    assert!(!should_proceed_with_packaged_registration(5, 5, false));
+
+    // Stop ran while register was in flight and no new worker started: disconnect.
+    assert!(should_disconnect_after_late_packaged_registration(
+        5, 6, false
+    ));
+
+    // Stop + Restart ran while stale register was in flight (new worker running):
+    // do NOT disconnect the new worker's root.
+    assert!(!should_disconnect_after_late_packaged_registration(
+        5, 6, true
+    ));
 }
