@@ -3785,19 +3785,345 @@ async fn incremental_identical_file_with_older_baseline_records_verified_proof()
     assert!(!svc.take_pending_reconciliation());
 }
 
+/// Helper that isolates the SQLite sync index under a fresh temporary
+/// `XDG_CONFIG_HOME` (on Linux) while holding `crate::test_env::lock()`, so
+/// full-sync tests that persist `sync_index.db` never race sibling env-mutating
+/// tests or pollute the user's real config directory.
+fn run_with_isolated_sync_index<F, Fut>(f: F)
+where
+    F: FnOnce() -> Fut + std::panic::UnwindSafe,
+    Fut: std::future::Future<Output = ()>,
+{
+    let _env = crate::test_env::lock();
+    #[cfg(target_os = "linux")]
+    let (data, prev_xdg) = {
+        let data = tempfile::tempdir().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", data.path());
+        (data, prev_xdg)
+    };
+    let outcome = std::panic::catch_unwind(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(f())
+    });
+    #[cfg(target_os = "linux")]
+    {
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        drop(data);
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 /// Group 6 regression: a rejected remote `mkdir` on an empty local directory
 /// MUST fail (and NOT certify the directory) when the remote directory does
 /// not exist OR when a same-name remote file exists, on BOTH incremental and
 /// full scans; and succeeds ONLY when an authoritative check confirms the
 /// exact remote path is already a directory.
+#[test]
+fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_confirmed() {
+    run_with_isolated_sync_index(|| async {
+        struct DenyMkdirRemote {
+            inner: MemRemote,
+            create_conflicting_file_on_mkdir: bool,
+        }
+        #[async_trait::async_trait]
+        impl StorageProvider for DenyMkdirRemote {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn provider_type(&self) -> ProviderType {
+                self.inner.provider_type()
+            }
+            fn display_name(&self) -> String {
+                "deny-mkdir".to_string()
+            }
+            fn is_connected(&self) -> bool {
+                true
+            }
+            async fn connect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn disconnect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn pwd(&mut self) -> Result<String, ProviderError> {
+                Ok("/remote".into())
+            }
+            async fn cd(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.cd(path).await
+            }
+            async fn cd_up(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+                self.inner.list(path).await
+            }
+            async fn download(
+                &mut self,
+                r: &str,
+                l: &str,
+                p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.inner.download(r, l, p).await
+            }
+            async fn download_to_bytes(&mut self, r: &str) -> Result<Vec<u8>, ProviderError> {
+                self.inner.download_to_bytes(r).await
+            }
+            async fn upload(
+                &mut self,
+                l: &str,
+                r: &str,
+                p: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.inner.upload(l, r, p).await
+            }
+            async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                if self.create_conflicting_file_on_mkdir {
+                    self.inner.put(path, b"file-not-dir", SYNCED_AT);
+                }
+                Err(ProviderError::PermissionDenied(format!(
+                    "mkdir denied for {path}"
+                )))
+            }
+            async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.delete(path).await
+            }
+            async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir(path).await
+            }
+            async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
+                self.inner.rmdir_recursive(path).await
+            }
+            async fn rename(&mut self, from: &str, to: &str) -> Result<(), ProviderError> {
+                self.inner.rename(from, to).await
+            }
+            async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+                self.inner.stat(path).await
+            }
+            async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+                self.inner.size(path).await
+            }
+            async fn exists(&mut self, path: &str) -> Result<bool, ProviderError> {
+                self.inner.exists(path).await
+            }
+            async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn server_info(&mut self) -> Result<String, ProviderError> {
+                Ok("deny-mkdir".into())
+            }
+            fn transfer_optimization_hints(&self) -> crate::providers::TransferOptimizationHints {
+                crate::providers::TransferOptimizationHints::default()
+            }
+        }
+
+        // Case 1: mkdir denied and remote dir does NOT exist -> error + not verified
+        // (tested on BOTH incremental and full scan).
+        let root = tempfile::tempdir().unwrap();
+        let config = pair(root.path());
+        std::fs::create_dir_all(root.path().join("empty_dir")).unwrap();
+        let mut remote = DenyMkdirRemote {
+            inner: MemRemote::new(),
+            create_conflicting_file_on_mkdir: false,
+        };
+        let index = empty_index(&config);
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let (run, _) = svc
+            .execute_incremental(
+                &mut remote,
+                work(prep(&config, &index, &["empty_dir"])),
+                None,
+            )
+            .await
+            .unwrap();
+        let (inc_res, _) = done(run);
+        assert!(!inc_res.errors.is_empty(), "denied mkdir must report error");
+        assert!(
+            !svc.take_cycle_verified_entries()
+                .iter()
+                .any(|e| e.relative_path == "empty_dir"),
+            "denied mkdir must not certify nonexistent remote dir"
+        );
+
+        let full_res = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(
+            !full_res.errors.is_empty(),
+            "full scan denied mkdir must report error"
+        );
+        assert!(!svc
+            .take_cycle_verified_entries()
+            .iter()
+            .any(|e| e.relative_path == "empty_dir"));
+
+        // Case 2: same-name remote FILE appears before/during mkdir -> stat returns
+        // `is_dir == false`, so confirm_remote_directory_exists rejects it and
+        // mkdir failure propagates as error without certifying `empty_dir`.
+        remote.create_conflicting_file_on_mkdir = true;
+        let full_conflict_file = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(
+            !full_conflict_file.errors.is_empty(),
+            "same-name remote file must fail mkdir confirmation with error"
+        );
+        assert!(!svc
+            .take_cycle_verified_entries()
+            .iter()
+            .any(|e| e.relative_path == "empty_dir"));
+        remote.create_conflicting_file_on_mkdir = false;
+
+        // Case 3: exact remote DIRECTORY already exists -> confirmed, succeeds & verified!
+        remote.inner.state().files.remove("/remote/empty_dir");
+        remote
+            .inner
+            .state()
+            .dirs
+            .insert("/remote/empty_dir".to_string());
+        let full_ok = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(full_ok.errors.is_empty(), "{:?}", full_ok.errors);
+        assert!(
+            svc.take_cycle_verified_entries()
+                .iter()
+                .any(|e| e.relative_path == "empty_dir" && e.is_dir),
+            "authoritatively confirmed existing remote dir should verify cleanly"
+        );
+    });
+}
+
+/// Group 1 + Group 2 regression:
+/// - A file created AFTER a full scan does not enter `verified_entries`.
+/// - Receive-only Update keeping an untracked local file (`needs_review`) sets
+///   `has_pending_reconciliation = true`, keeps `needs_retry_full_scan = false`
+///   (no retry loop), and omits the kept file from `verified_entries`.
+/// - A non-authoritative provider (`listing_is_authoritative() == false`) sets
+///   `has_pending_reconciliation = true` and `needs_retry_full_scan = false`.
+#[test]
+fn full_scan_carries_exact_verified_entries_and_withheld_or_non_authoritative_pending() {
+    run_with_isolated_sync_index(|| async {
+        // Part A: receive-only Update keeping untracked local file for review.
+        let root = tempfile::tempdir().unwrap();
+        let mut config = pair(root.path());
+        config.sync_direction = CompareDirection::RemoteToLocal;
+        config.update_only = true;
+        config.preserve_remote_deletes = false;
+        let synced_path = root.path().join("synced.txt");
+        std::fs::write(&synced_path, b"match").unwrap();
+        set_mtime(&synced_path, SYNCED_AT);
+        let untracked_path = root.path().join("untracked_local.txt");
+        std::fs::write(&untracked_path, b"keep-me").unwrap();
+        set_mtime(&untracked_path, SYNCED_AT);
+
+        let mut remote = MemRemote::new();
+        remote.put("/remote/synced.txt", b"match", SYNCED_AT);
+
+        let svc = CloudService::new();
+        svc.init(config.clone()).await;
+        let res = svc
+            .perform_full_sync_with_provider(&mut remote)
+            .await
+            .unwrap();
+        assert!(res.errors.is_empty(), "{:?}", res.errors);
+        assert!(res
+            .skipped_details
+            .iter()
+            .any(|s| s.path == "untracked_local.txt" && s.needs_review));
+
+        // Late file created AFTER scan must never appear in verified_entries.
+        let late_path = root.path().join("late_after_scan.txt");
+        std::fs::write(&late_path, b"late").unwrap();
+        set_mtime(&late_path, SYNCED_AT);
+
+        let report = svc.build_full_cycle_report(
+            res,
+            ProviderScanTraits::of(&remote),
+            "pair-update".to_string(),
+        );
+        assert!(
+            report.has_pending_reconciliation,
+            "review-required kept file must mark full scan pending reconciliation"
+        );
+        assert!(
+            !report.needs_retry_full_scan,
+            "policy-withheld skip must not trigger a continuous retry full-scan loop"
+        );
+        assert!(
+            report
+                .verified_entries
+                .iter()
+                .any(|e| e.relative_path == "synced.txt"),
+            "genuinely matched file should be verified"
+        );
+        assert!(
+            !report
+                .verified_entries
+                .iter()
+                .any(|e| e.relative_path == "untracked_local.txt"),
+            "withheld file must never be certified IN_SYNC"
+        );
+        assert!(
+            !report
+                .verified_entries
+                .iter()
+                .any(|e| e.relative_path == "late_after_scan.txt"),
+            "file created after scan must never be certified IN_SYNC"
+        );
+
+        // Part B: non-authoritative provider listing -> pending reconciliation, no retry loop.
+        let root_na = tempfile::tempdir().unwrap();
+        let config_na = pair(root_na.path());
+        let ok_path = root_na.path().join("ok.txt");
+        std::fs::write(&ok_path, b"ok").unwrap();
+        set_mtime(&ok_path, SYNCED_AT);
+        let mut non_auth = MemRemote::new();
+        non_auth.state().non_authoritative = true;
+        non_auth.put("/remote/ok.txt", b"ok", SYNCED_AT);
+
+        let svc_na = CloudService::new();
+        svc_na.init(config_na).await;
+        let res_na = svc_na
+            .perform_full_sync_with_provider(&mut non_auth)
+            .await
+            .unwrap();
+        let rep_na = svc_na.build_full_cycle_report(
+            res_na,
+            ProviderScanTraits::of(&non_auth),
+            "pair-na".to_string(),
+        );
+        assert!(rep_na.has_pending_reconciliation);
+        assert!(!rep_na.needs_retry_full_scan);
+    });
+}
+
+/// P1 finding 2 regression: local file identity/version proof MUST be captured
+/// at incremental planning time (`Disk::entry`) and re-checked before
+/// comparison. If the local file is replaced during the remote `stat` await
+/// with the EXACT SAME size and EXACT SAME mtime (different inode), it MUST NOT
+/// be certified as `Identical` and MUST flag pending reconciliation + retry.
 #[tokio::test]
-async fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_confirmed() {
-    struct DenyMkdirRemote {
+async fn incremental_rejects_same_size_same_mtime_replacement_during_remote_stat() {
+    struct SwapOnStatRemote {
         inner: MemRemote,
-        create_conflicting_file_on_mkdir: bool,
+        swap_target: std::path::PathBuf,
+        swapped: std::sync::atomic::AtomicBool,
     }
     #[async_trait::async_trait]
-    impl StorageProvider for DenyMkdirRemote {
+    impl StorageProvider for SwapOnStatRemote {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
@@ -3805,7 +4131,7 @@ async fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_con
             self.inner.provider_type()
         }
         fn display_name(&self) -> String {
-            "deny-mkdir".to_string()
+            "swap-on-stat".to_string()
         }
         fn is_connected(&self) -> bool {
             true
@@ -3848,12 +4174,7 @@ async fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_con
             self.inner.upload(l, r, p).await
         }
         async fn mkdir(&mut self, path: &str) -> Result<(), ProviderError> {
-            if self.create_conflicting_file_on_mkdir {
-                self.inner.put(path, b"file-not-dir", SYNCED_AT);
-            }
-            Err(ProviderError::PermissionDenied(format!(
-                "mkdir denied for {path}"
-            )))
+            self.inner.mkdir(path).await
         }
         async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
             self.inner.delete(path).await
@@ -3868,6 +4189,14 @@ async fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_con
             self.inner.rename(from, to).await
         }
         async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            if !self.swapped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                // Replace local file with a brand-new inode carrying DIFFERENT
+                // bytes of the EXACT SAME length and EXACT SAME mtime.
+                let replacement = self.swap_target.with_file_name("report.swap");
+                std::fs::write(&replacement, b"BBBB").unwrap();
+                set_mtime(&replacement, SYNCED_AT);
+                std::fs::rename(&replacement, &self.swap_target).unwrap();
+            }
             self.inner.stat(path).await
         }
         async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
@@ -3880,191 +4209,132 @@ async fn failed_mkdir_only_succeeds_when_remote_directory_is_authoritatively_con
             Ok(())
         }
         async fn server_info(&mut self) -> Result<String, ProviderError> {
-            Ok("deny-mkdir".into())
+            Ok("swap-on-stat".into())
         }
         fn transfer_optimization_hints(&self) -> crate::providers::TransferOptimizationHints {
             crate::providers::TransferOptimizationHints::default()
         }
     }
 
-    // Case 1: mkdir denied and remote dir does NOT exist -> error + not verified
-    // (tested on BOTH incremental and full scan).
     let root = tempfile::tempdir().unwrap();
     let config = pair(root.path());
-    std::fs::create_dir_all(root.path().join("empty_dir")).unwrap();
-    let mut remote = DenyMkdirRemote {
-        inner: MemRemote::new(),
-        create_conflicting_file_on_mkdir: false,
+    let report_path = root.path().join("report.txt");
+    std::fs::write(&report_path, b"AAAA").unwrap();
+    set_mtime(&report_path, SYNCED_AT);
+
+    let inner = MemRemote::new();
+    inner.put("/remote/report.txt", b"AAAA", SYNCED_AT);
+    let mut index = empty_index(&config);
+    index.files.insert(
+        "report.txt".to_string(),
+        SyncIndexEntry {
+            size: 1,
+            modified: DateTime::<Utc>::from_timestamp(SYNCED_AT - 100, 0),
+            is_dir: false,
+            uploaded_at: None,
+        },
+    );
+
+    // Planning captures original inode proof BEFORE remote stat runs.
+    let prepared = work(prep(&config, &index, &["report.txt"]));
+
+    let mut remote = SwapOnStatRemote {
+        inner,
+        swap_target: report_path.clone(),
+        swapped: std::sync::atomic::AtomicBool::new(false),
     };
-    let index = empty_index(&config);
     let svc = CloudService::new();
     svc.init(config.clone()).await;
     let (run, _) = svc
-        .execute_incremental(
-            &mut remote,
-            work(prep(&config, &index, &["empty_dir"])),
-            None,
-        )
+        .execute_incremental(&mut remote, prepared, None)
         .await
-        .unwrap();
-    let (inc_res, _) = done(run);
-    assert!(!inc_res.errors.is_empty(), "denied mkdir must report error");
-    assert!(
-        !svc.take_cycle_verified_entries()
-            .iter()
-            .any(|e| e.relative_path == "empty_dir"),
-        "denied mkdir must not certify nonexistent remote dir"
-    );
+        .expect("incremental pass runs");
+    let (result, _) = done(run);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
 
-    let full_res = svc
-        .perform_full_sync_with_provider(&mut remote)
-        .await
-        .unwrap();
+    // Local replacement bytes remain intact and MUST NOT be certified IN_SYNC.
+    assert_eq!(std::fs::read(&report_path).unwrap(), b"BBBB");
     assert!(
-        !full_res.errors.is_empty(),
-        "full scan denied mkdir must report error"
+        svc.take_cycle_verified_entries().is_empty(),
+        "replaced file must never inherit planning-time Identical certification"
     );
-    assert!(!svc
-        .take_cycle_verified_entries()
-        .iter()
-        .any(|e| e.relative_path == "empty_dir"));
-
-    // Case 2: same-name remote FILE appears before/during mkdir -> stat returns
-    // `is_dir == false`, so confirm_remote_directory_exists rejects it and
-    // mkdir failure propagates as error without certifying `empty_dir`.
-    remote.create_conflicting_file_on_mkdir = true;
-    let full_conflict_file = svc
-        .perform_full_sync_with_provider(&mut remote)
-        .await
-        .unwrap();
     assert!(
-        !full_conflict_file.errors.is_empty(),
-        "same-name remote file must fail mkdir confirmation with error"
+        svc.take_pending_reconciliation(),
+        "diverged planning proof must flag pending reconciliation"
     );
-    assert!(!svc
-        .take_cycle_verified_entries()
-        .iter()
-        .any(|e| e.relative_path == "empty_dir"));
-    remote.create_conflicting_file_on_mkdir = false;
-
-    // Case 3: exact remote DIRECTORY already exists -> confirmed, succeeds & verified!
-    remote.inner.state().files.remove("/remote/empty_dir");
-    remote
-        .inner
-        .state()
-        .dirs
-        .insert("/remote/empty_dir".to_string());
-    let full_ok = svc
-        .perform_full_sync_with_provider(&mut remote)
-        .await
-        .unwrap();
-    assert!(full_ok.errors.is_empty(), "{:?}", full_ok.errors);
     assert!(
-        svc.take_cycle_verified_entries()
-            .iter()
-            .any(|e| e.relative_path == "empty_dir" && e.is_dir),
-        "authoritatively confirmed existing remote dir should verify cleanly"
+        svc.take_needs_retry_full_scan(),
+        "diverged planning proof must request retry reconciliation"
     );
 }
 
-/// Group 1 + Group 2 regression:
-/// - A file created AFTER a full scan does not enter `verified_entries`.
-/// - Receive-only Update keeping an untracked local file (`needs_review`) sets
-///   `has_pending_reconciliation = true`, keeps `needs_retry_full_scan = false`
-///   (no retry loop), and omits the kept file from `verified_entries`.
-/// - A non-authoritative provider (`listing_is_authoritative() == false`) sets
-///   `has_pending_reconciliation = true` and `needs_retry_full_scan = false`.
-#[tokio::test]
-async fn full_scan_carries_exact_verified_entries_and_withheld_or_non_authoritative_pending() {
-    // Part A: receive-only Update keeping untracked local file for review.
-    let root = tempfile::tempdir().unwrap();
-    let mut config = pair(root.path());
-    config.sync_direction = CompareDirection::RemoteToLocal;
-    config.update_only = true;
-    config.preserve_remote_deletes = false;
-    let synced_path = root.path().join("synced.txt");
-    std::fs::write(&synced_path, b"match").unwrap();
-    set_mtime(&synced_path, SYNCED_AT);
-    let untracked_path = root.path().join("untracked_local.txt");
-    std::fs::write(&untracked_path, b"keep-me").unwrap();
-    set_mtime(&untracked_path, SYNCED_AT);
+/// P1 finding 3 regression: guarded staged download preserves both a
+/// concurrently created destination file (when pre-download was Absent) and a
+/// concurrently replaced file with identical size/mtime (when pre-download was
+/// Present), while installing cleanly and returning a verified proof when
+/// destination is untouched.
+#[test]
+fn guarded_staged_download_preserves_concurrent_create_and_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mtime = DateTime::<Utc>::from_timestamp(SYNCED_AT, 0);
 
-    let mut remote = MemRemote::new();
-    remote.put("/remote/synced.txt", b"match", SYNCED_AT);
+    // Case A: destination absent before download, user creates it concurrently.
+    let dest_a = dir.path().join("created_meanwhile.txt");
+    let expected_a = CloudService::snapshot_download_destination(&dest_a).unwrap();
+    assert!(expected_a.is_none());
+    let staging_a = dir.path().join(".aeroftp_dl_a.tmp");
+    std::fs::write(&staging_a, b"remote-bytes").unwrap();
+    // Concurrent local creation while download ran:
+    std::fs::write(&dest_a, b"user-created-local").unwrap();
+    let err_a =
+        CloudService::install_staged_download_guarded(&staging_a, &dest_a, expected_a, mtime)
+            .unwrap_err();
+    assert!(err_a.contains("created concurrently"), "{err_a}");
+    assert_eq!(std::fs::read(&dest_a).unwrap(), b"user-created-local");
+    assert!(!staging_a.exists(), "staging temp file must be cleaned up");
 
-    let svc = CloudService::new();
-    svc.init(config.clone()).await;
-    let res = svc
-        .perform_full_sync_with_provider(&mut remote)
-        .await
-        .unwrap();
-    assert!(res.errors.is_empty(), "{:?}", res.errors);
-    assert!(res
-        .skipped_details
-        .iter()
-        .any(|s| s.path == "untracked_local.txt" && s.needs_review));
+    // Case B: destination existed before download, replaced with SAME size and
+    // SAME mtime (different inode) during download.
+    let dest_b = dir.path().join("edited_meanwhile.txt");
+    std::fs::write(&dest_b, b"OLD1").unwrap();
+    set_mtime(&dest_b, SYNCED_AT);
+    let expected_b = CloudService::snapshot_download_destination(&dest_b).unwrap();
+    assert!(expected_b.is_some());
+    let staging_b = dir.path().join(".aeroftp_dl_b.tmp");
+    std::fs::write(&staging_b, b"REM1").unwrap();
+    // Concurrent same-size, same-mtime replacement:
+    let swap_b = dir.path().join("swap_b.tmp");
+    std::fs::write(&swap_b, b"USR1").unwrap();
+    set_mtime(&swap_b, SYNCED_AT);
+    std::fs::rename(&swap_b, &dest_b).unwrap();
+    let err_b =
+        CloudService::install_staged_download_guarded(&staging_b, &dest_b, expected_b, mtime)
+            .unwrap_err();
+    assert!(err_b.contains("changed concurrently"), "{err_b}");
+    assert_eq!(std::fs::read(&dest_b).unwrap(), b"USR1");
+    assert!(!staging_b.exists(), "staging temp file must be cleaned up");
 
-    // Late file created AFTER scan must never appear in verified_entries.
-    let late_path = root.path().join("late_after_scan.txt");
-    std::fs::write(&late_path, b"late").unwrap();
-    set_mtime(&late_path, SYNCED_AT);
+    // Case C: untouched absent destination -> installs atomically with proof.
+    let dest_c = dir.path().join("clean_new.txt");
+    let expected_c = CloudService::snapshot_download_destination(&dest_c).unwrap();
+    assert!(expected_c.is_none());
+    let staging_c = dir.path().join(".aeroftp_dl_c.tmp");
+    std::fs::write(&staging_c, b"fresh-remote").unwrap();
+    let proof_c =
+        CloudService::install_staged_download_guarded(&staging_c, &dest_c, expected_c, mtime)
+            .expect("untouched absent destination installs cleanly");
+    assert_eq!(std::fs::read(&dest_c).unwrap(), b"fresh-remote");
+    assert_eq!(proof_c.size, b"fresh-remote".len() as u64);
+    assert!(!staging_c.exists());
 
-    let report = svc.build_full_cycle_report(
-        res,
-        ProviderScanTraits::of(&remote),
-        "pair-update".to_string(),
-    );
-    assert!(
-        report.has_pending_reconciliation,
-        "review-required kept file must mark full scan pending reconciliation"
-    );
-    assert!(
-        !report.needs_retry_full_scan,
-        "policy-withheld skip must not trigger a continuous retry full-scan loop"
-    );
-    assert!(
-        report
-            .verified_entries
-            .iter()
-            .any(|e| e.relative_path == "synced.txt"),
-        "genuinely matched file should be verified"
-    );
-    assert!(
-        !report
-            .verified_entries
-            .iter()
-            .any(|e| e.relative_path == "untracked_local.txt"),
-        "withheld file must never be certified IN_SYNC"
-    );
-    assert!(
-        !report
-            .verified_entries
-            .iter()
-            .any(|e| e.relative_path == "late_after_scan.txt"),
-        "file created after scan must never be certified IN_SYNC"
-    );
-
-    // Part B: non-authoritative provider listing -> pending reconciliation, no retry loop.
-    let root_na = tempfile::tempdir().unwrap();
-    let config_na = pair(root_na.path());
-    let ok_path = root_na.path().join("ok.txt");
-    std::fs::write(&ok_path, b"ok").unwrap();
-    set_mtime(&ok_path, SYNCED_AT);
-    let mut non_auth = MemRemote::new();
-    non_auth.state().non_authoritative = true;
-    non_auth.put("/remote/ok.txt", b"ok", SYNCED_AT);
-
-    let svc_na = CloudService::new();
-    svc_na.init(config_na).await;
-    let res_na = svc_na
-        .perform_full_sync_with_provider(&mut non_auth)
-        .await
-        .unwrap();
-    let rep_na = svc_na.build_full_cycle_report(
-        res_na,
-        ProviderScanTraits::of(&non_auth),
-        "pair-na".to_string(),
-    );
-    assert!(rep_na.has_pending_reconciliation);
-    assert!(!rep_na.needs_retry_full_scan);
+    // Case D: untouched existing destination -> installs with updated proof.
+    let expected_d = CloudService::snapshot_download_destination(&dest_c).unwrap();
+    let staging_d = dir.path().join(".aeroftp_dl_d.tmp");
+    std::fs::write(&staging_d, b"updated-remote-v2").unwrap();
+    let proof_d =
+        CloudService::install_staged_download_guarded(&staging_d, &dest_c, expected_d, mtime)
+            .expect("untouched existing destination updates cleanly");
+    assert_eq!(std::fs::read(&dest_c).unwrap(), b"updated-remote-v2");
+    assert_eq!(proof_d.size, b"updated-remote-v2".len() as u64);
+    assert!(!staging_d.exists());
 }

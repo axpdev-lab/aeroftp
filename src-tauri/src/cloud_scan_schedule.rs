@@ -256,6 +256,16 @@ impl ScanLedger {
         }
     }
 
+    /// Ask for a full scan of the pair with a retry backoff window so a
+    /// repeated commit/replay divergence waits at least `FAILED_SCAN_RETRY_BACKOFF`
+    /// (and the provider floor) instead of spinning immediately.
+    pub fn request_full_scan_with_backoff(&mut self, key: &str, reason: &str, now: Instant) {
+        self.request_full_scan(key, reason);
+        let state = self.pairs.entry(key.to_string()).or_default();
+        let ready = now + FAILED_SCAN_RETRY_BACKOFF;
+        state.retry_after = Some(state.retry_after.map_or(ready, |prev| prev.max(ready)));
+    }
+
     /// A full scan of the pair started at `at`: it answers any request.
     pub fn record_full_scan(&mut self, key: &str, at: Instant) {
         self.record_full_scan_attempt(key, at, true);

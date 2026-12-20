@@ -877,18 +877,20 @@ pub async fn update_directory_state_with_scope(
 ///
 /// The guard is re-checked under the packaged provider lock before connecting
 /// and again before post-registration badge reconciliation, so a Start racing
-/// with Stop/Pause cannot leave an orphaned connection behind.
+/// with Stop/Pause cannot leave an orphaned connection behind. Returns the
+/// post-registration replay commit outcome so callers can arm reconciliation
+/// with backoff if any verified candidate diverged during replay.
 pub async fn register_sync_root_for_epoch(
     path: PathBuf,
     admitted_epoch: u64,
     should_proceed: impl Fn() -> bool + Send + Sync + 'static,
-) {
+) -> PackagedBadgeCommitOutcome {
     #[cfg(windows)]
     {
         if crate::windows_packaging::is_packaged() {
             let should_proceed = std::sync::Arc::new(should_proceed);
             if !should_proceed() {
-                return;
+                return PackagedBadgeCommitOutcome::SkippedStale;
             }
             {
                 let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
@@ -910,7 +912,7 @@ pub async fn register_sync_root_for_epoch(
             {
                 Ok(Ok(())) => {
                     if !should_proceed() {
-                        return;
+                        return PackagedBadgeCommitOutcome::SkippedStale;
                     }
                     // Reconcile if the SAME worker epoch already recorded a
                     // publication while registration was running, reusing the
@@ -928,7 +930,7 @@ pub async fn register_sync_root_for_epoch(
                     };
                     if let Some(publication) = pending_pub {
                         let dir_clone = path.clone();
-                        match tokio::task::spawn_blocking(move || {
+                        return match tokio::task::spawn_blocking(move || {
                             crate::cloud_filter_packaged::update_packaged_directory_state_for_publication(
                                 &dir_clone,
                                 &publication,
@@ -936,31 +938,42 @@ pub async fn register_sync_root_for_epoch(
                         })
                         .await
                         {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => warn!(
-                                "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
-                                path, e
-                            ),
-                            Err(e) => warn!(
-                                "Packaged Cloud Filter post-register reconcile task failed: {}",
-                                e
-                            ),
-                        }
+                            Ok(Ok(outcome)) => outcome,
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
+                                    path, e
+                                );
+                                PackagedBadgeCommitOutcome::NeedsReconciliation
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "Packaged Cloud Filter post-register reconcile task failed: {}",
+                                    e
+                                );
+                                PackagedBadgeCommitOutcome::NeedsReconciliation
+                            }
+                        };
                     }
+                    return PackagedBadgeCommitOutcome::Applied;
                 }
                 Ok(Err(e)) => {
                     warn!(
                         "Packaged Cloud Filter registration failed for {:?}: {}",
                         path, e
-                    )
+                    );
+                    return PackagedBadgeCommitOutcome::NeedsReconciliation;
                 }
-                Err(e) => warn!("Packaged Cloud Filter registration task failed: {}", e),
+                Err(e) => {
+                    warn!("Packaged Cloud Filter registration task failed: {}", e);
+                    return PackagedBadgeCommitOutcome::NeedsReconciliation;
+                }
             }
-            return;
         }
     }
     let _ = (admitted_epoch, should_proceed);
     register_sync_root(path).await;
+    PackagedBadgeCommitOutcome::Applied
 }
 
 /// Register a sync root directory

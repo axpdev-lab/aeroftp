@@ -111,6 +111,10 @@ pub struct IncrementalPlan {
     renames: Vec<PlannedRename>,
     /// Relative key -> the local copy, `None` when it is gone.
     work: BTreeMap<String, Option<FileInfo>>,
+    /// Identity and version proofs captured AT PLANNING TIME for local paths
+    /// inspected by `Disk::entry`, so any replacement (even same-size/same-mtime)
+    /// during subsequent remote stats is rejected before certification.
+    work_proofs: HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
     /// The baseline, with the planned renames applied.
     index: SyncIndex,
     /// Exact raw `.aeroignore` text read when planning this incremental pass.
@@ -245,6 +249,9 @@ struct Disk<'a> {
     resolved_root: Option<PathBuf>,
     /// Folder key -> whether it is a link or unreadable.
     blocked: HashMap<String, bool>,
+    /// Identity/version proofs captured at the exact moment `Disk::entry`
+    /// stated each local path during planning.
+    proofs: HashMap<String, crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
 }
 
 impl<'a> Disk<'a> {
@@ -253,6 +260,7 @@ impl<'a> Disk<'a> {
             root,
             resolved_root: root.canonicalize().ok().filter(|resolved| resolved != root),
             blocked: HashMap::new(),
+            proofs: HashMap::new(),
         }
     }
 
@@ -288,11 +296,22 @@ impl<'a> Disk<'a> {
             return Local::Skipped;
         }
         let path = self.root.join(key);
+        let captured_proof = if CloudService::should_collect_verified_proofs() {
+            CloudService::capture_local_proof(&path)
+        } else {
+            None
+        };
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.file_type().is_symlink() => Local::Skipped,
             Ok(meta) => {
                 let name = key.rsplit('/').next().unwrap_or(key).to_string();
-                local_info(&path, &meta, name)
+                let local = local_info(&path, &meta, name);
+                if let (Some(proof), Some(info)) = (captured_proof, local.info()) {
+                    if CloudService::proof_matches_file_info(&proof, info) {
+                        self.proofs.insert(key.to_string(), proof);
+                    }
+                }
+                local
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Local::Absent,
             Err(_) => Local::Skipped,
@@ -590,6 +609,7 @@ fn plan(
             account: None,
             renames,
             work,
+            work_proofs: disk.proofs,
             index,
             plan_aeroignore_raw: scope.aeroignore_raw,
         }),
@@ -1001,6 +1021,7 @@ impl CloudService {
         let IncrementalPlan {
             renames,
             mut work,
+            work_proofs,
             mut index,
             root_identity,
             ..
@@ -1130,9 +1151,22 @@ impl CloudService {
             }
             if let Some(info) = local {
                 if Self::should_collect_verified_proofs() {
-                    if let Some(proof) = Self::capture_local_proof(Path::new(&info.path)) {
-                        if Self::proof_matches_file_info(&proof, info) {
-                            self.record_local_proof(key, proof);
+                    // Use ONLY the identity/USN proof captured at planning time,
+                    // verifying disk has NOT diverged (even via a same-size,
+                    // same-mtime replacement) during the remote stat await.
+                    match (
+                        work_proofs.get(key).copied(),
+                        Self::capture_local_proof(Path::new(&info.path)),
+                    ) {
+                        (Some(planned), Some(current))
+                            if planned == current
+                                && Self::proof_matches_file_info(&planned, info) =>
+                        {
+                            self.record_local_proof(key, planned);
+                        }
+                        _ => {
+                            self.note_pending_reconciliation();
+                            self.note_retry_full_scan();
                         }
                     }
                 }

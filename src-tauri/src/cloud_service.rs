@@ -714,7 +714,105 @@ impl CloudService {
         }
     }
 
-    fn proof_matches_file_info(
+    /// Snapshot the destination path before a staged packaged download so a
+    /// concurrently created or modified local file is never overwritten.
+    pub(crate) fn snapshot_download_destination(
+        dest_path: &Path,
+    ) -> Result<Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>, String> {
+        match std::fs::symlink_metadata(dest_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!(
+                "Cannot inspect download destination {}: {}",
+                dest_path.display(),
+                e
+            )),
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => Err(format!(
+                "Refusing to overwrite non-regular download destination {}",
+                dest_path.display()
+            )),
+            Ok(_) => Self::capture_local_proof(dest_path)
+                .map(Some)
+                .ok_or_else(|| {
+                    format!(
+                        "Cannot capture identity proof for download destination {}",
+                        dest_path.display()
+                    )
+                }),
+        }
+    }
+
+    /// Install a staged download file onto `dest_path` ONLY if `dest_path`
+    /// still matches `expected_pre` (`None` = still absent; `Some(pre)` = exact
+    /// same identity/version/USN). Preserves any concurrently created or edited
+    /// local file untouched and removes `staging_path` on every exit path.
+    pub(crate) fn install_staged_download_guarded(
+        staging_path: &Path,
+        dest_path: &Path,
+        expected_pre: Option<crate::cloud_filter_packaged_policy::VerifiedLocalProof>,
+        remote_mtime: Option<DateTime<Utc>>,
+    ) -> Result<crate::cloud_filter_packaged_policy::VerifiedLocalProof, String> {
+        #[cfg(windows)]
+        {
+            crate::cloud_filter_packaged::install_staged_download_preserving_concurrent_changes(
+                staging_path,
+                dest_path,
+                expected_pre.as_ref(),
+                remote_mtime,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(mtime) = remote_mtime {
+                crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
+            }
+            let Some(staged_proof) = Self::capture_local_proof(staging_path) else {
+                let _ = std::fs::remove_file(staging_path);
+                return Err("Failed to capture staged download proof".to_string());
+            };
+            match expected_pre {
+                None => {
+                    // Kernel-atomic no-overwrite link: fails with AlreadyExists
+                    // if any file appeared concurrently at `dest_path`.
+                    if let Err(e) = std::fs::hard_link(staging_path, dest_path) {
+                        let _ = std::fs::remove_file(staging_path);
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            return Err(
+                                "Download destination was created concurrently; local file preserved"
+                                    .to_string(),
+                            );
+                        }
+                        return Err(format!("Download install failed: {e}"));
+                    }
+                    let _ = std::fs::remove_file(staging_path);
+                }
+                Some(expected) => {
+                    let current = Self::capture_local_proof(dest_path);
+                    if current != Some(expected) {
+                        let _ = std::fs::remove_file(staging_path);
+                        return Err(
+                            "Download destination changed concurrently during download; local edit preserved"
+                                .to_string(),
+                        );
+                    }
+                    if let Err(e) = std::fs::rename(staging_path, dest_path) {
+                        let _ = std::fs::remove_file(staging_path);
+                        return Err(format!("Download install failed: {e}"));
+                    }
+                }
+            }
+            let installed = Self::capture_local_proof(dest_path)
+                .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+            if !installed.matches_identity_and_version(&staged_proof) {
+                return Err(
+                    "Download destination changed immediately after install; certification withheld"
+                        .to_string(),
+                );
+            }
+            Ok(installed)
+        }
+    }
+
+    pub(crate) fn proof_matches_file_info(
         proof: &crate::cloud_filter_packaged_policy::VerifiedLocalProof,
         info: &FileInfo,
     ) -> bool {
@@ -4876,57 +4974,63 @@ impl CloudService {
                     }
 
                     self.revoke_cloud_receipt(comparison);
-                    // Stage into a unique sibling temp file so the installed
-                    // file identity can be verified after atomic rename and
-                    // cannot photograph a concurrent replacement.
-                    let staging_path = local_path.with_file_name(format!(
-                        ".aeroftp_dl_{}.tmp",
-                        uuid::Uuid::new_v4().simple()
-                    ));
-                    let dl_result = provider
-                        .download_checked(
-                            &remote_info.path,
-                            &staging_path.to_string_lossy(),
-                            (remote_info.size > 0).then_some(remote_info.size),
-                            None,
-                        )
-                        .await;
-                    if let Err(e) = dl_result {
-                        let _ = std::fs::remove_file(&staging_path);
-                        return Err(format!("Download failed: {}", e));
-                    }
-                    // Preserve remote mtime on the staged file before installing
-                    // it so the verified identity and mtime move atomically.
-                    if let Some(ref mtime) = remote_info.modified {
-                        crate::preserve_remote_mtime_dt(&staging_path, Some(*mtime));
-                    }
-                    let staged_proof = if Self::should_collect_verified_proofs() {
-                        Self::capture_local_proof(&staging_path)
-                    } else {
-                        None
-                    };
-                    if let Err(e) = std::fs::rename(&staging_path, &local_path) {
-                        let _ = std::fs::remove_file(&staging_path);
-                        return Err(format!("Download install failed: {}", e));
-                    }
-                    if Self::should_collect_verified_proofs() {
-                        let installed_proof = Self::capture_local_proof(&local_path);
-                        if let (Some(staged), Some(installed)) = (staged_proof, installed_proof) {
-                            if installed.matches_identity_and_version(&staged) {
+                    if crate::windows_packaging::is_packaged() {
+                        // Packaged (MSIX) path: snapshot destination BEFORE
+                        // download, stage into a unique sibling temp file, and
+                        // install ONLY if destination is still absent/unchanged
+                        // so concurrent local creations or edits are preserved.
+                        let expected_pre = Self::snapshot_download_destination(&local_path)?;
+                        let staging_path = local_path.with_file_name(format!(
+                            ".aeroftp_dl_{}.tmp",
+                            uuid::Uuid::new_v4().simple()
+                        ));
+                        let dl_result = provider
+                            .download_checked(
+                                &remote_info.path,
+                                &staging_path.to_string_lossy(),
+                                (remote_info.size > 0).then_some(remote_info.size),
+                                None,
+                            )
+                            .await;
+                        if let Err(e) = dl_result {
+                            let _ = std::fs::remove_file(&staging_path);
+                            return Err(format!("Download failed: {}", e));
+                        }
+                        match Self::install_staged_download_guarded(
+                            &staging_path,
+                            &local_path,
+                            expected_pre,
+                            remote_info.modified,
+                        ) {
+                            Ok(installed_proof) => {
                                 self.record_verified_entry(
                                     crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
                                         relative_path: local_rel.to_string(),
                                         is_dir: false,
-                                        proof: installed,
+                                        proof: installed_proof,
                                     },
                                 );
-                            } else {
+                            }
+                            Err(e) => {
                                 self.note_pending_reconciliation();
                                 self.note_retry_full_scan();
+                                return Err(e);
                             }
-                        } else {
-                            self.note_pending_reconciliation();
-                            self.note_retry_full_scan();
+                        }
+                    } else {
+                        // Unpackaged (MSI/NSIS/portable/Linux/macOS) path kept
+                        // identical to pre-1D behavior.
+                        provider
+                            .download_checked(
+                                &remote_info.path,
+                                &local_path.to_string_lossy(),
+                                (remote_info.size > 0).then_some(remote_info.size),
+                                None,
+                            )
+                            .await
+                            .map_err(|e| format!("Download failed: {}", e))?;
+                        if let Some(ref mtime) = remote_info.modified {
+                            crate::preserve_remote_mtime_dt(&local_path, Some(*mtime));
                         }
                     }
                 }

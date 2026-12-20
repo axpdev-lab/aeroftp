@@ -23390,7 +23390,9 @@ async fn save_cloud_config_cmd(
             },
             recover_still_valid_root: move |still_valid: CloudConfig, restart_worker: bool| async move {
                 if restart_worker && !still_valid.paused {
-                    do_start_background_sync(app_for_recover).await.map(|_| ())
+                    do_start_background_sync_unlocked(app_for_recover)
+                        .await
+                        .map(|_| ())
                 } else {
                     #[cfg(windows)]
                     {
@@ -23429,9 +23431,9 @@ async fn save_cloud_config_cmd(
 
     // If a running packaged worker was suspended to restore the previous root
     // and the saved config remains enabled and unpaused, restart it on the new
-    // root right away.
+    // root right away while still holding CLOUD_LIFECYCLE_LOCK.
     if was_running_before_move && saved.enabled && !saved.paused {
-        if let Err(e) = do_start_background_sync(app.clone()).await {
+        if let Err(e) = do_start_background_sync_unlocked(app.clone()).await {
             warn!("Failed to restart background sync on moved root: {e}");
         }
     }
@@ -24278,6 +24280,7 @@ fn get_cloud_status_blocking() -> CloudSyncStatus {
 /// The auto-start effect in the frontend respects this flag on next launch.
 #[tauri::command]
 async fn pause_aerocloud(app: AppHandle) -> Result<CloudConfig, String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     // Always advance the stop epoch and stop any running or still-draining
     // worker (even when BACKGROUND_SYNC_RUNNING is already false after a
     // refused quit), so pending refused-quit recovery cannot race with pause
@@ -24334,8 +24337,9 @@ where
 #[tauri::command]
 async fn resume_aerocloud(
     app: AppHandle,
-    state: tauri::State<'_, AppState>,
+    _state: tauri::State<'_, AppState>,
 ) -> Result<CloudConfig, String> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
     let config = resume_aerocloud_with(
         |paused| {
             cloud_config::with_cloud_config_mut(|config| {
@@ -24351,7 +24355,7 @@ async fn resume_aerocloud(
             // sync_on_startup off the worker waits for a trigger before its
             // first cycle, so nothing else would repaint it.
             tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Default);
-            match start_background_sync(app.clone(), state).await {
+            match do_start_background_sync_unlocked(app.clone()).await {
                 Ok(msg) => Ok(msg),
                 Err(e) => {
                     tray_badge::update_tray_badge(&app, tray_badge::TrayBadgeState::Paused);
@@ -25848,11 +25852,13 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                     )
                     .await;
                     if needs_reconcile {
+                        let now = tokio::time::Instant::now().into_std();
                         let mut guard = ledger();
                         for placed_key in &primary_pair_keys {
-                            guard.request_full_scan(
+                            guard.request_full_scan_with_backoff(
                                 placed_key,
                                 "packaged Explorer badge verification diverged at commit",
+                                now,
                             );
                         }
                     }
@@ -26141,13 +26147,50 @@ where
     admit_background_sync_worker_for_epoch(None, spawn).await
 }
 
+/// Propagate a packaged badge `NeedsReconciliation` outcome (such as a
+/// post-register replay divergence) to every enabled pair governing `root`,
+/// arming a full-scan request with backoff.
+fn request_reconciliation_for_root_pairs(
+    ledger: &mut cloud_scan_schedule::ScanLedger,
+    root: &std::path::Path,
+    configs: &[cloud_config::CloudConfig],
+    now: std::time::Instant,
+    reason: &str,
+) -> usize {
+    let mut armed = 0usize;
+    for cfg in configs {
+        if crate::cloud_filter_packaged_policy::packaged_paths_equal(&cfg.local_folder, root) {
+            let key = cloud_scan_schedule::pair_key(cfg);
+            ledger.request_full_scan_with_backoff(&key, reason, now);
+            armed += 1;
+        }
+    }
+    armed
+}
+
 async fn do_start_background_sync(app: AppHandle) -> Result<String, String> {
     do_start_background_sync_for_epoch_typed(app, None)
         .await
         .map_err(SyncRestartError::into_string)
 }
 
+/// Internal start helper for callers that ALREADY hold `CLOUD_LIFECYCLE_LOCK`
+/// (`save_cloud_config_cmd`, `resume_aerocloud`) to prevent self-deadlock.
+async fn do_start_background_sync_unlocked(app: AppHandle) -> Result<String, String> {
+    do_start_background_sync_for_epoch_typed_unlocked(app, None)
+        .await
+        .map_err(SyncRestartError::into_string)
+}
+
 async fn do_start_background_sync_for_epoch_typed(
+    app: AppHandle,
+    expected_epoch: Option<u64>,
+) -> Result<String, SyncRestartError> {
+    let _lifecycle_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+    do_start_background_sync_for_epoch_typed_unlocked(app, expected_epoch).await
+}
+
+async fn do_start_background_sync_for_epoch_typed_unlocked(
     app: AppHandle,
     expected_epoch: Option<u64>,
 ) -> Result<String, SyncRestartError> {
@@ -26210,14 +26253,29 @@ async fn do_start_background_sync_for_epoch_typed(
             BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
             BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
         ) {
-            sync_badge::register_sync_root_for_epoch(local_folder, admitted_epoch, move || {
-                crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
-                    admitted_epoch,
-                    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
-                    BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
-                )
-            })
+            let replay_outcome = sync_badge::register_sync_root_for_epoch(
+                local_folder.clone(),
+                admitted_epoch,
+                move || {
+                    crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
+                        admitted_epoch,
+                        BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                        BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+                    )
+                },
+            )
             .await;
+            if replay_outcome == sync_badge::PackagedBadgeCommitOutcome::NeedsReconciliation {
+                let configs = enabled_cloud_configs();
+                let mut guard = cloud_scan_schedule::ledger();
+                let _ = request_reconciliation_for_root_pairs(
+                    &mut guard,
+                    &local_folder,
+                    &configs,
+                    std::time::Instant::now(),
+                    "packaged post-register badge replay diverged",
+                );
+            }
             if crate::cloud_filter_packaged_policy::should_disconnect_after_late_packaged_registration(
                 admitted_epoch,
                 BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
@@ -29336,6 +29394,131 @@ mod background_sync_quit_guard_tests {
         assert_eq!(
             sync_badge::check_packaged_badge_gate(&root, new_seq1, Some(11), Some(11)),
             PackagedBadgeUpdateDecision::Apply
+        );
+    }
+
+    /// P1 finding 4 + P2 finding 5 regressions:
+    /// - `CLOUD_LIFECYCLE_LOCK` serializes Start/Resume against an in-progress
+    ///   packaged root move while allowing the internal unlocked restart helper
+    ///   inside `save_cloud_config_cmd` to run without deadlock.
+    /// - Post-register replay `NeedsReconciliation` propagates full-scan
+    ///   requests with `FAILED_SCAN_RETRY_BACKOFF` to every pair on that root
+    ///   without disturbing pairs on unrelated roots.
+    #[tokio::test]
+    async fn lifecycle_lock_serializes_start_and_replay_reconciliation_arms_backoff() {
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        // 1. Holding CLOUD_LIFECYCLE_LOCK during a root move blocks a concurrent
+        //    Start/Resume until the move finishes and commits the new root.
+        let root_move_guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+        let start_entered = Arc::new(AtomicBool::new(false));
+        let start_entered_c = Arc::clone(&start_entered);
+        let concurrent_start = tokio::spawn(async move {
+            let _guard = CLOUD_LIFECYCLE_LOCK.lock().await;
+            start_entered_c.store(true, Ordering::SeqCst);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !start_entered.load(Ordering::SeqCst),
+            "Start/Resume must wait while root move holds CLOUD_LIFECYCLE_LOCK"
+        );
+        // Internal unlocked restart helper does NOT re-acquire CLOUD_LIFECYCLE_LOCK.
+        let unlocked_ran = Arc::new(AtomicBool::new(false));
+        let unlocked_ran_c = Arc::clone(&unlocked_ran);
+        let _ = execute_packaged_root_move_save(
+            CloudConfig {
+                enabled: true,
+                local_folder: std::path::PathBuf::from("/new/root"),
+                ..CloudConfig::default()
+            },
+            CloudConfig {
+                enabled: true,
+                local_folder: std::path::PathBuf::from("/old/root"),
+                ..CloudConfig::default()
+            },
+            true,
+            PackagedRootMoveOps {
+                load_strict: || {
+                    Ok(CloudConfig {
+                        enabled: true,
+                        local_folder: std::path::PathBuf::from("/old/root"),
+                        ..CloudConfig::default()
+                    })
+                },
+                stop_worker: || async { Ok(true) },
+                restore_old_root: |_old: std::path::PathBuf| async { Ok(()) },
+                commit_save: |_cfg: CloudConfig, _base: CloudConfig| async {
+                    Err("simulated commit failure".to_string())
+                },
+                recover_still_valid_root: move |_cfg: CloudConfig, _restart: bool| {
+                    let ran = Arc::clone(&unlocked_ran_c);
+                    async move {
+                        ran.store(true, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            },
+        )
+        .await;
+        assert!(
+            unlocked_ran.load(Ordering::SeqCst),
+            "internal recovery inside CLOUD_LIFECYCLE_LOCK must complete without deadlock"
+        );
+        drop(root_move_guard);
+        concurrent_start.await.unwrap();
+        assert!(start_entered.load(Ordering::SeqCst));
+
+        // 2. Post-register replay NeedsReconciliation arms pending + backoff
+        //    for EVERY pair on that root while leaving other roots untouched.
+        let mut ledger = cloud_scan_schedule::ScanLedger::default();
+        let t0 = Instant::now();
+        let p1 = CloudConfig {
+            enabled: true,
+            server_profile: "srv-a".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\AeroCloud"),
+            remote_folder: "/a".to_string(),
+            ..CloudConfig::default()
+        };
+        let p2 = CloudConfig {
+            enabled: true,
+            server_profile: "srv-b".to_string(),
+            local_folder: std::path::PathBuf::from(r"c:\users\alice\aerocloud\"),
+            remote_folder: "/b".to_string(),
+            ..CloudConfig::default()
+        };
+        let p_other = CloudConfig {
+            enabled: true,
+            server_profile: "srv-c".to_string(),
+            local_folder: std::path::PathBuf::from(r"C:\Users\Alice\OtherRoot"),
+            remote_folder: "/c".to_string(),
+            ..CloudConfig::default()
+        };
+        let configs = vec![p1.clone(), p2.clone(), p_other.clone()];
+        let armed = request_reconciliation_for_root_pairs(
+            &mut ledger,
+            Path::new(r"\\?\C:\Users\Alice\AeroCloud"),
+            &configs,
+            t0,
+            "packaged post-register badge replay diverged",
+        );
+        assert_eq!(armed, 2);
+
+        let k1 = cloud_scan_schedule::pair_key(&p1);
+        let k2 = cloud_scan_schedule::pair_key(&p2);
+        let k_other = cloud_scan_schedule::pair_key(&p_other);
+
+        assert!(ledger.has_pending_full_scan(&k1));
+        assert!(ledger.has_pending_full_scan(&k2));
+        assert!(!ledger.has_pending_full_scan(&k_other));
+        // Respects retry backoff before running.
+        assert!(!ledger.pending_full_scan_due(&k1, t0 + Duration::from_secs(5)));
+        assert!(!ledger.pending_full_scan_due(&k2, t0 + Duration::from_secs(5)));
+        assert!(
+            ledger.pending_full_scan_due(&k1, t0 + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF)
+        );
+        assert!(
+            ledger.pending_full_scan_due(&k2, t0 + cloud_scan_schedule::FAILED_SCAN_RETRY_BACKOFF)
         );
     }
 }

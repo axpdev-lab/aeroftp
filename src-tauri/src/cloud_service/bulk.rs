@@ -111,7 +111,16 @@ impl CloudService {
             crate::transfer_bulk::bulk_directions(&provider.transfer_capabilities());
         match self.resolve_action(config, comparison, policy) {
             SyncAction::Upload if upload && comparison.local_info.is_some() => Some(true),
-            SyncAction::Download if download && comparison.remote_info.is_some() => Some(false),
+            // Disable native bulk downloads on packaged (MSIX) builds so every
+            // download goes through the destination-guarded, pre-install-proved
+            // single-file path (unpackaged MSI/NSIS/portable remains unchanged).
+            SyncAction::Download
+                if download
+                    && !crate::windows_packaging::is_packaged()
+                    && comparison.remote_info.is_some() =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -497,31 +506,9 @@ impl CloudService {
                         .as_deref()
                         .unwrap_or(&comparison.relative_path);
                     self.note_landed_at(config, &comparison.relative_path, local_rel);
-                    if Self::should_collect_verified_proofs() {
-                        let expected_size = provider
-                            .reports_exact_size()
-                            .then(|| comparison.remote_info.as_ref().map(|r| r.size))
-                            .flatten();
-                        if let Some(proof) = Self::capture_local_proof(local_path) {
-                            let size_ok =
-                                expected_size.is_none_or(|expected| proof.size == expected);
-                            if size_ok {
-                                self.record_verified_entry(
-                                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
-                                        relative_path: local_rel.to_string(),
-                                        is_dir: false,
-                                        proof,
-                                    },
-                                );
-                            } else {
-                                self.note_pending_reconciliation();
-                                self.note_retry_full_scan();
-                            }
-                        } else {
-                            self.note_pending_reconciliation();
-                            self.note_retry_full_scan();
-                        }
-                    }
+                    // Native bulk downloads write directly to the target path
+                    // without pre-install identity staging; never certify a
+                    // post-transfer path read as IN_SYNC.
                     Ok(SyncAction::Download)
                 }
                 Err(message) => Err(format!("Download failed: {message}")),

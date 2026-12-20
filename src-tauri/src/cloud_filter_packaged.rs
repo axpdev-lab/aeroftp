@@ -46,7 +46,7 @@ use windows::Win32::Storage::CloudFilters::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, GetFileAttributesW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadFile, SetEndOfFile,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW, ReadFile, SetEndOfFile,
     SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -54,7 +54,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Ioctl::{
@@ -573,6 +573,167 @@ pub(crate) fn stamp_mtime_and_verify_proof(
         return None;
     }
     Some((post_proof, stamped))
+}
+
+/// Install a staged download file onto `dest_path` while preserving any
+/// concurrently created or modified local file:
+/// - When `expected_pre` is `None`, moves with `MoveFileExW(..., MOVE_FILE_FLAGS(0))`
+///   (no `MOVEFILE_REPLACE_EXISTING`) so a concurrently created file is never overwritten.
+/// - When `expected_pre` is `Some(pre)`, opens `dest_path` with `FILE_SHARE_READ`
+///   (exclusive against concurrent writers/deletes), verifies identity, version,
+///   and non-zero USN match `pre`, writes the staged bytes + mtime through that
+///   same handle, and reads the authoritative post-write proof before closing.
+pub(crate) fn install_staged_download_preserving_concurrent_changes(
+    staging_path: &Path,
+    dest_path: &Path,
+    expected_pre: Option<&VerifiedLocalProof>,
+    remote_mtime: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<VerifiedLocalProof, String> {
+    let cleanup = |p: &Path| {
+        let _ = std::fs::remove_file(p);
+    };
+    match expected_pre {
+        None => {
+            if let Some(mtime) = remote_mtime {
+                crate::preserve_remote_mtime_dt(staging_path, Some(mtime));
+            }
+            let Some(staged_proof) = capture_local_proof(staging_path) else {
+                cleanup(staging_path);
+                return Err("Failed to capture staged download proof".to_string());
+            };
+            let h_src = path_hstring(staging_path).inspect_err(|_| cleanup(staging_path))?;
+            let h_dst = path_hstring(dest_path).inspect_err(|_| cleanup(staging_path))?;
+            // SAFETY: h_src and h_dst are alive; MOVE_FILE_FLAGS(0) refuses to
+            // overwrite any file that appeared concurrently at dest_path.
+            let moved = unsafe { MoveFileExW(&h_src, &h_dst, MOVE_FILE_FLAGS(0)) };
+            if let Err(e) = moved {
+                cleanup(staging_path);
+                if e.code() == ERROR_FILE_EXISTS.to_hresult()
+                    || e.code() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS.to_hresult()
+                {
+                    return Err(
+                        "Download destination was created concurrently; local file preserved"
+                            .to_string(),
+                    );
+                }
+                return Err(format!("Download install failed: {e}"));
+            }
+            let installed = capture_local_proof(dest_path)
+                .ok_or_else(|| "Failed to verify installed download proof".to_string())?;
+            if !installed.matches_identity_and_version(&staged_proof)
+                || !installed.has_authoritative_windows_proof()
+            {
+                return Err(
+                    "Download destination diverged after install; certification withheld"
+                        .to_string(),
+                );
+            }
+            Ok(installed)
+        }
+        Some(expected) => {
+            let h_dst = path_hstring(dest_path).inspect_err(|_| cleanup(staging_path))?;
+            // SAFETY: FILE_SHARE_READ prevents concurrent edits/swaps while we
+            // verify the destination against `expected` and write the new bytes.
+            let raw = unsafe {
+                CreateFileW(
+                    &h_dst,
+                    FILE_READ_ATTRIBUTES.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
+                    FILE_SHARE_READ,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+            }
+            .map_err(|e| {
+                cleanup(staging_path);
+                format!(
+                    "Cannot lock download destination {} for verified update: {e}",
+                    dest_path.display()
+                )
+            })?;
+            let handle = SafeHandle(raw);
+            let Some((current, is_dir, _)) = read_handle_proof(handle.0) else {
+                cleanup(staging_path);
+                return Err("Download destination could not be verified on handle".to_string());
+            };
+            if is_dir
+                || !expected.matches_identity_and_version(&current)
+                || expected.usn.is_none()
+                || current.usn != expected.usn
+            {
+                cleanup(staging_path);
+                return Err(
+                    "Download destination changed concurrently during download; local edit preserved"
+                        .to_string(),
+                );
+            }
+            let mut staged_file = std::fs::File::open(staging_path).map_err(|e| {
+                cleanup(staging_path);
+                format!("Failed to open staged download: {e}")
+            })?;
+            // SAFETY: handle.0 is open with FILE_WRITE_DATA and exclusive
+            // against concurrent writers; destination was just verified.
+            unsafe {
+                SetFilePointerEx(handle.0, 0, None, FILE_BEGIN).map_err(|e| {
+                    cleanup(staging_path);
+                    format!("SetFilePointerEx failed for {dest_path:?}: {e}")
+                })?;
+            }
+            let mut copy_buf = [0u8; 64 * 1024];
+            loop {
+                let n = std::io::Read::read(&mut staged_file, &mut copy_buf).map_err(|e| {
+                    cleanup(staging_path);
+                    format!("Failed to read staged download: {e}")
+                })?;
+                if n == 0 {
+                    break;
+                }
+                if let Err(e) = write_all_on_handle(handle.0, &copy_buf[..n], dest_path) {
+                    cleanup(staging_path);
+                    return Err(e);
+                }
+            }
+            drop(staged_file);
+            // SAFETY: handle.0 is open with FILE_WRITE_DATA; sets exact new length.
+            unsafe {
+                SetEndOfFile(handle.0).map_err(|e| {
+                    cleanup(staging_path);
+                    format!("SetEndOfFile failed for {dest_path:?}: {e}")
+                })?;
+            }
+            if let Some(dt) = remote_mtime {
+                if let Some(ft) = datetime_to_filetime_i64(dt) {
+                    let basic = FILE_BASIC_INFO {
+                        CreationTime: 0,
+                        LastAccessTime: 0,
+                        LastWriteTime: ft,
+                        ChangeTime: 0,
+                        FileAttributes: 0,
+                    };
+                    // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+                    let _ = unsafe {
+                        SetFileInformationByHandle(
+                            handle.0,
+                            FileBasicInfo,
+                            &basic as *const _ as *const core::ffi::c_void,
+                            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                        )
+                    };
+                }
+            }
+            let Some((post_proof, _, _)) = read_handle_proof(handle.0) else {
+                cleanup(staging_path);
+                return Err("Failed to capture post-install download proof".to_string());
+            };
+            drop(handle);
+            cleanup(staging_path);
+            if !post_proof.has_authoritative_windows_proof() {
+                return Err("Post-install download proof lacks authoritative USN".to_string());
+            }
+            Ok(post_proof)
+        }
+    }
 }
 
 fn open_existing_handle(
