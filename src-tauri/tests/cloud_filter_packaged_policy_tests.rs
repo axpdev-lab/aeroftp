@@ -24,10 +24,10 @@ use ftp_client_gui_lib::cloud_filter_packaged_policy::{
     convert_placeholder_flags, dehydrate_refusal_ntstatus, effective_exclude_patterns,
     evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource, is_in_excluded_folders,
     is_our_desktop_ini, is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours,
-    packaged_context_matches, packaged_profile_hash, packaged_sync_root_id,
-    packaged_sync_root_policies, pin_reset_hr_is_benign, placeholder_identity_bytes,
-    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
-    should_disconnect_after_late_packaged_registration,
+    is_safe_verified_relative_path, packaged_context_matches, packaged_profile_hash,
+    packaged_sync_root_id, packaged_sync_root_policies, pin_reset_hr_is_benign,
+    placeholder_identity_bytes, provider_status_indicates_crash, revert_hr_disposition,
+    root_icon_resource, should_disconnect_after_late_packaged_registration,
     should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
     should_proceed_with_packaged_registration, should_revert_entry_on_restore,
     should_skip_tree_entry, startup_recovery_action, startup_recovery_action_with_config_health,
@@ -1197,4 +1197,110 @@ fn combine_dispositions_iter_preserves_planning_aeroignore_exclusion() {
         combine_packaged_tree_sync_dispositions_iter([WalkOnly, Skip, Include]),
         Skip
     );
+}
+
+/// P1 Round 5 regression: preserving every `.aeroignore` observation (`None`,
+/// `Some("")`, and `Some(text)`) across planning, execution, and final disk
+/// state pins all 5 combinations for `exclude_patterns = ["secret.txt"]` plus
+/// safe relative-path validation for incremental `IN_SYNC` scoping.
+#[test]
+fn preserved_absent_aeroignore_snapshot_blocks_mid_cycle_negation_override() {
+    use PackagedTreeSyncDisposition::{Include, Skip};
+
+    let exclude_patterns = vec!["secret.txt".to_string()];
+
+    // Complete 5-row matrix: (planning, execution, final_disk, expected_secret).
+    let cases: [(
+        &str,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        PackagedTreeSyncDisposition,
+    ); 5] = [
+        (
+            "absent_then_negated",
+            None,
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        (
+            "empty_then_negated",
+            Some(""),
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        (
+            "ignored_then_absent",
+            Some("secret.txt\n"),
+            None,
+            None,
+            Skip,
+        ),
+        (
+            "negated_then_absent_then_negated",
+            Some("!secret.txt\n"),
+            None,
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        (
+            "negated_throughout",
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Include,
+        ),
+    ];
+
+    for (label, plan_raw, exec_raw, disk_raw, expected_secret) in cases {
+        let secret_disp = combine_packaged_tree_sync_dispositions_iter(
+            [plan_raw, exec_raw, disk_raw].into_iter().map(|raw| {
+                evaluate_packaged_tree_sync_disposition(
+                    "secret.txt",
+                    false,
+                    &[],
+                    &exclude_patterns,
+                    raw,
+                )
+                .unwrap()
+            }),
+        );
+        assert_eq!(secret_disp, expected_secret, "case={label}");
+
+        let report_disp = combine_packaged_tree_sync_dispositions_iter(
+            [plan_raw, exec_raw, disk_raw].into_iter().map(|raw| {
+                evaluate_packaged_tree_sync_disposition(
+                    "report.txt",
+                    false,
+                    &[],
+                    &exclude_patterns,
+                    raw,
+                )
+                .unwrap()
+            }),
+        );
+        assert_eq!(report_disp, Include, "report.txt case={label}");
+    }
+
+    // Incremental verified relative path guard.
+    assert!(is_safe_verified_relative_path("report.txt"));
+    assert!(is_safe_verified_relative_path("nested/deeper/deep.txt"));
+    for bad in [
+        "",
+        "/",
+        "/abs/path.txt",
+        "C:\\abs\\path.txt",
+        "../escape.txt",
+        "a/../b.txt",
+        "./rel.txt",
+        "a//b.txt",
+        "bad\0name.txt",
+    ] {
+        assert!(
+            !is_safe_verified_relative_path(bad),
+            "unsafe relative path {bad:?} must be rejected"
+        );
+    }
 }

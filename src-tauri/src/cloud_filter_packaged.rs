@@ -64,10 +64,10 @@ use crate::cloud_filter_packaged_policy::{
     build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions_iter,
     convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
     effective_exclude_patterns, is_our_desktop_ini, is_our_desktop_ini_bytes,
-    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
-    packaged_tree_sync_disposition, pin_reset_hr_is_benign, placeholder_identity_bytes,
-    provider_status_for_badge_state, provider_status_indicates_crash, revert_hr_disposition,
-    root_icon_resource, should_disconnect_connection_for_stale_epoch,
+    is_safe_verified_relative_path, packaged_profile_hash, packaged_sync_root_id,
+    packaged_sync_root_policies, packaged_tree_sync_disposition, pin_reset_hr_is_benign,
+    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
+    revert_hr_disposition, root_icon_resource, should_disconnect_connection_for_stale_epoch,
     should_disconnect_connection_for_stop, should_revert_entry_on_restore, should_skip_tree_entry,
     startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
     PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition,
@@ -170,7 +170,7 @@ impl CombinedSyncTreeFilter {
                 for raw in &snapshot.aeroignore_snapshots {
                     filters.push(SyncTreeFilter::from_snapshot_with_aeroignore(
                         snapshot,
-                        Some(raw.as_str()),
+                        raw.as_deref(),
                     )?);
                 }
             }
@@ -1831,6 +1831,48 @@ pub fn update_packaged_directory_state_with_scope(
         SyncBadgeState::Synced => {
             let result = (|| -> Result<(), String> {
                 let filter = CombinedSyncTreeFilter::load(&root, cycle_scope)?;
+                if let Some(verified_paths) =
+                    cycle_scope.and_then(|scope| scope.verified_relative_paths.as_deref())
+                {
+                    // Incremental pass (or non-full cycle): NEVER sweep the
+                    // whole tree. Convert, pin, and mark IN_SYNC ONLY the exact
+                    // relative paths verified by this cycle (still gated by the
+                    // combined exclusion snapshots + current disk rules).
+                    let mut entries = Vec::new();
+                    for rel in verified_paths {
+                        if !is_safe_verified_relative_path(rel) {
+                            continue;
+                        }
+                        let mut item_path = root.clone();
+                        for segment in rel.replace('\\', "/").trim_end_matches('/').split('/') {
+                            item_path.push(segment);
+                        }
+                        if !item_path.exists() {
+                            continue;
+                        }
+                        let Some(entry) = classify_tree_entry(&item_path, root_identity.1)? else {
+                            continue;
+                        };
+                        if matches!(
+                            filter.disposition(&root, &entry.path, entry.is_dir),
+                            PackagedTreeSyncDisposition::Include
+                        ) {
+                            entries.push(entry);
+                        }
+                    }
+                    convert_and_mark_tree_in_sync(&root, &mut entries)?;
+                    pin_entries_non_recursive(&entries)?;
+                    for entry in &entries {
+                        notify_explorer_item_and_parents(&entry.path, &root);
+                    }
+                    if !entries.is_empty() {
+                        // Restore the root's own in-sync bit cleared when the
+                        // cycle entered Syncing (single-item, non-recursive).
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                    }
+                    return Ok(());
+                }
+
                 let dir_disposition = if root == dir {
                     PackagedTreeSyncDisposition::Include
                 } else {

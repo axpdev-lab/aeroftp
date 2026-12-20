@@ -1029,11 +1029,17 @@ impl CloudService {
 
         for rename in renames {
             match self.rename_on_remote(provider, &remote_root, &rename).await {
-                Ok(()) => tracing::info!(
-                    "AeroCloud: renamed '{}' to '{}' on the remote",
-                    rename.from,
-                    rename.to
-                ),
+                Ok(()) => {
+                    tracing::info!(
+                        "AeroCloud: renamed '{}' to '{}' on the remote",
+                        rename.from,
+                        rename.to
+                    );
+                    self.record_verified_path(rename.to.clone());
+                    for (_, new_key) in &rename.moved {
+                        self.record_verified_path(new_key.clone());
+                    }
+                }
                 Err(reason) => {
                     tracing::info!(
                         "AeroCloud: '{}' -> '{}' not renamed on the remote ({}); syncing the paths one by one",
@@ -1275,6 +1281,14 @@ impl CloudService {
                 }
                 Ok(action) => {
                     self.record_sync_action(&mut result, &config, comparison, &action);
+                    if matches!(
+                        action,
+                        SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
+                    ) || (action == SyncAction::Skip
+                        && comparison.status == SyncStatus::Identical)
+                    {
+                        self.record_verified_path(comparison.relative_path.clone());
+                    }
                     done.push(comparison.clone());
                 }
                 Err(e) => {
@@ -1448,6 +1462,7 @@ pub async fn run_pair_incremental_cycle(
             failed_paths,
             placed_key: placed_key.clone(),
             aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
+            verified_paths: svc.take_cycle_verified_paths(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1455,6 +1470,7 @@ pub async fn run_pair_incremental_cycle(
             .map(|mut full| {
                 full.errors.splice(0..0, partial.errors);
                 full.duration_secs += partial.duration_secs;
+                let _ = svc.take_cycle_verified_paths();
                 PairCycleReport {
                     result: full,
                     ran_full_scan: true,
@@ -1462,6 +1478,7 @@ pub async fn run_pair_incremental_cycle(
                     failed_paths: Vec::new(),
                     placed_key: placed_key.clone(),
                     aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
+                    verified_paths: Vec::new(),
                 }
             }),
         Err(e) => Err(e),

@@ -25213,9 +25213,11 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                 let mut cycle_keys: Vec<String> = Vec::with_capacity(runs.len());
 
                 // Capture the exact exclusion snapshot that governs this cycle;
-                // each run's actual `.aeroignore` contents read during planning,
-                // scanning, and comparison are appended from its PairCycleReport
-                // so no post-planning disk-reread window can drop an exclusion.
+                // each run's actual `.aeroignore` observations read during
+                // planning, scanning, and comparison are appended from its
+                // PairCycleReport. `verified_relative_paths` starts as
+                // `Some(Vec::new())` (incremental/bounded) and widens to `None`
+                // ONLY when a full scan actually completes for `config.local_folder`.
                 let mut pre_cycle_scope = if visible && crate::windows_packaging::is_packaged() {
                     let scope_cfg = runs
                         .iter()
@@ -25227,6 +25229,7 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             excluded_folders: scope_cfg.excluded_folders.clone(),
                             exclude_patterns: scope_cfg.exclude_patterns.clone(),
                             aeroignore_snapshots: Vec::new(),
+                            verified_relative_paths: Some(Vec::new()),
                         },
                     )
                 } else {
@@ -25369,8 +25372,19 @@ async fn background_sync_worker(app: Option<AppHandle>) {
                             if cfg.local_folder == config.local_folder {
                                 if let Some(scope) = pre_cycle_scope.as_mut() {
                                     for raw in report.aeroignore_snapshots {
-                                        if !scope.aeroignore_snapshots.iter().any(|s| s == &raw) {
+                                        if !scope.aeroignore_snapshots.contains(&raw) {
                                             scope.aeroignore_snapshots.push(raw);
+                                        }
+                                    }
+                                    if report.ran_full_scan {
+                                        scope.verified_relative_paths = None;
+                                    } else if let Some(verified) =
+                                        scope.verified_relative_paths.as_mut()
+                                    {
+                                        for path in report.verified_paths {
+                                            if !verified.contains(&path) {
+                                                verified.push(path);
+                                            }
                                         }
                                     }
                                 }

@@ -3393,3 +3393,113 @@ fn an_aerocloud_save_after_a_gui_sync_retires_a_path_is_refused() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// Regression: every `.aeroignore` observation (`None`, `Some("")`, and
+/// `Some(text)`) recorded via `CloudService::record_aeroignore_raw` is retained
+/// verbatim by `take_cycle_aeroignore_raws`, and all 5 planning/execution/disk
+/// combinations for `exclude_patterns = ["secret.txt"]` produce the expected
+/// packaged badge disposition. Also verifies incremental verified-path tracking.
+#[test]
+fn record_aeroignore_raw_preserves_absent_and_empty_snapshots() {
+    use crate::cloud_filter_packaged_policy::{
+        combine_packaged_tree_sync_dispositions_iter, evaluate_packaged_tree_sync_disposition,
+        PackagedTreeSyncDisposition::{Include, Skip},
+    };
+
+    let exclude_patterns = vec!["secret.txt".to_string()];
+    let cases = [
+        (
+            "none_then_negated",
+            None,
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        (
+            "empty_then_negated",
+            Some(""),
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        ("ignored_then_none", Some("secret.txt\n"), None, None, Skip),
+        (
+            "negated_then_none_then_negated",
+            Some("!secret.txt\n"),
+            None,
+            Some("!secret.txt\n"),
+            Skip,
+        ),
+        (
+            "negated_throughout",
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Some("!secret.txt\n"),
+            Include,
+        ),
+    ];
+
+    for (label, plan_raw, exec_raw, disk_raw, expected_secret) in cases {
+        let svc = CloudService::new();
+        svc.record_aeroignore_raw(plan_raw.map(str::to_string));
+        svc.record_aeroignore_raw(exec_raw.map(str::to_string));
+        let retained = svc.take_cycle_aeroignore_raws();
+
+        // Both distinct planning and execution states must be retained verbatim.
+        assert!(
+            retained.contains(&plan_raw.map(str::to_string)),
+            "case={label}: planning snapshot lost from {retained:?}"
+        );
+        assert!(
+            retained.contains(&exec_raw.map(str::to_string)),
+            "case={label}: execution snapshot lost from {retained:?}"
+        );
+
+        let secret_disp = combine_packaged_tree_sync_dispositions_iter(
+            retained
+                .iter()
+                .map(|r| r.as_deref())
+                .chain(std::iter::once(disk_raw))
+                .map(|raw| {
+                    evaluate_packaged_tree_sync_disposition(
+                        "secret.txt",
+                        false,
+                        &[],
+                        &exclude_patterns,
+                        raw,
+                    )
+                    .unwrap()
+                }),
+        );
+        assert_eq!(secret_disp, expected_secret, "case={label}");
+
+        let report_disp = combine_packaged_tree_sync_dispositions_iter(
+            retained
+                .iter()
+                .map(|r| r.as_deref())
+                .chain(std::iter::once(disk_raw))
+                .map(|raw| {
+                    evaluate_packaged_tree_sync_disposition(
+                        "report.txt",
+                        false,
+                        &[],
+                        &exclude_patterns,
+                        raw,
+                    )
+                    .unwrap()
+                }),
+        );
+        assert_eq!(report_disp, Include, "report.txt case={label}");
+    }
+
+    // Verified path recording deduplicates and ignores empty strings.
+    let svc = CloudService::new();
+    svc.record_verified_path(String::new());
+    svc.record_verified_path("report.txt".to_string());
+    svc.record_verified_path("report.txt".to_string());
+    svc.record_verified_path("nested/doc.md".to_string());
+    assert_eq!(
+        svc.take_cycle_verified_paths(),
+        vec!["report.txt".to_string(), "nested/doc.md".to_string()]
+    );
+}

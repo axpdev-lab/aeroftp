@@ -483,8 +483,11 @@ pub struct CloudService {
     /// See `SEND_QUIET_BOUND`, a field for the same reason.
     send_quiet_bound: std::time::Duration,
     /// Exact raw `.aeroignore` texts read during planning, scanning, and
-    /// comparison for this cycle, forwarded to packaged Explorer badge updates.
-    cycle_aeroignore_raws: Arc<std::sync::Mutex<Vec<String>>>,
+    /// comparison for this cycle (`None` = absent/unreadable, `Some("")` =
+    /// empty file, `Some(text)` = read content).
+    cycle_aeroignore_raws: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    /// Root-relative paths actually verified/synced by a pure incremental pass.
+    cycle_verified_paths: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// What a transfer left, for the baseline: the time it left on the local file
@@ -599,31 +602,51 @@ impl CloudService {
             send_quiet_window: SEND_QUIET_WINDOW,
             send_quiet_bound: SEND_QUIET_BOUND,
             cycle_aeroignore_raws: Arc::default(),
+            cycle_verified_paths: Arc::default(),
         }
     }
 
     pub(crate) fn record_aeroignore_raw(&self, raw: Option<String>) {
-        let Some(text) = raw else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
+        // Preserve every observation verbatim (`None`, `Some("")`, and
+        // `Some(text)`): an absent or empty `.aeroignore` during planning means
+        // no `!` negation rules were active, which must be retained if a `!`
+        // rule is added later in the cycle.
         let mut raws = self
             .cycle_aeroignore_raws
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !raws.iter().any(|existing| existing == &text) {
-            raws.push(text);
+        if !raws.contains(&raw) {
+            raws.push(raw);
         }
     }
 
-    pub(crate) fn take_cycle_aeroignore_raws(&self) -> Vec<String> {
+    pub(crate) fn take_cycle_aeroignore_raws(&self) -> Vec<Option<String>> {
         let mut raws = self
             .cycle_aeroignore_raws
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *raws)
+    }
+
+    pub(crate) fn record_verified_path(&self, rel_path: String) {
+        if rel_path.is_empty() {
+            return;
+        }
+        let mut paths = self
+            .cycle_verified_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !paths.contains(&rel_path) {
+            paths.push(rel_path);
+        }
+    }
+
+    pub(crate) fn take_cycle_verified_paths(&self) -> Vec<String> {
+        let mut paths = self
+            .cycle_verified_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *paths)
     }
 
     /// Note the time a transfer left on the local file, read now: the
@@ -5560,9 +5583,14 @@ pub struct PairCycleReport {
     /// before the cycle.
     pub placed_key: String,
     /// Exact raw `.aeroignore` contents observed during planning, scanning, and
-    /// comparison for this cycle so packaged Explorer badge updates apply the
-    /// same exclusion rules without a disk-reread race window.
-    pub aeroignore_snapshots: Vec<String>,
+    /// comparison for this cycle (`None` = absent/unreadable, `Some("")` =
+    /// empty file, `Some(text)` = read content) so packaged Explorer badge
+    /// updates apply the same exclusion rules without a disk-reread race.
+    pub aeroignore_snapshots: Vec<Option<String>>,
+    /// Root-relative paths actually verified by a pure incremental pass
+    /// (`ran_full_scan == false`). Empty on full scans because full scans
+    /// verify the entire filtered tree.
+    pub verified_paths: Vec<String>,
 }
 
 /// A pair's background cycle that failed. A failure after the connection
@@ -5643,6 +5671,7 @@ pub async fn run_pair_full_cycle(
             failed_paths: Vec::new(),
             placed_key,
             aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
+            verified_paths: Vec::new(),
         }),
         Err(message) => Err(PairCycleError {
             message,

@@ -556,14 +556,40 @@ pub fn should_revert_entry_on_restore(is_placeholder: bool) -> bool {
 }
 
 /// Snapshot of the exclusion scope that governed a sync cycle, carrying the
-/// cycle's `excluded_folders`, `exclude_patterns`, and every raw `.aeroignore`
-/// text actually read during planning, scanning, and comparison so mid-cycle
-/// edits can never cause un-synced entries to be marked `IN_SYNC`.
+/// cycle's `excluded_folders`, `exclude_patterns`, every raw `.aeroignore`
+/// observation (`None` = absent/unreadable, `Some("")` = empty file,
+/// `Some(text)` = read content), and an optional incremental verified-path set.
+///
+/// When `verified_relative_paths` is `Some(paths)`, the cycle did NOT run a
+/// full scan on this root and verified ONLY those relative paths; packaged
+/// `IN_SYNC` updates must touch ONLY those verified paths and never sweep the
+/// rest of the tree. When `None`, a full scan verified the entire filtered tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackagedSyncScopeSnapshot {
     pub excluded_folders: Vec<String>,
     pub exclude_patterns: Vec<String>,
-    pub aeroignore_snapshots: Vec<String>,
+    pub aeroignore_snapshots: Vec<Option<String>>,
+    pub verified_relative_paths: Option<Vec<String>>,
+}
+
+/// Validates a root-relative path reported by an incremental cycle before
+/// joining it under the sync root: must be non-empty, non-absolute, contain no
+/// null bytes, and contain no `.` or `..` traversal components.
+pub fn is_safe_verified_relative_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return false;
+    }
+    let norm = rel_path.replace('\\', "/");
+    if norm.starts_with('/') || norm.contains(':') {
+        return false;
+    }
+    let trimmed = norm.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 /// Combine pre-cycle and post-cycle sync dispositions conservatively: an entry
