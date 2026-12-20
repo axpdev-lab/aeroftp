@@ -277,6 +277,7 @@ arboard = "3"                                                         # Native c
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }  # Image editing + tray badge
 libc = "0.2"                                                              # Unix UID for badge socket path
 cap-std = "=4.0.3"                                                       # Confined worker file handles (Linux/macOS/Windows)
+rustix = { version = "1.1.6", features = ["fs", "process"] }             # aerorsync: rename without replace (renameat2 NOREPLACE, renameatx_np EXCL) and the process groups a chmod keeps setgid for; already in the tree through cap-std
 
 # Cryptomator vault support (v1.6.0)
 scrypt = "0.11"                                                        # Cryptomator KDF
@@ -448,7 +449,7 @@ gtk = "0.18"
 # `web-process-terminated` signal appears.
 webkit2gtk = { version = "=2.0.2", features = ["v2_20"] }
 # AeroRsync ACL B2: POSIX.1e access ACLs, Linux fd-bound only.
-# posix-acl owns the safe model; acl-sys exposes acl_get_fd/acl_set_fd.
+# posix-acl owns the safe model; acl-sys exposes acl_get_fd/acl_set_fd and acl_set_file (a directory default ACL, written through /proc/self/fd/<n> with its own mask).
 # Optional: owned by feature `aerorsync`, so `--no-default-features` does
 # not link libacl. Do not use path-following helpers (exacl, getfacl/setfacl).
 posix-acl = { version = "1.2.0", optional = true }

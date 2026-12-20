@@ -175,6 +175,7 @@ const DEPENDENCY_CATEGORIES: &[(&str, &[&str])] = &[
             "hound",
             "libc",
             "posix-acl",
+            "rustix", // Rename without replace for the aerorsync tree download.
             "webkit2gtk",
             "whisper-rs",
             "windows",

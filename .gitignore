@@ -201,6 +201,11 @@ run-clean.sh
 # Exception: asserts a CI lane actually executed the tests it selects, called by
 # ftp-mlsd, delta-sync-integration, aerorsync-protocol and nightly-telemetry
 !/scripts/assert-tests-ran.sh
+# Exception: stops a CI test step before the job's own timeout so a hang keeps
+# its log, called by aerorsync-protocol
+!/scripts/before-job-deadline.sh
+# Exception: the tests of before-job-deadline.sh, run by aerorsync-protocol
+!/scripts/before-job-deadline.test.sh
 
 # Security reports: keep latest snapshot in repo, ignore dated copies
 /docs/security/security-report-20*.html

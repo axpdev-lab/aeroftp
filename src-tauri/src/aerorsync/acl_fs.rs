@@ -225,6 +225,7 @@ pub fn wire_acl_to_filesystem(acls: &FileListAcls, mode: u32) -> Result<RsyncAcl
 mod linux {
     use super::*;
     use std::os::unix::io::RawFd;
+    use std::path::Path;
 
     use posix_acl::{ACLEntry, PosixACL, Qualifier, ACL_EXECUTE, ACL_READ, ACL_WRITE};
 
@@ -409,23 +410,7 @@ mod linux {
                 AclApplyOutcome::Unsupported { warning }
             };
         }
-        let reconstructed = match wire_acl_to_filesystem(acls, mode) {
-            Ok(acl) => acl,
-            Err(err) => {
-                return AclApplyOutcome::Failed {
-                    message: err.to_string(),
-                };
-            }
-        };
-        let full = match full_from_reconstructed(reconstructed) {
-            Ok(full) => full,
-            Err(err) => {
-                return AclApplyOutcome::Failed {
-                    message: err.to_string(),
-                };
-            }
-        };
-        let posix = match posix_from_entries(&full) {
+        let posix = match access_posix(acls, mode) {
             Ok(posix) => posix,
             Err(err) => {
                 return AclApplyOutcome::Failed {
@@ -456,6 +441,240 @@ mod linux {
         AclApplyOutcome::Applied
     }
 
+    /// Whether a wire ACL is rsync's `NO_ENTRY` one: no object and no named
+    /// entry. For a directory's default ACL it means the source has none.
+    fn is_no_entry(acl: &RsyncAcl) -> bool {
+        acl.user_obj.is_none()
+            && acl.group_obj.is_none()
+            && acl.mask_obj.is_none()
+            && acl.other_obj.is_none()
+            && acl.names.is_empty()
+    }
+
+    /// The same ACL entry for entry, named entries in any order and their
+    /// names (a wire detail) aside. Without named entries a mask equal to
+    /// the group entry grants exactly what no mask grants, and an access
+    /// ACL written through posix-acl gets one (its `fix_mask` calls
+    /// libacl's `acl_calc_mask`; measured on `u::rwx,g::r-x,o::---`), so
+    /// the two read as the same. A default ACL is stored as it came
+    /// (`write_default_acl_as_is`), mask included.
+    fn same_entries(a: &RsyncAcl, b: &RsyncAcl) -> bool {
+        let key = |acl: &RsyncAcl| {
+            let mut names: Vec<_> = acl
+                .names
+                .iter()
+                .map(|n| (n.principal == AclPrincipal::User, n.id, n.access))
+                .collect();
+            names.sort_unstable();
+            let mask = acl
+                .mask_obj
+                .filter(|&mask| !(names.is_empty() && Some(mask) == acl.group_obj));
+            (acl.user_obj, acl.group_obj, mask, acl.other_obj, names)
+        };
+        key(a) == key(b)
+    }
+
+    fn io_is_enotsup(err: &io::Error) -> bool {
+        err.raw_os_error() == Some(libc::ENOTSUP) || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+    }
+
+    /// Give the directory at `path` the default ACL the file list carries
+    /// for it, as rsync's `set_rsync_acl` does with `SMB_ACL_TYPE_DEFAULT`
+    /// (acls.c:935-1001). A `NO_ENTRY` default means the source directory
+    /// has none: rsync then deletes the local one (`sys_acl_delete_def_file`),
+    /// and so does this, by storing an empty default ACL, which is how
+    /// Linux removes it (a default ACL found there, one a new directory
+    /// inherits from its parent for example, is removed and read back).
+    /// The ACL is written as the list gives it, mask included (see
+    /// [`write_default_acl_as_is`]), then read back, and one that reads
+    /// back different is reported too. A filesystem without ACLs is
+    /// `Unsupported`, or `Failed` with `fail_on_metadata_loss`, like
+    /// [`apply_access_acl_fd`].
+    pub fn apply_default_acl_path(
+        path: &Path,
+        default: &RsyncAcl,
+        mode: u32,
+        fail_on_metadata_loss: bool,
+    ) -> AclApplyOutcome {
+        let loss = |message: String| {
+            if fail_on_metadata_loss {
+                AclApplyOutcome::Failed { message }
+            } else {
+                AclApplyOutcome::Unsupported { warning: message }
+            }
+        };
+        #[cfg(test)]
+        if forced_enotsup() || forced_default_enotsup() {
+            return loss(
+                "acl_set_file ENOTSUP (test seam); destination does not support POSIX ACLs".into(),
+            );
+        }
+        if is_no_entry(default) {
+            // The source has no default ACL: the one here is removed (see
+            // the doc above).
+            return match PosixACL::read_default_acl(path) {
+                Ok(found) if found.entries().is_empty() => AclApplyOutcome::Applied,
+                Ok(_) => match write_default_acl_as_is(path, PosixACL::empty()) {
+                    Ok(()) => match PosixACL::read_default_acl(path) {
+                        Ok(back) if back.entries().is_empty() => AclApplyOutcome::Applied,
+                        Ok(_) => loss(format!(
+                            "{} keeps a default ACL its source directory does not have",
+                            path.display()
+                        )),
+                        Err(err) => AclApplyOutcome::Failed {
+                            message: format!("read default ACL of {}: {err}", path.display()),
+                        },
+                    },
+                    Err(err) => {
+                        let message =
+                            format!("remove the default ACL of {}: {err}", path.display());
+                        if io_is_enotsup(&err) {
+                            loss(message)
+                        } else {
+                            AclApplyOutcome::Failed { message }
+                        }
+                    }
+                },
+                // No ACLs on this filesystem: nothing to remove.
+                Err(err) if err.as_io_error().is_some_and(io_is_enotsup) => {
+                    AclApplyOutcome::Applied
+                }
+                Err(err) => AclApplyOutcome::Failed {
+                    message: format!("read default ACL of {}: {err}", path.display()),
+                },
+            };
+        }
+        let (wanted, posix) = match default_posix(default, mode) {
+            Ok(built) => built,
+            Err(err) => {
+                return AclApplyOutcome::Failed {
+                    message: err.to_string(),
+                }
+            }
+        };
+        if let Err(err) = write_default_acl_as_is(path, posix) {
+            let message = format!("set default ACL of {}: {err}", path.display());
+            return if io_is_enotsup(&err) {
+                loss(message)
+            } else {
+                AclApplyOutcome::Failed { message }
+            };
+        }
+        match PosixACL::read_default_acl(path)
+            .map_err(|err| err.to_string())
+            .and_then(|back| entries_to_rsync(&back.entries()).map_err(|err| err.to_string()))
+        {
+            Ok(back) if same_entries(&back, &wanted) => AclApplyOutcome::Applied,
+            Ok(_) => loss(format!(
+                "the default ACL of {} reads back different from its source",
+                path.display()
+            )),
+            Err(message) => AclApplyOutcome::Failed { message },
+        }
+    }
+
+    /// Whether a directory's access ACL and default ACL from the list can
+    /// be written at all for the list's `mode`: the checks
+    /// [`apply_access_acl_fd`] and [`apply_default_acl_path`] make before
+    /// their write, made up front by the tree download so that a refusal
+    /// known before any write leaves the directory's ACLs and xattrs as
+    /// they were instead of half set.
+    pub(crate) fn check_dir_acls(
+        access: Option<&RsyncAcl>,
+        default: Option<&RsyncAcl>,
+        mode: u32,
+    ) -> Result<(), String> {
+        if let Some(access) = access {
+            let acls = FileListAcls {
+                access: crate::aerorsync::real_wire::AclWireEntry::Literal(access.clone()),
+                default: None,
+            };
+            access_posix(&acls, mode).map_err(|err| err.to_string())?;
+        }
+        if let Some(default) = default.filter(|default| !is_no_entry(default)) {
+            default_posix(default, mode).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The rwx bits of the mode the access ACL [`apply_access_acl_fd`]
+    /// writes for `access` and `mode` leaves on the object: the owner's
+    /// from its owner entry, the group's from its mask (from its owning
+    /// group entry when it has none) and the others' from its other entry,
+    /// as the kernel sets them when the ACL is stored. `None` when the ACL
+    /// cannot be built, which [`check_dir_acls`] refuses first.
+    pub(crate) fn access_acl_mode_bits(access: &RsyncAcl, mode: u32) -> Option<u32> {
+        let acls = FileListAcls {
+            access: crate::aerorsync::real_wire::AclWireEntry::Literal(access.clone()),
+            default: None,
+        };
+        let posix = access_posix(&acls, mode).ok()?;
+        let owner = posix.get(Qualifier::UserObj)?;
+        let group = posix
+            .get(Qualifier::Mask)
+            .or_else(|| posix.get(Qualifier::GroupObj))?;
+        let other = posix.get(Qualifier::Other)?;
+        Some((owner << 6) | (group << 3) | other)
+    }
+
+    /// The access ACL [`apply_access_acl_fd`] writes, built from the list
+    /// for `mode`; [`check_dir_acls`] builds it the same way.
+    fn access_posix(acls: &FileListAcls, mode: u32) -> Result<PosixACL, AclFsError> {
+        wire_acl_to_filesystem(acls, mode)
+            .and_then(full_from_reconstructed)
+            .and_then(|full| posix_from_entries(&full))
+    }
+
+    /// The default ACL [`apply_default_acl_path`] writes, with the entries
+    /// it compares the read-back with; [`check_dir_acls`] builds it the
+    /// same way.
+    fn default_posix(default: &RsyncAcl, mode: u32) -> Result<(RsyncAcl, PosixACL), AclFsError> {
+        let wanted = reconstruct_from_wire(default, mode)?;
+        let posix =
+            full_from_reconstructed(wanted.clone()).and_then(|full| posix_from_entries(&full))?;
+        Ok((wanted, posix))
+    }
+
+    /// Store `acl` as the default ACL of the directory at `path`, its mask
+    /// entry as given. Why not `PosixACL::write_default_acl`: posix-acl
+    /// 1.2.0 calls `fix_mask` before every write (src/acl.rs:173), which
+    /// sets the mask to the union of the group-class entries. A source
+    /// default ACL `u::rwx,u:65534:rwx,g::---,m::r-x,o::---` would be stored
+    /// with `m::rwx`, and a file made later in the directory would give
+    /// write access the source mask denied (CWE-732). posix-acl has no write
+    /// that keeps the mask, and libacl's `acl_set_file` is the only call
+    /// that stores a default ACL, so this calls it directly. The kernel
+    /// validates the ACL it is given (EINVAL for one it refuses, a list
+    /// with named entries and no mask for example), so nothing invalid is
+    /// stored. The path is `/proc/self/fd/<n>` in a tree download: the
+    /// directory the download checked.
+    fn write_default_acl_as_is(path: &Path, acl: PosixACL) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let raw = acl.into_raw();
+        // SAFETY: `c_path` is a live NUL-terminated C string. `raw` is the
+        // unique non-NULL acl_t `into_raw` just yielded; `acl_set_file` only
+        // reads it. errno is read before anything else can set it, and
+        // `from_raw` makes a PosixACL the only owner again, which frees the
+        // acl_t on drop whatever the call returned.
+        let (rc, err, _owner) = unsafe {
+            let rc = acl_sys::acl_set_file(c_path.as_ptr(), acl_sys::ACL_TYPE_DEFAULT, raw);
+            let err = io::Error::last_os_error();
+            (rc, err, PosixACL::from_raw(raw))
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entries_for_test(acl: &PosixACL) -> RsyncAcl {
+        entries_to_rsync(&acl.entries()).expect("a readable ACL")
+    }
+
     pub fn read_access_acl_model_fd(fd: RawFd) -> Result<RsyncAcl, AclFsError> {
         // SAFETY: `fd` is a live descriptor; libacl returns NULL on error.
         let raw = unsafe { acl_sys::acl_get_fd(fd) };
@@ -465,7 +684,11 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{apply_access_acl_fd, read_access_acl_fd, read_access_acl_model_fd};
+pub(crate) use linux::{access_acl_mode_bits, check_dir_acls};
+#[cfg(target_os = "linux")]
+pub use linux::{
+    apply_access_acl_fd, apply_default_acl_path, read_access_acl_fd, read_access_acl_model_fd,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn read_access_acl_fd(_fd: i32, _mode: u32) -> Result<FileListAcls, AclFsError> {
@@ -488,6 +711,20 @@ pub fn apply_access_acl_fd(
     }
 }
 
+/// Default ACLs are a Linux (libacl) feature here; elsewhere the request
+/// fails closed, as [`apply_access_acl_fd`] does.
+#[cfg(not(target_os = "linux"))]
+pub fn apply_default_acl_path(
+    _path: &std::path::Path,
+    _default: &RsyncAcl,
+    _mode: u32,
+    _fail_on_metadata_loss: bool,
+) -> AclApplyOutcome {
+    AclApplyOutcome::Failed {
+        message: AclFsError::Unsupported.to_string(),
+    }
+}
+
 // Test-only seam lives after production so the unsafe-surface pin, which
 // stops at the first column-0 `#[cfg(test)]`, still counts the libacl FFI.
 // Linux only, like the libacl `apply_access_acl_fd` that reads it.
@@ -497,11 +734,30 @@ use std::cell::Cell;
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     static FORCE_ENOTSUP: Cell<bool> = const { Cell::new(false) };
+    static FORCE_DEFAULT_ENOTSUP: Cell<bool> = const { Cell::new(false) };
 }
 
 #[cfg(all(test, target_os = "linux"))]
-fn forced_enotsup() -> bool {
+pub(crate) fn forced_enotsup() -> bool {
     FORCE_ENOTSUP.with(Cell::get)
+}
+
+/// Make this thread's ACL writes answer ENOTSUP, for a test elsewhere in
+/// the module (the tree download's directory and file metadata).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_forced_enotsup(on: bool) {
+    FORCE_ENOTSUP.with(|flag| flag.set(on));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn forced_default_enotsup() -> bool {
+    FORCE_DEFAULT_ENOTSUP.with(Cell::get)
+}
+
+/// [`set_forced_enotsup`] for this thread's default ACL writes only.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_forced_default_enotsup(on: bool) {
+    FORCE_DEFAULT_ENOTSUP.with(|flag| flag.set(on));
 }
 
 #[cfg(test)]
@@ -723,6 +979,48 @@ mod tests {
                 .iter()
                 .any(|n| n.principal == AclPrincipal::User && n.id == 65534 && n.access == 4),
             "named nobody/r-- must survive an fd-bound apply: {reread:?}"
+        );
+    }
+
+    /// The default ACL is stored with the source's mask, not the one
+    /// posix-acl's `fix_mask` would compute (`rwx`, the union of the
+    /// group-class entries), and a file made in the directory afterwards
+    /// gets no write access the source mask denied.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_default_acl_keeps_its_restrictive_mask() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = RsyncAcl {
+            user_obj: Some(7),
+            group_obj: Some(0),
+            mask_obj: Some(5),
+            other_obj: Some(0),
+            names: vec![named_user(65534, 7)],
+        };
+        match apply_default_acl_path(dir.path(), &source, 0o040_700, true) {
+            AclApplyOutcome::Applied => {}
+            AclApplyOutcome::Failed { message }
+                if message.contains("Operation not supported") || message.contains("ENOTSUP") =>
+            {
+                eprintln!("skipping default ACL mask test: {message}");
+                return;
+            }
+            other => panic!("the default ACL must land as given: {other:?}"),
+        }
+        let stored = posix_acl::PosixACL::read_default_acl(dir.path()).expect("read back");
+        let stored = linux::entries_for_test(&stored);
+        assert_eq!(stored.mask_obj, Some(5), "stored default mask: {stored:?}");
+        let child = std::fs::File::create(dir.path().join("child")).expect("child");
+        let inherited = read_access_acl_model_fd(child.as_raw_fd()).expect("child ACL");
+        let mask = inherited
+            .mask_obj
+            .expect("an inherited named entry brings a mask");
+        assert_eq!(
+            mask & 2,
+            0,
+            "a new child must not give the named user write access: {inherited:?}"
         );
     }
 

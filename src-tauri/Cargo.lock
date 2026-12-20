@@ -136,6 +136,7 @@ dependencies = [
  "rusqlite",
  "russh",
  "russh-sftp",
+ "rustix",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
