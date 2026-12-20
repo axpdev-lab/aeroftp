@@ -7360,7 +7360,7 @@ impl StorageProvider for WebDavProvider {
         let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
         if let Some(max) = webdav_request_body_ceiling(&self.config.url) {
             if total_size > max {
-                return Err(ProviderError::NotSupported(format!(
+                return Err(ProviderError::FileTooLarge(format!(
                     "{remote_path} has {total_size} bytes, and this server takes at most {max} bytes in one WebDAV upload"
                 )));
             }

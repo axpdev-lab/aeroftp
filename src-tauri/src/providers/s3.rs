@@ -2968,6 +2968,27 @@ impl S3Provider {
         Ok(())
     }
 
+    /// A copy on a server without CopyObject. A rename (`record_validation`)
+    /// copies by transfer here, because it deletes its source right after and
+    /// has no other way to finish. A plain copy is refused as `NotSupported`,
+    /// so the caller runs the download and upload as steps of its own, with
+    /// progress and cancel: the transfer DAG, `copy_folder_keys`, and every
+    /// path that asks `copy_fallback::should_attempt_copy_fallback`.
+    async fn copy_without_copy_object(
+        &mut self,
+        from: &str,
+        to: &str,
+        source_size: u64,
+        record_validation: bool,
+    ) -> Result<(), ProviderError> {
+        if record_validation {
+            return self.copy_by_transfer(from, to, source_size).await;
+        }
+        Err(ProviderError::NotSupported(
+            "this provider has no server-side copy".to_string(),
+        ))
+    }
+
     /// The copy of a folder marker on a server without CopyObject: the marker
     /// carries no data, so it is written the way `mkdir` writes it, but only
     /// when HEAD names its length as exactly 0 with a strong ETag. A rename
@@ -3017,15 +3038,17 @@ impl S3Provider {
                 .as_deref()
                 .is_some_and(is_s3_directory_content_type);
 
-        // A vendor without CopyObject (Telnyx, Altare) copies by transfer from
-        // the start: no request it is known to refuse.
+        // A vendor without CopyObject (Telnyx, Altare) sends no request it is
+        // known to refuse.
         if !self.vendor_limits().server_copy {
             if is_marker {
                 return self
                     .copy_empty_marker_without_copy_object(from_key, to_key, record_validation)
                     .await;
             }
-            return self.copy_by_transfer(from, to, source_size).await;
+            return self
+                .copy_without_copy_object(from, to, source_size, record_validation)
+                .await;
         }
 
         if !self.copy_via_multipart(source_size) {
@@ -3049,7 +3072,8 @@ impl S3Provider {
                         )
                         .await
                     } else {
-                        self.copy_by_transfer(from, to, source_size).await
+                        self.copy_without_copy_object(from, to, source_size, record_validation)
+                            .await
                     }
                 }
                 // Coritan keeps a folder marker as a real directory: HEAD
@@ -3119,7 +3143,8 @@ impl S3Provider {
         {
             // UploadPartCopy answered 501: no server-side copy here either.
             Err(ProviderError::NotSupported(_)) => {
-                self.copy_by_transfer(from, to, source_size).await
+                self.copy_without_copy_object(from, to, source_size, record_validation)
+                    .await
             }
             other => other,
         }
@@ -5061,8 +5086,13 @@ impl S3Provider {
         let aligned = part.div_ceil(grid) * grid;
         // Snapping up must not cross the vendor's request-body ceiling (Dosya:
         // 95 MiB would become 96 MiB, past 100 MB); snap down there instead.
+        // A ceiling under one grid cell keeps the clamped part as it is:
+        // legal, at the cost of the delta seeding.
         if self.vendor_limits().clamp_part_size(aligned) < aligned {
-            (part / grid).max(1) * grid
+            match (part / grid) * grid {
+                0 => part,
+                down => down,
+            }
         } else {
             aligned
         }
@@ -6002,11 +6032,19 @@ impl S3Provider {
         // The door: plan BEFORE any request. A refused shape costs nothing
         // and sends nothing; discovering an illegal plan at
         // CompleteMultipartUpload would cost the whole transfer.
-        let Some(plan) = crate::providers::s3_delta_plan::plan_delta_parts(
-            total_size,
-            matches,
-            grid,
-            crate::providers::s3_delta_plan::S3_MAX_PARTS,
+        // The vendor's shape, not only the protocol's: Scaleway takes 1000
+        // parts, and Dosya's request-body ceiling caps every PUT part.
+        let limits = self.vendor_limits();
+        let part_max = limits
+            .max_request_body
+            .map_or(crate::providers::s3_delta_plan::S3_PART_MAX, |ceiling| {
+                ceiling.min(crate::providers::s3_delta_plan::S3_PART_MAX)
+            });
+        let max_parts = u32::try_from(limits.max_parts)
+            .unwrap_or(u32::MAX)
+            .min(crate::providers::s3_delta_plan::S3_MAX_PARTS);
+        let Some(plan) = crate::providers::s3_delta_plan::plan_delta_parts_within(
+            total_size, matches, grid, part_max, max_parts,
         ) else {
             return Ok(None);
         };
@@ -18282,9 +18320,17 @@ mod tests {
         let mut provider = no_copy_provider(&endpoint, &objects, &[("src/a.txt", b"hello")]).await;
 
         let result = provider.rename("/src/a.txt", "/dst/a.txt").await;
+        // A plain copy hands the 501 back as NotSupported: the caller runs
+        // the transfer as its own steps, nothing is copied inside the provider.
+        let plain = StorageProvider::server_side_copy(&mut provider, "/dst/a.txt", "/c.txt").await;
         server.abort();
         assert!(result.is_ok(), "{result:?}");
+        assert!(
+            matches!(plain, Err(ProviderError::NotSupported(_))),
+            "{plain:?}"
+        );
         let store = objects.lock().unwrap();
+        assert!(!store.contains_key("c.txt"));
         assert_eq!(
             store.get("dst/a.txt").map(Vec::as_slice),
             Some(&b"hello"[..])
@@ -18295,8 +18341,8 @@ mod tests {
         );
         assert_eq!(
             refused.load(Ordering::SeqCst),
-            1,
-            "one CopyObject, refused once"
+            2,
+            "one CopyObject refused for the rename, one for the plain copy"
         );
     }
 
@@ -18323,10 +18369,23 @@ mod tests {
         });
 
         let moved = provider.rename("/src/d", "/moved").await;
-        let copied =
+        // A plain server-side copy is refused, so the caller runs the
+        // transfer as its own steps (progress, cancel); the fallback every
+        // copy surface uses then completes it.
+        let direct =
             StorageProvider::server_side_copy(&mut provider, "/moved/one.txt", "/copy.txt").await;
+        let copied = crate::copy_fallback::server_side_copy_with_fallback(
+            &mut provider,
+            "/moved/one.txt",
+            "/copy.txt",
+        )
+        .await;
         server.abort();
         assert!(moved.is_ok(), "{moved:?}");
+        assert!(
+            matches!(direct, Err(ProviderError::NotSupported(_))),
+            "{direct:?}"
+        );
         assert!(copied.is_ok(), "{copied:?}");
         let store = objects.lock().unwrap();
         let keys: Vec<&str> = store.keys().map(String::as_str).collect();

@@ -241,10 +241,31 @@ pub fn plan_delta_parts(
     part_min: u64,
     max_parts: u32,
 ) -> Option<Vec<DeltaPart>> {
-    if part_min < S3_PART_MIN || max_parts > S3_MAX_PARTS {
+    plan_delta_parts_within(file_len, matches, part_min, S3_PART_MAX, max_parts)
+}
+
+/// [`plan_delta_parts`] for a vendor whose limits are tighter than the S3
+/// protocol: fewer parts per upload (Scaleway, 1000) or a request-body ceiling
+/// that caps every part (Dosya). The same door: a `part_min` under the floor,
+/// a `part_max` over the protocol ceiling or under `part_min`, or a
+/// `max_parts` over the protocol cap is refused, and a file the vendor's shape
+/// cannot hold gets no plan, so the caller uploads it whole without sending a
+/// request the server would refuse.
+pub fn plan_delta_parts_within(
+    file_len: u64,
+    matches: &[(u64, u64, u64)],
+    part_min: u64,
+    part_max: u64,
+    max_parts: u32,
+) -> Option<Vec<DeltaPart>> {
+    if part_min < S3_PART_MIN
+        || part_max > S3_PART_MAX
+        || part_max < part_min
+        || max_parts > S3_MAX_PARTS
+    {
         return None;
     }
-    plan_delta_parts_bounded(file_len, matches, part_min, S3_PART_MAX, max_parts)
+    plan_delta_parts_bounded(file_len, matches, part_min, part_max, max_parts)
 }
 
 /// [`plan_delta_parts`] with the part ceiling as a parameter and without the
@@ -986,6 +1007,48 @@ mod tests {
     }
 
     // ---- the real S3 numbers ---------------------------------------------
+
+    #[test]
+    fn a_vendor_shape_bounds_every_plan_or_gets_none() {
+        // Scaleway takes 1000 parts: 8 MiB copies alternating with 8 MiB
+        // changes need about 2000 parts, which the protocol allows and the
+        // vendor does not.
+        let grid = 8 * MIB;
+        let file_len = 2_000 * grid;
+        let matches: Vec<(u64, u64, u64)> = (0..1_000)
+            .map(|i| (2 * i * grid, 2 * i * grid, grid))
+            .collect();
+        let spec = plan_delta_parts(file_len, &matches, grid, S3_MAX_PARTS).unwrap();
+        assert!(spec.len() > 1_000, "{}", spec.len());
+        let scaleway = plan_delta_parts_within(file_len, &matches, grid, S3_PART_MAX, 1_000);
+        assert!(scaleway.map_or(true, |plan| plan.len() <= 1_000));
+
+        // Dosya caps one request body at 95 MiB: a 250 MiB changed run is
+        // never sent as one part.
+        let ceiling = 95 * MIB;
+        let file_len = 300 * MIB;
+        let matches = [(0, 0, 48 * MIB)];
+        let plan =
+            plan_delta_parts_within(file_len, &matches, grid, ceiling, S3_MAX_PARTS).unwrap();
+        for part in &plan {
+            if let DeltaPart::Put { len, .. } = part {
+                assert!(*len <= ceiling, "{len}");
+            }
+        }
+        // The protocol door still holds for the vendor entry point.
+        assert_eq!(
+            plan_delta_parts_within(file_len, &matches, grid, S3_PART_MAX + 1, 10),
+            None
+        );
+        assert_eq!(
+            plan_delta_parts_within(file_len, &matches, grid, grid - 1, 10),
+            None
+        );
+        assert_eq!(
+            plan_delta_parts_within(file_len, &matches, grid, ceiling, S3_MAX_PARTS + 1),
+            None
+        );
+    }
 
     #[test]
     fn a_floor_under_the_s3_minimum_is_refused_at_the_public_entry_point() {

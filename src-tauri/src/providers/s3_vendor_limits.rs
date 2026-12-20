@@ -115,7 +115,9 @@ const ALTARE_LIMITS: S3VendorLimits = S3VendorLimits {
     ..S3_SPEC_LIMITS
 };
 
-/// The lowercase host of `endpoint`, a URL or a bare host.
+/// The lowercase host of `endpoint`, a URL or a bare host, without the
+/// trailing dot of a fully qualified name (`host.` resolves to `host`, so it
+/// must find the same row, as `bridge_shared` maps it to the same preset).
 pub(crate) fn endpoint_host(endpoint: &str) -> Option<String> {
     let endpoint = endpoint.trim();
     if endpoint.is_empty() {
@@ -126,9 +128,10 @@ pub(crate) fn endpoint_host(endpoint: &str) -> Option<String> {
     } else {
         format!("https://{endpoint}")
     };
-    url::Url::parse(&with_scheme)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+    url::Url::parse(&with_scheme).ok().and_then(|url| {
+        url.host_str()
+            .map(|host| host.trim_end_matches('.').to_ascii_lowercase())
+    })
 }
 
 /// `host` is `domain` or a subdomain of it.
@@ -211,6 +214,14 @@ mod tests {
             ),
             ("https://u3.altare.global", "altare"),
             ("u3.altare.global:443", "altare"),
+            // A fully qualified name with its trailing dot is the same host.
+            ("https://us-central-1.telnyxcloudstorage.com.", "telnyx"),
+            (
+                "https://eu-central-1.telnyxcloudstorage.com./b",
+                "telnyx-eu",
+            ),
+            ("https://s3.fr-par.scw.cloud.", "scaleway"),
+            ("api.dosya.dev.", "dosya"),
         ];
         for (endpoint, expected) in cases {
             assert_eq!(vendor(endpoint), expected, "{endpoint}");
