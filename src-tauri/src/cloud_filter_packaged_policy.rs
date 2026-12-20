@@ -357,12 +357,33 @@ pub fn pin_reset_hr_is_benign(hr: i32) -> bool {
     )
 }
 
+/// True when an `IconResource=` value points to AeroFTP's own executable icon
+/// (`<path>\AeroFTP.exe,0` or `<path>/AeroFTP.exe,0`, case-insensitive) with
+/// no control characters. Any user-chosen icon (such as `C:\Personal\mare.ico,0`
+/// or a different resource index) returns `false` so customized `desktop.ini`
+/// files are never overwritten or deleted.
+pub fn is_aeroftp_icon_resource(value: &str) -> bool {
+    let trimmed = value.trim();
+    if is_empty_or_has_control_chars(trimmed) {
+        return false;
+    }
+    let Some(exe_path) = trimmed.strip_suffix(",0") else {
+        return false;
+    };
+    if exe_path.is_empty() || !exe_path.contains(['\\', '/']) {
+        return false;
+    }
+    let file_name = exe_path.rsplit(['\\', '/']).next().unwrap_or("");
+    file_name.eq_ignore_ascii_case("AeroFTP.exe")
+}
+
 /// True ONLY when the content contains exclusively AeroFTP's own three
 /// non-empty lines (ignoring blank lines and an optional UTF-8 BOM):
-/// `[.ShellClassInfo]`, `IconResource=<non-empty>`, and
+/// `[.ShellClassInfo]`, `IconResource=<AeroFTP.exe path>,0`, and
 /// [`PACKAGED_DESKTOP_INI_MARKER`], each exactly once and with ZERO extra
-/// non-empty lines. Any user customization (such as `InfoTip=`) or foreign
-/// content returns `false` so it is never overwritten or deleted.
+/// non-empty lines. Any user customization (such as `InfoTip=` or a custom
+/// `IconResource=`) or foreign content returns `false` so it is never
+/// overwritten or deleted.
 pub fn is_our_desktop_ini(content: &str) -> bool {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut marker_count = 0usize;
@@ -381,12 +402,12 @@ pub fn is_our_desktop_ini(content: &str) -> bool {
         } else if trimmed
             .get(..13)
             .is_some_and(|p| p.eq_ignore_ascii_case("IconResource="))
-            && !trimmed[13..].trim().is_empty()
+            && is_aeroftp_icon_resource(&trimmed[13..])
         {
             icon_count += 1;
         } else {
-            // Any additional property, section, or comment means user or
-            // third-party customization: never classify as exclusively ours.
+            // Any additional property, section, custom icon, or comment means
+            // user or third-party customization: never classify as ours.
             return false;
         }
     }
@@ -485,6 +506,111 @@ pub fn should_disconnect_after_late_packaged_registration(
     worker_running: bool,
 ) -> bool {
     current_stop_epoch != admitted_epoch && !worker_running
+}
+
+/// Lock-scoped connection filter for stale-epoch cleanup: under
+/// `PACKAGED_OPS_LOCK`, disconnect an active connection ONLY if its recorded
+/// registration epoch matches `stale_epoch` AND the background worker is still
+/// stopped for a newer epoch. A connection registered by a newer Start epoch
+/// is never disconnected.
+pub fn should_disconnect_connection_for_stale_epoch(
+    connection_epoch: Option<u64>,
+    stale_epoch: u64,
+    current_stop_epoch: u64,
+    worker_running: bool,
+) -> bool {
+    connection_epoch == Some(stale_epoch)
+        && should_disconnect_after_late_packaged_registration(
+            stale_epoch,
+            current_stop_epoch,
+            worker_running,
+        )
+}
+
+/// Disposition of a relative path inside the sync root when applying Explorer
+/// placeholder conversion and in-sync states, mirroring `cloud_service.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagedTreeSyncDisposition {
+    /// Entry participates in sync and may be converted / marked IN_SYNC.
+    Include,
+    /// Directory is ignored itself (e.g. `.aeroignore` negation rule below it):
+    /// descend into children, do NOT convert or mark the directory itself IN_SYNC.
+    WalkOnly,
+    /// Entry is excluded by `excluded_folders`, `exclude_patterns`, or `.aeroignore`:
+    /// do NOT descend, do NOT convert, and NEVER mark IN_SYNC.
+    Skip,
+}
+
+/// Normalize a sync-root-relative path to `/`-separated form with no leading
+/// or trailing `/`.
+fn normalize_rel_sync_path(path: &str) -> String {
+    path.replace('\\', "/").trim_matches('/').to_string()
+}
+
+/// True when `rel_path` equals or lies inside any folder listed in
+/// `excluded_folders` (case-insensitive on Windows path segments).
+pub fn is_in_excluded_folders(rel_path: &str, excluded_folders: &[String]) -> bool {
+    let norm = normalize_rel_sync_path(rel_path);
+    if norm.is_empty() {
+        return false;
+    }
+    let norm_lower = norm.to_ascii_lowercase();
+    excluded_folders.iter().any(|ef| {
+        let ef_norm = normalize_rel_sync_path(ef).to_ascii_lowercase();
+        if ef_norm.is_empty() {
+            return false;
+        }
+        norm_lower == ef_norm
+            || (norm_lower.len() > ef_norm.len()
+                && norm_lower.starts_with(&ef_norm)
+                && norm_lower.as_bytes()[ef_norm.len()] == b'/')
+    })
+}
+
+/// Decide whether a sync-root-relative entry should be included, walked only,
+/// or skipped for placeholder conversion and `IN_SYNC` marking.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn packaged_tree_sync_disposition(
+    rel_path: &str,
+    is_dir: bool,
+    excluded_folders: &[String],
+    excludes: &crate::sync_exclude::ExcludeMatcher,
+    aeroignore: Option<&crate::sync_ignore::AeroIgnore>,
+) -> PackagedTreeSyncDisposition {
+    let norm = normalize_rel_sync_path(rel_path);
+    if norm.is_empty() {
+        return PackagedTreeSyncDisposition::Include;
+    }
+    if is_in_excluded_folders(&norm, excluded_folders) {
+        return PackagedTreeSyncDisposition::Skip;
+    }
+    match crate::sync_ignore::scan_decision(aeroignore, &norm, is_dir, excludes) {
+        crate::sync_ignore::ScanDecision::Keep => PackagedTreeSyncDisposition::Include,
+        crate::sync_ignore::ScanDecision::WalkOnly => PackagedTreeSyncDisposition::WalkOnly,
+        crate::sync_ignore::ScanDecision::Skip => PackagedTreeSyncDisposition::Skip,
+    }
+}
+
+/// Evaluate [`packaged_tree_sync_disposition`] from raw configuration lists and
+/// optional `.aeroignore` text so integration tests can pin the full exclusion
+/// pipeline without widening internal module visibility.
+pub fn evaluate_packaged_tree_sync_disposition(
+    rel_path: &str,
+    is_dir: bool,
+    excluded_folders: &[String],
+    exclude_patterns: &[String],
+    aeroignore_content: Option<&str>,
+) -> Result<PackagedTreeSyncDisposition, String> {
+    let patterns = effective_exclude_patterns(exclude_patterns, true);
+    let excludes = crate::sync::compile_excludes(&patterns)?;
+    let aeroignore = aeroignore_content.and_then(crate::sync_ignore::AeroIgnore::parse);
+    Ok(packaged_tree_sync_disposition(
+        rel_path,
+        is_dir,
+        excluded_folders,
+        &excludes,
+        aeroignore.as_ref(),
+    ))
 }
 
 /// Disposition of a placeholder conversion from its HRESULT.

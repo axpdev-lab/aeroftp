@@ -25684,13 +25684,26 @@ async fn do_start_background_sync_for_epoch_typed(
             BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
             BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
         ) {
-            sync_badge::register_sync_root(local_folder).await;
+            sync_badge::register_sync_root_for_epoch(local_folder, admitted_epoch, move || {
+                crate::cloud_filter_packaged_policy::should_proceed_with_packaged_registration(
+                    admitted_epoch,
+                    BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                    BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+                )
+            })
+            .await;
             if crate::cloud_filter_packaged_policy::should_disconnect_after_late_packaged_registration(
                 admitted_epoch,
                 BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
                 BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
             ) {
-                sync_badge::disconnect_packaged_sync_roots().await;
+                sync_badge::disconnect_packaged_sync_roots_for_stale_epoch(admitted_epoch, || {
+                    (
+                        BACKGROUND_SYNC_STOP_EPOCH.load(Ordering::SeqCst),
+                        BACKGROUND_SYNC_RUNNING.load(Ordering::SeqCst),
+                    )
+                })
+                .await;
             }
         }
     } else {

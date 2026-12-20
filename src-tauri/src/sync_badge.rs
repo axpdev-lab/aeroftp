@@ -692,6 +692,88 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
     notify_update(dir).await;
 }
 
+/// Register a sync root directory with an epoch guard for packaged (MSIX) builds.
+///
+/// The guard is re-checked under the packaged provider lock before connecting
+/// and again before post-registration badge reconciliation, so a Start racing
+/// with Stop/Pause cannot leave an orphaned connection behind.
+pub async fn register_sync_root_for_epoch(
+    path: PathBuf,
+    admitted_epoch: u64,
+    should_proceed: impl Fn() -> bool + Send + Sync + 'static,
+) {
+    #[cfg(windows)]
+    {
+        if crate::windows_packaging::is_packaged() {
+            let should_proceed = std::sync::Arc::new(should_proceed);
+            if !should_proceed() {
+                return;
+            }
+            {
+                let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+                tracker.add_sync_root(path.clone());
+            }
+            let config = crate::cloud_config::load_cloud_config();
+            let path_clone = path.clone();
+            let proceed_for_register = std::sync::Arc::clone(&should_proceed);
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::register_and_connect_root_for_epoch(
+                    &path_clone,
+                    config.server_profile_id.as_deref(),
+                    &config.server_profile,
+                    Some(admitted_epoch),
+                    move || proceed_for_register(),
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    if !should_proceed() {
+                        return;
+                    }
+                    // Reconcile if the background worker already recorded any
+                    // sync state (Syncing, Synced, Error, etc.) while
+                    // registration was running.
+                    let pending_state = {
+                        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+                        tracker.get_state(&path)
+                    };
+                    if let Some(state) = pending_state {
+                        let dir_clone = path.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            crate::cloud_filter_packaged::update_packaged_directory_state(
+                                &dir_clone, state,
+                            )
+                        })
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => warn!(
+                                "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
+                                path, e
+                            ),
+                            Err(e) => warn!(
+                                "Packaged Cloud Filter post-register reconcile task failed: {}",
+                                e
+                            ),
+                        }
+                    }
+                }
+                Ok(Err(e)) => {
+                    warn!(
+                        "Packaged Cloud Filter registration failed for {:?}: {}",
+                        path, e
+                    )
+                }
+                Err(e) => warn!("Packaged Cloud Filter registration task failed: {}", e),
+            }
+            return;
+        }
+    }
+    let _ = (admitted_epoch, should_proceed);
+    register_sync_root(path).await;
+}
+
 /// Register a sync root directory
 pub async fn register_sync_root(path: PathBuf) {
     {
@@ -825,6 +907,37 @@ pub async fn heal_cloud_roots_on_startup() {
 pub async fn clear_all_states() {
     let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
     tracker.clear_all();
+}
+
+/// Disconnect only packaged (MSIX) Cloud Filter sync roots registered by
+/// `stale_epoch`, re-checking worker state under the packaged ops lock so a
+/// superseded Start cannot disconnect a connection owned by a newer worker.
+pub async fn disconnect_packaged_sync_roots_for_stale_epoch(
+    stale_epoch: u64,
+    read_worker_state: impl FnOnce() -> (u64, bool) + Send + 'static,
+) {
+    #[cfg(windows)]
+    {
+        if crate::windows_packaging::is_packaged() {
+            match tokio::task::spawn_blocking(move || {
+                crate::cloud_filter_packaged::disconnect_packaged_roots_for_stale_epoch(
+                    stale_epoch,
+                    read_worker_state,
+                )
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn!("Packaged Cloud Filter stale-epoch disconnect failed: {}", e),
+                Err(e) => warn!(
+                    "Packaged Cloud Filter stale-epoch disconnect task failed: {}",
+                    e
+                ),
+            }
+            return;
+        }
+    }
+    let _ = (stale_epoch, read_worker_state);
 }
 
 /// Disconnect all packaged (MSIX) Cloud Filter sync roots without

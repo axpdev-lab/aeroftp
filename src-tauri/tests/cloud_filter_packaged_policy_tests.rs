@@ -20,15 +20,18 @@
 
 use ftp_client_gui_lib::cloud_filter_packaged_policy::{
     build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
-    dehydrate_refusal_ntstatus, effective_exclude_patterns, is_our_desktop_ini,
-    is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours, packaged_context_matches,
-    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
-    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_indicates_crash,
-    revert_hr_disposition, root_icon_resource, should_disconnect_after_late_packaged_registration,
-    should_proceed_with_packaged_registration, should_skip_tree_entry, startup_recovery_action,
-    startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
-    RevertDisposition, StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC,
-    CONVERT_FLAG_NONE, HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
+    dehydrate_refusal_ntstatus, effective_exclude_patterns,
+    evaluate_packaged_tree_sync_disposition, is_aeroftp_icon_resource, is_in_excluded_folders,
+    is_our_desktop_ini, is_our_desktop_ini_bytes, is_packaged_sync_root_id_ours,
+    packaged_context_matches, packaged_profile_hash, packaged_sync_root_id,
+    packaged_sync_root_policies, pin_reset_hr_is_benign, placeholder_identity_bytes,
+    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
+    should_disconnect_after_late_packaged_registration,
+    should_disconnect_connection_for_stale_epoch, should_proceed_with_packaged_registration,
+    should_skip_tree_entry, startup_recovery_action, startup_recovery_action_with_config_health,
+    ConvertDisposition, PackagedRootOwnership, PackagedTreeSyncDisposition, RevertDisposition,
+    StartupRecoveryAction, CONVERT_FLAG_ALWAYS_FULL, CONVERT_FLAG_MARK_IN_SYNC, CONVERT_FLAG_NONE,
+    HARDLINK_POLICY_NONE, HRESULT_CLOUD_FILE_INVALID_REQUEST,
     HRESULT_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, HRESULT_NOT_A_CLOUD_FILE, HYDRATION_POLICY_ALWAYS_FULL,
     HYDRATION_POLICY_MODIFIER_NONE, IN_SYNC_POLICY_DEFAULT, MAX_DESKTOP_INI_INSPECT_BYTES,
     NTSTATUS_CLOUD_FILE_DEHYDRATION_DISALLOWED, PACKAGED_DESKTOP_INI_MARKER,
@@ -847,5 +850,207 @@ fn packaged_registration_epoch_guards_stop_and_restart_races() {
     // do NOT disconnect the new worker's root.
     assert!(!should_disconnect_after_late_packaged_registration(
         5, 6, true
+    ));
+}
+
+/// P1-1 Round 2 regression: files and subdirectories inside `excluded_folders`,
+/// `exclude_patterns`, or `.aeroignore` must NEVER be converted or marked IN_SYNC
+/// after a clean sync cycle.
+#[test]
+fn packaged_tree_sync_disposition_excludes_folders_patterns_and_aeroignore() {
+    let excluded = vec!["Private".to_string(), "backup/old".to_string()];
+
+    // Exact match, nested match, Windows backslash and mixed case all excluded.
+    assert!(is_in_excluded_folders("Private", &excluded));
+    assert!(is_in_excluded_folders("Private/secret.txt", &excluded));
+    assert!(is_in_excluded_folders(
+        "private\\nested\\doc.pdf",
+        &excluded
+    ));
+    assert!(is_in_excluded_folders("BACKUP/OLD/archive.zip", &excluded));
+
+    // Sibling prefix must NOT be falsely excluded.
+    assert!(!is_in_excluded_folders("Private2/ok.txt", &excluded));
+    assert!(!is_in_excluded_folders("backup/old2/ok.txt", &excluded));
+    assert!(!is_in_excluded_folders("", &excluded));
+
+    let patterns = vec!["*.tmp".to_string(), "build/**".to_string()];
+
+    // Excluded folder -> Skip (both dir and file inside).
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition("Private", true, &excluded, &patterns, None)
+            .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "Private/never-uploaded.txt",
+            false,
+            &excluded,
+            &patterns,
+            None
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    // Exclude pattern -> Skip.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition("notes.tmp", false, &excluded, &patterns, None)
+            .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    // Normal synced file and sibling folder -> Include.
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "Private2/synced.txt",
+            false,
+            &excluded,
+            &patterns,
+            None
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Include
+    );
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "docs/report.pdf",
+            false,
+            &excluded,
+            &patterns,
+            None
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Include
+    );
+
+    // .aeroignore with negation: ignored directory with negated child is WalkOnly,
+    // negated child is Include, non-negated child is Skip.
+    let ignore_text = Some("logs/\nlogs/**\n!logs/keep.txt\n");
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition("logs", true, &excluded, &patterns, ignore_text)
+            .unwrap(),
+        PackagedTreeSyncDisposition::WalkOnly
+    );
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "logs/keep.txt",
+            false,
+            &excluded,
+            &patterns,
+            ignore_text
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Include
+    );
+    assert_eq!(
+        evaluate_packaged_tree_sync_disposition(
+            "logs/drop.txt",
+            false,
+            &excluded,
+            &patterns,
+            ignore_text
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+}
+
+/// P1-2 Round 2 regression: replacing only `IconResource=` with a custom user
+/// icon (while keeping AeroFTP's marker comment) must classify desktop.ini as
+/// foreign so it is never overwritten or deleted.
+#[test]
+fn desktop_ini_rejects_custom_user_icon_resource() {
+    let winapps_icon =
+        "C:\\Program Files\\WindowsApps\\AxpdevLab.AeroFTP_4.3.0.0_x64__pqak3rtxcenrg\\AeroFTP.exe,0";
+    assert!(is_aeroftp_icon_resource(winapps_icon));
+    assert!(is_aeroftp_icon_resource("C:/AeroFTP/aeroftp.exe,0"));
+
+    // Custom icon, wrong index, spoofed suffix, or bare filename all rejected.
+    for foreign_icon in [
+        "C:\\Personal\\mare.ico,0",
+        "C:\\Windows\\system32\\shell32.dll,3",
+        "C:\\AeroFTP\\AeroFTP.exe,1",
+        "C:\\AeroFTP\\MyAeroFTP.exe,0",
+        "AeroFTP.exe,0",
+        "",
+    ] {
+        assert!(
+            !is_aeroftp_icon_resource(foreign_icon),
+            "icon {foreign_icon:?} must be rejected as non-AeroFTP"
+        );
+        let customized_ini = format!(
+            "[.ShellClassInfo]\r\nIconResource={foreign_icon}\r\n{PACKAGED_DESKTOP_INI_MARKER}\r\n"
+        );
+        assert!(
+            !is_our_desktop_ini(&customized_ini),
+            "desktop.ini with custom icon {foreign_icon:?} must be classified as foreign"
+        );
+        assert!(!is_our_desktop_ini_bytes(customized_ini.as_bytes()));
+    }
+
+    let valid_ini = build_desktop_ini(winapps_icon).unwrap();
+    assert!(is_our_desktop_ini(&valid_ini));
+    assert!(is_our_desktop_ini_bytes(valid_ini.as_bytes()));
+}
+
+/// P2-6 Round 2 regression: stale-epoch disconnect must only disconnect a
+/// connection owned by that exact stale epoch while no worker is running, and
+/// must NEVER disconnect a connection registered by a newer Start.
+#[test]
+fn stale_epoch_disconnect_protects_newer_worker_connections() {
+    // Connection owned by stale epoch 5, stop advanced to 6, worker stopped -> disconnect.
+    assert!(should_disconnect_connection_for_stale_epoch(
+        Some(5),
+        5,
+        6,
+        false
+    ));
+
+    // New worker started (epoch 6) and owns the connection -> NEVER disconnect,
+    // whether running or subsequently stopped.
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(6),
+        5,
+        6,
+        true
+    ));
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(6),
+        5,
+        6,
+        false
+    ));
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(6),
+        5,
+        7,
+        false
+    ));
+
+    // Even if connection still tagged 5, if a worker is currently running -> do not disconnect.
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(5),
+        5,
+        6,
+        true
+    ));
+
+    // Same epoch (no stop occurred) -> do not disconnect.
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(5),
+        5,
+        5,
+        false
+    ));
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        Some(5),
+        5,
+        5,
+        true
+    ));
+
+    // Untracked/non-epoch connection -> never touched by stale-epoch cleanup.
+    assert!(!should_disconnect_connection_for_stale_epoch(
+        None, 5, 6, false
     ));
 }

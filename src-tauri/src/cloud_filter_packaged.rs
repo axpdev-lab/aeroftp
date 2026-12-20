@@ -43,8 +43,8 @@ use windows::Win32::Storage::CloudFilters::{
     CF_OPERATION_ACK_DEHYDRATE_FLAGS, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
     CF_OPERATION_PARAMETERS_0, CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE,
     CF_PIN_STATE, CF_PIN_STATE_PINNED, CF_PIN_STATE_UNSPECIFIED, CF_REVERT_FLAG_NONE,
-    CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_RECURSE, CF_SYNC_PROVIDER_STATUS,
-    CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
+    CF_SET_IN_SYNC_FLAGS, CF_SET_PIN_FLAGS, CF_SET_PIN_FLAG_NONE, CF_SET_PIN_FLAG_RECURSE,
+    CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FileAttributeTagInfo, GetFileAttributesW, GetFileInformationByHandle,
@@ -62,14 +62,16 @@ use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
     build_desktop_ini, classify_packaged_root, convert_hr_disposition, convert_placeholder_flags,
-    dehydrate_refusal_ntstatus, is_our_desktop_ini, is_our_desktop_ini_bytes,
-    packaged_profile_hash, packaged_sync_root_id, packaged_sync_root_policies,
-    pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
-    provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
+    dehydrate_refusal_ntstatus, effective_exclude_patterns, is_our_desktop_ini,
+    is_our_desktop_ini_bytes, packaged_profile_hash, packaged_sync_root_id,
+    packaged_sync_root_policies, packaged_tree_sync_disposition, pin_reset_hr_is_benign,
+    placeholder_identity_bytes, provider_status_for_badge_state, provider_status_indicates_crash,
+    revert_hr_disposition, root_icon_resource, should_disconnect_connection_for_stale_epoch,
     should_skip_tree_entry, startup_recovery_action_with_config_health, ConvertDisposition,
-    PackagedRootOwnership, RevertDisposition, StartupRecoveryAction, MAX_DESKTOP_INI_INSPECT_BYTES,
-    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
-    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    PackagedRootOwnership, PackagedTreeSyncDisposition, RevertDisposition, StartupRecoveryAction,
+    MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION,
+    PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE,
+    PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
@@ -93,6 +95,43 @@ struct ActivePackagedConnection {
     sync_root_id: String,
     connection_key: CF_CONNECTION_KEY,
     root_identity: Option<DirIdentity>,
+    epoch: Option<u64>,
+}
+
+/// Active sync exclusions (excluded_folders, exclude_patterns, .aeroignore)
+/// loaded from cloud_config so excluded entries are never converted or marked
+/// IN_SYNC.
+struct SyncTreeFilter {
+    excluded_folders: Vec<String>,
+    excludes: crate::sync_exclude::ExcludeMatcher,
+    aeroignore: Option<crate::sync_ignore::AeroIgnore>,
+}
+
+impl SyncTreeFilter {
+    fn load(root: &Path) -> Result<Self, String> {
+        let config = crate::cloud_config::load_cloud_config_strict()?;
+        let patterns = effective_exclude_patterns(&config.exclude_patterns, true);
+        let excludes = crate::sync::compile_excludes(&patterns)?;
+        let aeroignore = crate::sync_ignore::AeroIgnore::load(root);
+        Ok(Self {
+            excluded_folders: config.excluded_folders,
+            excludes,
+            aeroignore,
+        })
+    }
+
+    fn disposition(&self, root: &Path, path: &Path, is_dir: bool) -> PackagedTreeSyncDisposition {
+        let Some(rel) = relative_path_under_root(root, path) else {
+            return PackagedTreeSyncDisposition::Skip;
+        };
+        packaged_tree_sync_disposition(
+            &rel,
+            is_dir,
+            &self.excluded_folders,
+            &self.excludes,
+            self.aeroignore.as_ref(),
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -657,9 +696,17 @@ fn classify_tree_entry(path: &Path, root_file_id: i64) -> Result<Option<TreeEntr
 
 /// Collects descendants before any conversion so a scan failure cannot leave a
 /// partially planned walk. Reparse classification never follows its target.
-fn collect_tree_entries(root: &Path, root_file_id: i64) -> Result<Vec<TreeEntry>, String> {
+/// When `filter` is `Some`, entries excluded by `excluded_folders`,
+/// `exclude_patterns`, or `.aeroignore` are skipped (and `WalkOnly` directories
+/// are traversed without adding the directory itself to the convert/in-sync set).
+fn collect_tree_entries(
+    walk_base: &Path,
+    sync_root: &Path,
+    root_file_id: i64,
+    filter: Option<&SyncTreeFilter>,
+) -> Result<Vec<TreeEntry>, String> {
     let mut entries = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
+    let mut pending = vec![walk_base.to_path_buf()];
     while let Some(directory) = pending.pop() {
         let read_dir = std::fs::read_dir(&directory)
             .map_err(|e| format!("read_dir failed for {directory:?}: {e}"))?;
@@ -667,21 +714,56 @@ fn collect_tree_entries(root: &Path, root_file_id: i64) -> Result<Vec<TreeEntry>
             let item = item.map_err(|e| format!("read_dir entry failed for {directory:?}: {e}"))?;
             let path = item.path();
             if let Some(entry) = classify_tree_entry(&path, root_file_id)? {
-                if entry.is_dir {
-                    pending.push(entry.path.clone());
+                let disposition = match filter {
+                    Some(f) => f.disposition(sync_root, &entry.path, entry.is_dir),
+                    None => PackagedTreeSyncDisposition::Include,
+                };
+                match disposition {
+                    PackagedTreeSyncDisposition::Skip => continue,
+                    PackagedTreeSyncDisposition::WalkOnly => {
+                        if entry.is_dir {
+                            pending.push(entry.path);
+                        }
+                    }
+                    PackagedTreeSyncDisposition::Include => {
+                        if entry.is_dir {
+                            pending.push(entry.path.clone());
+                        }
+                        entries.push(entry);
+                    }
                 }
-                entries.push(entry);
             }
         }
     }
     Ok(entries)
 }
 
+fn relative_path_under_root(root: &Path, path: &Path) -> Option<String> {
+    if let Ok(rel) = path.strip_prefix(root) {
+        return Some(rel.to_string_lossy().into_owned());
+    }
+    let root_comps: Vec<String> = root
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let path_comps: Vec<_> = path.components().collect();
+    if path_comps.len() < root_comps.len() {
+        return None;
+    }
+    for (r, p) in root_comps.iter().zip(path_comps.iter()) {
+        if p.as_os_str().to_string_lossy().to_ascii_lowercase() != *r {
+            return None;
+        }
+    }
+    let mut rel = PathBuf::new();
+    for p in &path_comps[root_comps.len()..] {
+        rel.push(p.as_os_str());
+    }
+    Some(rel.to_string_lossy().into_owned())
+}
+
 fn relative_identity_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
+    relative_path_under_root(root, path).unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
 fn convert_to_placeholder(
@@ -749,6 +831,21 @@ fn set_pin_state(path: &Path, state: CF_PIN_STATE, flags: CF_SET_PIN_FLAGS) -> R
             .map_err(|e| format!("CfSetPinState failed for {path:?}: {e}"))?;
     }
     Ok(())
+}
+
+/// Pins the collected in-scope entries without recursing into excluded folders.
+fn pin_entries_non_recursive(entries: &[TreeEntry]) -> Result<(), String> {
+    let mut errors = Vec::new();
+    for entry in entries {
+        if let Err(e) = set_pin_state(&entry.path, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE) {
+            errors.push(e);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Clears recursive pin state before unregistering a root. Only success or an
@@ -1167,6 +1264,7 @@ fn replace_connection(
         sync_root_id: connection.sync_root_id.clone(),
         connection_key: key,
         root_identity: connection.root_identity,
+        epoch: connection.epoch,
     };
     let mut connections = ACTIVE_CONNECTIONS
         .lock()
@@ -1209,13 +1307,23 @@ fn connect_and_track(
     path: &Path,
     sync_root_id: &str,
     root_identity: DirIdentity,
+    epoch: Option<u64>,
 ) -> Result<(), String> {
-    if let Some(existing) = active_connection_for_root(path, sync_root_id) {
+    if let Some(mut existing) = active_connection_for_root(path, sync_root_id) {
+        existing.epoch = epoch;
         match query_provider_status(existing.connection_key) {
             Ok(status)
                 if status != PROVIDER_STATUS_DISCONNECTED
                     && status != PROVIDER_STATUS_TERMINATED =>
             {
+                let mut connections = ACTIVE_CONNECTIONS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for conn in connections.iter_mut() {
+                    if conn.root_path == path || conn.sync_root_id == sync_root_id {
+                        conn.epoch = epoch;
+                    }
+                }
                 return Ok(());
             }
             Ok(status) => {
@@ -1242,6 +1350,7 @@ fn connect_and_track(
             sync_root_id: sync_root_id.to_string(),
             connection_key: key,
             root_identity: Some(root_identity),
+            epoch,
         });
     Ok(())
 }
@@ -1378,48 +1487,71 @@ fn restore_and_unregister_packaged_root_inner(
     path: &Path,
     sync_root_id: &str,
 ) -> Result<(), String> {
-    // Capture the reversible set while the containing root can still be queried.
-    // If classification is uncertain, leave all placeholders alone rather than
-    // risking a foreign reparse point during the post-unregister revert pass.
-    let revert_entries =
-        match path_dir_identity(path).and_then(|identity| collect_tree_entries(path, identity.1)) {
-            Ok(entries) => entries,
-            Err(e) => {
-                warn!("Packaged restore walk for {path:?} was inconclusive: {e}");
-                Vec::new()
-            }
-        };
-
     if let Err(e) = disconnect_tracked_root(path, Some(sync_root_id)) {
         warn!("Failed to disconnect packaged root {path:?} during restore: {e}");
     }
 
-    // Abort BEFORE Unregister if clearing the recursive pin state fails with a
-    // real error: unregistering alone leaves the Pinned attribute behind (spike
-    // S3f), so failing early keeps the root registered for a clean retry.
+    if !path.is_dir() {
+        // Folder was already removed externally; still unregister the stale
+        // WinRT root so Explorer does not keep a dead navigation pane entry.
+        StorageProviderSyncRootManager::Unregister(&HSTRING::from(sync_root_id)).map_err(|e| {
+            format!("StorageProviderSyncRootManager::Unregister({sync_root_id}) failed: {e}")
+        })?;
+        if let Some(parent) = path.parent() {
+            notify_explorer(parent);
+        }
+        return Ok(());
+    }
+
+    // Capture the reversible set while the containing root is still registered.
+    // Unfiltered on purpose: even previously converted placeholders in folders
+    // later added to excluded_folders must revert cleanly on Disable.
+    let root_identity = path_dir_identity(path)?;
+    let revert_entries = collect_tree_entries(path, path, root_identity.1, None)?;
+
+    // Abort BEFORE Unregister if clearing recursive pin state, reverting any
+    // child placeholder, removing our desktop.ini, or clearing +R fails:
+    // keeping the WinRT registration in place ensures a subsequent Disable
+    // retry runs the full restore again instead of succeeding with residues.
     clear_pin_state_for_restore(path)?;
 
-    let mut restore_errors = Vec::new();
-    match remove_our_desktop_ini(path) {
-        Ok(DesktopIniRemoval::RemovedOurs) => {
+    let mut revert_errors = Vec::new();
+    let mut revert_paths: Vec<PathBuf> = revert_entries
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect();
+    revert_paths.sort_by_key(|p| core::cmp::Reverse(p.components().count()));
+    for revert_path in revert_paths {
+        match revert_placeholder(&revert_path) {
+            Ok(RevertDisposition::Reverted | RevertDisposition::AlreadyPlain) => {}
+            Ok(RevertDisposition::Failed) => {
+                let msg = format!("CfRevertPlaceholder reported failure for {revert_path:?}");
+                warn!("{msg}");
+                revert_errors.push(msg);
+            }
+            Err(e) => {
+                warn!("Failed to revert packaged placeholder {revert_path:?}: {e}");
+                revert_errors.push(e);
+            }
+        }
+    }
+    if !revert_errors.is_empty() {
+        return Err(format!(
+            "packaged placeholder revert failed for {path:?} before unregister: {}",
+            revert_errors.join("; ")
+        ));
+    }
+
+    match remove_our_desktop_ini(path)? {
+        DesktopIniRemoval::RemovedOurs => {
             info!("Removed AeroFTP desktop.ini from {path:?}");
-            if let Err(e) = clear_root_readonly(path) {
-                warn!("Failed to clear read-only attribute on {path:?}: {e}");
-                restore_errors.push(e);
-            }
+            clear_root_readonly(path)?;
         }
-        Ok(DesktopIniRemoval::Absent) => {
-            if let Err(e) = clear_root_readonly(path) {
-                warn!("Failed to clear read-only attribute on {path:?}: {e}");
-                restore_errors.push(e);
-            }
+        DesktopIniRemoval::Absent => {
+            clear_root_readonly(path)?;
         }
-        Ok(DesktopIniRemoval::LeftForeign) => {
+        DesktopIniRemoval::LeftForeign => {
             warn!("Leaving foreign desktop.ini and root +R attribute untouched on {path:?}");
-        }
-        Err(e) => {
-            warn!("Failed to remove AeroFTP desktop.ini under {path:?}: {e}");
-            restore_errors.push(e);
         }
     }
 
@@ -1427,39 +1559,21 @@ fn restore_and_unregister_packaged_root_inner(
         format!("StorageProviderSyncRootManager::Unregister({sync_root_id}) failed: {e}")
     })?;
 
-    let mut revert_paths: Vec<PathBuf> = revert_entries
-        .iter()
-        .map(|entry| entry.path.clone())
-        .collect();
-    revert_paths.sort_by_key(|path| core::cmp::Reverse(path.components().count()));
-    revert_paths.push(path.to_path_buf());
-    for revert_path in revert_paths {
-        match revert_placeholder(&revert_path) {
-            Ok(RevertDisposition::Reverted | RevertDisposition::AlreadyPlain) => {}
-            Ok(RevertDisposition::Failed) => {
-                let msg = format!("CfRevertPlaceholder reported failure for {revert_path:?}");
-                warn!("{msg}");
-                restore_errors.push(msg);
-            }
-            Err(e) => {
-                warn!("Failed to revert packaged placeholder {revert_path:?}: {e}");
-                restore_errors.push(e);
-            }
-        }
-    }
+    // Unregister clears the root reparse point on Windows 11 (verified in spike
+    // S3f), so revert_placeholder(path) normally returns AlreadyPlain here.
+    let root_revert = match revert_placeholder(path) {
+        Ok(RevertDisposition::Reverted | RevertDisposition::AlreadyPlain) => Ok(()),
+        Ok(RevertDisposition::Failed) => Err(format!(
+            "CfRevertPlaceholder reported failure for root {path:?}"
+        )),
+        Err(e) => Err(e),
+    };
 
     notify_explorer(path);
     if let Some(parent) = path.parent() {
         notify_explorer(parent);
     }
-    if restore_errors.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "packaged root {path:?} unregistered with incomplete restore: {}",
-            restore_errors.join("; ")
-        ))
-    }
+    root_revert
 }
 
 fn unregister_packaged_if_owned_inner(path: &Path) -> Result<bool, String> {
@@ -1487,16 +1601,32 @@ fn unregister_packaged_if_owned_inner(path: &Path) -> Result<bool, String> {
     Ok(false)
 }
 
-/// Registers or updates the packaged root, connects it, and marks its full tree
-/// as local, pinned, and in sync.
+/// Registers or updates the packaged root, connects it, and converts any
+/// unconverted synced-scope entries without marking them in sync prematurely.
 pub fn register_and_connect_root(
     path: &Path,
     profile_id: Option<&str>,
     profile_name: &str,
 ) -> Result<(), String> {
+    register_and_connect_root_for_epoch(path, profile_id, profile_name, None, || true)
+}
+
+/// Epoch-guarded registration used by `start_background_sync`: re-checks
+/// `should_proceed` under `PACKAGED_OPS_LOCK` before connecting so a late
+/// Start racing with Stop never leaves a connected provider behind.
+pub fn register_and_connect_root_for_epoch(
+    path: &Path,
+    profile_id: Option<&str>,
+    profile_name: &str,
+    admitted_epoch: Option<u64>,
+    should_proceed: impl Fn() -> bool,
+) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !should_proceed() {
+        return Ok(());
+    }
     let _com = ComApartmentGuard::new()?;
 
     if !StorageProviderSyncRootManager::IsSupported()
@@ -1577,12 +1707,15 @@ pub fn register_and_connect_root(
     if let Err(e) = ensure_root_attributes(path, &icon_resource) {
         warn!("Failed to update packaged root desktop.ini/attributes for {path:?}: {e}");
     }
-    connect_and_track(path, &sync_root_id, root_identity)?;
+    if !should_proceed() {
+        return Ok(());
+    }
+    connect_and_track(path, &sync_root_id, root_identity, admitted_epoch)?;
 
-    // Convert only unconverted items (e.g. offline additions) WITHOUT marking
-    // them in sync. Existing placeholders keep their OS-tracked sync state so
-    // offline edits never show false green checkmarks before a real sync runs.
-    let mut entries = collect_tree_entries(path, root_identity.1)?;
+    // Convert only unconverted items inside the sync scope WITHOUT marking
+    // them in sync. Excluded folders/patterns are never converted or marked.
+    let filter = SyncTreeFilter::load(path)?;
+    let mut entries = collect_tree_entries(path, path, root_identity.1, Some(&filter))?;
     let newly_converted = match convert_unconverted_for_registration(path, &mut entries) {
         Ok(count) => count,
         Err(e) => {
@@ -1599,7 +1732,8 @@ pub fn register_and_connect_root(
     if newly_converted > 0 {
         set_in_sync_state(path, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
     }
-    set_pin_state(path, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
+    set_pin_state(path, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
+    pin_entries_non_recursive(&entries)?;
     let connection = active_connection_for_root(path, &sync_root_id)
         .ok_or_else(|| "packaged connection disappeared after connect".to_string())?;
     update_provider_status(connection.connection_key, PROVIDER_STATUS_IDLE)?;
@@ -1638,12 +1772,24 @@ pub fn update_packaged_directory_state(
     match state {
         SyncBadgeState::Synced => {
             let result = (|| -> Result<(), String> {
-                let mut entries = collect_tree_entries(dir, root_identity.1)?;
+                let filter = SyncTreeFilter::load(&root)?;
+                let dir_disposition = if root == dir {
+                    PackagedTreeSyncDisposition::Include
+                } else {
+                    filter.disposition(&root, dir, true)
+                };
+                if matches!(dir_disposition, PackagedTreeSyncDisposition::Skip) {
+                    return Ok(());
+                }
+                let mut entries = collect_tree_entries(dir, &root, root_identity.1, Some(&filter))?;
                 convert_and_mark_tree_in_sync(&root, &mut entries)?;
-                set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_RECURSE)?;
-                set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
-                if root != dir {
-                    set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                pin_entries_non_recursive(&entries)?;
+                if matches!(dir_disposition, PackagedTreeSyncDisposition::Include) {
+                    set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
+                    set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
+                    if root != dir {
+                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                    }
                 }
                 Ok(())
             })();
@@ -1669,6 +1815,15 @@ pub fn update_packaged_directory_state(
         | SyncBadgeState::Error
         | SyncBadgeState::Conflict
         | SyncBadgeState::New => {
+            if root != dir {
+                let filter = SyncTreeFilter::load(&root)?;
+                if !matches!(
+                    filter.disposition(&root, dir, true),
+                    PackagedTreeSyncDisposition::Include
+                ) {
+                    return Ok(());
+                }
+            }
             set_in_sync_state(dir, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
             if root != dir {
                 set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
@@ -1706,6 +1861,13 @@ pub fn set_packaged_file_state(
     let Some(entry) = classify_tree_entry(path, root_identity.1)? else {
         return Ok(());
     };
+    let filter = SyncTreeFilter::load(&root)?;
+    if !matches!(
+        filter.disposition(&root, path, entry.is_dir),
+        PackagedTreeSyncDisposition::Include
+    ) {
+        return Ok(());
+    }
 
     if state == SyncBadgeState::Synced && !entry.is_placeholder {
         convert_to_placeholder(&root, path, entry.is_dir, true)?;
@@ -1718,6 +1880,51 @@ pub fn set_packaged_file_state(
     set_in_sync_state(path, in_sync)?;
     notify_explorer_item_and_parents(path, &root);
     Ok(())
+}
+
+/// Disconnects only connections registered by `stale_epoch`, re-checking the
+/// atomic stop epoch and running flag UNDER `PACKAGED_OPS_LOCK` so a late
+/// Start can never disconnect a connection owned by a newer running worker.
+pub fn disconnect_packaged_roots_for_stale_epoch(
+    stale_epoch: u64,
+    read_worker_state: impl FnOnce() -> (u64, bool),
+) -> Result<(), String> {
+    let _ops = PACKAGED_OPS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (current_stop_epoch, worker_running) = read_worker_state();
+    let removed = {
+        let mut active = ACTIVE_CONNECTIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut removed = Vec::new();
+        let mut index = 0;
+        while index < active.len() {
+            if should_disconnect_connection_for_stale_epoch(
+                active[index].epoch,
+                stale_epoch,
+                current_stop_epoch,
+                worker_running,
+            ) {
+                removed.push(active.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        removed
+    };
+    let mut errors = Vec::new();
+    for connection in removed {
+        if let Err(e) = disconnect_key(connection.connection_key, &connection.root_path) {
+            errors.push(e);
+        }
+        notify_explorer(&connection.root_path);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Disconnects every tracked root without unregistering it or removing files.
@@ -1758,6 +1965,9 @@ pub fn unregister_packaged_if_owned(path: &Path) -> Result<bool, String> {
 }
 
 /// Disables and restores a packaged root when it is verifiably ours.
+/// Even if the WinRT registration was already removed by a previous partial
+/// attempt, any leftover AeroFTP-owned `desktop.ini` is still cleaned up and
+/// errors are propagated so a retry cannot silently leave residues behind.
 pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
@@ -1766,7 +1976,18 @@ pub fn disable_and_unregister_packaged_root(path: &Path) -> Result<(), String> {
     if !StorageProviderSyncRootManager::IsSupported().unwrap_or(false) {
         return Ok(());
     }
-    unregister_packaged_if_owned_inner(path).map(|_| ())
+    let removed_root = unregister_packaged_if_owned_inner(path)?;
+    if !removed_root && path.is_dir() {
+        match remove_our_desktop_ini(path)? {
+            DesktopIniRemoval::RemovedOurs => {
+                info!("Removed leftover AeroFTP desktop.ini from {path:?}");
+                clear_root_readonly(path)?;
+                notify_explorer(path);
+            }
+            DesktopIniRemoval::Absent | DesktopIniRemoval::LeftForeign => {}
+        }
+    }
+    Ok(())
 }
 
 /// Restores and unregisters every packaged root owned by the current user.
