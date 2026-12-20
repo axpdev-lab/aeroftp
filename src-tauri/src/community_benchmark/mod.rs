@@ -1063,10 +1063,7 @@ pub(crate) fn redact_ipv6(text: &str) -> String {
 fn url_end_in_sentence(text: &str, found: &regex::Match<'_>) -> usize {
     let url = found.as_str();
     let mut end = url.len();
-    loop {
-        let Some(last) = url[..end].chars().next_back() else {
-            break;
-        };
+    while let Some(last) = url[..end].chars().next_back() {
         let opener = match last {
             ')' => Some('('),
             ']' => Some('['),
