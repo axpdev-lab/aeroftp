@@ -108,7 +108,7 @@ const S3_PRESET_IDS = new Set<string>([
     'fastly',
     'neon-s3',
     'coritan',
-    'dosya',
+    'dosya-s3',
     'strg',
     'telnyx',
     'edge-storage',

@@ -128,13 +128,13 @@ describe('S3 bundle B-1 presets', () => {
     });
 
     it('resolves the static presets to their fixed endpoint, with no region select', () => {
-        expect(resolveProfileS3Location('dosya', {}, ''))
+        expect(resolveProfileS3Location('dosya-s3', {}, ''))
             .toEqual({ endpoint: 'https://api.dosya.dev/s3', region: 'us-east-1', signingRegion: 'us-east-1' });
         expect(resolveProfileS3Location('edge-storage', {}, ''))
             .toEqual({ endpoint: 'https://storage.edge.network', region: 'us-east-1', signingRegion: 'us-east-1' });
         expect(resolveProfileS3Location('altare-u3', {}, ''))
             .toEqual({ endpoint: 'https://u3.altare.global', region: 'auto', signingRegion: 'auto' });
-        for (const id of ['dosya', 'edge-storage', 'altare-u3']) {
+        for (const id of ['dosya-s3', 'edge-storage', 'altare-u3']) {
             expect(getProviderById(id)?.defaults?.pathStyle).toBe(true);
             expect(getProviderById(id)?.fields.some(f => f.key === 'region')).toBe(false);
         }
@@ -202,7 +202,7 @@ describe('signing region read back from an explicit endpoint', () => {
         ['scaleway', 'https://bucket.s3.fr-par.scw.cloud', undefined],
         // The static presets have no template: an explicit endpoint reads back
         // no region and signs with the preset default.
-        ['dosya', 'https://api.dosya.dev/s3', undefined],
+        ['dosya-s3', 'https://api.dosya.dev/s3', undefined],
         ['edge-storage', 'https://storage.edge.network', undefined],
         ['altare-u3', 'https://u3.altare.global', undefined],
     ];

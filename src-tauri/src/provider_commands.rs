@@ -28434,7 +28434,7 @@ mod tests {
                 "nl-ams",
             ),
             ("altare-u3", None, "https://u3.altare.global", "auto"),
-            ("dosya", None, "https://api.dosya.dev/s3", "us-east-1"),
+            ("dosya-s3", None, "https://api.dosya.dev/s3", "us-east-1"),
         ] {
             let config = fetch(preset, region);
             assert_eq!(

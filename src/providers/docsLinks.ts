@@ -33,7 +33,7 @@ const PROVIDER_ID_TO_SLUG: Record<string, string> = {
     fastly: 'fastly-object-storage',
     'neon-s3': 'neon',
     coritan: 'coritan',
-    dosya: 'dosya',
+    'dosya-s3': 'dosya',
     'dosya-webdav': 'dosya',
     strg: 'strg',
     telnyx: 'telnyx',

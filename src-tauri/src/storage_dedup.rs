@@ -316,7 +316,7 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
                 | "fastly"
                 | "neon-s3"
                 | "coritan"
-                | "dosya"
+                | "dosya-s3"
                 | "strg"
                 | "telnyx"
                 | "edge-storage"
@@ -1145,7 +1145,7 @@ mod tests {
             "fastly",
             "neon-s3",
             "coritan",
-            "dosya",
+            "dosya-s3",
             "strg",
             "telnyx",
             "edge-storage",

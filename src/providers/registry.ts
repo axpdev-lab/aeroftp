@@ -1011,7 +1011,7 @@ export const PROVIDERS: ProviderConfig[] = [
         signupUrl: 'https://www.coritan.com/storage/object-storage',
     },
     {
-        id: 'dosya',
+        id: 'dosya-s3',
         name: 'Dosya',
         description: 'S3-compatible object storage on one global endpoint (5 GB free, no card)',
         protocol: 's3',

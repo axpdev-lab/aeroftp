@@ -1968,7 +1968,7 @@ mod tests {
         // us-east-1, path-style. No template, so no region is read back
         // from an endpoint.
         let mut extra = HashMap::new();
-        let endpoint = apply_s3_profile_defaults(&mut extra, Some("dosya"), "");
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("dosya-s3"), "");
         assert_eq!(endpoint.as_deref(), Some("https://api.dosya.dev/s3"));
         assert_eq!(extra.get("region").map(String::as_str), Some("us-east-1"));
         assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
@@ -2277,7 +2277,7 @@ mod tests {
             ("scaleway", "s3.nl-ams.scw.cloud/bucket", Some("nl-ams")),
             ("scaleway", "https://bucket.s3.fr-par.scw.cloud", None),
             // Static presets have no template: nothing to read back.
-            ("dosya", "https://api.dosya.dev/s3", None),
+            ("dosya-s3", "https://api.dosya.dev/s3", None),
             ("edge-storage", "https://storage.edge.network", None),
             ("altare-u3", "https://u3.altare.global", None),
         ] {

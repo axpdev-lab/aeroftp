@@ -2609,9 +2609,9 @@ mod tests {
         // a bucket subdomain do not hide the host, and a lookalike domain
         // names nothing.
         for (endpoint, preset) in [
-            ("https://api.dosya.dev/s3", "dosya"),
-            ("HTTPS://API.DOSYA.DEV/S3", "dosya"),
-            ("https://bucket.api.dosya.dev/s3", "dosya"),
+            ("https://api.dosya.dev/s3", "dosya-s3"),
+            ("HTTPS://API.DOSYA.DEV/S3", "dosya-s3"),
+            ("https://bucket.api.dosya.dev/s3", "dosya-s3"),
             ("https://s3.eu-central-1.strg.net", "strg"),
             ("https://S3.US-EAST-1.STRG.NET", "strg"),
             ("https://bucket.s3.eu-central-1.strg.net", "strg"),
