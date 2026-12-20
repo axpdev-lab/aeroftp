@@ -200,6 +200,127 @@ export const CoritanLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     />
 );
 
+// Dosya: black outline on light themes, the official light outline on dark ones.
+export const DosyaLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <>
+        <img
+            src="/icons/providers/dosya-dark.png"
+            alt="Dosya"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/dosya.png"
+            alt="Dosya"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
+);
+
+// STRG: PNG brand mark, rendered as img like Fastly
+export const StrgLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/strg.png"
+        alt="STRG"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
+// Telnyx: black mark on light themes, Telnyx Green (media kit) on dark ones.
+export const TelnyxLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <>
+        <img
+            src="/icons/providers/telnyx-dark.png"
+            alt="Telnyx"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/telnyx.png"
+            alt="Telnyx"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
+);
+
+// Edge Storage: PNG brand mark, rendered as img like Fastly
+export const EdgeStorageLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/edge-storage.png"
+        alt="Edge Storage"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
+// Altare: PNG brand mark, rendered as img like Fastly
+export const AltareLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/altare.png"
+        alt="Altare"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
+// Scaleway: brand violet on light themes, white on dark ones (the violet is too dark there).
+export const ScalewayLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <>
+        <img
+            src="/icons/providers/scaleway-dark.png"
+            alt="Scaleway"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/scaleway.png"
+            alt="Scaleway"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
+);
+
+// GMX: PNG brand mark, rendered as img like Fastly
+export const GmxLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/gmx.png"
+        alt="GMX"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
+// mail.com: PNG brand mark, rendered as img like Fastly
+export const MailcomLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <img
+        src="/icons/providers/mailcom.png"
+        alt="mail.com"
+        width={size}
+        height={size}
+        style={{ objectFit: 'contain' }}
+    />
+);
+
 // Fastly: PNG brand mark, rendered as img like Filebase and Tigris
 export const FastlyLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
@@ -724,6 +845,18 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     'neon': NeonLogo,
     'neon-s3': NeonLogo,
     'coritan': CoritanLogo,
+    'dosya': DosyaLogo,
+    'dosya-webdav': DosyaLogo,
+    'strg': StrgLogo,
+    'telnyx': TelnyxLogo,
+    'edge-storage': EdgeStorageLogo,
+    'altare': AltareLogo,
+    'altare-u3': AltareLogo,
+    'scaleway': ScalewayLogo,
+    'gmx': GmxLogo,
+    'gmx-webdav': GmxLogo,
+    'mailcom': MailcomLogo,
+    'mailcom-webdav': MailcomLogo,
     'nextcloud': NextcloudLogo,
     'koofr': KoofrLogo,
     'opendrive': OpenDriveLogo,

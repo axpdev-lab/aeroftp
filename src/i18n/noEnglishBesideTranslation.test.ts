@@ -313,6 +313,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
         'Koofr', 'OpenDrive', 'Filebase', 'Tigris', 'Fastly', 'Coritan', 'Neon', 'Puter', 'Yandex Disk', 'Proton Drive', 'Jianguoyun', 'PixelUnion', 'Twake Drive',
         'DriveHQ', 'FileLu', 'Felicloud', 'S3Drive', 'Blomp', 'AWS', 'MinIO', 'Quotaless', 'Hetzner', 'ASPnix',
         'ImageKit', 'Uploadcare', 'Cloudinary', 'IBM Cloud', 'Mail.ru Cloud', 'LifetimeCloud', 'Murena',
+        'Dosya', 'STRG', 'Telnyx', 'Edge Storage', 'Altare', 'Scaleway', 'GMX', 'mail.com',
     ],
     // The PRO tier badge and the S3/Azure badge.
     'src/components/ProvidersDialog.tsx': [
@@ -323,6 +324,7 @@ const JSX_NEUTRAL: Record<string, string[]> = {
         'IDrive e2', 'Filebase', 'Tigris', 'Fastly Object Storage', 'Coritan Object Storage', 'Neon', 'Storj', 'DigitalOcean Spaces', 'Oracle Cloud', 'Alibaba OSS', 'Tencent COS',
         'FileLu S5', 'MEGA S4 Object Storage', 'MinIO', 'CloudMe', 'Puter', 'DriveHQ', 'Koofr (WebDAV)', 'Jianguoyun',
         'InfiniCloud', 'Seafile', 'FileLu WebDAV', 'Nextcloud', 'Felicloud', 'Murena Workspace', 'LifetimeCloud', 'Hetzner Storage Box', 'Blomp', 'Drime',
+        'Dosya', 'Dosya (WebDAV)', 'STRG', 'Telnyx Cloud Storage', 'Edge Storage', 'Altare U3', 'Scaleway Object Storage', 'GMX (WebDAV)', 'mail.com (WebDAV)',
     ],
     // The protocol id shown when a session has no provider.
     'src/components/SessionTabs.tsx': ['FTP'],
