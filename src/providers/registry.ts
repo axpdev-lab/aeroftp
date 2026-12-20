@@ -1077,13 +1077,20 @@ export const PROVIDERS: ProviderConfig[] = [
         color: '#00C08B',
         stable: true,
         fields: [
+            // Telnyx checks only the access key id, which is the account API key.
+            // The key is stored as the profile secret; `username` holds a label
+            // that lists, search and exports may show.
             {
                 ...COMMON_FIELDS.accessKeyId,
-                label: 'Telnyx API Key',
-                type: 'password',
-                helpText: 'Mission Control Portal → Account → API Keys. It controls your whole Telnyx account: a key scoped to storage is safer',
+                label: 'Profile label',
+                type: 'text',
+                helpText: 'Any name to tell this account apart in lists, for example its email. Never the API key',
             },
-            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Not checked by Telnyx: type any value (for example telnyx). Never paste your API key here' },
+            {
+                ...COMMON_FIELDS.secretAccessKey,
+                label: 'Telnyx API Key',
+                helpText: 'Mission Control Portal → Account → API Keys. It controls your whole Telnyx account: a key scoped to storage is safer. Kept as a secret, never shown in lists',
+            },
             { ...COMMON_FIELDS.bucket, helpText: 'A bucket answers only in its home region. The free tier covers the US regions only' },
             {
                 key: 'region',
@@ -2450,7 +2457,7 @@ export const PROVIDERS: ProviderConfig[] = [
         color: '#7C3AED',
         // Live-verified: Blomp forbids the account (container) listing by design
         // (403), but the per-account Swift container named after the login email
-        // works fully. swift.rs falls back to it — see discover_container().
+        // works fully. swift.rs falls back to it; see discover_container().
         stable: true,
         fields: [
             {

@@ -11610,8 +11610,8 @@ async fn interrupted_inplace_exit(
 }
 
 /// The close half of an interrupted exit: disconnect within
-/// [`INTERRUPTED_DISCONNECT_GRACE`], so a server that stopped answering —
-/// often the reason for the Ctrl-C — cannot hold the command open.
+/// [`INTERRUPTED_DISCONNECT_GRACE`], so a server that stopped answering,
+/// often the reason for the Ctrl-C, cannot hold the command open.
 async fn close_after_interrupt(provider: &mut dyn StorageProvider) {
     let _ = tokio::time::timeout(INTERRUPTED_DISCONNECT_GRACE, provider.disconnect()).await;
 }
@@ -14513,7 +14513,7 @@ mod vault_once_tests {
 ///    device_root_key path takes over inside user_partitions automatically.
 ///
 /// Returns the resolved user metadata (or `None` on the pre-migration edge
-/// case where no users exist at all — which should not happen after
+/// case where no users exist at all, which should not happen after
 /// `init_or_migrate_cli`).
 fn ensure_active_user_unlocked(
     cli: &Cli,
@@ -16159,7 +16159,7 @@ fn read_peer_token_arg(arg: &str) -> Result<String, String> {
 /// FRESH per-drive content key, (re-)publish the directory under it via the capability path, custody
 /// the key in the vault under `publisher`, print the ticket, and serve until cancelled. On `rekey` the
 /// `--store` reopens the SAME namespace and re-encrypts ALL files under the new key (prev=None), so old
-/// capability holders can sync but no longer decrypt new versions — re-grant to keep access.
+/// capability holders can sync but no longer decrypt new versions: re-grant to keep access.
 #[allow(clippy::too_many_arguments)]
 async fn peer_publish_flow(
     store: &ftp_client_gui_lib::credential_store::CredentialStore,
@@ -26101,7 +26101,7 @@ enum ActionBarChoice {
 /// ends; Home/End jump to first/last) and Enter. It returns the chosen action
 /// index (or `Dismissed` on Esc); the caller then prompts for the target and
 /// builds the equivalent line-mode command so the existing, tested action
-/// handlers do the actual work — the menu never mutates the vault itself.
+/// handlers do the actual work: the menu never mutates the vault itself.
 ///
 /// `actions` is the `(hotkeys, label)` list in display order, every key in a
 /// verb's list picks it (`Help(H/?)` answers to both `h` and `?`); `initial_focus` is
@@ -30459,7 +30459,7 @@ fn delete_profile_in_vault(
     Ok((stored, left_behind))
 }
 
-/// `aeroftp profile-delete <SELECTOR> [--yes]` — public CLI surface for
+/// `aeroftp profile-delete <SELECTOR> [--yes]`: public CLI surface for
 /// `delete_profile_in_vault`. Resolves the selector exactly like
 /// `profile-duplicate` so name / id / 1-based index / unique substring
 /// all work. Without `--yes` and with stdin attached to a TTY, prompts
@@ -30745,7 +30745,7 @@ fn read_credential_source(
 }
 
 /// `aeroftp profile-set-password <SELECTOR> [--password... | --credential-json...]`
-/// — write the per-profile credential blob into the vault key
+/// writes the per-profile credential blob into the vault key
 /// `server_<id>`. Mirrors the GUI Edit modal save path. Mutually
 /// exclusive sources: pick exactly one of --password / --password-env /
 /// --password-stdin / --credential-json / --credential-json-file.
@@ -31619,7 +31619,7 @@ async fn wrap_agent_overlay(
     .await
 }
 
-/// `agent-info`: the capabilities JSON an orchestrating agent reads first —
+/// `agent-info`: the capabilities JSON an orchestrating agent reads first:
 /// saved profiles, the safety model with its danger levels, supported
 /// protocols, output modes and exit codes. `--redact-identifiers` hides who
 /// each account is (host, username), not how the connection is shaped.
@@ -40566,7 +40566,7 @@ async fn cmd_get_recursive(
 }
 
 /// `get` of a glob pattern: download every match, with the ending of
-/// `get -r` — interrupted is 130, an --immutable skip counts toward success
+/// `get -r`: interrupted is 130, an --immutable skip counts toward success
 /// like a download, a --max-transfer stop is 8, anything else incomplete
 /// is 4.
 async fn cmd_get_glob(
@@ -44521,6 +44521,9 @@ async fn cmd_import_rclone(
 
     match rclone_import::import_rclone(&config_path) {
         Ok(mut result) => {
+            // Telnyx: the API key rclone keeps as `access_key_id` becomes the
+            // profile secret before anything is listed or stored.
+            normalize_telnyx_import_servers(&mut result.servers);
             // Issue #214: --apply mirrors the GUI `import_rclone_config` Tauri
             // command end-to-end: write the per-profile password under
             // `server_<id>`, the OAuth blob under `oauth_<slug>_<id>`, the
@@ -44691,6 +44694,17 @@ fn cli_oauth_vault_slug_for_protocol(protocol: &str) -> Option<&'static str> {
         "yandexdisk" | "yandex_disk" | "yandex" => Some("yandexdisk"),
         "fourshared" | "4shared" => Some("fourshared"),
         _ => None,
+    }
+}
+
+/// Moves the API key of every imported Telnyx profile from `username` into
+/// `credential`, with a label as `username`
+/// ([`ftp_client_gui_lib::bridge_shared::normalize_telnyx_import`]).
+fn normalize_telnyx_import_servers(
+    servers: &mut [ftp_client_gui_lib::rclone_import::ServerProfileExport],
+) {
+    for server in servers {
+        ftp_client_gui_lib::bridge_shared::normalize_telnyx_import(server);
     }
 }
 
@@ -45756,7 +45770,16 @@ async fn cmd_import_bridge(src: &str, path: Option<String>, json: bool) -> i32 {
     };
 
     match outcome {
-        Ok(v) => print_bridge_import(&v, json, src),
+        Ok(mut v) => {
+            // Telnyx: the listing shows the label, never the API key the
+            // source tool keeps as its access key id.
+            if let Some(servers) = v.get_mut("servers").and_then(|s| s.as_array_mut()) {
+                for server in servers {
+                    ftp_client_gui_lib::bridge_shared::normalize_telnyx_import_json(server);
+                }
+            }
+            print_bridge_import(&v, json, src)
+        }
         Err(e) => {
             if json {
                 eprintln!("{}", serde_json::json!({ "error": e }));
@@ -45991,6 +46014,19 @@ fn collect_export_scaffold_with(
             .get("hasStoredSessionToken")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+
+        // Telnyx: the vault secret is the API key, which the target tool
+        // takes as its access key id; the secret goes out as the placeholder
+        // Telnyx ignores.
+        let (username, secret) = match ftp_client_gui_lib::bridge_shared::telnyx_export_credentials(
+            provider_id.as_deref(),
+            Some(protocol.as_str()),
+            true,
+            Some(secret.as_str()),
+        ) {
+            Some((access_key, telnyx_secret)) => (access_key, telnyx_secret.unwrap_or_default()),
+            None => (username, secret),
+        };
 
         // By id, the key the secret was read under: by name, two profiles of
         // one name both went out with the second one's secret.
@@ -48138,6 +48174,82 @@ mod export_vault_secret_tests {
 }
 
 #[cfg(test)]
+mod telnyx_bridge_cli_tests {
+    use super::{collect_export_scaffold_with, normalize_telnyx_import_servers};
+    use ftp_client_gui_lib::rclone_import::ServerProfileExport;
+
+    /// `import rclone` keeps the Telnyx API key as the profile secret, with
+    /// a label as `username`, before it lists or stores anything.
+    #[test]
+    fn a_cli_rclone_import_moves_the_telnyx_key_into_the_secret() {
+        let mut servers = vec![
+            ServerProfileExport {
+                id: "t".into(),
+                name: "telnyx".into(),
+                username: "KEY123".into(),
+                protocol: Some("s3".into()),
+                provider_id: Some("telnyx".into()),
+                credential: Some("telnyx".into()),
+                ..Default::default()
+            },
+            ServerProfileExport {
+                id: "w".into(),
+                name: "wasabi".into(),
+                username: "AKID".into(),
+                protocol: Some("s3".into()),
+                provider_id: Some("wasabi".into()),
+                credential: Some("secret".into()),
+                ..Default::default()
+            },
+        ];
+        normalize_telnyx_import_servers(&mut servers);
+        assert_eq!(servers[0].credential.as_deref(), Some("KEY123"));
+        assert_eq!(
+            servers[0].username,
+            ftp_client_gui_lib::bridge_shared::telnyx_profile_label("KEY123")
+        );
+        assert!(!servers[0].username.contains("KEY123"));
+        assert_eq!(servers[1].username, "AKID");
+        assert_eq!(servers[1].credential.as_deref(), Some("secret"));
+    }
+
+    /// `export rclone` (and every CLI writer that reads the scaffold) writes
+    /// the vault secret as the Telnyx access key and the placeholder as the
+    /// secret, never the label.
+    #[test]
+    fn a_cli_export_writes_the_telnyx_key_as_the_access_key() {
+        let profiles = serde_json::json!([{
+            "id": "t", "name": "telnyx", "protocol": "s3", "host": "",
+            "port": 443, "username": "telnyx-0123456789ab", "providerId": "telnyx",
+            "options": { "bucket": "photos", "region": "us-central-1" }
+        }, {
+            "id": "w", "name": "wasabi", "protocol": "s3", "host": "",
+            "port": 443, "username": "AKID", "providerId": "wasabi",
+            "options": { "bucket": "photos" }
+        }]);
+        let supported = ftp_client_gui_lib::bridge_shared::bridge_supported_protocols("rclone");
+        let collected =
+            collect_export_scaffold_with(&profiles, None, "rclone", supported, &[], |id, _| {
+                if id == "t" { "KEY123" } else { "secret" }.to_string()
+            })
+            .unwrap();
+        let telnyx = collected.profiles.iter().find(|p| p.id == "t").unwrap();
+        assert_eq!(telnyx.username, "KEY123");
+        assert_eq!(telnyx.secret, "telnyx");
+        assert_eq!(
+            collected.passwords.get("t").map(String::as_str),
+            Some("telnyx")
+        );
+        let wasabi = collected.profiles.iter().find(|p| p.id == "w").unwrap();
+        assert_eq!(wasabi.username, "AKID");
+        assert_eq!(
+            collected.passwords.get("w").map(String::as_str),
+            Some("secret")
+        );
+    }
+}
+
+#[cfg(test)]
 mod export_start_folder_tests {
     use super::collect_export_scaffold_with;
     use ftp_client_gui_lib::lftp_import::{export_lftp, LftpExportServer};
@@ -48517,7 +48629,7 @@ async fn cmd_keystore_repair(
 // AeroRsync subcommands (Z.4.5 R1 dispatch step + CLI parity)
 // =====================================================================
 
-/// `aeroftp aerorsync mode get` — print the current AeroRsync mode
+/// `aeroftp aerorsync mode get`: print the current AeroRsync mode
 /// alongside local engine availability so the operator can see at a
 /// glance whether classic is reachable on this machine.
 ///
@@ -48613,7 +48725,7 @@ fn detect_classic_rsync() -> Option<std::path::PathBuf> {
     None
 }
 
-/// `aeroftp aerorsync mode set <mode>` — persist a new mode.
+/// `aeroftp aerorsync mode set <mode>`: persist a new mode.
 #[cfg(not(feature = "aerorsync"))]
 fn cmd_aerorsync_mode_set(_mode: &str, format: OutputFormat) -> i32 {
     print_error(
@@ -48692,7 +48804,7 @@ fn cmd_aerorsync_mode_set(mode: &str, format: OutputFormat) -> i32 {
     0
 }
 
-/// `aeroftp aerorsync probe` — open a russh password channel against an
+/// `aeroftp aerorsync probe`: open a russh password channel against an
 /// SSH endpoint, exec a remote command (default `rsync --version`),
 /// and report the banner. The password is resolved from --password-env,
 /// --password-stdin, or an interactive TTY prompt; never printed back.
@@ -63742,8 +63854,8 @@ async fn cmd_sync(
     // did not move, the renames, deletes and directory removals stop where
     // they are. Whichever phase it stopped, the run ends as interrupted
     // (exit 130), not as a success or a failure to retry. A flag that
-    // flipped after the last planned action — the signal can land between
-    // the final phase and this check — stopped nothing, and the run keeps
+    // flipped after the last planned action (the signal can land between
+    // the final phase and this check) stopped nothing, and the run keeps
     // its normal outcome: 130 tells an agent not to retry, and a completed
     // plan has nothing to retry. The batch commands gate the same way on
     // their completed counts.
@@ -72533,7 +72645,7 @@ async fn cmd_rclone_crypt_put(
 }
 
 /// `put` of a glob pattern: upload every match, with the ending of
-/// `put -r` — an --immutable/--no-clobber skip counts toward success (9
+/// `put -r`: an --immutable/--no-clobber skip counts toward success (9
 /// when nothing was left to upload), an --immutable refusal is counted in
 /// the errors, interrupted is 130, a --max-transfer stop is 8.
 async fn cmd_put_glob(
