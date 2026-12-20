@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: αποθήκευση συμβατή με S3 στο Παρίσι, το Άμστερνταμ, τη Βαρσοβία και το Μιλάνο (δοκιμή 90 ημερών)",
             "discoverDosyaWebdav": "Dosya μέσω WebDAV με κλειδί API (5 GB δωρεάν, χωρίς κάρτα)",
             "discoverGmxWebdav": "Αποθήκευση cloud GMX μέσω WebDAV με κωδικό εφαρμογής (2 GB δωρεάν)",
-            "discoverMailcomWebdav": "Αποθήκευση cloud mail.com μέσω WebDAV με κωδικό εφαρμογής (2 GB δωρεάν)"
+            "discoverMailcomWebdav": "Αποθήκευση cloud mail.com μέσω WebDAV με κωδικό εφαρμογής (2 GB δωρεάν)",
+            "discoverDosyaSftp": "Dosya μέσω SFTP με κλειδί API (5 GB δωρεάν, χωρίς κάρτα)"
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",

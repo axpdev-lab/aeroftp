@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: ar S3 saderīga krātuve Parīzē, Amsterdamā, Varšavā un Milānā (90 dienu izmēģinājums)",
             "discoverDosyaWebdav": "Dosya, izmantojot WebDAV ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)",
             "discoverGmxWebdav": "GMX mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)",
-            "discoverMailcomWebdav": "mail.com mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)"
+            "discoverMailcomWebdav": "mail.com mākoņkrātuve, izmantojot WebDAV ar lietotnes paroli (2 GB bez maksas)",
+            "discoverDosyaSftp": "Dosya, izmantojot SFTP ar API atslēgu (5 GB bez maksas, karte nav nepieciešama)"
         },
         "shortcuts": {
             "title": "Tastatūras saīsnes",

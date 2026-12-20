@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: складиште компатибилно са S3 у Паризу, Амстердаму, Варшави и Милану (90-дневни пробни период)",
             "discoverDosyaWebdav": "Dosya преко WebDAV-а са API кључем (5 GB бесплатно, није потребна картица)",
             "discoverGmxWebdav": "Складиште у облаку GMX преко WebDAV-а са лозинком апликације (2 GB бесплатно)",
-            "discoverMailcomWebdav": "Складиште у облаку mail.com преко WebDAV-а са лозинком апликације (2 GB бесплатно)"
+            "discoverMailcomWebdav": "Складиште у облаку mail.com преко WebDAV-а са лозинком апликације (2 GB бесплатно)",
+            "discoverDosyaSftp": "Dosya преко SFTP-а са API кључем (5 GB бесплатно, није потребна картица)"
         },
         "shortcuts": {
             "title": "Пречице на тастатури",

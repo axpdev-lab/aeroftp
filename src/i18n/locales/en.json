@@ -3474,6 +3474,7 @@
             "discoverIbmCos": "S3-compatible object storage (IBM Cloud free tier)",
             "discoverMailruCloud": "Russian cloud storage with WebDAV (8 GB free)",
             "discoverDosyaWebdav": "Dosya over WebDAV with an API key (5 GB free, no card)",
+            "discoverDosyaSftp": "Dosya over SFTP with an API key (5 GB free, no card)",
             "discoverGmxWebdav": "GMX cloud storage over WebDAV with an app password (2 GB free)",
             "discoverMailcomWebdav": "mail.com cloud storage over WebDAV with an app password (2 GB free)",
             "discoverMegacmdWebdav": "Local WebDAV bridge to MEGA via the official MEGAcmd CLI. Anonymous, runs on 127.0.0.1.",

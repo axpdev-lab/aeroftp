@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: パリ、アムステルダム、ワルシャワ、ミラノで利用できるS3互換ストレージ (90日間のトライアル)",
             "discoverDosyaWebdav": "APIキーを使ったWebDAV経由のDosya (5 GB無料、カード不要)",
             "discoverGmxWebdav": "アプリパスワードを使ったWebDAV経由のGMXクラウドストレージ (2 GB無料)",
-            "discoverMailcomWebdav": "アプリパスワードを使ったWebDAV経由のmail.comクラウドストレージ (2 GB無料)"
+            "discoverMailcomWebdav": "アプリパスワードを使ったWebDAV経由のmail.comクラウドストレージ (2 GB無料)",
+            "discoverDosyaSftp": "APIキーを使ったSFTP経由のDosya (5 GB無料、カード不要)"
         },
         "shortcuts": {
             "title": "キーボードショートカット",

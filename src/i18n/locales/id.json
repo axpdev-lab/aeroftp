@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: penyimpanan kompatibel S3 di Paris, Amsterdam, Warsawa, dan Milan (uji coba 90 hari)",
             "discoverDosyaWebdav": "Dosya melalui WebDAV dengan kunci API (5 GB gratis, tanpa kartu)",
             "discoverGmxWebdav": "Penyimpanan cloud GMX melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)",
-            "discoverMailcomWebdav": "Penyimpanan cloud mail.com melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)"
+            "discoverMailcomWebdav": "Penyimpanan cloud mail.com melalui WebDAV dengan kata sandi aplikasi (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya melalui SFTP dengan kunci API (5 GB gratis, tanpa kartu)"
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

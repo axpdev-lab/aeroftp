@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: প্যারিস, আমস্টারডাম, ওয়ারশ ও মিলানে S3-সামঞ্জস্যপূর্ণ স্টোরেজ (90 দিনের ট্রায়াল)",
             "discoverDosyaWebdav": "API কী সহ WebDAV-এর মাধ্যমে Dosya (5 GB বিনামূল্যে, কার্ড লাগবে না)",
             "discoverGmxWebdav": "অ্যাপ পাসওয়ার্ড সহ WebDAV-এর মাধ্যমে GMX ক্লাউড স্টোরেজ (2 GB বিনামূল্যে)",
-            "discoverMailcomWebdav": "অ্যাপ পাসওয়ার্ড সহ WebDAV-এর মাধ্যমে mail.com ক্লাউড স্টোরেজ (2 GB বিনামূল্যে)"
+            "discoverMailcomWebdav": "অ্যাপ পাসওয়ার্ড সহ WebDAV-এর মাধ্যমে mail.com ক্লাউড স্টোরেজ (2 GB বিনামূল্যে)",
+            "discoverDosyaSftp": "API কী সহ SFTP-এর মাধ্যমে Dosya (5 GB বিনামূল্যে, কার্ড লাগবে না)"
         },
         "shortcuts": {
             "title": "কীবোর্ড শর্টকাট",

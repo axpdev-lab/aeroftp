@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-compatibele opslag in Parijs, Amsterdam, Warschau en Milaan (proefperiode van 90 dagen)",
             "discoverDosyaWebdav": "Dosya via WebDAV met een API-sleutel (5 GB gratis, geen kaart vereist)",
             "discoverGmxWebdav": "GMX-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)",
-            "discoverMailcomWebdav": "mail.com-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)"
+            "discoverMailcomWebdav": "mail.com-cloudopslag via WebDAV met een app-wachtwoord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP met een API-sleutel (5 GB gratis, geen kaart vereist)"
         },
         "shortcuts": {
             "title": "Sneltoetsen",

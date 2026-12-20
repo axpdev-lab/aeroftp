@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: pohrana kompatibilna sa S3 u Parizu, Amsterdamu, Varšavi i Milanu (90-dnevno probno razdoblje)",
             "discoverDosyaWebdav": "Dosya putem WebDAV-a s API ključem (5 GB besplatno, bez kartice)",
             "discoverGmxWebdav": "Pohrana u oblaku GMX putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
-            "discoverMailcomWebdav": "Pohrana u oblaku mail.com putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)"
+            "discoverMailcomWebdav": "Pohrana u oblaku mail.com putem WebDAV-a s lozinkom aplikacije (2 GB besplatno)",
+            "discoverDosyaSftp": "Dosya putem SFTP-a s API ključem (5 GB besplatno, bez kartice)"
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

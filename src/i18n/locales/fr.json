@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage : stockage compatible S3 à Paris, Amsterdam, Varsovie et Milan (essai de 90 jours)",
             "discoverDosyaWebdav": "Dosya via WebDAV avec une clé API (5 GB gratuits, sans carte)",
             "discoverGmxWebdav": "Stockage cloud GMX via WebDAV avec un mot de passe d'application (2 GB gratuits)",
-            "discoverMailcomWebdav": "Stockage cloud mail.com via WebDAV avec un mot de passe d'application (2 GB gratuits)"
+            "discoverMailcomWebdav": "Stockage cloud mail.com via WebDAV avec un mot de passe d'application (2 GB gratuits)",
+            "discoverDosyaSftp": "Dosya via SFTP avec une clé API (5 GB gratuits, sans carte)"
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

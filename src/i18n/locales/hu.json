@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-kompatibilis tárhely Párizsban, Amszterdamban, Varsóban és Milánóban (90 napos próbaidőszak)",
             "discoverDosyaWebdav": "Dosya WebDAV-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)",
             "discoverGmxWebdav": "GMX felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
-            "discoverMailcomWebdav": "mail.com felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)"
+            "discoverMailcomWebdav": "mail.com felhőtárhely WebDAV-on keresztül alkalmazásjelszóval (2 GB ingyenes)",
+            "discoverDosyaSftp": "Dosya SFTP-on keresztül API-kulccsal (5 GB ingyenes, kártya nélkül)"
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

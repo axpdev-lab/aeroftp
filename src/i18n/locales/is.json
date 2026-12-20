@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-samhæfð geymsla í París, Amsterdam, Varsjá og Mílanó (90 daga prufutímabil)",
             "discoverDosyaWebdav": "Dosya yfir WebDAV með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "discoverGmxWebdav": "GMX skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
-            "discoverMailcomWebdav": "mail.com skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)"
+            "discoverMailcomWebdav": "mail.com skýjageymsla yfir WebDAV með forritaaðgangsorði (2 GB ókeypis)",
+            "discoverDosyaSftp": "Dosya yfir SFTP með API-lykli (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)"
         },
         "shortcuts": {
             "title": "Flýtilyklar",

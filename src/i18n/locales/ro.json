@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: stocare compatibilă S3 la Paris, Amsterdam, Varșovia și Milano (perioadă de probă de 90 de zile)",
             "discoverDosyaWebdav": "Dosya prin WebDAV cu o cheie API (5 GB gratuit, fără card)",
             "discoverGmxWebdav": "Stocare cloud GMX prin WebDAV cu o parolă de aplicație (2 GB gratuit)",
-            "discoverMailcomWebdav": "Stocare cloud mail.com prin WebDAV cu o parolă de aplicație (2 GB gratuit)"
+            "discoverMailcomWebdav": "Stocare cloud mail.com prin WebDAV cu o parolă de aplicație (2 GB gratuit)",
+            "discoverDosyaSftp": "Dosya prin SFTP cu o cheie API (5 GB gratuit, fără card)"
         },
         "shortcuts": {
             "title": "Scurtături tastatură",

@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: lưu trữ tương thích S3 tại Paris, Amsterdam, Warsaw và Milan (dùng thử 90 ngày)",
             "discoverDosyaWebdav": "Dosya qua WebDAV với khóa API (5 GB miễn phí, không cần thẻ)",
             "discoverGmxWebdav": "Lưu trữ đám mây GMX qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)",
-            "discoverMailcomWebdav": "Lưu trữ đám mây mail.com qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)"
+            "discoverMailcomWebdav": "Lưu trữ đám mây mail.com qua WebDAV với mật khẩu ứng dụng (2 GB miễn phí)",
+            "discoverDosyaSftp": "Dosya qua SFTP với khóa API (5 GB miễn phí, không cần thẻ)"
         },
         "shortcuts": {
             "title": "Phím tắt",

@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa och Milano (90 dagars provperiod)",
             "discoverDosyaWebdav": "Dosya via WebDAV med en API-nyckel (5 GB gratis, inget kort krävs)",
             "discoverGmxWebdav": "GMX-molnlagring via WebDAV med ett app-lösenord (2 GB gratis)",
-            "discoverMailcomWebdav": "mail.com-molnlagring via WebDAV med ett app-lösenord (2 GB gratis)"
+            "discoverMailcomWebdav": "mail.com-molnlagring via WebDAV med ett app-lösenord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP med en API-nyckel (5 GB gratis, inget kort krävs)"
         },
         "shortcuts": {
             "title": "Kortkommandon",

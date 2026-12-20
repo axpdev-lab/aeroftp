@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ในปารีส อัมสเตอร์ดัม วอร์ซอ และมิลาน (ทดลองใช้ 90 วัน)",
             "discoverDosyaWebdav": "Dosya ผ่าน WebDAV ด้วยคีย์ API (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
             "discoverGmxWebdav": "พื้นที่จัดเก็บคลาวด์ GMX ผ่าน WebDAV ด้วยรหัสผ่านแอป (ฟรี 2 GB)",
-            "discoverMailcomWebdav": "พื้นที่จัดเก็บคลาวด์ mail.com ผ่าน WebDAV ด้วยรหัสผ่านแอป (ฟรี 2 GB)"
+            "discoverMailcomWebdav": "พื้นที่จัดเก็บคลาวด์ mail.com ผ่าน WebDAV ด้วยรหัสผ่านแอป (ฟรี 2 GB)",
+            "discoverDosyaSftp": "Dosya ผ่าน SFTP ด้วยคีย์ API (ฟรี 5 GB, ไม่ต้องใช้บัตร)"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

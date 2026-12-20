@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: pamięć masowa zgodna z S3 w Paryżu, Amsterdamie, Warszawie i Mediolanie (90-dniowy okres próbny)",
             "discoverDosyaWebdav": "Dosya przez WebDAV z kluczem API (5 GB za darmo, bez karty)",
             "discoverGmxWebdav": "Pamięć w chmurze GMX przez WebDAV z hasłem aplikacji (2 GB za darmo)",
-            "discoverMailcomWebdav": "Pamięć w chmurze mail.com przez WebDAV z hasłem aplikacji (2 GB za darmo)"
+            "discoverMailcomWebdav": "Pamięć w chmurze mail.com przez WebDAV z hasłem aplikacji (2 GB za darmo)",
+            "discoverDosyaSftp": "Dosya przez SFTP z kluczem API (5 GB za darmo, bez karty)"
         },
         "shortcuts": {
             "title": "Skróty klawiszowe",

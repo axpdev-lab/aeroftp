@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: storfa sy'n gydnaws ag S3 ym Mharis, Amsterdam, Warsaw a Milan (treial 90 diwrnod)",
             "discoverDosyaWebdav": "Dosya dros WebDAV gydag allwedd API (5 GB am ddim, dim angen cerdyn)",
             "discoverGmxWebdav": "Storfa cwmwl GMX dros WebDAV gyda chyfrinair ap (2 GB am ddim)",
-            "discoverMailcomWebdav": "Storfa cwmwl mail.com dros WebDAV gyda chyfrinair ap (2 GB am ddim)"
+            "discoverMailcomWebdav": "Storfa cwmwl mail.com dros WebDAV gyda chyfrinair ap (2 GB am ddim)",
+            "discoverDosyaSftp": "Dosya dros SFTP gydag allwedd API (5 GB am ddim, dim angen cerdyn)"
         },
         "shortcuts": {
             "title": "Llwybrau Byr Bysellfwrdd",

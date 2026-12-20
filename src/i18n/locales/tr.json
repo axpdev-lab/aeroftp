@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: Paris, Amsterdam, Varşova ve Milano'da S3 uyumlu depolama (90 günlük deneme süresi)",
             "discoverDosyaWebdav": "API anahtarıyla WebDAV üzerinden Dosya (5 GB ücretsiz, kart gerekmez)",
             "discoverGmxWebdav": "Uygulama şifresiyle WebDAV üzerinden GMX bulut depolama (2 GB ücretsiz)",
-            "discoverMailcomWebdav": "Uygulama şifresiyle WebDAV üzerinden mail.com bulut depolama (2 GB ücretsiz)"
+            "discoverMailcomWebdav": "Uygulama şifresiyle WebDAV üzerinden mail.com bulut depolama (2 GB ücretsiz)",
+            "discoverDosyaSftp": "API anahtarıyla SFTP üzerinden Dosya (5 GB ücretsiz, kart gerekmez)"
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: úložiště kompatibilní s S3 v Paříži, Amsterdamu, Varšavě a Miláně (90denní zkušební období)",
             "discoverDosyaWebdav": "Dosya přes WebDAV s API klíčem (5 GB zdarma, bez karty)",
             "discoverGmxWebdav": "Cloudové úložiště GMX přes WebDAV s heslem aplikace (2 GB zdarma)",
-            "discoverMailcomWebdav": "Cloudové úložiště mail.com přes WebDAV s heslem aplikace (2 GB zdarma)"
+            "discoverMailcomWebdav": "Cloudové úložiště mail.com přes WebDAV s heslem aplikace (2 GB zdarma)",
+            "discoverDosyaSftp": "Dosya přes SFTP s API klíčem (5 GB zdarma, bez karty)"
         },
         "shortcuts": {
             "title": "Klávesové zkratky",

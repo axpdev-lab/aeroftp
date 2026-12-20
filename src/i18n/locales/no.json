@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-kompatibel lagring i Paris, Amsterdam, Warszawa og Milano (90 dagers prøveperiode)",
             "discoverDosyaWebdav": "Dosya via WebDAV med en API-nøkkel (5 GB gratis, uten kort)",
             "discoverGmxWebdav": "GMX-skylagring via WebDAV med et app-passord (2 GB gratis)",
-            "discoverMailcomWebdav": "mail.com-skylagring via WebDAV med et app-passord (2 GB gratis)"
+            "discoverMailcomWebdav": "mail.com-skylagring via WebDAV med et app-passord (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya via SFTP med en API-nøkkel (5 GB gratis, uten kort)"
         },
         "shortcuts": {
             "title": "Tastatursnarveier",

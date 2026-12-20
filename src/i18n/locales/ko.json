@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: 파리, 암스테르담, 바르샤바, 밀라노의 S3 호환 스토리지 (90일 체험)",
             "discoverDosyaWebdav": "API 키로 WebDAV를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)",
             "discoverGmxWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 GMX 클라우드 스토리지 (2 GB 무료)",
-            "discoverMailcomWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 mail.com 클라우드 스토리지 (2 GB 무료)"
+            "discoverMailcomWebdav": "앱 비밀번호로 WebDAV를 통해 연결하는 mail.com 클라우드 스토리지 (2 GB 무료)",
+            "discoverDosyaSftp": "API 키로 SFTP를 통해 연결하는 Dosya (5 GB 무료, 카드 불필요)"
         },
         "shortcuts": {
             "title": "단축키",

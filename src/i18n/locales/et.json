@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-ühilduv salvestusruum Pariisis, Amsterdamis, Varssavis ja Milanos (90-päevane prooviperiood)",
             "discoverDosyaWebdav": "Dosya WebDAV-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)",
             "discoverGmxWebdav": "GMX pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
-            "discoverMailcomWebdav": "mail.com pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)"
+            "discoverMailcomWebdav": "mail.com pilvesalvestus WebDAV-i kaudu rakenduse parooliga (2 GB tasuta)",
+            "discoverDosyaSftp": "Dosya SFTP-i kaudu API-võtmega (5 GB tasuta, kaarti pole vaja)"
         },
         "shortcuts": {
             "title": "Kiirklahvid",

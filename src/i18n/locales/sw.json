@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: hifadhi inayooana na S3 huko Paris, Amsterdam, Warsaw na Milan (kipindi cha majaribio cha siku 90)",
             "discoverDosyaWebdav": "Dosya kupitia WebDAV kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)",
             "discoverGmxWebdav": "Hifadhi ya wingu ya GMX kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
-            "discoverMailcomWebdav": "Hifadhi ya wingu ya mail.com kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)"
+            "discoverMailcomWebdav": "Hifadhi ya wingu ya mail.com kupitia WebDAV kwa nenosiri la programu (2 GB bila malipo)",
+            "discoverDosyaSftp": "Dosya kupitia SFTP kwa ufunguo wa API (5 GB bila malipo, kadi haihitajiki)"
         },
         "shortcuts": {
             "title": "Njia za Mkato",

@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-сумісне сховище в Парижі, Амстердамі, Варшаві та Мілані (90-денний пробний період)",
             "discoverDosyaWebdav": "Dosya через WebDAV з API-ключем (5 GB безкоштовно, картка не потрібна)",
             "discoverGmxWebdav": "Хмарне сховище GMX через WebDAV з паролем застосунку (2 GB безкоштовно)",
-            "discoverMailcomWebdav": "Хмарне сховище mail.com через WebDAV з паролем застосунку (2 GB безкоштовно)"
+            "discoverMailcomWebdav": "Хмарне сховище mail.com через WebDAV з паролем застосунку (2 GB безкоштовно)",
+            "discoverDosyaSftp": "Dosya через SFTP з API-ключем (5 GB безкоштовно, картка не потрібна)"
         },
         "shortcuts": {
             "title": "Грячі клавіші",

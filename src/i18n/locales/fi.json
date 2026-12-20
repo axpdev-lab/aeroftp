@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-yhteensopiva tallennustila Pariisissa, Amsterdamissa, Varsovassa ja Milanossa (90 päivän kokeilu)",
             "discoverDosyaWebdav": "Dosya WebDAV:n kautta API-avaimella (5 GB ilmaiseksi, ei korttia)",
             "discoverGmxWebdav": "GMX-pilvitallennustila WebDAV:n kautta sovellussalasanalla (2 GB ilmaiseksi)",
-            "discoverMailcomWebdav": "mail.com-pilvitallennustila WebDAV:n kautta sovellussalasanalla (2 GB ilmaiseksi)"
+            "discoverMailcomWebdav": "mail.com-pilvitallennustila WebDAV:n kautta sovellussalasanalla (2 GB ilmaiseksi)",
+            "discoverDosyaSftp": "Dosya SFTP:n kautta API-avaimella (5 GB ilmaiseksi, ei korttia)"
         },
         "shortcuts": {
             "title": "Pikanäppäimet",

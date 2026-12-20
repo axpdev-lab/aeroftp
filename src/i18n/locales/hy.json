@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-ի հետ համատեղելի պահոց Փարիզում, Ամստերդամում, Վարշավայում և Միլանում (90-օրյա փորձաշրջան)",
             "discoverDosyaWebdav": "Dosya WebDAV-ով API բանալիով (5 GB անվճար, քարտ չի պահանջվում)",
             "discoverGmxWebdav": "GMX ամպային պահոց WebDAV-ով հավելվածի գաղտնաբառով (2 GB անվճար)",
-            "discoverMailcomWebdav": "mail.com ամպային պահոց WebDAV-ով հավելվածի գաղտնաբառով (2 GB անվճար)"
+            "discoverMailcomWebdav": "mail.com ամպային պահոց WebDAV-ով հավելվածի գաղտնաբառով (2 GB անվճար)",
+            "discoverDosyaSftp": "Dosya SFTP-ով API բանալիով (5 GB անվճար, քարտ չի պահանջվում)"
         },
         "shortcuts": {
             "title": "Ստեղնաշարի դյուրանցումներ",

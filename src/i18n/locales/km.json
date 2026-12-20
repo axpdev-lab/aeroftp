@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅប៉ារីស អាំស្ទែដាំ វ៉ាសូវី និងមីឡាន (សាកល្បង 90 ថ្ងៃ)",
             "discoverDosyaWebdav": "Dosya តាម WebDAV ជាមួយសោ API (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
             "discoverGmxWebdav": "ការផ្ទុកលើពពក GMX តាម WebDAV ជាមួយពាក្យសម្ងាត់កម្មវិធី (2 GB ឥតគិតថ្លៃ)",
-            "discoverMailcomWebdav": "ការផ្ទុកលើពពក mail.com តាម WebDAV ជាមួយពាក្យសម្ងាត់កម្មវិធី (2 GB ឥតគិតថ្លៃ)"
+            "discoverMailcomWebdav": "ការផ្ទុកលើពពក mail.com តាម WebDAV ជាមួយពាក្យសម្ងាត់កម្មវិធី (2 GB ឥតគិតថ្លៃ)",
+            "discoverDosyaSftp": "Dosya តាម SFTP ជាមួយសោ API (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)"
         },
         "shortcuts": {
             "title": "ផ្លូវកាត់ក្តារចុច",

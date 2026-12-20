@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage：位于巴黎、阿姆斯特丹、华沙和米兰的 S3 兼容存储（90 天试用）",
             "discoverDosyaWebdav": "通过 WebDAV 使用 API 密钥访问 Dosya（免费 5 GB，无需银行卡）",
             "discoverGmxWebdav": "通过 WebDAV 使用应用密码访问 GMX 云存储（免费 2 GB）",
-            "discoverMailcomWebdav": "通过 WebDAV 使用应用密码访问 mail.com 云存储（免费 2 GB）"
+            "discoverMailcomWebdav": "通过 WebDAV 使用应用密码访问 mail.com 云存储（免费 2 GB）",
+            "discoverDosyaSftp": "通过 SFTP 使用 API 密钥访问 Dosya（免费 5 GB，无需银行卡）"
         },
         "shortcuts": {
             "title": "键盘快捷键",

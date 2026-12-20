@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: emmagatzematge compatible amb S3 a París, Amsterdam, Varsòvia i Milà (prova de 90 dies)",
             "discoverDosyaWebdav": "Dosya mitjançant WebDAV amb una clau API (5 GB gratis, sense targeta)",
             "discoverGmxWebdav": "Emmagatzematge al núvol de GMX mitjançant WebDAV amb una contrasenya d'aplicació (2 GB gratis)",
-            "discoverMailcomWebdav": "Emmagatzematge al núvol de mail.com mitjançant WebDAV amb una contrasenya d'aplicació (2 GB gratis)"
+            "discoverMailcomWebdav": "Emmagatzematge al núvol de mail.com mitjançant WebDAV amb una contrasenya d'aplicació (2 GB gratis)",
+            "discoverDosyaSftp": "Dosya mitjançant SFTP amb una clau API (5 GB gratis, sense targeta)"
         },
         "shortcuts": {
             "title": "Dreceres de Teclat",

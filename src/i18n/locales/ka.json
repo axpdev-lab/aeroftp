@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-თან თავსებადი საცავი პარიზში, ამსტერდამში, ვარშავასა და მილანში (90-დღიანი საცდელი პერიოდი)",
             "discoverDosyaWebdav": "Dosya WebDAV-ით API გასაღებით (5 GB უფასო, ბარათი არ არის საჭირო)",
             "discoverGmxWebdav": "GMX ღრუბლოვანი საცავი WebDAV-ით აპლიკაციის პაროლით (2 GB უფასო)",
-            "discoverMailcomWebdav": "mail.com ღრუბლოვანი საცავი WebDAV-ით აპლიკაციის პაროლით (2 GB უფასო)"
+            "discoverMailcomWebdav": "mail.com ღრუბლოვანი საცავი WebDAV-ით აპლიკაციის პაროლით (2 GB უფასო)",
+            "discoverDosyaSftp": "Dosya SFTP-ით API გასაღებით (5 GB უფასო, ბარათი არ არის საჭირო)"
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

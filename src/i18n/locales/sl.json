@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: shramba, združljiva z S3, v Parizu, Amsterdamu, Varšavi in Milanu (90-dnevno preskusno obdobje)",
             "discoverDosyaWebdav": "Dosya prek WebDAV s ključem API (5 GB brezplačno, brez kartice)",
             "discoverGmxWebdav": "Shramba v oblaku GMX prek WebDAV z geslom aplikacije (2 GB brezplačno)",
-            "discoverMailcomWebdav": "Shramba v oblaku mail.com prek WebDAV z geslom aplikacije (2 GB brezplačno)"
+            "discoverMailcomWebdav": "Shramba v oblaku mail.com prek WebDAV z geslom aplikacije (2 GB brezplačno)",
+            "discoverDosyaSftp": "Dosya prek SFTP s ključem API (5 GB brezplačno, brez kartice)"
         },
         "shortcuts": {
             "title": "Bližnjice na tipkovnici",

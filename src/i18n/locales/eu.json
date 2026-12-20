@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-rekin bateragarria den biltegiratzea Parisen, Amsterdamen, Varsovian eta Milanen (90 eguneko proba)",
             "discoverDosyaWebdav": "Dosya WebDAV bidez API gako batekin (5 GB doan, txartelik gabe)",
             "discoverGmxWebdav": "GMX hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)",
-            "discoverMailcomWebdav": "mail.com hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)"
+            "discoverMailcomWebdav": "mail.com hodeiko biltegiratzea WebDAV bidez aplikazio-pasahitz batekin (2 GB doan)",
+            "discoverDosyaSftp": "Dosya SFTP bidez API gako batekin (5 GB doan, txartelik gabe)"
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

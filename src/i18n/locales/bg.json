@@ -2297,7 +2297,8 @@
             "discoverScaleway": "Scaleway Object Storage: S3-съвместимо хранилище в Париж, Амстердам, Варшава и Милано (90-дневен пробен период)",
             "discoverDosyaWebdav": "Dosya чрез WebDAV с API ключ (5 GB безплатно, без карта)",
             "discoverGmxWebdav": "Облачно хранилище GMX чрез WebDAV с парола за приложение (2 GB безплатно)",
-            "discoverMailcomWebdav": "Облачно хранилище mail.com чрез WebDAV с парола за приложение (2 GB безплатно)"
+            "discoverMailcomWebdav": "Облачно хранилище mail.com чрез WebDAV с парола за приложение (2 GB безплатно)",
+            "discoverDosyaSftp": "Dosya чрез SFTP с API ключ (5 GB безплатно, без карта)"
         },
         "shortcuts": {
             "title": "Клавишни комбинации",
