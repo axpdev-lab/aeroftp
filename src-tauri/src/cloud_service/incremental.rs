@@ -1019,6 +1019,7 @@ impl CloudService {
             file_details: Vec::new(),
         };
         self.forget_landed();
+        self.reset_cycle_verification_state();
         self.set_status(CloudSyncStatus::Syncing {
             current_file: "Checking changed files...".to_string(),
             progress: 0.0,
@@ -1039,6 +1040,7 @@ impl CloudService {
                     // its content or descendants against disk: never certify
                     // baseline-derived paths as IN_SYNC, and flag reconciliation.
                     self.note_pending_reconciliation();
+                    self.note_retry_full_scan();
                 }
                 Err(reason) => {
                     tracing::info!(
@@ -1082,6 +1084,7 @@ impl CloudService {
                 )
             }) else {
                 self.note_pending_reconciliation();
+                self.note_retry_full_scan();
                 result.skipped += 1;
                 result.skipped_details.push(SkippedEntry {
                     path: key.clone(),
@@ -1126,6 +1129,13 @@ impl CloudService {
                 }
             }
             if let Some(info) = local {
+                if Self::should_collect_verified_proofs() {
+                    if let Some(proof) = Self::capture_local_proof(Path::new(&info.path)) {
+                        if Self::proof_matches_file_info(&proof, info) {
+                            self.record_local_proof(key, proof);
+                        }
+                    }
+                }
                 locals.insert(key.clone(), info.clone());
             }
         }
@@ -1148,14 +1158,18 @@ impl CloudService {
             modify_window: crate::sync_core::mtime::ModifyWindow::against_provider(
                 None, &*provider,
             ),
+            reserve_packaged_root_desktop_ini: crate::windows_packaging::is_packaged(),
+            collect_identical_files: Self::should_collect_verified_proofs(),
             ..Default::default()
         };
         if !options.modify_window.compares_times() {
             super::log_size_only_window("AeroCloud", &config, options.modify_window);
         }
         self.remember_unsettled(Some(&index));
-        let mut comparisons =
-            build_comparison_results_with_index(locals, remotes, &options, Some(&index));
+        let compare_report =
+            crate::sync::classify_with_summary(locals, remotes, &options, Some(&index));
+        self.record_verified_identical_files(&compare_report.identical_local_files);
+        let mut comparisons = compare_report.differences;
         // A new child is absent from the remote inventory, so pairing keeps
         // the local spelling. The parent projection above is where the bytes
         // belong. A row that already names another remote path is left as the
@@ -1283,17 +1297,34 @@ impl CloudService {
                 }
                 Ok(action) => {
                     self.record_sync_action(&mut result, &config, comparison, &action);
-                    if matches!(
-                        action,
-                        SyncAction::Upload | SyncAction::Download | SyncAction::KeepBoth
-                    ) || (action == SyncAction::Skip
-                        && comparison.status == SyncStatus::Identical)
-                    {
-                        self.record_verified_path(comparison.relative_path.clone());
-                    } else if action == SyncAction::Skip
-                        && comparison.status != SyncStatus::Identical
-                    {
-                        self.note_pending_reconciliation();
+                    if action == SyncAction::Skip {
+                        if comparison.status == SyncStatus::Identical
+                            && !comparison.name_match_blocked
+                        {
+                            let local_rel = comparison
+                                .local_relative_path
+                                .as_deref()
+                                .unwrap_or(&comparison.relative_path);
+                            if Self::should_collect_verified_proofs() {
+                                if let Some(proof) = self.lookup_local_proof(local_rel) {
+                                    if comparison.is_dir
+                                        || comparison.local_info.as_ref().is_some_and(|info| {
+                                            Self::proof_matches_file_info(&proof, info)
+                                        })
+                                    {
+                                        self.record_verified_entry(
+                                            crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                                relative_path: local_rel.to_string(),
+                                                is_dir: comparison.is_dir,
+                                                proof,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        } else if comparison.status != SyncStatus::Identical {
+                            self.note_pending_reconciliation();
+                        }
                     }
                     done.push(comparison.clone());
                 }
@@ -1468,8 +1499,9 @@ pub async fn run_pair_incremental_cycle(
             failed_paths,
             placed_key: placed_key.clone(),
             aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
-            verified_paths: svc.take_cycle_verified_paths(),
+            verified_entries: svc.take_cycle_verified_entries(),
             has_pending_reconciliation: svc.take_pending_reconciliation(),
+            needs_retry_full_scan: svc.take_needs_retry_full_scan(),
         }),
         Ok(IncrementalRun::TooLarge(partial)) => svc
             .perform_full_sync_with_provider(&mut *provider)
@@ -1477,18 +1509,7 @@ pub async fn run_pair_incremental_cycle(
             .map(|mut full| {
                 full.errors.splice(0..0, partial.errors);
                 full.duration_secs += partial.duration_secs;
-                let _ = svc.take_cycle_verified_paths();
-                let _ = svc.take_pending_reconciliation();
-                PairCycleReport {
-                    result: full,
-                    ran_full_scan: true,
-                    traits: Some(traits),
-                    failed_paths: Vec::new(),
-                    placed_key: placed_key.clone(),
-                    aeroignore_snapshots: svc.take_cycle_aeroignore_raws(),
-                    verified_paths: Vec::new(),
-                    has_pending_reconciliation: false,
-                }
+                svc.build_full_cycle_report(full, traits, placed_key.clone())
             }),
         Err(e) => Err(e),
     };

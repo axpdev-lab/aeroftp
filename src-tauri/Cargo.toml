@@ -414,6 +414,7 @@ windows = { version = "0.58", features = [
     "Storage_Provider",
     "Storage_Streams",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_CorrelationVector",
 ] }
 # Windows Registry access for auto-update install-format detection.

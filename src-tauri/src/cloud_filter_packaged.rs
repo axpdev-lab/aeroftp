@@ -12,9 +12,6 @@
 #![cfg(windows)]
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use tracing::{info, warn};
@@ -28,7 +25,8 @@ use windows::Storage::Provider::{
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 use windows::Storage::{IStorageFolder, StorageFolder};
 use windows::Win32::Foundation::{
-    CloseHandle, LocalFree, ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT, GENERIC_READ, GENERIC_WRITE,
+    CloseHandle, LocalFree, BOOLEAN, ERROR_ACCESS_DENIED, ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT,
+    ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, GENERIC_WRITE,
     HANDLE, HLOCAL, NTSTATUS, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -47,40 +45,49 @@ use windows::Win32::Storage::CloudFilters::{
     CF_SYNC_PROVIDER_STATUS, CF_SYNC_ROOT_INFO_STANDARD, CF_SYNC_ROOT_STANDARD_INFO,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileAttributeTagInfo, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, SetFileAttributesW, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    CreateFileW, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadFile, SetEndOfFile,
+    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_BEGIN,
+    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::Ioctl::{
+    FSCTL_READ_FILE_USN_DATA, USN_RECORD_COMMON_HEADER, USN_RECORD_V2, USN_RECORD_V3,
+};
 use windows::Win32::System::SystemServices::IO_REPARSE_TAG_CLOUD;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_UPDATEITEM, SHCNF_PATHW};
 
 use crate::cloud_filter_packaged_policy::{
-    build_desktop_ini, classify_packaged_root, combine_packaged_tree_sync_dispositions_iter,
-    convert_hr_disposition, convert_placeholder_flags, dehydrate_refusal_ntstatus,
-    effective_exclude_patterns, is_our_desktop_ini, is_our_desktop_ini_bytes,
-    is_safe_verified_relative_path, packaged_profile_hash, packaged_sync_root_id,
+    build_desktop_ini, canonical_packaged_root_key, classify_packaged_root,
+    combine_packaged_tree_sync_dispositions_iter, convert_hr_disposition,
+    convert_placeholder_flags, dehydrate_refusal_ntstatus, desktop_ini_handle_metadata_is_safe,
+    effective_exclude_patterns, is_our_desktop_ini_bytes, is_safe_verified_relative_path,
+    load_packaged_root_exclusions_strict, packaged_profile_hash, packaged_sync_root_id,
     packaged_sync_root_policies, packaged_tree_path_disposition, packaged_tree_sync_disposition,
     pin_reset_hr_is_benign, placeholder_identity_bytes, provider_status_for_badge_state,
     provider_status_indicates_crash, revert_hr_disposition, root_icon_resource,
     should_disconnect_connection_for_stale_epoch, should_disconnect_connection_for_stop,
     should_revert_entry_on_restore, should_skip_tree_entry,
-    startup_recovery_action_with_config_health, ConvertDisposition, PackagedRootOwnership,
+    startup_recovery_action_with_config_health, ConvertDisposition, PackagedBadgeUpdateDecision,
+    PackagedExclusionRuleSet, PackagedRootExclusionResolution, PackagedRootOwnership,
     PackagedSyncScopeSnapshot, PackagedTreeSyncDisposition, RevertDisposition, RootBadgeOutcome,
-    StartupRecoveryAction, MAX_DESKTOP_INI_INSPECT_BYTES, PACKAGED_DISPLAY_NAME,
-    PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT, PROVIDER_STATUS_DISCONNECTED,
-    PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
+    StartupRecoveryAction, VerifiedLocalEntry, VerifiedLocalProof, MAX_DESKTOP_INI_INSPECT_BYTES,
+    PACKAGED_DISPLAY_NAME, PACKAGED_PROVIDER_VERSION, PACKAGED_SYNC_ROOT_CONTEXT,
+    PROVIDER_STATUS_DISCONNECTED, PROVIDER_STATUS_IDLE, PROVIDER_STATUS_TERMINATED,
 };
 use crate::cloud_filter_policy::{
     classify_root, parse_sync_root_identity, path_is_the_root_itself, DirIdentity, RootOwnership,
     PROVIDER_ID_U128,
 };
-use crate::sync_badge::SyncBadgeState;
+use crate::sync_badge::{PackagedBadgeCommitOutcome, PackagedBadgePublication, SyncBadgeState};
 
 const MAX_SYNC_ROOT_IDENTITY: u32 = 64 * 1024;
 const CLOUD_REPARSE_TAG_FAMILY_MASK: u32 = 0xFFFF_0000;
@@ -102,7 +109,7 @@ struct ActivePackagedConnection {
 }
 
 /// Active sync exclusions (excluded_folders, exclude_patterns, .aeroignore)
-/// loaded from cloud_config so excluded entries are never converted or marked
+/// for one active rule set so excluded entries are never converted or marked
 /// IN_SYNC.
 struct SyncTreeFilter {
     excluded_folders: Vec<String>,
@@ -111,27 +118,15 @@ struct SyncTreeFilter {
 }
 
 impl SyncTreeFilter {
-    fn load(root: &Path) -> Result<Self, String> {
-        let config = crate::cloud_config::load_cloud_config_strict()?;
-        let patterns = effective_exclude_patterns(&config.exclude_patterns, true);
-        let excludes = crate::sync::compile_excludes(&patterns)?;
-        let aeroignore = crate::sync_ignore::AeroIgnore::load(root);
-        Ok(Self {
-            excluded_folders: config.excluded_folders,
-            excludes,
-            aeroignore,
-        })
-    }
-
-    fn from_snapshot_with_aeroignore(
-        snapshot: &PackagedSyncScopeSnapshot,
-        aeroignore_text: Option<&str>,
+    fn from_rule_set_with_aeroignore(
+        rules: &PackagedExclusionRuleSet,
+        aeroignore: Option<crate::sync_ignore::AeroIgnore>,
     ) -> Result<Self, String> {
-        let patterns = effective_exclude_patterns(&snapshot.exclude_patterns, true);
-        let excludes = crate::sync::compile_excludes(&patterns)?;
-        let aeroignore = aeroignore_text.and_then(crate::sync_ignore::AeroIgnore::parse);
+        let patterns = effective_exclude_patterns(&rules.exclude_patterns, true);
+        let excludes =
+            crate::sync::compile_excludes(&patterns)?.with_packaged_root_desktop_ini_reserved(true);
         Ok(Self {
-            excluded_folders: snapshot.excluded_folders.clone(),
+            excluded_folders: rules.excluded_folders.clone(),
             excludes,
             aeroignore,
         })
@@ -169,36 +164,77 @@ impl SyncTreeFilter {
     }
 }
 
-/// Combines every exclusion snapshot recorded during planning, scanning, and
-/// comparison for the cycle with the current disk config so adding or removing
-/// exclusions at any point before or during the cycle can never mark un-synced
-/// entries `IN_SYNC`.
+/// Combines every exclusion rule set active on `root` (strictly resolved from
+/// `cloud_pairs.json` first, falling back to `cloud_config.json` ONLY when
+/// `cloud_pairs.json` is empty) with every `.aeroignore` snapshot observed
+/// during the cycle and on disk. Each rule set is evaluated independently and
+/// combined with conservative precedence (`Skip > WalkOnly > Include`).
+///
+/// When zero active configs match `root` (`NoActiveRules`), fails closed to
+/// `Skip` for every path so nothing is converted, pinned, or certified.
 struct CombinedSyncTreeFilter {
     filters: Vec<SyncTreeFilter>,
+    fail_closed: bool,
 }
 
 impl CombinedSyncTreeFilter {
     fn load(root: &Path, pre_snapshot: Option<&PackagedSyncScopeSnapshot>) -> Result<Self, String> {
         let mut filters = Vec::new();
+        let disk_resolution = load_packaged_root_exclusions_strict(root)?;
+        let disk_rule_sets = match disk_resolution {
+            PackagedRootExclusionResolution::RuleSets(sets) => sets,
+            PackagedRootExclusionResolution::NoActiveRules => {
+                return Ok(Self {
+                    filters,
+                    fail_closed: true,
+                });
+            }
+        };
+
         if let Some(snapshot) = pre_snapshot {
-            if snapshot.aeroignore_snapshots.is_empty() {
-                filters.push(SyncTreeFilter::from_snapshot_with_aeroignore(
-                    snapshot, None,
-                )?);
+            if snapshot.rule_sets.is_empty() {
+                return Ok(Self {
+                    filters,
+                    fail_closed: true,
+                });
+            }
+            let snapshots: Vec<Option<&str>> = if snapshot.aeroignore_snapshots.is_empty() {
+                vec![None]
             } else {
-                for raw in &snapshot.aeroignore_snapshots {
-                    filters.push(SyncTreeFilter::from_snapshot_with_aeroignore(
-                        snapshot,
-                        raw.as_deref(),
+                snapshot
+                    .aeroignore_snapshots
+                    .iter()
+                    .map(|raw| raw.as_deref())
+                    .collect()
+            };
+            for rules in &snapshot.rule_sets {
+                for raw in &snapshots {
+                    let aeroignore = raw.and_then(crate::sync_ignore::AeroIgnore::parse);
+                    filters.push(SyncTreeFilter::from_rule_set_with_aeroignore(
+                        rules, aeroignore,
                     )?);
                 }
             }
         }
-        filters.push(SyncTreeFilter::load(root)?);
-        Ok(Self { filters })
+
+        for rules in &disk_rule_sets {
+            let disk_aeroignore = crate::sync_ignore::AeroIgnore::load(root);
+            filters.push(SyncTreeFilter::from_rule_set_with_aeroignore(
+                rules,
+                disk_aeroignore,
+            )?);
+        }
+
+        Ok(Self {
+            fail_closed: filters.is_empty(),
+            filters,
+        })
     }
 
     fn disposition(&self, root: &Path, path: &Path, is_dir: bool) -> PackagedTreeSyncDisposition {
+        if self.fail_closed {
+            return PackagedTreeSyncDisposition::Skip;
+        }
         combine_packaged_tree_sync_dispositions_iter(
             self.filters
                 .iter()
@@ -207,13 +243,16 @@ impl CombinedSyncTreeFilter {
     }
 
     /// Evaluates every ancestor directory and then `path` across all retained
-    /// snapshots and the current disk rules.
+    /// rule sets, snapshots, and current disk rules.
     fn path_disposition(
         &self,
         root: &Path,
         path: &Path,
         is_dir: bool,
     ) -> PackagedTreeSyncDisposition {
+        if self.fail_closed {
+            return PackagedTreeSyncDisposition::Skip;
+        }
         combine_packaged_tree_sync_dispositions_iter(
             self.filters
                 .iter()
@@ -241,12 +280,6 @@ struct TreeEntry {
     path: PathBuf,
     is_dir: bool,
     is_placeholder: bool,
-}
-
-enum ExistingDesktopIni {
-    Absent,
-    Ours(String),
-    Foreign,
 }
 
 enum DesktopIniDisposition {
@@ -342,6 +375,204 @@ fn path_hstring(path: &Path) -> Result<HSTRING, String> {
         return Err(format!("path contains a null character: {path:?}"));
     }
     Ok(HSTRING::from(value))
+}
+
+const WINDOWS_TICK_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
+
+fn filetime_to_unix_nanos(low: u32, high: u32) -> Option<i128> {
+    let ticks = ((u64::from(high) << 32) | u64::from(low)) as i128;
+    if ticks == 0 {
+        return None;
+    }
+    let unix_ticks = ticks - (i128::from(WINDOWS_TICK_EPOCH_OFFSET_SECS) * 10_000_000);
+    Some(unix_ticks * 100)
+}
+
+fn datetime_to_filetime_i64(dt: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+    let secs = dt.timestamp().checked_add(WINDOWS_TICK_EPOCH_OFFSET_SECS)?;
+    let ticks = secs.checked_mul(10_000_000)?;
+    ticks.checked_add(i64::from(dt.timestamp_subsec_nanos() / 100))
+}
+
+fn read_handle_usn(handle: HANDLE) -> Option<i64> {
+    #[repr(C, align(8))]
+    struct UsnBuffer([u8; 4096]);
+    let mut buf = UsnBuffer([0u8; 4096]);
+    let mut bytes_returned: u32 = 0;
+    // SAFETY: handle is a live open file/directory handle, buf.0 is 8-byte
+    // aligned and writable for buf.0.len() bytes, and bytes_returned is a valid
+    // out-parameter.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_READ_FILE_USN_DATA,
+            None,
+            0,
+            Some(buf.0.as_mut_ptr() as *mut core::ffi::c_void),
+            buf.0.len() as u32,
+            Some(&mut bytes_returned),
+            None,
+        )
+    };
+    if ok.is_err() || (bytes_returned as usize) < core::mem::size_of::<USN_RECORD_COMMON_HEADER>() {
+        return None;
+    }
+    // SAFETY: buf.0 is 8-byte aligned and bytes_returned covers the header.
+    let header = unsafe { &*(buf.0.as_ptr() as *const USN_RECORD_COMMON_HEADER) };
+    let usn = match header.MajorVersion {
+        2 if (bytes_returned as usize) >= core::mem::size_of::<USN_RECORD_V2>() => {
+            // SAFETY: bytes_returned covers USN_RECORD_V2 and buf.0 is 8-byte aligned.
+            let rec = unsafe { &*(buf.0.as_ptr() as *const USN_RECORD_V2) };
+            rec.Usn
+        }
+        3 if (bytes_returned as usize) >= core::mem::size_of::<USN_RECORD_V3>() => {
+            // SAFETY: bytes_returned covers USN_RECORD_V3 and buf.0 is 8-byte aligned.
+            let rec = unsafe { &*(buf.0.as_ptr() as *const USN_RECORD_V3) };
+            rec.Usn
+        }
+        _ => return None,
+    };
+    // CfSetInSyncState treats 0 as NULL: never treat zero or negative as a
+    // valid authoritative USN proof.
+    (usn > 0).then_some(usn)
+}
+
+/// Inspect an open no-follow handle, rejecting foreign reparse points, and
+/// return `(proof, is_dir, is_placeholder)`.
+fn read_handle_proof(handle: HANDLE) -> Option<(VerifiedLocalProof, bool, bool)> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle is a live no-follow handle and info is a valid out-param.
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).ok()?;
+    }
+    let attrs = info.dwFileAttributes;
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let mut is_placeholder = false;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: handle is a live no-follow handle and tag_info matches FileAttributeTagInfo.
+        unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                &mut tag_info as *mut _ as *mut core::ffi::c_void,
+                core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        if (tag_info.ReparseTag & CLOUD_REPARSE_TAG_FAMILY_MASK)
+            != (IO_REPARSE_TAG_CLOUD & CLOUD_REPARSE_TAG_FAMILY_MASK)
+        {
+            // Foreign reparse point (symlink, junction, mount point): refuse.
+            return None;
+        }
+        is_placeholder = true;
+    }
+    let size = if is_dir {
+        0
+    } else {
+        (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)
+    };
+    let modified_nanos = filetime_to_unix_nanos(
+        info.ftLastWriteTime.dwLowDateTime,
+        info.ftLastWriteTime.dwHighDateTime,
+    );
+    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    let usn = read_handle_usn(handle);
+    Some((
+        VerifiedLocalProof {
+            size,
+            modified_nanos,
+            volume_serial: Some(info.dwVolumeSerialNumber),
+            file_index: Some(file_index),
+            usn,
+        },
+        is_dir,
+        is_placeholder,
+    ))
+}
+
+/// Capture local file/directory identity and NTFS USN through a no-follow
+/// handle for sync verification proofs (Contract A).
+pub(crate) fn capture_local_proof(path: &Path) -> Option<VerifiedLocalProof> {
+    let handle =
+        open_existing_handle(path, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT).ok()?;
+    let (proof, _, _) = read_handle_proof(handle.0)?;
+    Some(proof)
+}
+
+/// Atomically verify `expected` on a write/delete-exclusive (`FILE_SHARE_READ`)
+/// no-follow handle, optionally apply `new_mtime` via `FileBasicInfo` on that
+/// same handle, and read the resulting NTFS USN before releasing the handle.
+/// Returns `None` if the file diverged or could not be locked/verified.
+pub(crate) fn stamp_mtime_and_verify_proof(
+    path: &Path,
+    expected: &VerifiedLocalProof,
+    new_mtime: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<(VerifiedLocalProof, Option<chrono::DateTime<chrono::Utc>>)> {
+    let h_path = path_hstring(path).ok()?;
+    let access = if new_mtime.is_some() {
+        FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0
+    } else {
+        FILE_READ_ATTRIBUTES.0
+    };
+    // SAFETY: h_path is alive, FILE_SHARE_READ prevents concurrent writers or
+    // renames/deletes while we verify and optionally stamp LastWriteTime.
+    let raw = unsafe {
+        CreateFileW(
+            &h_path,
+            access,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .ok()?
+    };
+    let handle = SafeHandle(raw);
+    let (current, is_dir, _) = read_handle_proof(handle.0)?;
+    if is_dir
+        || !expected.matches_identity_and_version(&current)
+        || expected.usn.is_none()
+        || current.usn != expected.usn
+    {
+        return None;
+    }
+    let mut stamped = None;
+    if let Some(dt) = new_mtime {
+        if let Some(ft) = datetime_to_filetime_i64(dt) {
+            let basic = FILE_BASIC_INFO {
+                CreationTime: 0,
+                LastAccessTime: 0,
+                LastWriteTime: ft,
+                ChangeTime: 0,
+                FileAttributes: 0,
+            };
+            // SAFETY: handle.0 has FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+            if unsafe {
+                SetFileInformationByHandle(
+                    handle.0,
+                    FileBasicInfo,
+                    &basic as *const _ as *const core::ffi::c_void,
+                    core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            }
+            .is_ok()
+            {
+                stamped = Some(dt);
+            }
+        }
+    }
+    let (post_proof, _, _) = read_handle_proof(handle.0)?;
+    if post_proof.size != expected.size
+        || post_proof.volume_serial != expected.volume_serial
+        || post_proof.file_index != expected.file_index
+        || !post_proof.has_authoritative_windows_proof()
+    {
+        return None;
+    }
+    Some((post_proof, stamped))
 }
 
 fn open_existing_handle(
@@ -1024,141 +1255,414 @@ fn convert_unconverted_for_registration(
     }
 }
 
-/// Called only after a completed sync cycle with zero errors: converts any
-/// remaining non-placeholder entries with MARK_IN_SYNC and marks every entry
-/// in sync.
-fn convert_and_mark_tree_in_sync(root: &Path, entries: &mut [TreeEntry]) -> Result<(), String> {
-    entries.sort_by_key(|entry| entry.path.components().count());
-    let mut errors = Vec::new();
-    for entry in entries {
-        if let Err(e) = convert_to_placeholder(root, &entry.path, entry.is_dir, true) {
-            errors.push(e);
-            continue;
-        }
-        if let Err(e) = set_in_sync_state(&entry.path, CF_IN_SYNC_STATE_IN_SYNC) {
-            errors.push(e);
-        }
+/// Converts a verified candidate (if needed) without `MARK_IN_SYNC` and marks
+/// it `IN_SYNC` ONLY after validating file identity, version, and non-zero
+/// NTFS USN on a single write/delete-exclusive (`FILE_SHARE_READ`) handle.
+///
+/// Returns `Ok(true)` if certified, `Ok(false)` if excluded or if version/USN
+/// proof was missing/zero/diverged (leaving the candidate uncertified without
+/// substituting the current USN).
+fn certify_single_verified_entry(
+    root: &Path,
+    root_file_id: i64,
+    entry: &VerifiedLocalEntry,
+    filter: &CombinedSyncTreeFilter,
+) -> Result<Option<PathBuf>, String> {
+    if !is_safe_verified_relative_path(&entry.relative_path) {
+        return Ok(None);
     }
-    if errors.is_empty() {
-        Ok(())
+    let mut item_path = root.to_path_buf();
+    for segment in entry
+        .relative_path
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .split('/')
+    {
+        item_path.push(segment);
+    }
+    if !ancestors_within_sync_root_are_safe(root, &item_path, root_file_id)? {
+        return Ok(None);
+    }
+    if !matches!(
+        filter.path_disposition(root, &item_path, entry.is_dir),
+        PackagedTreeSyncDisposition::Include
+    ) {
+        return Ok(None);
+    }
+
+    if !entry.proof.has_authoritative_windows_proof() {
+        return Err("missing or zero authoritative USN/identity proof".to_string());
+    }
+    let expected_usn = entry
+        .proof
+        .usn
+        .expect("checked by has_authoritative_windows_proof");
+
+    let h_path = path_hstring(&item_path)?;
+    let (desired_access, share_mode, flags) = if entry.is_dir {
+        (
+            GENERIC_READ.0 | GENERIC_WRITE.0 | FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
     } else {
-        Err(errors.join("; "))
+        // Exclusive write/delete protection prevents any edit or replacement
+        // between proof check, placeholder conversion, and CfSetInSyncState.
+        (
+            GENERIC_READ.0 | GENERIC_WRITE.0 | FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    // SAFETY: h_path is alive, OPEN_EXISTING never creates/truncates, and
+    // no-follow prevents symlink/junction redirection.
+    let raw = unsafe {
+        CreateFileW(
+            &h_path,
+            desired_access,
+            share_mode,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+        .map_err(|e| format!("CreateFileW failed for {item_path:?}: {e}"))?
+    };
+    let handle = SafeHandle(raw);
+
+    let Some((current_proof, actual_is_dir, is_placeholder)) = read_handle_proof(handle.0) else {
+        return Err(format!(
+            "handle proof/reparse check failed for {item_path:?}"
+        ));
+    };
+    if actual_is_dir != entry.is_dir {
+        return Err(format!("file kind changed for {item_path:?}"));
+    }
+    if !entry.proof.matches_identity_and_version(&current_proof)
+        || current_proof.usn != Some(expected_usn)
+    {
+        return Err(format!(
+            "version or USN diverged before IN_SYNC commit for {item_path:?}"
+        ));
+    }
+
+    let mut usn_for_in_sync: i64 = if !is_placeholder {
+        let identity = placeholder_identity_bytes(&relative_identity_path(root, &item_path));
+        let identity_len = u32::try_from(identity.len())
+            .map_err(|_| format!("placeholder identity is too long for {item_path:?}"))?;
+        // Convert WITHOUT MARK_IN_SYNC while holding the write/delete-exclusive
+        // handle, then pass the returned non-zero ConvertUsn to CfSetInSyncState.
+        let convert_flags = CF_CONVERT_FLAGS(convert_placeholder_flags(entry.is_dir, false));
+        let mut convert_usn: i64 = 0;
+        // SAFETY: handle.0 is live and exclusive against write/delete.
+        let convert_res = unsafe {
+            CfConvertToPlaceholder(
+                handle.0,
+                Some(identity.as_ptr() as *const core::ffi::c_void),
+                identity_len,
+                convert_flags,
+                Some(&mut convert_usn),
+                None,
+            )
+        };
+        match convert_res {
+            Ok(()) => {
+                if convert_usn <= 0 {
+                    return Err(format!(
+                        "CfConvertToPlaceholder returned zero USN for {item_path:?}"
+                    ));
+                }
+                convert_usn
+            }
+            Err(e) => match convert_hr_disposition(e.code().0) {
+                ConvertDisposition::AlreadyPlaceholder => expected_usn,
+                _ => {
+                    return Err(format!(
+                        "CfConvertToPlaceholder failed for {item_path:?}: {e}"
+                    ));
+                }
+            },
+        }
+    } else {
+        expected_usn
+    };
+
+    if usn_for_in_sync <= 0 {
+        return Err(format!(
+            "refusing zero USN in CfSetInSyncState for {item_path:?}"
+        ));
+    }
+
+    // SAFETY: handle.0 is live, usn_for_in_sync is strictly positive, so CFAPI
+    // atomically rejects the IN_SYNC transition if the file changed.
+    unsafe {
+        CfSetInSyncState(
+            handle.0,
+            CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAGS(0),
+            Some(&mut usn_for_in_sync),
+        )
+        .map_err(|e| format!("CfSetInSyncState(USN) failed for {item_path:?}: {e}"))?;
+        CfSetPinState(handle.0, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE, None)
+            .map_err(|e| format!("CfSetPinState failed for {item_path:?}: {e}"))?;
+    }
+    Ok(Some(item_path))
+}
+
+fn read_handle_bounded_bytes(handle: HANDLE, path: &Path) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let limit = MAX_DESKTOP_INI_INSPECT_BYTES + 1;
+    let mut chunk = [0u8; 4096];
+    while out.len() < limit {
+        let to_read = (limit - out.len()).min(chunk.len()) as u32;
+        let mut read = 0u32;
+        // SAFETY: handle is a live readable file handle and chunk has at least
+        // `to_read` writable bytes.
+        unsafe {
+            ReadFile(
+                handle,
+                Some(&mut chunk[..to_read as usize]),
+                Some(&mut read),
+                None,
+            )
+            .map_err(|e| format!("ReadFile failed for {path:?}: {e}"))?;
+        }
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..read as usize]);
+    }
+    Ok(out)
+}
+
+fn set_handle_file_attributes(handle: HANDLE, attrs: u32, path: &Path) -> Result<(), String> {
+    let basic = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: attrs,
+    };
+    // SAFETY: handle is open with FILE_WRITE_ATTRIBUTES and basic matches FileBasicInfo.
+    unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileBasicInfo,
+            &basic as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+        .map_err(|e| format!("SetFileInformationByHandle(FileBasicInfo) failed for {path:?}: {e}"))
     }
 }
 
-fn read_desktop_ini_bounded(file: &mut std::fs::File, path: &Path) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    file.take((MAX_DESKTOP_INI_INSPECT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("failed to read {path:?}: {e}"))?;
-    Ok(bytes)
+fn write_all_on_handle(handle: HANDLE, data: &[u8], path: &Path) -> Result<(), String> {
+    let mut written_total = 0usize;
+    while written_total < data.len() {
+        let mut written = 0u32;
+        // SAFETY: handle is open with FILE_WRITE_DATA and slice is live.
+        unsafe {
+            WriteFile(
+                handle,
+                Some(&data[written_total..]),
+                Some(&mut written),
+                None,
+            )
+            .map_err(|e| format!("WriteFile failed for {path:?}: {e}"))?;
+        }
+        if written == 0 {
+            return Err(format!("WriteFile wrote 0 bytes for {path:?}"));
+        }
+        written_total += written as usize;
+    }
+    Ok(())
 }
 
-fn classify_existing_desktop_ini(path: &Path) -> Result<ExistingDesktopIni, String> {
-    use std::os::windows::io::AsRawHandle;
+fn open_desktop_ini_exclusive(
+    path: &Path,
+    desired_access: u32,
+) -> Result<Option<SafeHandle>, windows::core::Error> {
+    let h_path = match path_hstring(path) {
+        Ok(h) => h,
+        Err(_) => return Err(windows::core::Error::from(ERROR_PATH_NOT_FOUND)),
+    };
+    // SAFETY: h_path is alive, FILE_SHARE_READ blocks concurrent writers and
+    // delete/rename swaps, OPEN_EXISTING never creates/truncates, and
+    // FILE_FLAG_OPEN_REPARSE_POINT refuses symlink/junction redirection.
+    let res = unsafe {
+        CreateFileW(
+            &h_path,
+            desired_access,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    match res {
+        Ok(handle) => Ok(Some(SafeHandle(handle))),
+        Err(e)
+            if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ExistingDesktopIni::Absent)
+/// Validates and, only if verified as an unmodified AeroFTP-generated
+/// `desktop.ini` (plain file, no reparse point, single link `nNumberOfLinks == 1`),
+/// updates its bytes and attributes through the SAME exclusive handle.
+fn update_existing_desktop_ini_single_handle(
+    path: &Path,
+    desired: &str,
+) -> Result<DesktopIniDisposition, String> {
+    // First attempt direct read+write+attributes handle with FILE_SHARE_READ.
+    // On Windows OPEN_EXISTING succeeds on HIDDEN|SYSTEM files; it only fails
+    // with ACCESS_DENIED if READONLY is also set.
+    let handle = match open_desktop_ini_exclusive(
+        path,
+        FILE_READ_DATA.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
+    ) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return Err(format!("desktop.ini disappeared at {path:?}")),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+            // Possibly READONLY: open read+attributes ONLY with FILE_SHARE_READ,
+            // verify ownership BEFORE clearing READONLY, and never touch foreign files.
+            let Some(ro_handle) =
+                open_desktop_ini_exclusive(path, FILE_READ_DATA.0 | FILE_WRITE_ATTRIBUTES.0)
+                    .map_err(|err| format!("failed to open {path:?}: {err}"))?
+            else {
+                return Err(format!("desktop.ini disappeared at {path:?}"));
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: ro_handle.0 is a live no-follow handle.
+            unsafe {
+                GetFileInformationByHandle(ro_handle.0, &mut info).map_err(|err| {
+                    format!("GetFileInformationByHandle failed for {path:?}: {err}")
+                })?;
+            }
+            if !desktop_ini_handle_metadata_is_safe(
+                info.dwFileAttributes,
+                info.nNumberOfLinks,
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                FILE_ATTRIBUTE_REPARSE_POINT.0,
+            ) {
+                return Ok(DesktopIniDisposition::Foreign);
+            }
+            let bytes = read_handle_bounded_bytes(ro_handle.0, path)?;
+            if !is_our_desktop_ini_bytes(&bytes) {
+                return Ok(DesktopIniDisposition::Foreign);
+            }
+            if bytes == desired.as_bytes() {
+                let target_attrs =
+                    info.dwFileAttributes | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+                if target_attrs != info.dwFileAttributes {
+                    set_handle_file_attributes(ro_handle.0, target_attrs, path)?;
+                }
+                return Ok(DesktopIniDisposition::AlreadyOurs);
+            }
+            let cleared_ro = info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0;
+            if cleared_ro != info.dwFileAttributes {
+                set_handle_file_attributes(ro_handle.0, cleared_ro, path)?;
+            }
+            drop(ro_handle);
+            // Reopen with write access and RE-VERIFY metadata and content on
+            // the new handle before truncating or writing anything.
+            match open_desktop_ini_exclusive(
+                path,
+                FILE_READ_DATA.0 | FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
+            ) {
+                Ok(Some(h)) => h,
+                Ok(None) => return Err(format!("desktop.ini disappeared at {path:?}")),
+                Err(err) => return Err(format!("failed to reopen {path:?} for write: {err}")),
+            }
         }
         Err(e) => return Err(format!("failed to open {path:?}: {e}")),
     };
+
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: file.as_raw_handle() is a live no-follow handle owned by `file`
-    // and `info` is a writable out-parameter.
+    // SAFETY: handle.0 is a live no-follow handle with FILE_SHARE_READ.
     unsafe {
-        GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)
+        GetFileInformationByHandle(handle.0, &mut info)
             .map_err(|e| format!("GetFileInformationByHandle failed for {path:?}: {e}"))?;
     }
-    let attrs = info.dwFileAttributes;
-    if attrs & (FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-        return Ok(ExistingDesktopIni::Foreign);
-    }
-    let bytes = read_desktop_ini_bounded(&mut file, path)?;
-    if is_our_desktop_ini_bytes(&bytes) {
-        let content = String::from_utf8(bytes).unwrap_or_default();
-        Ok(ExistingDesktopIni::Ours(content))
-    } else {
-        Ok(ExistingDesktopIni::Foreign)
-    }
-}
-
-/// Rewrites only a file whose contents are verified through the same open handle.
-/// OPEN_REPARSE_POINT prevents a link swap from redirecting the write.
-fn rewrite_our_desktop_ini(path: &Path, desired: &str) -> Result<DesktopIniDisposition, String> {
-    // Clear HIDDEN | SYSTEM | READONLY only after confirming the existing file
-    // is our desktop.ini, because Windows refuses write opens on HIDDEN+SYSTEM
-    // or READONLY files without matching attributes.
-    if matches!(
-        classify_existing_desktop_ini(path)?,
-        ExistingDesktopIni::Foreign
+    if !desktop_ini_handle_metadata_is_safe(
+        info.dwFileAttributes,
+        info.nNumberOfLinks,
+        FILE_ATTRIBUTE_DIRECTORY.0,
+        FILE_ATTRIBUTE_REPARSE_POINT.0,
     ) {
         return Ok(DesktopIniDisposition::Foreign);
     }
-    if let Ok(attrs) = file_attributes(path) {
-        let writable = attrs
-            & !(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_READONLY.0);
-        if writable != attrs {
-            set_file_attributes(path, writable)?;
-        }
-    }
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .write(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("failed to open {path:?}: {e}"))?;
-    let bytes = read_desktop_ini_bounded(&mut file, path)?;
+    let bytes = read_handle_bounded_bytes(handle.0, path)?;
     if !is_our_desktop_ini_bytes(&bytes) {
         return Ok(DesktopIniDisposition::Foreign);
     }
     if bytes == desired.as_bytes() {
+        let target_attrs =
+            info.dwFileAttributes | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+        if target_attrs != info.dwFileAttributes {
+            set_handle_file_attributes(handle.0, target_attrs, path)?;
+        }
         return Ok(DesktopIniDisposition::AlreadyOurs);
     }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("failed to seek {path:?}: {e}"))?;
-    // SAFETY: this truncates only the already verified AeroFTP desktop.ini through
-    // the same handle used for verification, never an unverified user file.
-    file.set_len(0)
-        .map_err(|e| format!("failed to resize our desktop.ini {path:?}: {e}"))?;
-    file.write_all(desired.as_bytes())
-        .map_err(|e| format!("failed to write our desktop.ini {path:?}: {e}"))?;
+
+    // Verified on this exact exclusive handle: rewind, write, truncate tail,
+    // and ensure HIDDEN|SYSTEM attributes through the SAME handle.
+    // SAFETY: handle.0 is open with FILE_WRITE_DATA and exclusive write/delete.
+    unsafe {
+        SetFilePointerEx(handle.0, 0, None, FILE_BEGIN)
+            .map_err(|e| format!("SetFilePointerEx failed for {path:?}: {e}"))?;
+    }
+    write_all_on_handle(handle.0, desired.as_bytes(), path)?;
+    // SAFETY: handle.0 is open with FILE_WRITE_DATA; truncates only any extra
+    // tail of our already-verified desktop.ini.
+    unsafe {
+        SetEndOfFile(handle.0).map_err(|e| format!("SetEndOfFile failed for {path:?}: {e}"))?;
+    }
+    let target_attrs = (info.dwFileAttributes & !FILE_ATTRIBUTE_READONLY.0)
+        | FILE_ATTRIBUTE_HIDDEN.0
+        | FILE_ATTRIBUTE_SYSTEM.0;
+    set_handle_file_attributes(handle.0, target_attrs, path)?;
     Ok(DesktopIniDisposition::Written)
 }
 
 fn ensure_desktop_ini(root: &Path, icon_resource: &str) -> Result<DesktopIniDisposition, String> {
     let path = root.join("desktop.ini");
     let desired = build_desktop_ini(icon_resource)?;
-    match classify_existing_desktop_ini(&path)? {
-        ExistingDesktopIni::Absent => {
-            let mut options = OpenOptions::new();
-            options
-                .write(true)
-                .create_new(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-            match options.open(&path) {
-                Ok(mut file) => {
-                    file.write_all(desired.as_bytes())
-                        .map_err(|e| format!("failed to write {path:?}: {e}"))?;
-                    Ok(DesktopIniDisposition::Written)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // A creator won the race. Reopen without create/truncate and
-                    // verify the contents through that handle before any write.
-                    rewrite_our_desktop_ini(&path, &desired)
-                }
-                Err(e) => Err(format!("failed to create {path:?}: {e}")),
-            }
+    let h_path = path_hstring(&path)?;
+    // Create ONLY with CREATE_NEW and FILE_SHARE_READ so an existing foreign or
+    // customized desktop.ini is never truncated or overwritten.
+    // SAFETY: h_path is alive, CREATE_NEW fails with ERROR_FILE_EXISTS if any
+    // entry already exists, and FILE_FLAG_OPEN_REPARSE_POINT refuses redirects.
+    let create_res = unsafe {
+        CreateFileW(
+            &h_path,
+            FILE_WRITE_DATA.0 | FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ,
+            None,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    match create_res {
+        Ok(raw) => {
+            let handle = SafeHandle(raw);
+            write_all_on_handle(handle.0, desired.as_bytes(), &path)?;
+            set_handle_file_attributes(
+                handle.0,
+                FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
+                &path,
+            )?;
+            Ok(DesktopIniDisposition::Written)
         }
-        ExistingDesktopIni::Ours(_) => rewrite_our_desktop_ini(&path, &desired),
-        ExistingDesktopIni::Foreign => Ok(DesktopIniDisposition::Foreign),
+        Err(e) if e.code() == ERROR_FILE_EXISTS.to_hresult() => {
+            update_existing_desktop_ini_single_handle(&path, &desired)
+        }
+        Err(e) => Err(format!("failed to create {path:?}: {e}")),
     }
 }
 
@@ -1166,11 +1670,6 @@ fn ensure_root_attributes(root: &Path, icon_resource: &str) -> Result<(), String
     let desktop_ini = root.join("desktop.ini");
     let disposition = ensure_desktop_ini(root, icon_resource)?;
     if !matches!(disposition, DesktopIniDisposition::Foreign) {
-        let attributes = file_attributes(&desktop_ini)?;
-        set_file_attributes(
-            &desktop_ini,
-            attributes | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0,
-        )?;
         let root_attrs = file_attributes(root)?;
         set_file_attributes(root, root_attrs | FILE_ATTRIBUTE_READONLY.0)?;
     } else {
@@ -1187,34 +1686,60 @@ enum DesktopIniRemoval {
     LeftForeign,
 }
 
-/// Removes only root\desktop.ini whose contents have just been verified as ours.
+/// Removes ONLY `<root>\desktop.ini` through a SINGLE `FILE_SHARE_READ`-only,
+/// no-follow handle: verifies type, link count (`nNumberOfLinks == 1`), and
+/// AeroFTP-generated bytes, then clears attributes and marks deletion on that
+/// exact handle (`FileBasicInfo` + `FileDispositionInfo`). Zero TOCTOU window.
 fn remove_our_desktop_ini(root: &Path) -> Result<DesktopIniRemoval, String> {
     let path = root.join("desktop.ini");
-    match classify_existing_desktop_ini(&path)? {
-        ExistingDesktopIni::Absent => Ok(DesktopIniRemoval::Absent),
-        ExistingDesktopIni::Foreign => Ok(DesktopIniRemoval::LeftForeign),
-        ExistingDesktopIni::Ours(content) => {
-            if is_our_desktop_ini(&content) {
-                // Clear HIDDEN | SYSTEM | READONLY so remove_file succeeds on Windows.
-                if let Ok(attrs) = file_attributes(&path) {
-                    let cleared = attrs
-                        & !(FILE_ATTRIBUTE_HIDDEN.0
-                            | FILE_ATTRIBUTE_SYSTEM.0
-                            | FILE_ATTRIBUTE_READONLY.0);
-                    if cleared != attrs {
-                        set_file_attributes(&path, cleared)?;
-                    }
-                }
-                // This is the only remove_file call in the module. The path is exactly
-                // <root>\desktop.ini and the content check above is mandatory.
-                std::fs::remove_file(&path)
-                    .map_err(|e| format!("failed to remove our desktop.ini {path:?}: {e}"))?;
-                Ok(DesktopIniRemoval::RemovedOurs)
-            } else {
-                Ok(DesktopIniRemoval::LeftForeign)
-            }
-        }
+    let Some(handle) =
+        open_desktop_ini_exclusive(&path, FILE_READ_DATA.0 | FILE_WRITE_ATTRIBUTES.0 | DELETE.0)
+            .map_err(|e| format!("failed to open {path:?} for verified cleanup: {e}"))?
+    else {
+        return Ok(DesktopIniRemoval::Absent);
+    };
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: handle.0 is a live no-follow handle with FILE_SHARE_READ.
+    unsafe {
+        GetFileInformationByHandle(handle.0, &mut info)
+            .map_err(|e| format!("GetFileInformationByHandle failed for {path:?}: {e}"))?;
     }
+    if !desktop_ini_handle_metadata_is_safe(
+        info.dwFileAttributes,
+        info.nNumberOfLinks,
+        FILE_ATTRIBUTE_DIRECTORY.0,
+        FILE_ATTRIBUTE_REPARSE_POINT.0,
+    ) {
+        return Ok(DesktopIniRemoval::LeftForeign);
+    }
+    let bytes = read_handle_bounded_bytes(handle.0, &path)?;
+    if !is_our_desktop_ini_bytes(&bytes) {
+        return Ok(DesktopIniRemoval::LeftForeign);
+    }
+
+    // Verified as our unmodified desktop.ini on this exclusive handle: clear
+    // R/H/S attributes and mark delete disposition on the SAME handle.
+    let cleared = info.dwFileAttributes
+        & !(FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0 | FILE_ATTRIBUTE_READONLY.0);
+    if cleared != info.dwFileAttributes {
+        set_handle_file_attributes(handle.0, cleared, &path)?;
+    }
+    let dispose = FILE_DISPOSITION_INFO {
+        DeleteFile: BOOLEAN(1),
+    };
+    // SAFETY: handle.0 was opened with DELETE access and exclusive write/delete
+    // sharing, and its contents were just verified on this same handle.
+    unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileDispositionInfo,
+            &dispose as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+        .map_err(|e| format!("failed to delete our desktop.ini {path:?} via handle: {e}"))?;
+    }
+    Ok(DesktopIniRemoval::RemovedOurs)
 }
 
 fn clear_root_readonly(root: &Path) -> Result<(), String> {
@@ -1867,66 +2392,77 @@ fn ancestors_within_sync_root_are_safe(
     Ok(true)
 }
 
-/// Converts, pins, and marks `IN_SYNC` ONLY the explicitly verified relative
-/// paths from an incremental cycle, validating every ancestor directory for
-/// both reparse safety and exclusion hierarchy across all retained snapshots.
-fn apply_incremental_verified_paths(
+/// Converts, pins, and marks `IN_SYNC` ONLY entries carrying valid version
+/// proofs (verified on a single exclusive handle with non-zero NTFS USN).
+/// Returns `(certified_paths, had_divergence)`.
+fn apply_verified_entries(
     root: &Path,
     root_file_id: i64,
-    verified_paths: &[String],
+    verified_entries: &[VerifiedLocalEntry],
     filter: &CombinedSyncTreeFilter,
-) -> Result<(), String> {
-    let mut entries = Vec::new();
-    for rel in verified_paths {
-        if !is_safe_verified_relative_path(rel) {
-            continue;
-        }
-        let mut item_path = root.to_path_buf();
-        for segment in rel.replace('\\', "/").trim_end_matches('/').split('/') {
-            item_path.push(segment);
-        }
-        if !item_path.exists() {
-            continue;
-        }
-        if !ancestors_within_sync_root_are_safe(root, &item_path, root_file_id)? {
-            continue;
-        }
-        let Some(entry) = classify_tree_entry(&item_path, root_file_id)? else {
-            continue;
-        };
-        if matches!(
-            filter.path_disposition(root, &entry.path, entry.is_dir),
-            PackagedTreeSyncDisposition::Include
-        ) {
-            entries.push(entry);
+) -> (Vec<PathBuf>, bool) {
+    let mut ordered: Vec<&VerifiedLocalEntry> = verified_entries.iter().collect();
+    ordered.sort_by_key(|entry| entry.relative_path.matches('/').count());
+    let mut certified = Vec::new();
+    let mut had_divergence = false;
+    for entry in ordered {
+        match certify_single_verified_entry(root, root_file_id, entry, filter) {
+            Ok(Some(path)) => certified.push(path),
+            Ok(None) => {}
+            Err(reason) => {
+                warn!(
+                    "Packaged Cloud Filter skipped unverified entry {:?}: {}",
+                    entry.relative_path, reason
+                );
+                had_divergence = true;
+            }
         }
     }
-    convert_and_mark_tree_in_sync(root, &mut entries)?;
-    pin_entries_non_recursive(&entries)?;
-    for entry in &entries {
-        notify_explorer_item_and_parents(&entry.path, root);
+    for path in &certified {
+        notify_explorer_item_and_parents(path, root);
     }
-    Ok(())
+    (certified, had_divergence)
 }
 
-/// Updates provider and placeholder state for a directory in a tracked root,
-/// applying the conservative combination of `cycle_scope` (captured during the
-/// sync cycle) and current disk exclusions, and honoring `RootBadgeOutcome`
-/// independently of how many individual files were verified.
-pub fn update_packaged_directory_state_with_scope(
+/// Applies a packaged badge publication under `PACKAGED_OPS_LOCK`, enforcing:
+/// - monotonic sequence and epoch gate (`PACKAGED_BADGE_GATE` vs live connection)
+/// - strict multi-pair + `.aeroignore` snapshot exclusions
+/// - zero post-scan directory re-walks (Contract A)
+/// - atomic handle + non-zero USN verification per candidate before root green.
+pub fn update_packaged_directory_state_for_publication(
     dir: &Path,
-    state: crate::sync_badge::SyncBadgeState,
-    cycle_scope: Option<&PackagedSyncScopeSnapshot>,
-) -> Result<(), String> {
+    publication: &PackagedBadgePublication,
+) -> Result<PackagedBadgeCommitOutcome, String> {
     let _ops = PACKAGED_OPS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(tracked) = active_connection_for_path(dir) else {
-        return Ok(());
+        return Ok(PackagedBadgeCommitOutcome::SkippedStale);
     };
-    if cycle_scope.map(|scope| scope.root_outcome) == Some(RootBadgeOutcome::Unchanged) {
-        return Ok(());
+    let canonical_root = canonical_packaged_root_key(&tracked.root_path);
+    if !matches!(
+        crate::sync_badge::check_packaged_badge_gate(
+            &canonical_root,
+            publication.seq,
+            publication.epoch,
+            tracked.epoch,
+        ),
+        PackagedBadgeUpdateDecision::Apply
+    ) {
+        return Ok(PackagedBadgeCommitOutcome::SkippedStale);
     }
+
+    if publication.scope.as_ref().map(|scope| scope.root_outcome)
+        == Some(RootBadgeOutcome::Unchanged)
+    {
+        crate::sync_badge::mark_packaged_badge_applied(
+            &canonical_root,
+            publication.seq,
+            publication.epoch,
+        );
+        return Ok(PackagedBadgeCommitOutcome::Applied);
+    }
+
     let connection = ensure_connection_healthy(tracked)?;
     let root = connection.root_path.clone();
     let root_identity = match connection.root_identity {
@@ -1934,181 +2470,170 @@ pub fn update_packaged_directory_state_with_scope(
         None => path_dir_identity(&root)?,
     };
 
-    if let Some(scope) = cycle_scope {
-        let effective_state = match scope.root_outcome {
-            RootBadgeOutcome::Synced => SyncBadgeState::Synced,
-            RootBadgeOutcome::Pending => SyncBadgeState::New,
-            RootBadgeOutcome::Conflict => SyncBadgeState::Conflict,
-            RootBadgeOutcome::Error => SyncBadgeState::Error,
-            RootBadgeOutcome::Unchanged => return Ok(()),
-        };
-        update_provider_status(
-            connection.connection_key,
-            provider_status_for_badge_state(effective_state),
-        )?;
+    if let Some(scope) = publication.scope.as_ref() {
         match scope.root_outcome {
             RootBadgeOutcome::Synced => {
-                let result = (|| -> Result<(), String> {
-                    let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
-                    if let Some(verified_paths) = scope.verified_relative_paths.as_deref() {
-                        // Pure incremental pass (including delete-only with
-                        // `Some(vec![])`): NEVER sweep the whole tree.
-                        apply_incremental_verified_paths(
-                            &root,
-                            root_identity.1,
-                            verified_paths,
-                            &filter,
-                        )?;
-                        // Non-recursive root status update, independent of
-                        // `verified_paths.is_empty()`.
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
-                        return Ok(());
+                let filter = match CombinedSyncTreeFilter::load(&root, Some(scope)) {
+                    Ok(filter) => filter,
+                    Err(e) => {
+                        let _ = update_provider_status(
+                            connection.connection_key,
+                            provider_status_for_badge_state(SyncBadgeState::Error),
+                        );
+                        notify_explorer(&root);
+                        return Err(e);
                     }
-
-                    // Full scan (`verified_relative_paths == None`).
-                    let dir_disposition = if root == dir {
-                        PackagedTreeSyncDisposition::Include
-                    } else {
-                        if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
-                            return Ok(());
-                        }
-                        filter.path_disposition(&root, dir, true)
-                    };
-                    if matches!(dir_disposition, PackagedTreeSyncDisposition::Skip) {
-                        return Ok(());
-                    }
-                    let mut entries =
-                        collect_tree_entries(dir, &root, root_identity.1, Some(&filter))?;
-                    convert_and_mark_tree_in_sync(&root, &mut entries)?;
-                    pin_entries_non_recursive(&entries)?;
-                    if matches!(dir_disposition, PackagedTreeSyncDisposition::Include) {
-                        set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
-                        set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
-                        if root != dir {
-                            set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
-                        }
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = result {
-                    let _ = update_provider_status(
+                };
+                if filter.fail_closed {
+                    set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                    update_provider_status(
                         connection.connection_key,
-                        provider_status_for_badge_state(SyncBadgeState::Error),
+                        provider_status_for_badge_state(SyncBadgeState::New),
+                    )?;
+                    notify_explorer(&root);
+                    crate::sync_badge::mark_packaged_badge_applied(
+                        &canonical_root,
+                        publication.seq,
+                        publication.epoch,
                     );
-                    notify_explorer_item_and_parents(dir, &root);
-                    return Err(e);
+                    return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
                 }
+
+                // Certify ONLY entries carrying valid version/USN proofs;
+                // NEVER re-walk the filesystem to discover new files.
+                let (_certified, had_divergence) = apply_verified_entries(
+                    &root,
+                    root_identity.1,
+                    &scope.verified_entries,
+                    &filter,
+                );
+                if had_divergence {
+                    set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                    update_provider_status(
+                        connection.connection_key,
+                        provider_status_for_badge_state(SyncBadgeState::New),
+                    )?;
+                    notify_explorer(&root);
+                    crate::sync_badge::mark_packaged_badge_applied(
+                        &canonical_root,
+                        publication.seq,
+                        publication.epoch,
+                    );
+                    return Ok(PackagedBadgeCommitOutcome::NeedsReconciliation);
+                }
+
+                // Decide root green ONLY AFTER all verified candidates committed.
+                set_pin_state(&root, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
+                set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
+                update_provider_status(
+                    connection.connection_key,
+                    provider_status_for_badge_state(SyncBadgeState::Synced),
+                )?;
                 notify_explorer_item_and_parents(dir, &root);
                 if root != dir {
                     notify_explorer(&root);
                 }
-                if scope.verified_relative_paths.is_none() {
-                    if let Ok(children) = std::fs::read_dir(dir) {
-                        for child in children.flatten() {
-                            notify_explorer(&child.path());
-                        }
-                    }
-                }
-                return Ok(());
+                crate::sync_badge::mark_packaged_badge_applied(
+                    &canonical_root,
+                    publication.seq,
+                    publication.epoch,
+                );
+                return Ok(PackagedBadgeCommitOutcome::Applied);
             }
             RootBadgeOutcome::Pending => {
-                // Certify only paths genuinely verified by this cycle (if any),
-                // while keeping the root NOT_IN_SYNC until reconciliation runs.
-                if let Some(verified_paths) = scope.verified_relative_paths.as_deref() {
-                    if !verified_paths.is_empty() {
-                        let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
-                        if let Err(e) = apply_incremental_verified_paths(
+                if !scope.verified_entries.is_empty() {
+                    let filter = CombinedSyncTreeFilter::load(&root, Some(scope))?;
+                    if !filter.fail_closed {
+                        let _ = apply_verified_entries(
                             &root,
                             root_identity.1,
-                            verified_paths,
+                            &scope.verified_entries,
                             &filter,
-                        ) {
-                            let _ = update_provider_status(
-                                connection.connection_key,
-                                provider_status_for_badge_state(SyncBadgeState::Error),
-                            );
-                            notify_explorer(&root);
-                            return Err(e);
-                        }
+                        );
                     }
                 }
                 set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                update_provider_status(
+                    connection.connection_key,
+                    provider_status_for_badge_state(SyncBadgeState::New),
+                )?;
                 notify_explorer(&root);
-                return Ok(());
+                crate::sync_badge::mark_packaged_badge_applied(
+                    &canonical_root,
+                    publication.seq,
+                    publication.epoch,
+                );
+                return Ok(PackagedBadgeCommitOutcome::Applied);
             }
             RootBadgeOutcome::Conflict | RootBadgeOutcome::Error => {
+                let effective = if scope.root_outcome == RootBadgeOutcome::Conflict {
+                    SyncBadgeState::Conflict
+                } else {
+                    SyncBadgeState::Error
+                };
                 set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+                update_provider_status(
+                    connection.connection_key,
+                    provider_status_for_badge_state(effective),
+                )?;
                 notify_explorer(&root);
-                return Ok(());
+                crate::sync_badge::mark_packaged_badge_applied(
+                    &canonical_root,
+                    publication.seq,
+                    publication.epoch,
+                );
+                return Ok(PackagedBadgeCommitOutcome::Applied);
             }
-            RootBadgeOutcome::Unchanged => return Ok(()),
+            RootBadgeOutcome::Unchanged => {
+                crate::sync_badge::mark_packaged_badge_applied(
+                    &canonical_root,
+                    publication.seq,
+                    publication.epoch,
+                );
+                return Ok(PackagedBadgeCommitOutcome::Applied);
+            }
         }
     }
 
-    update_provider_status(
-        connection.connection_key,
-        provider_status_for_badge_state(state),
-    )?;
-
-    match state {
+    // Without an explicit cycle scope carrying version proofs, NEVER promote
+    // any file or root to IN_SYNC (Contract A).
+    match publication.state {
         SyncBadgeState::Synced => {
-            let result = (|| -> Result<(), String> {
-                let filter = CombinedSyncTreeFilter::load(&root, None)?;
-                let dir_disposition = if root == dir {
-                    PackagedTreeSyncDisposition::Include
-                } else {
-                    if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
-                        return Ok(());
-                    }
-                    filter.path_disposition(&root, dir, true)
-                };
-                if matches!(dir_disposition, PackagedTreeSyncDisposition::Skip) {
-                    return Ok(());
-                }
-                let mut entries = collect_tree_entries(dir, &root, root_identity.1, Some(&filter))?;
-                convert_and_mark_tree_in_sync(&root, &mut entries)?;
-                pin_entries_non_recursive(&entries)?;
-                if matches!(dir_disposition, PackagedTreeSyncDisposition::Include) {
-                    set_pin_state(dir, CF_PIN_STATE_PINNED, CF_SET_PIN_FLAG_NONE)?;
-                    set_in_sync_state(dir, CF_IN_SYNC_STATE_IN_SYNC)?;
-                    if root != dir {
-                        set_in_sync_state(&root, CF_IN_SYNC_STATE_IN_SYNC)?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(e) = result {
-                let _ = update_provider_status(
-                    connection.connection_key,
-                    provider_status_for_badge_state(SyncBadgeState::Error),
-                );
-                notify_explorer_item_and_parents(dir, &root);
-                return Err(e);
-            }
-            notify_explorer_item_and_parents(dir, &root);
-            if root != dir {
-                notify_explorer(&root);
-            }
-            if let Ok(children) = std::fs::read_dir(dir) {
-                for child in children.flatten() {
-                    notify_explorer(&child.path());
-                }
-            }
+            warn!(
+                "Refusing unscoped packaged Synced update without version proof for {:?}",
+                dir
+            );
+            set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
+            update_provider_status(
+                connection.connection_key,
+                provider_status_for_badge_state(SyncBadgeState::New),
+            )?;
+            notify_explorer(&root);
+            crate::sync_badge::mark_packaged_badge_applied(
+                &canonical_root,
+                publication.seq,
+                publication.epoch,
+            );
+            Ok(PackagedBadgeCommitOutcome::NeedsReconciliation)
         }
         SyncBadgeState::Syncing
         | SyncBadgeState::Error
         | SyncBadgeState::Conflict
         | SyncBadgeState::New => {
+            update_provider_status(
+                connection.connection_key,
+                provider_status_for_badge_state(publication.state),
+            )?;
             if root != dir {
                 if !ancestors_within_sync_root_are_safe(&root, dir, root_identity.1)? {
-                    return Ok(());
+                    return Ok(PackagedBadgeCommitOutcome::Applied);
                 }
-                let filter = SyncTreeFilter::load(&root)?;
+                let filter = CombinedSyncTreeFilter::load(&root, None)?;
                 if !matches!(
                     filter.path_disposition(&root, dir, true),
                     PackagedTreeSyncDisposition::Include
                 ) {
-                    return Ok(());
+                    return Ok(PackagedBadgeCommitOutcome::Applied);
                 }
             }
             set_in_sync_state(dir, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
@@ -2116,19 +2641,37 @@ pub fn update_packaged_directory_state_with_scope(
                 set_in_sync_state(&root, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
             }
             notify_explorer_item_and_parents(dir, &root);
+            crate::sync_badge::mark_packaged_badge_applied(
+                &canonical_root,
+                publication.seq,
+                publication.epoch,
+            );
+            Ok(PackagedBadgeCommitOutcome::Applied)
         }
         SyncBadgeState::Ignored => {
             notify_explorer_item_and_parents(dir, &root);
+            crate::sync_badge::mark_packaged_badge_applied(
+                &canonical_root,
+                publication.seq,
+                publication.epoch,
+            );
+            Ok(PackagedBadgeCommitOutcome::Applied)
         }
     }
-    Ok(())
 }
 
-/// Updates one file or directory and refreshes its Explorer parent chain.
+/// Updates one file or directory for non-Synced states and refreshes its
+/// Explorer parent chain. Single-file `Synced` notifications without a
+/// verified version/USN proof are refused (Contract A).
 pub fn set_packaged_file_state(
     path: &Path,
     state: crate::sync_badge::SyncBadgeState,
 ) -> Result<(), String> {
+    if state == SyncBadgeState::Synced {
+        // Never promote a single file to IN_SYNC without a verified version/USN
+        // proof from a completed sync comparison or transfer.
+        return Ok(());
+    }
     let _ops = PACKAGED_OPS_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2151,23 +2694,14 @@ pub fn set_packaged_file_state(
     let Some(entry) = classify_tree_entry(path, root_identity.1)? else {
         return Ok(());
     };
-    let filter = SyncTreeFilter::load(&root)?;
+    let filter = CombinedSyncTreeFilter::load(&root, None)?;
     if !matches!(
         filter.path_disposition(&root, path, entry.is_dir),
         PackagedTreeSyncDisposition::Include
     ) {
         return Ok(());
     }
-
-    if state == SyncBadgeState::Synced && !entry.is_placeholder {
-        convert_to_placeholder(&root, path, entry.is_dir, true)?;
-    }
-    let in_sync = if state == SyncBadgeState::Synced {
-        CF_IN_SYNC_STATE_IN_SYNC
-    } else {
-        CF_IN_SYNC_STATE_NOT_IN_SYNC
-    };
-    set_in_sync_state(path, in_sync)?;
+    set_in_sync_state(path, CF_IN_SYNC_STATE_NOT_IN_SYNC)?;
     notify_explorer_item_and_parents(path, &root);
     Ok(())
 }

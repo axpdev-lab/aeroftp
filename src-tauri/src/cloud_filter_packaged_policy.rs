@@ -15,6 +15,7 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use sha2::{Digest, Sha256};
+use std::path::Path;
 
 /// First segment of every sync root id this package registers:
 /// `AeroFTP!<user-sid>!<profile-hash>`.
@@ -590,23 +591,238 @@ pub fn resolve_root_badge_outcome(
     RootBadgeOutcome::Synced
 }
 
-/// Snapshot of the exclusion scope that governed a sync cycle, carrying the
-/// cycle's `excluded_folders`, `exclude_patterns`, every raw `.aeroignore`
-/// observation (`None` = absent/unreadable, `Some("")` = empty file,
-/// `Some(text)` = read content), an optional incremental verified-path set, and
-/// the autonomous root badge outcome.
-///
-/// When `verified_relative_paths` is `Some(paths)`, the cycle did NOT run a
-/// full scan on this root and verified ONLY those relative paths; packaged
-/// `IN_SYNC` updates must touch ONLY those verified paths and never sweep the
-/// rest of the tree (`Some(vec![])` must NEVER sweep the tree). When `None`, a
-/// full scan verified the entire filtered tree.
+/// Local file identity and version evidence captured at the exact moment the
+/// sync engine verified or landed an entry under the sync root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedLocalProof {
+    pub size: u64,
+    /// Local modification timestamp in nanoseconds since UNIX epoch.
+    pub modified_nanos: Option<i128>,
+    /// Windows volume serial number captured from the verified file handle.
+    pub volume_serial: Option<u32>,
+    /// Windows 64-bit file index (`nFileIndexHigh << 32 | nFileIndexLow`)
+    /// captured from the verified file handle.
+    pub file_index: Option<u64>,
+    /// NTFS USN observed on the verified file handle. `None` or `Some(0)` is
+    /// never treated as an authoritative USN match because `CfSetInSyncState`
+    /// treats zero as NULL.
+    pub usn: Option<i64>,
+}
+
+impl VerifiedLocalProof {
+    /// True when this proof carries a usable, non-zero NTFS USN together with
+    /// file identity so Windows CFAPI can validate it atomically.
+    pub fn has_authoritative_windows_proof(&self) -> bool {
+        self.volume_serial.is_some() && self.file_index.is_some() && self.usn.is_some_and(|u| u > 0)
+    }
+
+    /// True when `current` still represents the exact same file identity and
+    /// byte/timestamp version as `self`.
+    pub fn matches_identity_and_version(&self, current: &VerifiedLocalProof) -> bool {
+        if self.size != current.size || self.modified_nanos != current.modified_nanos {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (self.volume_serial, current.volume_serial) {
+            if a != b {
+                return false;
+            }
+        } else if self.volume_serial.is_some() != current.volume_serial.is_some() {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (self.file_index, current.file_index) {
+            if a != b {
+                return false;
+            }
+        } else if self.file_index.is_some() != current.file_index.is_some() {
+            return false;
+        }
+        true
+    }
+}
+
+/// One root-relative entry whose local state was verified during the cycle,
+/// carrying its real local spelling and version proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackagedSyncScopeSnapshot {
+pub struct VerifiedLocalEntry {
+    pub relative_path: String,
+    pub is_dir: bool,
+    pub proof: VerifiedLocalProof,
+}
+
+/// One active exclusion rule set (one enabled pair from `cloud_pairs.json`, or
+/// the legacy `CloudConfig` when `cloud_pairs.json` has no entries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedExclusionRuleSet {
     pub excluded_folders: Vec<String>,
     pub exclude_patterns: Vec<String>,
+}
+
+/// Resolution of on-disk AeroCloud exclusion configuration for a sync root,
+/// matching the background worker's precedence (`enabled_cloud_configs()`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackagedRootExclusionResolution {
+    /// One or more active configs govern this root; each rule set is evaluated
+    /// independently and combined conservatively (`Skip > WalkOnly > Include`).
+    RuleSets(Vec<PackagedExclusionRuleSet>),
+    /// No active config governs this root (for example, `cloud_pairs.json` is
+    /// non-empty and every pair is disabled or targets another folder). Fails
+    /// closed: zero conversion, pinning, or `IN_SYNC` certification.
+    NoActiveRules,
+}
+
+/// Normalize a root path into a canonical key suitable for case-insensitive
+/// Windows root matching (stripping `\\?\` / `\\?\UNC\` prefixes, normalizing
+/// separators to `/`, trimming trailing slashes except drive roots).
+pub fn canonical_packaged_root_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut norm = raw.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("//?/UNC/") {
+        norm = format!("//{rest}");
+    } else if let Some(rest) = norm.strip_prefix("//?/") {
+        norm = rest.to_string();
+    }
+    while norm.len() > 1 && norm.ends_with('/') {
+        if norm.len() == 3 && norm.as_bytes()[1] == b':' {
+            break;
+        }
+        norm.pop();
+    }
+    norm.to_ascii_lowercase()
+}
+
+/// True when two paths refer to the same packaged sync root.
+pub fn packaged_paths_equal(a: &Path, b: &Path) -> bool {
+    let ka = canonical_packaged_root_key(a);
+    let kb = canonical_packaged_root_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+/// Resolve the active exclusion rule sets for `root` using the exact same
+/// precedence as `enabled_cloud_configs()`:
+/// - When `pairs.pairs` is non-empty, ONLY enabled pairs matching `root` apply
+///   (never falling back to `legacy`).
+/// - When `pairs.pairs` is empty, `legacy` applies ONLY when `enabled` and
+///   matching `root`.
+pub fn resolve_packaged_root_exclusions(
+    root: &Path,
+    pairs: &crate::cloud_pairs::CloudPairsConfig,
+    legacy: Option<&crate::cloud_config::CloudConfig>,
+) -> PackagedRootExclusionResolution {
+    if !pairs.pairs.is_empty() {
+        let mut rule_sets = Vec::new();
+        for pair in &pairs.pairs {
+            if pair.enabled && packaged_paths_equal(&pair.local_path, root) {
+                let cfg = pair.to_cloud_config();
+                rule_sets.push(PackagedExclusionRuleSet {
+                    excluded_folders: cfg.excluded_folders,
+                    exclude_patterns: cfg.exclude_patterns,
+                });
+            }
+        }
+        return if rule_sets.is_empty() {
+            PackagedRootExclusionResolution::NoActiveRules
+        } else {
+            PackagedRootExclusionResolution::RuleSets(rule_sets)
+        };
+    }
+
+    if let Some(cfg) = legacy {
+        if cfg.enabled && packaged_paths_equal(&cfg.local_folder, root) {
+            return PackagedRootExclusionResolution::RuleSets(vec![PackagedExclusionRuleSet {
+                excluded_folders: cfg.excluded_folders.clone(),
+                exclude_patterns: cfg.exclude_patterns.clone(),
+            }]);
+        }
+    }
+    PackagedRootExclusionResolution::NoActiveRules
+}
+
+/// Strict on-disk resolution of active exclusion rules for `root`. Any read or
+/// JSON parse error in `cloud_pairs.json` (or `cloud_config.json` when pairs
+/// are empty) fails closed with `Err`.
+pub fn load_packaged_root_exclusions_strict(
+    root: &Path,
+) -> Result<PackagedRootExclusionResolution, String> {
+    let pairs = crate::cloud_pairs::load_cloud_pairs_config_strict()?;
+    if !pairs.pairs.is_empty() {
+        return Ok(resolve_packaged_root_exclusions(root, &pairs, None));
+    }
+    let legacy = crate::cloud_config::load_cloud_config_strict()?;
+    Ok(resolve_packaged_root_exclusions(
+        root,
+        &pairs,
+        Some(&legacy),
+    ))
+}
+
+/// Decision for applying a queued packaged badge update under
+/// `PACKAGED_OPS_LOCK`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagedBadgeUpdateDecision {
+    /// Proceed with applying this update to Windows Cloud Filter.
+    Apply,
+    /// Skip because the epoch does not match the active worker connection.
+    StaleEpoch,
+    /// Skip because a newer sequence was already published for this root/epoch.
+    SupersededByNewerPublication,
+    /// Skip because this exact sequence already succeeded previously.
+    AlreadyApplied,
+}
+
+/// Decide under lock whether a packaged badge publication `(published_seq,
+/// published_epoch)` may mutate CFAPI state given the live connection epoch,
+/// the latest sequence published for that root/epoch, and the last sequence
+/// that succeeded.
+///
+/// Checking against `latest_published_seq` (not only `last_applied_seq`) stops
+/// an older `Synced` task from transiently writing green while a newer
+/// `Pending` task is already queued. Checking `published_seq > last_applied_seq`
+/// lets a failed event retry while rejecting duplicates of completed events.
+pub fn decide_packaged_badge_update(
+    published_seq: u64,
+    published_epoch: Option<u64>,
+    active_connection_epoch: Option<u64>,
+    latest_published_seq: u64,
+    last_applied_seq: u64,
+) -> PackagedBadgeUpdateDecision {
+    match (published_epoch, active_connection_epoch) {
+        (Some(pub_ep), Some(active_ep)) if pub_ep == active_ep => {}
+        _ => return PackagedBadgeUpdateDecision::StaleEpoch,
+    }
+    if published_seq == 0 || published_seq < latest_published_seq {
+        return PackagedBadgeUpdateDecision::SupersededByNewerPublication;
+    }
+    if published_seq <= last_applied_seq {
+        return PackagedBadgeUpdateDecision::AlreadyApplied;
+    }
+    PackagedBadgeUpdateDecision::Apply
+}
+
+/// Decision for validating a `desktop.ini` file handle before mutating or
+/// deleting it: reject directories, reparse points, and hard links
+/// (`n_links != 1`).
+pub fn desktop_ini_handle_metadata_is_safe(
+    attrs: u32,
+    n_links: u32,
+    dir_flag: u32,
+    reparse_flag: u32,
+) -> bool {
+    (attrs & (dir_flag | reparse_flag)) == 0 && n_links == 1
+}
+
+/// Snapshot of the exclusion scope that governed a sync cycle, carrying every
+/// active rule set for the root, every raw `.aeroignore` observation (`None` =
+/// absent/unreadable, `Some("")` = empty file, `Some(text)` = read content),
+/// the exact verified entries with version proofs, and the autonomous root
+/// badge outcome.
+///
+/// An empty `verified_entries` list NEVER authorizes a tree walk: only entries
+/// explicitly listed with valid version proofs may be certified `IN_SYNC`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedSyncScopeSnapshot {
+    pub rule_sets: Vec<PackagedExclusionRuleSet>,
     pub aeroignore_snapshots: Vec<Option<String>>,
-    pub verified_relative_paths: Option<Vec<String>>,
+    pub verified_entries: Vec<VerifiedLocalEntry>,
     pub root_outcome: RootBadgeOutcome,
 }
 
@@ -717,6 +933,9 @@ pub(crate) fn packaged_tree_sync_disposition(
     if norm.is_empty() {
         return PackagedTreeSyncDisposition::Include;
     }
+    if crate::sync_exclude::is_packaged_root_desktop_ini_path(&norm) {
+        return PackagedTreeSyncDisposition::Skip;
+    }
     if is_in_excluded_folders(&norm, excluded_folders) {
         return PackagedTreeSyncDisposition::Skip;
     }
@@ -767,7 +986,8 @@ pub fn evaluate_packaged_tree_sync_disposition(
     aeroignore_content: Option<&str>,
 ) -> Result<PackagedTreeSyncDisposition, String> {
     let patterns = effective_exclude_patterns(exclude_patterns, true);
-    let excludes = crate::sync::compile_excludes(&patterns)?;
+    let excludes =
+        crate::sync::compile_excludes(&patterns)?.with_packaged_root_desktop_ini_reserved(true);
     let aeroignore = aeroignore_content.and_then(crate::sync_ignore::AeroIgnore::parse);
     Ok(packaged_tree_path_disposition(
         rel_path,
@@ -776,6 +996,39 @@ pub fn evaluate_packaged_tree_sync_disposition(
         &excludes,
         aeroignore.as_ref(),
     ))
+}
+
+/// Evaluate a relative path across every active rule set and every observed
+/// `.aeroignore` snapshot independently, combining results with conservative
+/// precedence (`Skip > WalkOnly > Include`). Empty `rule_sets` fails closed to
+/// `Skip`.
+pub fn evaluate_combined_packaged_tree_disposition(
+    rel_path: &str,
+    is_dir: bool,
+    rule_sets: &[PackagedExclusionRuleSet],
+    aeroignore_snapshots: &[Option<&str>],
+) -> Result<PackagedTreeSyncDisposition, String> {
+    if rule_sets.is_empty() {
+        return Ok(PackagedTreeSyncDisposition::Skip);
+    }
+    let snapshots: Vec<Option<&str>> = if aeroignore_snapshots.is_empty() {
+        vec![None]
+    } else {
+        aeroignore_snapshots.to_vec()
+    };
+    let mut dispositions = Vec::with_capacity(rule_sets.len() * snapshots.len());
+    for rules in rule_sets {
+        for raw in &snapshots {
+            dispositions.push(evaluate_packaged_tree_sync_disposition(
+                rel_path,
+                is_dir,
+                &rules.excluded_folders,
+                &rules.exclude_patterns,
+                *raw,
+            )?);
+        }
+    }
+    Ok(combine_packaged_tree_sync_dispositions_iter(dispositions))
 }
 
 /// Disposition of a placeholder conversion from its HRESULT.
@@ -824,17 +1077,17 @@ pub fn placeholder_identity_bytes(relative_path: &str) -> Vec<u8> {
 }
 
 /// The exclude patterns actually applied to a scan: the base list unchanged
-/// when not packaged, or the base list plus the root `desktop.ini` exclude
-/// (appended once, compared case-insensitively on the trimmed entry) when
-/// packaged.
+/// when not packaged, or the base list plus the canonical root `desktop.ini`
+/// exclude when packaged unless an existing pattern actually matches root
+/// `desktop.ini` when compiled through `ExcludeMatcher`.
 pub fn effective_exclude_patterns(base: &[String], packaged: bool) -> Vec<String> {
     let mut patterns = base.to_vec();
     if packaged {
-        let already_present = patterns.iter().any(|p| {
-            p.trim()
-                .eq_ignore_ascii_case(PACKAGED_ROOT_DESKTOP_INI_EXCLUDE)
+        let already_matches_root_desktop_ini = patterns.iter().any(|p| {
+            crate::sync_exclude::ExcludeMatcher::new(&[p.as_str()])
+                .is_ok_and(|matcher| matcher.is_excluded("desktop.ini"))
         });
-        if !already_present {
+        if !already_matches_root_desktop_ini {
             patterns.push(PACKAGED_ROOT_DESKTOP_INI_EXCLUDE.to_string());
         }
     }
@@ -868,7 +1121,7 @@ mod tests {
         assert_eq!(IN_SYNC_POLICY_DEFAULT, 0);
         assert_eq!(HARDLINK_POLICY_NONE, 0);
         assert_eq!(PROTECTION_MODE_UNKNOWN, 0);
-        assert!(!ALLOW_PINNING);
+        const { assert!(!ALLOW_PINNING) };
         // Cloud Filter provider status values.
         assert_eq!(PROVIDER_STATUS_DISCONNECTED, 0x0000_0000);
         assert_eq!(PROVIDER_STATUS_IDLE, 0x0000_0001);
@@ -1411,16 +1664,61 @@ mod tests {
         assert_eq!(&packaged[..2], &base[..]);
         assert_eq!(packaged[2], PACKAGED_ROOT_DESKTOP_INI_EXCLUDE);
 
-        // Already present (any case, surrounding whitespace): not duplicated.
+        // Already present as an effective pattern (any case): not duplicated.
         let with_entry = vec!["/Desktop.ini".to_string()];
         assert_eq!(effective_exclude_patterns(&with_entry, true), with_entry);
+        // Whitespace-padded entry does NOT match `desktop.ini` in ExcludeMatcher,
+        // so canonical `/desktop.ini` MUST be appended and compiled matcher must
+        // exclude root `desktop.ini` while keeping `sub/desktop.ini`.
         let with_spaces = vec!["  /desktop.ini  ".to_string()];
-        assert_eq!(effective_exclude_patterns(&with_spaces, true), with_spaces);
+        let effective_spaced = effective_exclude_patterns(&with_spaces, true);
+        assert_eq!(
+            effective_spaced,
+            vec![
+                "  /desktop.ini  ".to_string(),
+                PACKAGED_ROOT_DESKTOP_INI_EXCLUDE.to_string()
+            ]
+        );
+        let matcher = crate::sync_exclude::ExcludeMatcher::new(&effective_spaced).unwrap();
+        assert!(matcher.is_excluded("desktop.ini"));
+        assert!(matcher.is_excluded("DESKTOP.INI"));
+        assert!(!matcher.is_excluded("sub/desktop.ini"));
 
         // An empty base still gains the entry when packaged.
         assert_eq!(
             effective_exclude_patterns(&[], true),
             vec![PACKAGED_ROOT_DESKTOP_INI_EXCLUDE.to_string()]
         );
+    }
+
+    #[test]
+    fn scan_decision_reserves_packaged_root_desktop_ini_before_aeroignore_negations() {
+        use crate::sync_exclude::ExcludeMatcher;
+        use crate::sync_ignore::{scan_decision, AeroIgnore, ScanDecision};
+
+        let packaged = ExcludeMatcher::new(&effective_exclude_patterns(&[], true))
+            .unwrap()
+            .with_packaged_root_desktop_ini_reserved(true);
+        let unpackaged = ExcludeMatcher::new(&effective_exclude_patterns(&[], false)).unwrap();
+
+        for neg in ["!*\n", "!desktop.ini\n", "!DESKTOP.INI\n", "*\n!*\n"] {
+            let rules = AeroIgnore::parse(neg).unwrap();
+            assert_eq!(
+                scan_decision(Some(&rules), "desktop.ini", false, &packaged),
+                ScanDecision::Skip
+            );
+            assert_eq!(
+                scan_decision(Some(&rules), "DESKTOP.INI", false, &packaged),
+                ScanDecision::Skip
+            );
+            assert_eq!(
+                scan_decision(Some(&rules), "sub/desktop.ini", false, &packaged),
+                ScanDecision::Keep
+            );
+            assert_eq!(
+                scan_decision(Some(&rules), "desktop.ini", false, &unpackaged),
+                ScanDecision::Keep
+            );
+        }
     }
 }

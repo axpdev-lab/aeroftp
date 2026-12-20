@@ -226,7 +226,7 @@ impl AeroIgnore {
         is_dir: bool,
         config_excludes: &crate::sync_exclude::ExcludeMatcher,
     ) -> bool {
-        if config_excludes.excludes_vault_artifact_path(relative_path) {
+        if config_excludes.excludes_reserved_path(relative_path) {
             return true;
         }
 
@@ -305,7 +305,7 @@ pub fn scan_decision(
     is_dir: bool,
     config_excludes: &crate::sync_exclude::ExcludeMatcher,
 ) -> ScanDecision {
-    if config_excludes.excludes_vault_artifact_path(relative_path) {
+    if config_excludes.excludes_reserved_path(relative_path) {
         return ScanDecision::Skip;
     }
     let excluded = match aeroignore {

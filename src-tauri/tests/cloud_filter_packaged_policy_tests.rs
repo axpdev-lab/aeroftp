@@ -329,7 +329,7 @@ fn classify_packaged_root_exhaustive_matrix() {
         for (j, (ctx_label, ctx)) in contexts.iter().enumerate() {
             for (k, (sid_label, sid)) in sids.iter().enumerate() {
                 assert_eq!(
-                    classify_packaged_root(*id, *ctx, *sid),
+                    classify_packaged_root(*id, ctx, *sid),
                     expected[i][j][k],
                     "id={id_label} context={ctx_label} expected_sid={sid_label}"
                 );
@@ -697,14 +697,23 @@ fn effective_exclude_patterns_add_desktop_ini_only_when_packaged() {
     assert_eq!(&packaged[..2], &base[..]);
     assert_eq!(packaged[2], "/desktop.ini");
 
-    // Already present, in any case or with surrounding whitespace: not
-    // duplicated.
+    // Already present as an effective pattern (any case): not duplicated.
     let exact = vec!["/desktop.ini".to_string()];
     assert_eq!(effective_exclude_patterns(&exact, true), exact);
     let upper = vec!["/DESKTOP.INI".to_string()];
     assert_eq!(effective_exclude_patterns(&upper, true), upper);
+    // Whitespace-padded entry does NOT match `desktop.ini` when compiled through
+    // ExcludeMatcher, so canonical `/desktop.ini` MUST be appended.
     let spaced = vec!["  /desktop.ini  ".to_string()];
-    assert_eq!(effective_exclude_patterns(&spaced, true), spaced);
+    let spaced_eff = effective_exclude_patterns(&spaced, true);
+    assert_eq!(
+        spaced_eff,
+        vec!["  /desktop.ini  ".to_string(), "/desktop.ini".to_string()]
+    );
+    let matcher = ftp_client_gui_lib::sync_exclude::ExcludeMatcher::new(&spaced_eff).unwrap();
+    assert!(matcher.is_excluded("desktop.ini"));
+    assert!(matcher.is_excluded("DESKTOP.INI"));
+    assert!(!matcher.is_excluded("sub/desktop.ini"));
 
     // An empty base still gains the entry when packaged.
     assert_eq!(
@@ -1209,14 +1218,16 @@ fn preserved_absent_aeroignore_snapshot_blocks_mid_cycle_negation_override() {
 
     let exclude_patterns = vec!["secret.txt".to_string()];
 
-    // Complete 5-row matrix: (planning, execution, final_disk, expected_secret).
-    let cases: [(
-        &str,
-        Option<&str>,
-        Option<&str>,
-        Option<&str>,
+    type AeroignoreMatrixCase<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
         PackagedTreeSyncDisposition,
-    ); 5] = [
+    );
+
+    // Complete 5-row matrix: (planning, execution, final_disk, expected_secret).
+    let cases: [AeroignoreMatrixCase<'_>; 5] = [
         (
             "absent_then_negated",
             None,
@@ -1435,5 +1446,305 @@ fn root_badge_outcome_covers_delete_only_errors_conflicts_pending_and_other_root
     assert_eq!(
         resolve_root_badge_outcome(false, true, true, true),
         RootBadgeOutcome::Unchanged
+    );
+}
+
+/// Group 4 regression: root `desktop.ini` (case-insensitive) is reserved
+/// outside user `.aeroignore` negations (`!*`, `!desktop.ini`) in packaged
+/// AeroCloud, while `sub/desktop.ini` and unpackaged builds follow normal rules.
+#[test]
+fn packaged_root_desktop_ini_is_reserved_even_under_negation_rules() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        effective_exclude_patterns, evaluate_packaged_tree_sync_disposition,
+        PackagedTreeSyncDisposition,
+    };
+    use ftp_client_gui_lib::sync_exclude::ExcludeMatcher;
+
+    // Spaced pattern in base does not match `desktop.ini` in ExcludeMatcher,
+    // so effective_exclude_patterns appends canonical `/desktop.ini`.
+    let spaced = vec!["  /desktop.ini  ".to_string()];
+    let eff = effective_exclude_patterns(&spaced, true);
+    let matcher = ExcludeMatcher::new(&eff)
+        .unwrap()
+        .with_packaged_root_desktop_ini_reserved(true);
+    assert!(matcher.is_excluded("desktop.ini"));
+    assert!(matcher.is_excluded("DESKTOP.INI"));
+    assert!(!matcher.is_excluded("sub/desktop.ini"));
+
+    // Broad `!` negations in `.aeroignore` CANNOT un-exclude root desktop.ini
+    // on packaged builds, while `sub/desktop.ini` remains re-includable.
+    for neg in ["!*\n", "!desktop.ini\n", "!DESKTOP.INI\n", "*\n!*\n"] {
+        assert_eq!(
+            evaluate_packaged_tree_sync_disposition("desktop.ini", false, &[], &[], Some(neg))
+                .unwrap(),
+            PackagedTreeSyncDisposition::Skip,
+            "root desktop.ini must stay Skip under {neg:?}"
+        );
+        assert_eq!(
+            evaluate_packaged_tree_sync_disposition("DESKTOP.INI", false, &[], &[], Some(neg))
+                .unwrap(),
+            PackagedTreeSyncDisposition::Skip,
+            "root DESKTOP.INI must stay Skip under {neg:?}"
+        );
+        assert_eq!(
+            evaluate_packaged_tree_sync_disposition("sub/desktop.ini", false, &[], &[], Some(neg))
+                .unwrap(),
+            PackagedTreeSyncDisposition::Include,
+            "sub/desktop.ini must follow normal negation rules under {neg:?}"
+        );
+    }
+
+    // Unpackaged / other engines (reserved = false) remain governed by normal rules.
+    let unpackaged = ExcludeMatcher::new(&effective_exclude_patterns(&[], false)).unwrap();
+    assert!(!unpackaged.is_excluded("desktop.ini"));
+}
+
+/// Group 10 regression: multi-pair exclusion resolution matches worker
+/// precedence (`cloud_pairs.json` first, legacy ONLY when pairs list is empty),
+/// evaluates multiple pairs on the same root independently (`Skip > WalkOnly > Include`),
+/// and fails closed (`NoActiveRules` -> `Skip`) when pairs exist but none are
+/// active for the root.
+#[test]
+fn packaged_root_exclusions_follow_worker_pair_precedence_and_fail_closed() {
+    use ftp_client_gui_lib::cloud_config::CloudConfig;
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        evaluate_combined_packaged_tree_disposition, resolve_packaged_root_exclusions,
+        PackagedRootExclusionResolution, PackagedTreeSyncDisposition,
+    };
+    use ftp_client_gui_lib::cloud_pairs::{CloudPairsConfig, CloudPathPair};
+    use std::path::{Path, PathBuf};
+
+    let root = Path::new(r"C:\Users\Alice\AeroCloud");
+    let legacy = CloudConfig {
+        enabled: true,
+        local_folder: PathBuf::from(r"C:\Users\Alice\AeroCloud"),
+        excluded_folders: vec![],
+        ..CloudConfig::default()
+    };
+
+    // Helper to build a pair quickly.
+    let make_pair =
+        |id: &str, path: &str, enabled: bool, excluded_folders: Vec<&str>, patterns: Vec<&str>| {
+            let mut p = CloudPathPair::from_legacy(&legacy);
+            p.id = id.to_string();
+            p.local_path = PathBuf::from(path);
+            p.enabled = enabled;
+            p.excluded_folders = excluded_folders.into_iter().map(String::from).collect();
+            p.exclude_patterns = patterns.into_iter().map(String::from).collect();
+            p
+        };
+
+    // 1) `Private` excluded ONLY in the pair (legacy has none) -> Skip.
+    let pairs_one = CloudPairsConfig {
+        pairs: vec![make_pair(
+            "p1",
+            r"C:\Users\Alice\AeroCloud",
+            true,
+            vec!["Private"],
+            vec![],
+        )],
+        ..CloudPairsConfig::default()
+    };
+    let res = resolve_packaged_root_exclusions(root, &pairs_one, Some(&legacy));
+    let PackagedRootExclusionResolution::RuleSets(sets) = res else {
+        panic!("expected active pair rule set");
+    };
+    assert_eq!(sets.len(), 1);
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("Private/a.txt", false, &sets, &[None])
+            .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("Public/a.txt", false, &sets, &[None]).unwrap(),
+        PackagedTreeSyncDisposition::Include
+    );
+
+    // 2) Two enabled pairs on the same root with different rules: evaluated
+    //    independently with `Skip > WalkOnly > Include`.
+    let pairs_two = CloudPairsConfig {
+        pairs: vec![
+            make_pair(
+                "p1",
+                r"c:\users\alice\aerocloud\",
+                true,
+                vec!["Private"],
+                vec!["*.tmp"],
+            ),
+            make_pair(
+                "p2",
+                r"\\?\C:\Users\Alice\AeroCloud",
+                true,
+                vec!["Archive"],
+                vec!["*.bak"],
+            ),
+        ],
+        ..CloudPairsConfig::default()
+    };
+    let PackagedRootExclusionResolution::RuleSets(two_sets) =
+        resolve_packaged_root_exclusions(root, &pairs_two, Some(&legacy))
+    else {
+        panic!("expected two active rule sets");
+    };
+    assert_eq!(two_sets.len(), 2);
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("Private/a.txt", false, &two_sets, &[None])
+            .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("Archive/b.txt", false, &two_sets, &[None])
+            .unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("note.bak", false, &two_sets, &[None]).unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition(
+            "logs",
+            true,
+            &two_sets,
+            &[Some("logs/\nlogs/**\n!logs/keep.txt\n")]
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::WalkOnly
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition(
+            "logs/keep.txt",
+            false,
+            &two_sets,
+            &[Some("logs/\nlogs/**\n!logs/keep.txt\n")]
+        )
+        .unwrap(),
+        PackagedTreeSyncDisposition::Include
+    );
+
+    // 3) Only pair on root is disabled -> NoActiveRules (NO fallback to legacy!).
+    let pairs_disabled = CloudPairsConfig {
+        pairs: vec![make_pair(
+            "p1",
+            r"C:\Users\Alice\AeroCloud",
+            false,
+            vec![],
+            vec![],
+        )],
+        ..CloudPairsConfig::default()
+    };
+    assert_eq!(
+        resolve_packaged_root_exclusions(root, &pairs_disabled, Some(&legacy)),
+        PackagedRootExclusionResolution::NoActiveRules
+    );
+    assert_eq!(
+        evaluate_combined_packaged_tree_disposition("Public/a.txt", false, &[], &[None]).unwrap(),
+        PackagedTreeSyncDisposition::Skip
+    );
+
+    // 4) Non-empty pair list belonging only to another root -> NoActiveRules.
+    let pairs_other = CloudPairsConfig {
+        pairs: vec![make_pair(
+            "p1",
+            r"C:\Users\Alice\OtherRoot",
+            true,
+            vec![],
+            vec![],
+        )],
+        ..CloudPairsConfig::default()
+    };
+    assert_eq!(
+        resolve_packaged_root_exclusions(root, &pairs_other, Some(&legacy)),
+        PackagedRootExclusionResolution::NoActiveRules
+    );
+
+    // 5) Empty pair list -> uses enabled legacy config matching root.
+    let pairs_empty = CloudPairsConfig::default();
+    assert!(matches!(
+        resolve_packaged_root_exclusions(root, &pairs_empty, Some(&legacy)),
+        PackagedRootExclusionResolution::RuleSets(ref v) if v.len() == 1
+    ));
+}
+
+/// Group 1 (Contract A), Group 5, and Group 9 (Contract D) policy regressions:
+/// - Authoritative Windows proof rejects missing/zero USN and same-size/same-mtime replacements.
+/// - desktop.ini handle check rejects directories, reparse points, and hard links (`n_links != 1`).
+/// - Packaged badge ordering gate prevents out-of-order stale greens while a newer
+///   Pending is already queued, allows retrying a failed seq, rejects duplicates
+///   of completed seqs, and rejects stale/missing epochs.
+#[test]
+fn version_proof_desktop_ini_hardlink_and_badge_ordering_gates() {
+    use ftp_client_gui_lib::cloud_filter_packaged_policy::{
+        decide_packaged_badge_update, desktop_ini_handle_metadata_is_safe,
+        PackagedBadgeUpdateDecision, VerifiedLocalProof,
+    };
+
+    // Contract A: zero or missing USN is never authoritative.
+    let valid = VerifiedLocalProof {
+        size: 128,
+        modified_nanos: Some(1_700_000_000_000_000_000),
+        volume_serial: Some(0x1234_5678),
+        file_index: Some(42),
+        usn: Some(9001),
+    };
+    assert!(valid.has_authoritative_windows_proof());
+    assert!(!VerifiedLocalProof { usn: None, ..valid }.has_authoritative_windows_proof());
+    assert!(!VerifiedLocalProof {
+        usn: Some(0),
+        ..valid
+    }
+    .has_authoritative_windows_proof());
+    assert!(!VerifiedLocalProof {
+        usn: Some(-1),
+        ..valid
+    }
+    .has_authoritative_windows_proof());
+    // Same size + same mtime replacement caught by file_index change!
+    let replaced_same_meta = VerifiedLocalProof {
+        file_index: Some(99),
+        ..valid
+    };
+    assert!(!valid.matches_identity_and_version(&replaced_same_meta));
+
+    // Group 5: desktop.ini metadata rejects dirs, reparse points, and hard links.
+    const DIR: u32 = 0x10;
+    const REPARSE: u32 = 0x400;
+    assert!(desktop_ini_handle_metadata_is_safe(0x26, 1, DIR, REPARSE));
+    assert!(!desktop_ini_handle_metadata_is_safe(0x26, 2, DIR, REPARSE));
+    assert!(!desktop_ini_handle_metadata_is_safe(0x26, 0, DIR, REPARSE));
+    assert!(!desktop_ini_handle_metadata_is_safe(DIR, 1, DIR, REPARSE));
+    assert!(!desktop_ini_handle_metadata_is_safe(
+        REPARSE, 1, DIR, REPARSE
+    ));
+
+    // Contract D: seq=1 (Synced) arriving AFTER seq=2 (Pending) was published
+    // while last_applied is STILL 0 MUST be suppressed (zero transient green!).
+    assert_eq!(
+        decide_packaged_badge_update(1, Some(3), Some(3), 2, 0),
+        PackagedBadgeUpdateDecision::SupersededByNewerPublication
+    );
+    // seq=2 (Pending) itself applies.
+    assert_eq!(
+        decide_packaged_badge_update(2, Some(3), Some(3), 2, 0),
+        PackagedBadgeUpdateDecision::Apply
+    );
+    // Retry of failed seq=2 (last_applied still 0) is allowed.
+    assert_eq!(
+        decide_packaged_badge_update(2, Some(3), Some(3), 2, 0),
+        PackagedBadgeUpdateDecision::Apply
+    );
+    // Duplicate of completed seq=2 (last_applied == 2) is skipped.
+    assert_eq!(
+        decide_packaged_badge_update(2, Some(3), Some(3), 2, 2),
+        PackagedBadgeUpdateDecision::AlreadyApplied
+    );
+    // Stale epoch after Stop/Start or untagged worker update is rejected.
+    assert_eq!(
+        decide_packaged_badge_update(2, Some(2), Some(3), 2, 0),
+        PackagedBadgeUpdateDecision::StaleEpoch
+    );
+    assert_eq!(
+        decide_packaged_badge_update(2, None, Some(3), 2, 0),
+        PackagedBadgeUpdateDecision::StaleEpoch
     );
 }

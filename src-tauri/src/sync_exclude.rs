@@ -92,6 +92,17 @@ pub(crate) fn is_vault_sync_artifact(name: &str) -> bool {
             })
 }
 
+/// True ONLY for the sync root's top-level `desktop.ini` (case-insensitive).
+/// Nested `sub/desktop.ini` and unrelated names return `false`.
+pub fn is_packaged_root_desktop_ini_path(rel_path: &str) -> bool {
+    let trimmed = if cfg!(windows) {
+        rel_path.trim_matches(&['/', '\\'][..])
+    } else {
+        rel_path.trim_matches('/')
+    };
+    trimmed.eq_ignore_ascii_case("desktop.ini")
+}
+
 /// A pattern that is not a valid glob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExcludePatternError {
@@ -150,6 +161,7 @@ pub struct ExcludeMatcher {
     as_written: Vec<GlobMatcher>,
     everything: bool,
     exclude_vault_artifacts: bool,
+    exclude_packaged_root_desktop_ini: bool,
 }
 
 impl ExcludeMatcher {
@@ -200,6 +212,7 @@ impl ExcludeMatcher {
             as_written,
             everything: false,
             exclude_vault_artifacts: false,
+            exclude_packaged_root_desktop_ini: false,
         })
     }
 
@@ -209,6 +222,27 @@ impl ExcludeMatcher {
         let mut matcher = Self::new(patterns)?;
         matcher.exclude_vault_artifacts = true;
         Ok(matcher)
+    }
+
+    /// Reserve the sync root's `desktop.ini` (case-insensitive, root-level
+    /// only) outside user-overridable `.aeroignore` negations for packaged
+    /// (MSIX) AeroCloud sync roots. Unpackaged builds, other engines, and
+    /// nested `sub/desktop.ini` paths remain unaffected.
+    pub fn with_packaged_root_desktop_ini_reserved(mut self, reserved: bool) -> Self {
+        self.exclude_packaged_root_desktop_ini = reserved;
+        self
+    }
+
+    pub(crate) fn excludes_packaged_root_desktop_ini_path(&self, rel_path: &str) -> bool {
+        if !self.exclude_packaged_root_desktop_ini {
+            return false;
+        }
+        is_packaged_root_desktop_ini_path(rel_path)
+    }
+
+    pub(crate) fn excludes_reserved_path(&self, rel_path: &str) -> bool {
+        self.excludes_vault_artifact_path(rel_path)
+            || self.excludes_packaged_root_desktop_ini_path(rel_path)
     }
 
     pub(crate) fn excludes_vault_artifact_path(&self, rel_path: &str) -> bool {
@@ -242,6 +276,7 @@ impl ExcludeMatcher {
             as_written: Vec::new(),
             everything: true,
             exclude_vault_artifacts: false,
+            exclude_packaged_root_desktop_ini: false,
         }
     }
 
@@ -250,6 +285,7 @@ impl ExcludeMatcher {
             && self.as_written.is_empty()
             && !self.everything
             && !self.exclude_vault_artifacts
+            && !self.exclude_packaged_root_desktop_ini
     }
 
     /// Whether this matcher excludes everything (see [`Self::everything`]).
@@ -266,7 +302,7 @@ impl ExcludeMatcher {
     /// a separator too, which is how the GUI read a Windows path. Excluded
     /// under either reading is excluded.
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        if self.everything || self.excludes_vault_artifact_path(rel_path) {
+        if self.everything || self.excludes_reserved_path(rel_path) {
             return true;
         }
         if self.patterns.is_empty() && self.as_written.is_empty() {

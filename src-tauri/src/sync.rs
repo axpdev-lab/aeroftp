@@ -152,6 +152,12 @@ pub struct CompareReport {
     /// next watcher pass stats the local spelling and misses the remote object.
     #[serde(skip)]
     pub mirrored: Vec<FileComparison>,
+    /// Non-blocked identical local file entries captured before identical file
+    /// rows are omitted from `differences`. Only populated when
+    /// `CompareOptions::collect_identical_files` is true so non-badge callers
+    /// pay zero inventory duplication cost.
+    #[serde(skip)]
+    pub identical_local_files: Vec<(String, FileInfo)>,
 }
 
 fn default_error_correction_pct() -> u32 {
@@ -294,6 +300,16 @@ pub struct CompareOptions {
     /// ([`ModifyWindow::resolve`]); never taken from the frontend.
     #[serde(skip)]
     pub modify_window: ModifyWindow,
+    /// Reserve root-level `desktop.ini` (case-insensitive) outside user
+    /// `.aeroignore` negations for packaged (MSIX) AeroCloud sync roots.
+    #[serde(skip)]
+    pub reserve_packaged_root_desktop_ini: bool,
+    /// When true, `classify_with_summary` records non-blocked identical local
+    /// file rows before filtering them out of `differences`, so packaged
+    /// Explorer badge certification can prove unchanged files without
+    /// duplicating inventories for clients that do not use badges.
+    #[serde(skip)]
+    pub collect_identical_files: bool,
 }
 
 /// A row of a finished compare, as [`CompareOptions::paths_left_out`] reads it.
@@ -360,7 +376,8 @@ impl CompareOptions {
     pub fn paths_left_out(&self, paths: &[ComparedPath]) -> Result<Vec<bool>, String> {
         let mut options = self.clone();
         apply_error_correction_excludes(&mut options);
-        let excludes = compile_excludes(&options.exclude_patterns)?;
+        let excludes = compile_excludes(&options.exclude_patterns)?
+            .with_packaged_root_desktop_ini_reserved(options.reserve_packaged_root_desktop_ini);
         let backup_dir = options.parsed_backup_dir().map_err(|e| e.to_string())?;
         Ok(paths
             .iter()
@@ -382,10 +399,15 @@ impl CompareOptions {
     /// ever reached it fails closed (every path excluded, nothing copied or
     /// deleted) instead of failing open.
     pub fn excludes_or_everything(&self) -> crate::sync_exclude::ExcludeMatcher {
-        compile_excludes(&self.exclude_patterns).unwrap_or_else(|e| {
-            tracing::error!("{e}: the comparison excludes every path");
-            crate::sync_exclude::ExcludeMatcher::everything()
-        })
+        compile_excludes(&self.exclude_patterns)
+            .map(|matcher| {
+                matcher
+                    .with_packaged_root_desktop_ini_reserved(self.reserve_packaged_root_desktop_ini)
+            })
+            .unwrap_or_else(|e| {
+                tracing::error!("{e}: the comparison excludes every path");
+                crate::sync_exclude::ExcludeMatcher::everything()
+            })
     }
 }
 
@@ -417,6 +439,8 @@ impl Default for CompareOptions {
             backup_dir: None,
             aeroignore: None,
             modify_window: ModifyWindow::default(),
+            reserve_packaged_root_desktop_ini: false,
+            collect_identical_files: false,
         }
     }
 }
@@ -5527,6 +5551,7 @@ pub fn classify_with_summary(
 ) -> CompareReport {
     let mut results = Vec::new();
     let mut mirrored = Vec::new();
+    let mut identical_local_files = Vec::new();
     let mut summary = CompareSummary {
         examined_count: 0,
         identical_count: 0,
@@ -5816,25 +5841,32 @@ pub fn classify_with_summary(
                 recovery_fence_keys: matched_recovery_keys,
                 recovery_fence_tokens: matched_recovery_tokens,
             });
-        } else if !pair.blocked && pair.local_path != pair.remote_path {
-            // Same file, two spellings. Omitting it from the rows is what
-            // keeps Compare quiet. The baseline still has to learn the remote
-            // spelling, or a later edit stats a path that was never written.
-            mirrored.push(FileComparison {
-                local_relative_path: Some(pair.local_path),
-                remote_relative_path: Some(pair.remote_path),
-                name_match_blocked: false,
-                relative_path: path,
-                status,
-                local_info: local.cloned(),
-                remote_info: remote.cloned(),
-                is_dir: false,
-                sync_reason: String::new(),
-                previously_synced,
-                baseline_key: baseline_key.map(str::to_string),
-                recovery_fence_keys: Vec::new(),
-                recovery_fence_tokens: Vec::new(),
-            });
+        } else {
+            if options.collect_identical_files && !pair.blocked {
+                if let Some(local_info) = local {
+                    identical_local_files.push((pair.local_path.clone(), local_info.clone()));
+                }
+            }
+            if !pair.blocked && pair.local_path != pair.remote_path {
+                // Same file, two spellings. Omitting it from the rows is what
+                // keeps Compare quiet. The baseline still has to learn the remote
+                // spelling, or a later edit stats a path that was never written.
+                mirrored.push(FileComparison {
+                    local_relative_path: Some(pair.local_path),
+                    remote_relative_path: Some(pair.remote_path),
+                    name_match_blocked: false,
+                    relative_path: path,
+                    status,
+                    local_info: local.cloned(),
+                    remote_info: remote.cloned(),
+                    is_dir: false,
+                    sync_reason: String::new(),
+                    previously_synced,
+                    baseline_key: baseline_key.map(str::to_string),
+                    recovery_fence_keys: Vec::new(),
+                    recovery_fence_tokens: Vec::new(),
+                });
+            }
         }
 
         // The counts travel while the identical rows do not: this is the only
@@ -5854,6 +5886,7 @@ pub fn classify_with_summary(
         summary,
         modify_window: options.modify_window,
         mirrored,
+        identical_local_files,
     }
 }
 

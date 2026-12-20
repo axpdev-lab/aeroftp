@@ -58,14 +58,138 @@ impl SyncBadgeState {
     }
 }
 
+/// Complete packaged badge publication tuple kept together across publication,
+/// post-register replay, and lock-scoped application (Contract D).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone)]
+pub struct PackagedBadgePublication {
+    pub canonical_root: String,
+    pub epoch: Option<u64>,
+    pub seq: u64,
+    pub state: SyncBadgeState,
+    pub scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
+}
+
+/// Outcome of applying a packaged badge publication to Windows Cloud Filter.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackagedBadgeCommitOutcome {
+    Applied,
+    SkippedStale,
+    /// At least one verified candidate failed handle/USN validation at commit
+    /// time; root was kept NOT_IN_SYNC and needs follow-up verification.
+    NeedsReconciliation,
+}
+
+/// Leaf-lock ordering gate for packaged badge updates (per canonical root).
+/// Lock order is strictly `PACKAGED_OPS_LOCK -> PACKAGED_BADGE_GATE` and
+/// `BADGE_TRACKER` is never held while acquiring `PACKAGED_BADGE_GATE` or
+/// `PACKAGED_OPS_LOCK`.
+#[derive(Debug, Default, Clone)]
+struct PackagedRootBadgeGateState {
+    active_epoch: Option<u64>,
+    latest_published_seq: u64,
+    last_applied_seq: u64,
+}
+
+static PACKAGED_BADGE_GATE: LazyLock<
+    std::sync::Mutex<HashMap<String, PackagedRootBadgeGateState>>,
+> = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Register a newly published packaged badge event for `(canonical_root, epoch)`
+/// and return its monotonic sequence number (`0` if `epoch` is older than a
+/// newer active epoch already recorded for that root).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn record_packaged_badge_publication_seq(
+    canonical_root: &str,
+    epoch: Option<u64>,
+) -> u64 {
+    let mut gates = PACKAGED_BADGE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry = gates.entry(canonical_root.to_string()).or_default();
+    match (entry.active_epoch, epoch) {
+        (Some(cur), Some(new)) if new < cur => return 0,
+        (cur, Some(new)) if cur != Some(new) => {
+            entry.active_epoch = Some(new);
+            entry.latest_published_seq = 0;
+            entry.last_applied_seq = 0;
+        }
+        (Some(_), None) => return 0,
+        _ => {}
+    }
+    entry.latest_published_seq = entry.latest_published_seq.saturating_add(1);
+    entry.latest_published_seq
+}
+
+/// Check under `PACKAGED_OPS_LOCK` whether `(canonical_root, seq, epoch)` may
+/// mutate CFAPI state given the live connection's `active_connection_epoch`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn check_packaged_badge_gate(
+    canonical_root: &str,
+    published_seq: u64,
+    published_epoch: Option<u64>,
+    active_connection_epoch: Option<u64>,
+) -> crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision {
+    let gates = PACKAGED_BADGE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let Some(entry) = gates.get(canonical_root) else {
+        return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
+    };
+    if entry.active_epoch != active_connection_epoch {
+        return crate::cloud_filter_packaged_policy::PackagedBadgeUpdateDecision::StaleEpoch;
+    }
+    crate::cloud_filter_packaged_policy::decide_packaged_badge_update(
+        published_seq,
+        published_epoch,
+        active_connection_epoch,
+        entry.latest_published_seq,
+        entry.last_applied_seq,
+    )
+}
+
+/// Record that `(canonical_root, seq, epoch)` succeeded so duplicate replays
+/// of this completed sequence are skipped while failed events remain retryable.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn mark_packaged_badge_applied(
+    canonical_root: &str,
+    published_seq: u64,
+    published_epoch: Option<u64>,
+) {
+    let mut gates = PACKAGED_BADGE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(entry) = gates.get_mut(canonical_root) {
+        if entry.active_epoch == published_epoch && published_seq > entry.last_applied_seq {
+            entry.last_applied_seq = published_seq;
+        }
+    }
+}
+
+/// Invalidate packaged badge publications and gate state belonging to stopped
+/// epochs (`epoch < stop_epoch` or untagged), so a restarted worker never
+/// replays stale pre-stop state.
+pub fn invalidate_packaged_badge_state_for_stop(stop_epoch: u64) {
+    {
+        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
+        tracker
+            .packaged_publications
+            .retain(|_, pub_entry| pub_entry.epoch.is_some_and(|ep| ep >= stop_epoch));
+    }
+    let mut gates = PACKAGED_BADGE_GATE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    gates.retain(|_, entry| entry.active_epoch.is_some_and(|ep| ep >= stop_epoch));
+}
+
 /// File sync state tracker with LRU eviction
 struct SyncStateTracker {
     /// Per-file sync states
     states: HashMap<PathBuf, SyncBadgeState>,
-    /// Last cycle exclusion scope captured for packaged (MSIX) Synced updates
-    #[cfg(windows)]
-    packaged_sync_scopes:
-        HashMap<PathBuf, crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
+    /// Last packaged publication tuple per canonical root (keeps root, epoch,
+    /// seq, state, and proofs together for post-register replay).
+    packaged_publications: HashMap<String, PackagedBadgePublication>,
     /// LRU access order (front = most recent)
     access_order: VecDeque<PathBuf>,
     /// Registered sync root directories
@@ -78,8 +202,7 @@ impl SyncStateTracker {
     fn new() -> Self {
         Self {
             states: HashMap::new(),
-            #[cfg(windows)]
-            packaged_sync_scopes: HashMap::new(),
+            packaged_publications: HashMap::new(),
             access_order: VecDeque::new(),
             sync_roots: Vec::new(),
             max_entries: 100_000,
@@ -127,8 +250,7 @@ impl SyncStateTracker {
     /// Clear all tracked states
     fn clear_all(&mut self) {
         self.states.clear();
-        #[cfg(windows)]
-        self.packaged_sync_scopes.clear();
+        self.packaged_publications.clear();
         self.access_order.clear();
     }
 }
@@ -647,13 +769,14 @@ pub async fn update_directory_state(dir: &Path, state: SyncBadgeState) {
 }
 
 /// Update state for all files in a directory (recursive), forwarding an
-/// optional pre-cycle exclusion snapshot on packaged (MSIX) Windows builds so
-/// mid-cycle exclusion changes never mark un-synced entries `IN_SYNC`.
-pub async fn update_directory_state_with_scope(
+/// optional pre-cycle exclusion snapshot and worker epoch on packaged (MSIX)
+/// Windows builds.
+pub async fn update_directory_state_with_scope_for_epoch(
     dir: &Path,
     state: SyncBadgeState,
+    worker_epoch: Option<u64>,
     cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
-) {
+) -> PackagedBadgeCommitOutcome {
     let dir_buf = dir.to_path_buf();
 
     #[cfg(windows)]
@@ -661,8 +784,21 @@ pub async fn update_directory_state_with_scope(
         if cycle_scope.as_ref().is_some_and(|scope| {
             scope.root_outcome == crate::cloud_filter_packaged_policy::RootBadgeOutcome::Unchanged
         }) {
-            return;
+            return PackagedBadgeCommitOutcome::SkippedStale;
         }
+        let canonical_root =
+            crate::cloud_filter_packaged_policy::canonical_packaged_root_key(&dir_buf);
+        let seq = record_packaged_badge_publication_seq(&canonical_root, worker_epoch);
+        if seq == 0 {
+            return PackagedBadgeCommitOutcome::SkippedStale;
+        }
+        let publication = PackagedBadgePublication {
+            canonical_root: canonical_root.clone(),
+            epoch: worker_epoch,
+            seq,
+            state,
+            scope: cycle_scope,
+        };
         {
             let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
 
@@ -678,37 +814,37 @@ pub async fn update_directory_state_with_scope(
             }
             // Track the root directory itself so its badge state is known.
             tracker.set_state(dir_buf.clone(), state);
-            if let Some(scope) = cycle_scope.clone() {
-                tracker.packaged_sync_scopes.insert(dir_buf.clone(), scope);
-            } else {
-                tracker.packaged_sync_scopes.remove(&dir_buf);
-            }
+            tracker
+                .packaged_publications
+                .insert(canonical_root, publication.clone());
         }
 
         let dir_clone = dir_buf.clone();
-        match tokio::task::spawn_blocking(move || {
-            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+        return match tokio::task::spawn_blocking(move || {
+            crate::cloud_filter_packaged::update_packaged_directory_state_for_publication(
                 &dir_clone,
-                state,
-                cycle_scope.as_ref(),
+                &publication,
             )
         })
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(outcome)) => outcome,
             Ok(Err(e)) => {
                 warn!(
                     "Packaged Cloud Filter directory state failed for {:?}: {}",
                     dir, e
-                )
+                );
+                PackagedBadgeCommitOutcome::NeedsReconciliation
             }
-            Err(e) => warn!("Packaged Cloud Filter directory state task failed: {}", e),
-        }
-        return;
+            Err(e) => {
+                warn!("Packaged Cloud Filter directory state task failed: {}", e);
+                PackagedBadgeCommitOutcome::NeedsReconciliation
+            }
+        };
     }
 
     #[cfg(not(windows))]
-    let _ = cycle_scope;
+    let _ = (worker_epoch, cycle_scope);
 
     {
         let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
@@ -726,6 +862,15 @@ pub async fn update_directory_state_with_scope(
     }
 
     notify_update(dir).await;
+    PackagedBadgeCommitOutcome::Applied
+}
+
+pub async fn update_directory_state_with_scope(
+    dir: &Path,
+    state: SyncBadgeState,
+    cycle_scope: Option<crate::cloud_filter_packaged_policy::PackagedSyncScopeSnapshot>,
+) {
+    let _ = update_directory_state_with_scope_for_epoch(dir, state, None, cycle_scope).await;
 }
 
 /// Register a sync root directory with an epoch guard for packaged (MSIX) builds.
@@ -767,27 +912,31 @@ pub async fn register_sync_root_for_epoch(
                     if !should_proceed() {
                         return;
                     }
-                    // Reconcile if the background worker already recorded any
-                    // sync state (Syncing, Synced, Error, etc.) while
-                    // registration was running.
-                    let (pending_state, pending_scope) = {
-                        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-                        let state = tracker.get_state(&path);
-                        let scope = tracker.packaged_sync_scopes.get(&path).cloned();
-                        (state, scope)
+                    // Reconcile if the SAME worker epoch already recorded a
+                    // publication while registration was running, reusing the
+                    // original `(canonical_root, epoch, seq, state, scope)`
+                    // tuple without re-stamping a newer epoch.
+                    let canonical_root =
+                        crate::cloud_filter_packaged_policy::canonical_packaged_root_key(&path);
+                    let pending_pub = {
+                        let tracker = BADGE_TRACKER.read().unwrap_or_else(|p| p.into_inner());
+                        tracker
+                            .packaged_publications
+                            .get(&canonical_root)
+                            .filter(|pub_entry| pub_entry.epoch == Some(admitted_epoch))
+                            .cloned()
                     };
-                    if let Some(state) = pending_state {
+                    if let Some(publication) = pending_pub {
                         let dir_clone = path.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+                            crate::cloud_filter_packaged::update_packaged_directory_state_for_publication(
                                 &dir_clone,
-                                state,
-                                pending_scope.as_ref(),
+                                &publication,
                             )
                         })
                         .await
                         {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(_)) => {}
                             Ok(Err(e)) => warn!(
                                 "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
                                 path, e
@@ -837,27 +986,30 @@ pub async fn register_sync_root(path: PathBuf) {
             .await
             {
                 Ok(Ok(())) => {
-                    // Reconcile if the background worker already recorded any
-                    // sync state (Syncing, Synced, Error, etc.) while
-                    // registration was running.
-                    let (pending_state, pending_scope) = {
-                        let mut tracker = BADGE_TRACKER.write().unwrap_or_else(|p| p.into_inner());
-                        let state = tracker.get_state(&path);
-                        let scope = tracker.packaged_sync_scopes.get(&path).cloned();
-                        (state, scope)
+                    // Reconcile only an untagged legacy publication if one
+                    // exists; epoch-tagged worker publications are replayed
+                    // exclusively by `register_sync_root_for_epoch`.
+                    let canonical_root =
+                        crate::cloud_filter_packaged_policy::canonical_packaged_root_key(&path);
+                    let pending_pub = {
+                        let tracker = BADGE_TRACKER.read().unwrap_or_else(|p| p.into_inner());
+                        tracker
+                            .packaged_publications
+                            .get(&canonical_root)
+                            .filter(|pub_entry| pub_entry.epoch.is_none())
+                            .cloned()
                     };
-                    if let Some(state) = pending_state {
+                    if let Some(publication) = pending_pub {
                         let dir_clone = path.clone();
                         match tokio::task::spawn_blocking(move || {
-                            crate::cloud_filter_packaged::update_packaged_directory_state_with_scope(
+                            crate::cloud_filter_packaged::update_packaged_directory_state_for_publication(
                                 &dir_clone,
-                                state,
-                                pending_scope.as_ref(),
+                                &publication,
                             )
                         })
                         .await
                         {
-                            Ok(Ok(())) => {}
+                            Ok(Ok(_)) => {}
                             Ok(Err(e)) => warn!(
                                 "Packaged Cloud Filter post-register reconcile failed for {:?}: {}",
                                 path, e
@@ -992,6 +1144,7 @@ pub async fn disconnect_packaged_sync_roots_for_stop(
     stop_epoch: u64,
     read_worker_state: impl FnOnce() -> (u64, bool) + Send + 'static,
 ) {
+    invalidate_packaged_badge_state_for_stop(stop_epoch);
     #[cfg(windows)]
     {
         if crate::windows_packaging::is_packaged() {

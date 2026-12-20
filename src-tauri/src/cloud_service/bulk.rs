@@ -367,9 +367,14 @@ impl CloudService {
             } else {
                 None
             };
+            let local_rel = comparison
+                .local_relative_path
+                .as_deref()
+                .unwrap_or(&comparison.relative_path);
             self.note_upload_ended(&comparison.relative_path, ended);
             self.settle_upload(
                 &comparison.relative_path,
+                local_rel,
                 &upload.local_path,
                 &config.local_folder,
                 upload_root_before,
@@ -482,14 +487,41 @@ impl CloudService {
             };
             let outcome = match result {
                 Ok(()) => {
-                    if let Some(mtime) = comparison.remote_info.as_ref().and_then(|r| r.modified) {
-                        crate::preserve_remote_mtime_dt(Path::new(&entry.local_path), Some(mtime));
+                    let local_path = Path::new(&entry.local_path);
+                    let remote_mtime = comparison.remote_info.as_ref().and_then(|r| r.modified);
+                    if let Some(mtime) = remote_mtime {
+                        crate::preserve_remote_mtime_dt(local_path, Some(mtime));
                     }
                     let local_rel = comparison
                         .local_relative_path
                         .as_deref()
                         .unwrap_or(&comparison.relative_path);
                     self.note_landed_at(config, &comparison.relative_path, local_rel);
+                    if Self::should_collect_verified_proofs() {
+                        let expected_size = provider
+                            .reports_exact_size()
+                            .then(|| comparison.remote_info.as_ref().map(|r| r.size))
+                            .flatten();
+                        if let Some(proof) = Self::capture_local_proof(local_path) {
+                            let size_ok =
+                                expected_size.is_none_or(|expected| proof.size == expected);
+                            if size_ok {
+                                self.record_verified_entry(
+                                    crate::cloud_filter_packaged_policy::VerifiedLocalEntry {
+                                        relative_path: local_rel.to_string(),
+                                        is_dir: false,
+                                        proof,
+                                    },
+                                );
+                            } else {
+                                self.note_pending_reconciliation();
+                                self.note_retry_full_scan();
+                            }
+                        } else {
+                            self.note_pending_reconciliation();
+                            self.note_retry_full_scan();
+                        }
+                    }
                     Ok(SyncAction::Download)
                 }
                 Err(message) => Err(format!("Download failed: {message}")),

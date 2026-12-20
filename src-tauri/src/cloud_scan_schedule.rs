@@ -69,8 +69,20 @@ struct PairScanState {
     retry_after: Option<Instant>,
     /// What the provider said the last time a cycle connected.
     traits: Option<ProviderScanTraits>,
-    /// Why a full scan was asked for and has not run yet.
+    /// Why a retryable full scan was asked for and has not run yet (triggers
+    /// automatic retry respecting provider floor and failure backoff).
     pending: Option<String>,
+    /// Persistent non-looping reconciliation debt (policy-withheld skips such
+    /// as review-required Update files, non-authoritative listings, or
+    /// unverified packaged badge commits). Keeps root status Pending without
+    /// triggering continuous retry scans; cleared only by a complete,
+    /// error-free, conflict-free, authoritative full scan with zero unresolved
+    /// skips.
+    awaiting_full_reconciliation: bool,
+    /// Persistent unresolved conflict state for this pair (Group 11). Cleared
+    /// only by a complete, error-free, conflict-free, authoritative full scan
+    /// (never cleared by an unrelated incremental pass or partial full scan).
+    unresolved_conflicts: bool,
 }
 
 impl PairScanState {
@@ -126,6 +138,102 @@ impl ScanLedger {
         self.pairs
             .get(key)
             .is_some_and(|state| state.pending.is_some())
+    }
+
+    /// Whether this pair still has any unreconciled badge debt (either a
+    /// retryable pending full scan OR non-looping reconciliation debt from
+    /// policy skips / non-authoritative listings).
+    pub fn has_unreconciled_badge_state(&self, key: &str) -> bool {
+        self.pairs
+            .get(key)
+            .is_some_and(|state| state.pending.is_some() || state.awaiting_full_reconciliation)
+    }
+
+    /// Whether this pair still has unresolved conflicts from an earlier cycle.
+    pub fn has_unresolved_conflicts(&self, key: &str) -> bool {
+        self.pairs
+            .get(key)
+            .is_some_and(|state| state.unresolved_conflicts)
+    }
+
+    /// Mark non-looping reconciliation debt for `key` (keeps badge Pending
+    /// without scheduling continuous retry scans).
+    pub fn note_awaiting_reconciliation(&mut self, key: &str) {
+        self.pairs
+            .entry(key.to_string())
+            .or_default()
+            .awaiting_full_reconciliation = true;
+    }
+
+    /// Mark persistent unresolved conflicts for `key` (keeps badge Conflict
+    /// across unrelated incremental passes without triggering continuous
+    /// retry scans).
+    pub fn note_unresolved_conflicts(&mut self, key: &str) {
+        self.pairs
+            .entry(key.to_string())
+            .or_default()
+            .unresolved_conflicts = true;
+    }
+
+    /// Record the full reconciliation outcome of a full scan (both scheduled
+    /// full scans and incremental `TooLarge` fallbacks).
+    ///
+    /// - Always updates `last_full_scan` for scan spacing.
+    /// - Clears `pending`, `retry_after`, `awaiting_full_reconciliation`, and
+    ///   `unresolved_conflicts` ONLY when `fully_reconciled` is true (complete
+    ///   authoritative inventory, zero errors, zero conflicts, zero unresolved
+    ///   skips).
+    /// - When `needs_retry` is true (transient failure or incomplete listing),
+    ///   arms `pending` even on a previously empty ledger (when
+    ///   `arm_retry_if_absent` is true) and sets `retry_after` backoff.
+    /// - When `has_policy_or_non_auth_pending` is true, sets
+    ///   `awaiting_full_reconciliation` without arming a continuous retry loop.
+    /// - When `has_conflicts` is true, sets `unresolved_conflicts` without
+    ///   arming a continuous retry loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_full_scan_reconciliation(
+        &mut self,
+        key: &str,
+        at: Instant,
+        fully_reconciled: bool,
+        needs_retry: bool,
+        arm_retry_if_absent: bool,
+        has_policy_or_non_auth_pending: bool,
+        has_conflicts: bool,
+    ) {
+        let state = self.pairs.entry(key.to_string()).or_default();
+        state.last_full_scan = Some(at);
+        if fully_reconciled {
+            state.pending = None;
+            state.retry_after = None;
+            state.awaiting_full_reconciliation = false;
+            state.unresolved_conflicts = false;
+            return;
+        }
+        if has_conflicts {
+            state.unresolved_conflicts = true;
+        }
+        if has_policy_or_non_auth_pending {
+            state.awaiting_full_reconciliation = true;
+        }
+        if needs_retry {
+            if arm_retry_if_absent && state.pending.is_none() {
+                state.pending = Some("incomplete or failed full scan".to_string());
+            }
+            if state.pending.is_some() {
+                state.retry_after = Some(at + FAILED_SCAN_RETRY_BACKOFF);
+            }
+        } else {
+            // Non-transient hold (e.g. policy skip, persistent conflict, or
+            // non-authoritative provider): clear any retryable `pending` loop
+            // so the worker waits for an event, user resolution, or ordinary
+            // scheduled scan instead of spinning.
+            state.pending = None;
+            state.retry_after = None;
+            if !has_conflicts {
+                state.awaiting_full_reconciliation = true;
+            }
+        }
     }
 
     /// Whether a full scan was asked for and may run now.
@@ -185,6 +293,9 @@ impl ScanLedger {
         state.last_full_scan = state.last_full_scan.max(old.last_full_scan);
         state.traits = state.traits.or(old.traits);
         state.pending = state.pending.take().or(old.pending);
+        state.retry_after = state.retry_after.max(old.retry_after);
+        state.awaiting_full_reconciliation |= old.awaiting_full_reconciliation;
+        state.unresolved_conflicts |= old.unresolved_conflicts;
     }
 
     /// As [`Self::moved`], for a key that another pair still uses: the state
@@ -200,6 +311,9 @@ impl ScanLedger {
         state.last_full_scan = state.last_full_scan.max(old.last_full_scan);
         state.traits = state.traits.or(old.traits);
         state.pending = state.pending.take().or(old.pending);
+        state.retry_after = state.retry_after.max(old.retry_after);
+        state.awaiting_full_reconciliation |= old.awaiting_full_reconciliation;
+        state.unresolved_conflicts |= old.unresolved_conflicts;
     }
 
     /// Remember what a connected provider said about scanning.
@@ -1145,5 +1259,107 @@ mod tests {
             resolve_root_badge_outcome(true, false, false, ledger.has_pending_full_scan("pair-a")),
             RootBadgeOutcome::Synced
         );
+    }
+
+    /// Group 11 + Contract B regression:
+    /// - Persistent unresolved conflicts survive unrelated clean incremental
+    ///   passes and partial/incomplete full scans without spinning in a retry loop.
+    /// - Isolated per pair and preserved across `moved` and `copied`.
+    /// - First failed/incomplete full scan on an empty ledger arms retry debt
+    ///   when `arm_retry_if_absent = true`, whereas policy skips / non-auth
+    ///   providers set `awaiting_full_reconciliation` without a retry loop.
+    #[test]
+    fn persistent_conflicts_and_reconciliation_debt_isolate_pairs_and_avoid_retry_loops() {
+        use crate::cloud_filter_packaged_policy::{resolve_root_badge_outcome, RootBadgeOutcome};
+
+        let mut ledger = ScanLedger::default();
+        let t0 = Instant::now();
+
+        // 1. Conflict on file A in pair-a -> persistent Conflict, NO retry loop!
+        ledger.note_unresolved_conflicts("pair-a");
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert!(!ledger.has_unresolved_conflicts("pair-b"));
+        assert!(!ledger.has_pending_full_scan("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a"),
+                ledger.has_unreconciled_badge_state("pair-a"),
+            ),
+            RootBadgeOutcome::Conflict
+        );
+
+        // 2. Clean incremental pass on unrelated file B does not clear conflict.
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a"),
+                ledger.has_unreconciled_badge_state("pair-a"),
+            ),
+            RootBadgeOutcome::Conflict
+        );
+
+        // 3. Partial / incomplete full scan (not fully reconciled) keeps conflict!
+        ledger.record_full_scan_reconciliation("pair-a", t0, false, true, true, false, false);
+        assert!(ledger.has_unresolved_conflicts("pair-a"));
+        assert!(ledger.has_pending_full_scan("pair-a"));
+
+        // 4. Key migration (`moved` and `copied`) preserves conflict and reconciliation debt.
+        ledger.moved("pair-a", "pair-a-placed");
+        assert!(!ledger.has_unresolved_conflicts("pair-a"));
+        assert!(ledger.has_unresolved_conflicts("pair-a-placed"));
+        assert!(ledger.has_pending_full_scan("pair-a-placed"));
+
+        ledger.copied("pair-a-placed", "pair-a-copy");
+        assert!(ledger.has_unresolved_conflicts("pair-a-copy"));
+
+        // 5. Complete, clean, authoritative full scan clears conflict and pending -> Synced.
+        ledger.record_full_scan_reconciliation(
+            "pair-a-placed",
+            t0 + Duration::from_secs(60),
+            true,
+            false,
+            true,
+            false,
+            false,
+        );
+        assert!(!ledger.has_unresolved_conflicts("pair-a-placed"));
+        assert!(!ledger.has_unreconciled_badge_state("pair-a-placed"));
+        assert_eq!(
+            resolve_root_badge_outcome(
+                true,
+                false,
+                ledger.has_unresolved_conflicts("pair-a-placed"),
+                ledger.has_unreconciled_badge_state("pair-a-placed"),
+            ),
+            RootBadgeOutcome::Synced
+        );
+        // Copy remains isolated and unaffected.
+        assert!(ledger.has_unresolved_conflicts("pair-a-copy"));
+
+        // 6. Empty ledger + first incomplete full scan arms retry debt (packaged).
+        let mut fresh = ScanLedger::default();
+        fresh.record_full_scan_reconciliation("pair-fresh", t0, false, true, true, false, false);
+        assert!(fresh.has_pending_full_scan("pair-fresh"));
+        assert!(fresh.has_unreconciled_badge_state("pair-fresh"));
+        assert!(!fresh.full_scan_allowed("pair-fresh", t0 + Duration::from_secs(5)));
+
+        // 7. Policy-withheld skip / non-authoritative listing marks non-looping
+        //    reconciliation debt (Pending) WITHOUT arming a continuous retry scan.
+        let mut policy_ledger = ScanLedger::default();
+        policy_ledger.record_full_scan_reconciliation(
+            "pair-policy",
+            t0,
+            false,
+            false,
+            true,
+            true,
+            false,
+        );
+        assert!(!policy_ledger.has_pending_full_scan("pair-policy"));
+        assert!(policy_ledger.has_unreconciled_badge_state("pair-policy"));
     }
 }
